@@ -1,0 +1,96 @@
+# Kervlo implementation plan
+
+Status: Phase 1 design baseline; implementation and runtime verification pending. The initial implementation is a new project, not a Git-history migration. Existing Dotfiles buildpkg scripts are reference material only. Respect their licensing; write new implementation rather than blindly copying code.
+
+## Phases
+
+| Phase | Repository | Scope |
+| --- | --- | --- |
+| 1 | Kervlo and Dotfiles | Fresh repository, policy, initial docs, static CI, coordinated issues |
+| 2 | Kervlo | Implementation and static verification in one phase, one implementation PR |
+| 3 | Dotfiles | Optional shell integration, legacy migration preparation, static verification, one implementation PR |
+| 4 | Both | Cross-repository review, fixes, migration plan, authorized merge and closeout; runtime verification remains pending |
+
+Track Dotfiles integration in [wonmin82/dotfiles#47](https://github.com/wonmin82/dotfiles/issues/47). Link the Kervlo implementation issue and PR once created. Do not merge or delete branches or close issues without explicit authorization. Integrate Kervlo first; do not bypass Dotfiles required CI. Each repository uses its own AGENTS.md and Git history.
+
+## Phase 2 requirements and acceptance criteria
+
+### P2-01 to P2-03: Engine, recipes and sources
+
+- Small Bash 3.2 CLI (`bin/kervlo`), focused libraries under `lib/`, trusted Bash recipes under `packages/`, version-specific patches under `patches/`. Introduce files only as needed; avoid a custom DSL or speculative frameworks.
+- Detect native OS and architecture (including Rosetta) and inspect host prerequisites. Reject unsupported host combinations with actionable errors. macOS may use Apple Clang, SDK, Apple linker, system ABI and compatible Python; Linux may use host compiler, development headers, system libc and C++ runtime. Never implicitly invoke or depend on a third-party package manager; do not automatically install missing prerequisites. Define explicit allowlists and distinguish pre-provisioned host prerequisites from managed source dependencies.
+- Pin latest suitable stable upstream versions at implementation time, official HTTPS URLs and authoritative SHA-256 checksums; use official signatures when supported and trusted keys are available. No invented version/hash values; an unverified recipe must fail closed or remain explicitly unsupported. `check` reports available updates; only pinned, reviewed recipes may be installed/upgraded. Verify cache contents on reuse; stage downloads safely; reject archive path traversal, absolute paths, unsafe links/special entries before extraction. Review legacy patches and drop obsolete ones with rationale.
+
+### P2-04 to P2-06: Dependencies and build environment
+
+- Declare exact package/version identities, build/runtime/host dependencies and optional features. Resolve deterministic DAG order; reject cycles, missing recipes and ambiguous build IDs. Reuse compatible exact installs. Record actual dependency build IDs, including those required transitively at runtime. No version-range solver or central database.
+- Use a controlled environment, explicit host and managed tools, temporary HOME/TMPDIR, scoped flags, SDK and compiler selection. Preserve proxy/certificate support only as explicitly allowed; never silently inherit arbitrary toolchain variables. Bound pkg-config and CMake search paths/registries; account for implicit compiler/system defaults. No global LD_LIBRARY_PATH, DYLD_LIBRARY_PATH, LD_RUN_PATH, LIBRARY_PATH, CPATH, PKG_CONFIG_PATH, CMAKE_PREFIX_PATH, CC/CXX or SDKROOT changes. Detect unexpected external dependencies; no absolute isolation claims.
+- Support necessary Make, Autotools, CMake, bootstrap and custom recipes. Add adapters (e.g. Meson for GLib) only if required by selected features and document their dependencies. Separate jobs and link parallelism where applicable. Use upstream supported options and host ABI; no automatic host package installation.
+
+### P2-07 to P2-10: Store, runtime, activation and lifecycle
+
+Default layout:
+
+```text
+~/.local/bin/kervlo
+~/.local/kervlo/
+  packages/<name>/<version>-<build-id>/
+  profiles/<profile-id>/bin/
+  profiles/<profile-id>/share/man/
+  active -> profiles/<profile-id>
+  state/
+~/.cache/kervlo/downloads/
+~/.cache/kervlo/work/
+```
+
+- Each build has an independent immutable-after-publication prefix. Derive build ID from canonical source checksums, relevant recipe/patch contents, platform/architecture, host compiler/SDK identity, options and actual dependency IDs. Avoid claiming bitwise reproducibility. Record schema-versioned, validated plain-data metadata, dependencies and exports; never source installed metadata.
+- Configure for final prefix, stage with DESTDIR when supported and publish safely on the same filesystem. For direct installation use a fresh unactivated unique prefix, mark incomplete installs, prevent reuse or activation until validated; recover safely. Preserve previous active version on all failures. Do not silently overwrite unmanaged data.
+- Use explicit dependencies, ELF RPATH/RUNPATH (including transitive library objects), Mach-O install names and LC_RPATH. Prefer upstream-supported static/shared policy. Check architectures, loader dependencies, temporary path references, and unexpected external libraries before activation; allow documented host-system paths and exact declared prefixes. Account for loader resolution limitations and dynamic plugins. Implement runtime verification capability for future user use; do not execute it in initial development.
+- Export only declared executables and manual pages. No merged active lib/include/pkgconfig. Preserve executable resource lookup and version-matched helpers (e.g. mc wrapper); use wrappers where symlink invocation would break resource resolution, document a stable public helper contract with Dotfiles. Reject conflicting exports. Construct a complete profile, validate all links and switch active safely under lock using platform-correct link replacement; do not claim full transactionality. No automatic shell edits.
+- Install/upgrade activates eligible packages only after verification; private dependencies remain unexposed. Support activate, deactivate, rollback, explicit remove and cleanup. Protect active/retained profile references and dependencies; define retention and explicit release of old rollback profiles so cleanup is possible. Do not automatically delete existing installation or user data. Ensure cached command resolution considerations are documented.
+
+### P2-11: CLI
+
+| Command | Contract |
+| --- | --- |
+| `kervlo list` | Supported, installed, and active package information |
+| `kervlo doctor` | Host prerequisite diagnostics, no installation |
+| `kervlo check` | Read-only upstream release metadata check |
+| `kervlo install NAME` | Pinned source build and install, activate declared exports on success |
+| `kervlo upgrade NAME` | Reviewed pinned new build; preserve old build on failure |
+| `kervlo activate NAME BUILD-ID` | Switch to an eligible installed build |
+| `kervlo deactivate NAME` | Remove exports without uninstalling |
+| `kervlo rollback NAME` | Restore previous eligible activation |
+| `kervlo remove NAME BUILD-ID` | Remove only unreferenced managed installation |
+| `kervlo verify NAME` | Inspect installed state and dependencies; documented verification scope |
+| `kervlo clean` | Explicitly clean safe managed work/cache/eligible profile artifacts |
+| `kervlo --help` | Document arguments, defaults, errors and exit codes |
+
+Provide a user-authorized CLI installation method (e.g. a checked link to a stable checkout), preserving existing `~/.local/bin/kervlo` if unmanaged. No automatic deployment or shell edits.
+
+### P2-12 to P2-14: Recipes and LLVM
+
+Major packages: CMake (bootstrap, functional HTTPS/TLS for general use), Ninja, LLVM, Git, Vim, tmux, Wget, Cppcheck, Midnight Commander, Android repo (verified upstream script, not native compilation). Preserve legacy major functionality or document platform-specific limitations and deferred features explicitly. No automatic replacement of existing Python/Go/Rust ecosystem tools; keep legacy behavior separately until reviewed.
+
+Dependency candidates (verify actual requirements and platform support against target releases): pkgconf, zstd, zlib, OpenSSL, libcurl, libevent, ncurses, Expat, PCRE2, GLib, libssh2, Z3, SWIG, compatible Python and any necessary transitive build tools/libraries. Prefer explicitly allowed host SDK/system libraries when suitable. Do not treat this candidate list as an exhaustive dependency closure or promise every optional feature. Resolve bootstrap order without cycles (e.g. CMake bootstrap before Ninja; if CMake needs TLS, bootstrap OpenSSL with host tools or use a verified supported host TLS configuration). Do not disable TLS in the exported general-purpose CMake merely to simplify bootstrapping.
+
+LLVM: official stable monorepo release; Stage 1 host compiler -> Stage 2 Stage 1 Clang -> Stage 3 Stage 2 Clang. Separate build directories and intermediate tools; use upstream bootstrap facilities where suitable. Only final Stage 3 is published. Prefer native target(s), allow explicitly supported additional targets. Provide LLVM Core, Clang, clang-tools-extra, LLD and compiler-rt; build libc++, libc++abi, libunwind where supported and make custom C++ runtime opt-in using documented Clang configuration. Default macOS Apple SDK/libc++/system linker and Linux host ABI. Review LLDB, OpenMP, Polly and other historical features, including SWIG/Python, debugserver and platform availability. Do not claim unsupported combinations. Export explicitly selected clang/clang++, clangd, clang-format, clang-tidy, llvm-* tools and supported lld variants; do not expose generic cc/c++, ld/ar/nm/strip by default. No PGO/LTO in initial scope. Keep stages 2 and 3 comparable where appropriate; no reproducibility claim.
+
+### P2-15 to P2-19: Safety, docs, verification, CI and PR
+
+- Reject root installation; no sudo. Validate identifiers and owned paths, archive extraction, symlinks/hardlinks, file types, permissions, lock handling, cleanup, failure recovery, interrupted installs, references and profile replacement. Avoid unsafe globbing/recursive deletes. Explicitly document same-user races and trusted-source execution boundary; no security sandbox claim.
+- Document actual architecture, packaging contract, CLI usage, host prerequisites, platform support matrix, migration, cleanup, rollback, security limitations, and runtime verification follow-ups. Include legacy feature correspondence and source/checksum provenance. Keep README status honest.
+- Static verification only as defined in AGENTS.md. No package sources/dependencies download, configure, compile, install, runtime tests/fixtures, CLI execution for validation, host tools install, performance measurement, or actual deployment. Read official docs and release metadata only. Report exact commands and checked source revision, missing tools and failures. CI runs static checks without installing tools; no claim of full pass when checks were skipped. Inspect workflow coverage as implementation evolves.
+- Submit one dedicated implementation PR against `main`, branch `codex/<issue-number>-implement-kervlo`, reference Dotfiles #47, no auto-close or auto-merge. Respect approval/CI requirements. Report runtime verification pending and all remaining scope/defects. No merge without explicit authorization.
+
+## Phase 3: Dotfiles integration
+
+See [dotfiles #47](https://github.com/wonmin82/dotfiles/issues/47). Public contract: `~/.local/kervlo/active/bin`, `~/.local/kervlo/active/share/man`, optional CLI `~/.local/bin/kervlo`. Resolve version-matched helper interface if needed (e.g. mc). Explicit project tool selection (mise) takes precedence, followed by Kervlo, other user/Homebrew paths in their existing relative order, and system paths; respect user overrides. Preserve non-interactive shells, login/non-login, path_helper, SSH, tmux, DSM, Go/Python/Rust, and existing configuration. Do not introduce startup network/install actions or unrelated filesystem writes. Prepare removal of Dotfiles-generated global build variables, but keep legacy compatibility by default until documented opt-in or authorized cutover with runtime evidence. No deletion of existing user files. Static verification only; existing mandatory CI is not relaxed or bypassed.
+
+## Phase 4: Integration review and closeout
+
+Cross-check interfaces, legacy feature coverage, risks, static results, documented migration/rollback, and future native verification. Retain legacy source/functionality until equivalence is established or removal authorized. Merge Kervlo before Dotfiles only after explicit approval and actual required gates are met. No atomic cross-repository merge guarantee; no automatic issue closure or branch deletion. Completion status: implementation and static verification complete only if evidence supports it; runtime verification pending. No deployment.
+
+## Exclusions
+
+General version solver, central database, binary package distribution, remote recipe service, automatic updates, host package installation, glibc/libSystem replacement, sandbox framework, DSM native builds, PGO/LTO, guaranteed reproducibility, automatic user-data migration/removal, and runtime verification in this development phase.

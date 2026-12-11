@@ -1,0 +1,17 @@
+# Repository-local verification artifacts
+/work/codex-watch/
+__pycache__/
+*.pyc
+*.pyo
+
+# OS metadata and editor artifacts
+.DS_Store
+Thumbs.db
+*~
+*.bak
+*.tmp
+*.orig
+*.rej
+*.swp
+*.swo
+\#*\#

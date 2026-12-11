@@ -1,0 +1,55 @@
+name: Static checks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  static:
+    name: Static checks (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-26.04, macos-26]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check Git whitespace
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          if [[ -n "$BASE_SHA" && "$BASE_SHA" != 0000000000000000000000000000000000000000 ]]; then
+            git diff --check "$BASE_SHA" HEAD
+          else
+            git show --format= --check HEAD
+          fi
+      - name: Check Bash syntax and lint without installing tools
+        shell: bash
+        run: |
+          scripts=()
+          while IFS= read -r -d '' path; do
+            case "$path" in
+              *.sh|bin/kervlo) scripts+=("$path") ;;
+            esac
+          done < <(git ls-files -z)
+          if [[ ${#scripts[@]} -eq 0 ]]; then
+            printf '%s\n' 'No Bash sources yet; syntax and lint not run.'
+            exit 0
+          fi
+          for path in "${scripts[@]}"; do
+            /bin/bash -n "$path" || exit 1
+          done
+          if command -v shellcheck >/dev/null 2>&1; then
+            shellcheck -x "${scripts[@]}"
+          else
+            printf '%s\n' 'ShellCheck unavailable; lint not run. No tool installed.'
+          fi
