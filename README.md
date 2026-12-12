@@ -18,6 +18,8 @@ Kervlo chooses build jobs from visible CPU limits. Preview the detected limits a
 
 Use `kervlo verify NAME` to inspect all installed builds of a package or `kervlo verify NAME BUILD-ID` to inspect one build and its recorded runtime dependencies. Get the full build ID from `kervlo list`.
 
+Preview `kervlo remove NAME --all --dry-run`, `kervlo autoremove --dry-run`, `kervlo remove --all --dry-run` or `kervlo purge --dry-run` before removing installations. See the [removal scopes and confirmation rules](docs/usage.md#remove-installations-and-reset-the-store).
+
 Add `~/.local/kervlo/active/bin` and `~/.local/kervlo/active/share/man` to your shell configuration when you are ready to use the selected builds. The optional CLI link is `~/.local/bin/kervlo`. The [operator guide](docs/usage.md) covers host prerequisites, commands, recovery, and the Midnight Commander helper.
 
 Kervlo works independently of [Dotfiles](https://github.com/wonmin82/dotfiles). The [implementation plan](docs/implementation-plan.md) specifies the phase requirements. [Issue #1](https://github.com/wonmin82/kervlo/issues/1) tracks Kervlo and [Dotfiles #47](https://github.com/wonmin82/dotfiles/issues/47) tracks shell integration.

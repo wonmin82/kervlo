@@ -37,6 +37,10 @@ The optional `install-cli` command creates a symlink from `~/.local/bin/kervlo` 
 | `deactivate NAME [NAME ...]` | Remove the named active packages' exports in one profile switch | Yes |
 | `rollback NAME` | Select the first different build for that package in retained profile history | Yes |
 | `remove NAME BUILD-ID` | Remove one verified build with no retained profile or installed runtime references | Yes |
+| `remove NAME --all` | Remove all builds of one package when none are protected | Yes |
+| `autoremove` | Remove unused private builds while protecting public installations and retained profiles | Yes |
+| `remove --all` | Empty activation, release rollback history and remove all installed builds while retaining caches | Yes |
+| `purge` | Remove all installations and inactive history and clear managed caches | Yes |
 | `verify NAME [BUILD-ID]` | Inspect every installation of the package or one exact build, including each selected build's runtime dependencies | No |
 | `clean` | Clear managed downloads and interrupted work or staging data | Yes |
 | `clean --release-rollback` | Release inactive profile history | Yes |
@@ -146,11 +150,51 @@ Use the same options with `kervlo-clang-libc++` if you also want the private C++
 
 The public Dotfiles contract is the active bin directory, active manual directory, optional CLI link and the Midnight Commander path helper. Kervlo never edits shell startup files or existing legacy installs. It never creates active library, header or pkg-config directories. A build, its activation and its cleanup are separate operations. User processes or filesystem changes outside Kervlo's lock can race with Kervlo. Keep managed paths on local filesystems and free of manually added files.
 
+### Remove installations and reset the store
+
+`remove NAME BUILD-ID` still removes a single unreferenced build without a prompt. The bulk forms `remove NAME --all`, `autoremove`, `remove --all` and `purge` print a plan with exact build IDs, removal order, profile and cache scope, and any protected targets. They ask for confirmation before making changes. An empty answer, EOF, a negative response or a non-interactive attempt without `-y` or `--yes` exits with status 1 and leaves the store untouched. A valid no-op returns 0 without prompting.
+
+`--dry-run` uses a shared lock on the existing store and applies the same planning and validation as a real run. It returns 1 if the proposed removal is blocked. It creates no directories or lock files and takes precedence over `--yes`. An actual run takes the existing exclusive lock, computes the plan again, and holds the lock through confirmation and execution. `--yes` skips the prompt. Reference, ownership and inventory checks still apply.
+
+| Command | Scope and protection |
+| --- | --- |
+| `remove NAME --all` | Targets all exact installed versions and builds of NAME, including builds whose recipe is gone. Any protected or invalid target blocks the entire request. Activation and rollback history stay in place. |
+| `autoremove` | Protects all builds with an executable, manual, helper or other public export, plus builds referenced by retained profiles and the exact runtime closure of those roots. Other private builds are candidates. Directly installed private builds can be removed because installation records do not track installation intent. |
+| `remove --all` | Switches to a valid empty profile if needed, releases inactive history and removes all installations. Downloaded sources, work and existing scratch data remain available. |
+| `purge` | Performs the full removal and clears verified downloads, marked work and marked staging data. An unrecognized cache or store entry is preserved and blocks the reset before deletion. |
+
+The plan uses installed runtime references by name, version and build ID. Consumers are removed before providers. Build-only references do not protect completed installations. Removal checks the stored files and permissions and can remove an unreferenced build after a host runtime change prevents it from running.
+
+Full removal and purge preserve the store and cache roots, markers, existing lock file and inode, the CLI link, the checkout and unrelated files. With an absent store, full removal is a no-op. Purge is also a no-op if the cache is absent. A managed cache without a store blocks purge because there is no store lock. Restore the original managed store and lock from a verified backup before retrying, or arrange manual quarantine after checking ownership and confirming no Kervlo process uses that cache.
+
+```sh
+# If active, deactivate Ninja first. Release history only if its effect is intended.
+kervlo deactivate ninja
+kervlo clean --release-rollback
+kervlo remove ninja --all --dry-run
+kervlo remove ninja --all
+
+kervlo autoremove --dry-run
+kervlo autoremove
+
+# In a disposable store, remove every installation while keeping downloaded sources.
+kervlo remove --all --dry-run
+kervlo remove --all -y
+
+# In a disposable store, reset installations and clear managed caches.
+kervlo purge --dry-run
+kervlo purge -y
+```
+
+`clean --release-rollback` releases every inactive rollback profile. Check the planned scope before removing builds that you may want to reactivate.
+
 ### Recover an interrupted installation or removal
 
 Installation publication keeps the image root at `0700` during the same-filesystem move so Linux can update the directory's parent entry. It seals the root only after checking the final inventory. On an ordinary publication failure or handled interruption, Kervlo tries to move that exact directory back into marked staging. Removal checks references and inventory first, then temporarily grants owner write permission on the root. If the move fails, Kervlo restores the root's original protection. After a successful move, cleanup uses the marked staging path.
 
 A forced exit or filesystem error can leave a writable, incomplete prefix. Kervlo rejects it for reuse and activation and reports the path. After the lock is released, `clean` can clear interrupted data that is already in marked staging. For an incomplete prefix under `packages`, inspect the reported path under the [same lock and ownership checks used for profile recovery](#recover-a-damaged-activation-profile). Check the installation record against the directory name and inspect retained profiles and installed runtime references. If the directory is recognized as managed and unreferenced, preserve it by renaming just that directory into a fresh private quarantine outside the store on the same filesystem. Then release the lock and retry the install. Stop if its identity, contents, ownership or references cannot be established. Leave existing permissions and user files in place. An interrupted operation can also leave a fully sealed build, which the next reuse verifies normally.
+
+Bulk removal stops at the first execution failure. Completed profile changes, history releases and build removals stay in effect. Progress reports distinguish a prefix moved into staging from completed cleanup and list builds still in the store. After checking the error, retry with a fresh plan. A verified stage marker permits later cleanup. If the marker is missing or the contents are unfamiliar, stop and inspect the path before moving anything. A full removal may leave an empty active profile or an already absent active link.
 
 ### Recover after a host runtime change
 

@@ -62,6 +62,10 @@ Default layout:
 | `kervlo deactivate NAME [NAME ...]` | Remove the named packages' exports in one verified profile switch |
 | `kervlo rollback NAME` | Restore previous eligible activation |
 | `kervlo remove NAME BUILD-ID` | Remove only unreferenced managed installation |
+| `kervlo remove NAME --all` | Plan and remove all builds of one package when every build is unprotected |
+| `kervlo autoremove` | Remove private builds outside the runtime closure of retained profiles and public installations |
+| `kervlo remove --all` | Empty activation, release rollback history and remove installed builds while keeping caches |
+| `kervlo purge` | Remove all installations and inactive history and clear managed caches while preserving roots, markers, the lock inode and the CLI |
 | `kervlo verify NAME [BUILD-ID]` | Inspect all installed builds of a package or one exact build and its runtime dependencies |
 | `kervlo clean`, `kervlo clean --release-rollback` | Clean managed download/work/staging data or explicitly release inactive rollback profiles |
 | `kervlo --help` | Document arguments, defaults, errors and exit codes |
@@ -93,6 +97,7 @@ LLVM: official stable monorepo release; Stage 1 host compiler -> Stage 2 Stage 1
 - Track declared external runtime tools separately from host build prerequisites. Verify their stable paths and compatibility before relying on installed records. Record relevant host build provenance separately from identity and preserve the meaning of previous record schemas.
 - Compare ELF version requirements with definitions in the exact provider selected by the supported loader policy. Keep the engine-wide identity hash and lightweight read-only version lookups. Provide a fail-closed recovery procedure for damaged activation state.
 - Keep the installation root owner-writable only during a managed move and pre-seal validation. Require an exactly protected root before treating a prefix as installed. Restore protection if a removal fails before the move.
+- Plan bulk removal from exact installed runtime references and remove consumers before providers. Support a read-only `--dry-run` and confirmation or explicit `--yes` for bulk changes. Hold the existing exclusive lock across confirmation and execution. Preserve unmanaged data and report partial progress.
 - Choose automatic build jobs from visible CPU limits, including Linux affinity and cgroups. General packages and LLVM use the same default. LLVM's link pool defaults to one and its nested builds run one job at a time. Resolve explicit overrides from CLI first and the environment second. Record actual job counts in provenance and exclude CPU measurements and parallelism from identity.
 
 ## Phase 3: Dotfiles integration

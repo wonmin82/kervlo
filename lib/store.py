@@ -66,6 +66,13 @@ def directory(path, create=False, *, private=False):
     return checked(path, stat.S_ISDIR, private=private)
 
 
+def writable_directory(path, device=None):
+    info = directory(path, private=True)
+    require(device is None or info.st_dev == device, f"staging move crosses filesystems: {path}")
+    require(os.access(path, os.W_OK | os.X_OK), f"managed directory is not writable: {path}")
+    return info
+
+
 @contextlib.contextmanager
 def opened_directory(path):
     info = directory(path)
@@ -281,19 +288,40 @@ def inventory(root, *, seal=False):
     return result
 
 
-def purge(path, *, frozen=False):
-    """Unlink only a tree already authorized by its marker or checked inventory."""
-    directory(path)
-    dirs = []
+def require_cleaner():
+    require(shutil.rmtree.avoids_symlink_attacks, "Python lacks descriptor-based tree removal")
+
+
+def scratch_directories(path, role):
+    directory(path, private=True)
+    marker(path, role)
+    require_cleaner()
+    dirs = [path]
     for child, info in walk(path):
         if stat.S_ISDIR(info.st_mode):
+            directory(child)
             dirs.append(child)
-    if frozen:
-        for directory_path in [path, *dirs]:
+    if role == "work":
+        for item in dirs:
+            require(os.access(item, os.W_OK | os.X_OK), f"scratch directory is not writable: {item}")
+    return dirs
+
+
+def purge(path, role):
+    """Remove marked scratch contents without following their links."""
+    dirs = scratch_directories(path, role)
+    if role == "stage":
+        for directory_path in dirs:
             directory_path.chmod(0o700)
-    # Supported hosts must supply the descriptor-based rmtree implementation.
-    require(shutil.rmtree.avoids_symlink_attacks, "Python lacks descriptor-based tree removal")
-    shutil.rmtree(path)
+    # Keep the marker until the contents have been removed so cleanup can resume.
+    for item in sorted(path.iterdir()):
+        if item.name != MARKER:
+            if stat.S_ISDIR(item.lstat().st_mode):
+                shutil.rmtree(item)
+            else:
+                item.unlink()
+    (path / MARKER).unlink()
+    path.rmdir()
 
 
 class Store:
@@ -305,13 +333,17 @@ class Store:
         self.profiles = self.root / "profiles"
 
     @contextlib.contextmanager
-    def locked(self, write):
+    def locked(self, write, *, create=None):
+        if create is None:
+            create = write
         if not exists(self.root):
             require(not write, "install store missing")
             yield
             return
-        directory(self.state, write, private=True)
-        flags = os.O_NOFOLLOW | os.O_NONBLOCK | (os.O_CREAT | os.O_RDWR if write else os.O_RDONLY)
+        directory(self.state, create, private=True)
+        flags = os.O_NOFOLLOW | os.O_NONBLOCK | (os.O_RDWR if write else os.O_RDONLY)
+        if create:
+            flags |= os.O_CREAT
         try:
             fd = os.open(self.state / "lock", flags, 0o600)
         except FileNotFoundError as error:
@@ -325,7 +357,7 @@ class Store:
             except BlockingIOError as error:
                 raise ValueError("store is busy; retry after the other command exits") from error
             for path in (self.packages, self.profiles, self.state / "staging"):
-                directory(path, write, private=True)
+                directory(path, create, private=True)
             yield
 
     def prefix(self, build):
@@ -411,11 +443,12 @@ class Store:
                                          "see usage.md for interrupted installation recovery") from error
                 raise
 
-    def stage_removal(self, build, scratch):
+    def stage_removal(self, build, scratch, expected):
         prefix = self.prefix(build)
         with opened_directory(prefix) as fd:
-            require(stat.S_IMODE(os.fstat(fd).st_mode) == SEALED_ROOT,
-                    f"installation root is not sealed: {prefix}")
+            info = os.fstat(fd)
+            require(stat.S_IMODE(info.st_mode) == SEALED_ROOT and os.path.samestat(info, expected),
+                    f"installation root changed after removal planning: {prefix}")
             try:
                 os.fchmod(fd, MOVABLE_ROOT)
                 require(same_directory(prefix, fd), f"installation directory changed before removal: {prefix}")
@@ -558,7 +591,7 @@ class Store:
         try:
             yield path
         finally:
-            purge(path, frozen=role == "stage")
+            purge(path, role)
 
     def activate(self, builds, previous):
         links, helpers, dirs = self.profile_entries(builds)

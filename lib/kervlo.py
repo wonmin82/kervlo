@@ -17,11 +17,12 @@ from pathlib import Path
 
 from audit import Audit, output
 from host_tools import SYSTEM_PATH, capture_runtime, host_file, perl_version, probe, python_library, verify_external
+from removal import PRIVATE_NOTICE, clean, exact_build, release_history, remove_installations
 from resources import DEFAULT_LINK_JOBS, MAX_JOBS, Parallelism, detect_resources, parallelism, print_parallelism
 from source import archive, digest, extract, https, metadata, verify_signature
 from store import (
     ID, NAME, RECORD, VERSION, Store, checked, confined, directory, exists,
-    exports, external_requirements, identity_hash, inventory, marker, matches, mode_safe_home, purge, ref,
+    exports, external_requirements, identity_hash, inventory, matches, mode_safe_home, ref,
     require, token, write_data, managed_root,
 )
 
@@ -597,66 +598,6 @@ def active_builds(store, active):
     return {build[0]: build for build in store.profile(active)[1]} if active else {}
 
 
-def exact_build(store, name, build_id):
-    candidates = [build for build, _ in store.builds(name) if build[2] == build_id]
-    require(candidates, f"no installed build of {name} with ID {build_id}")
-    require(len(candidates) == 1, f"multiple installed builds of {name} with ID {build_id}")
-    return candidates[0]
-
-
-def retained(store):
-    return {path.name: store.profile(path.name) for path in sorted(store.profiles.iterdir())}
-
-
-def remove(store, name, build_id):
-    build = exact_build(store, name, build_id)
-    for _, builds in retained(store).values():
-        require(build not in store.dependencies(builds), f"build is protected by a retained profile: {build_id}")
-    for other, _ in store.builds():
-        if other != build:
-            require(build not in store.dependencies([other]), f"build is required by {other[0]} {other[2]}")
-    store.record(build, verify=True)
-    with store.scratch(store.state / "staging", "stage") as scratch:
-        store.stage_removal(build, scratch)
-    print(f"removed {name} {build_id}")
-
-
-def release_history(store, active):
-    for profile in retained(store):
-        if profile != active:
-            require(store.active() == active, "active profile changed while releasing rollback history")
-            with store.scratch(store.state / "staging", "stage") as scratch:
-                (store.profiles / profile).rename(scratch / "profile")
-    print("released inactive rollback profiles")
-
-
-def clean(store):
-    targets = [(store.state / "staging", "stage")]
-    if store.cache is not None and exists(store.cache):
-        targets.append((store.cache / "work", "work"))
-        downloads = store.cache / "downloads"
-        if exists(downloads):
-            directory(downloads, private=True)
-            for item in sorted(downloads.iterdir()):
-                if matches(ID, item.name) or re.fullmatch(r"\.part-[a-z0-9_]{8}", item.name):
-                    checked(item, stat.S_ISREG, private=True)
-                    item.unlink()
-                else:
-                    print(f"preserved unrecognized cache entry: {item}", file=sys.stderr)
-    for parent, role in targets:
-        if not exists(parent):
-            continue
-        directory(parent, private=True)
-        for item in sorted(parent.iterdir()):
-            if re.fullmatch(rf"{role}-[a-z0-9_]{{8}}", item.name):
-                directory(item, private=True)
-                marker(item, role)
-                purge(item, frozen=role == "stage")
-            else:
-                print(f"preserved unrecognized scratch entry: {item}", file=sys.stderr)
-    print("cleaned verified scratch data and download cache")
-
-
 def install_cli(home):
     local = home / ".local"
     directory(local, True)
@@ -800,7 +741,9 @@ def arguments():
         "activate": "activate an eligible installation by full build ID",
         "deactivate": "remove one or more packages' exports in a single profile switch",
         "rollback": "activate an older build from retained profile history",
-        "remove": "remove a managed installation with no references",
+        "remove": "remove an exact build, all builds of one package, or every installation",
+        "autoremove": "remove unreferenced private builds",
+        "purge": "reset profiles, installations and managed caches",
         "verify": "check one exact build or all builds of a package and their runtime dependencies",
         "clean": "clear managed cache and interrupted scratch data",
         "install-cli": "link this checkout at ~/.local/bin/kervlo",
@@ -808,11 +751,11 @@ def arguments():
         child = commands.add_parser(command, help=help_text, description=help_text)
         if command == "doctor":
             child.add_argument("name", metavar="NAME", nargs="?")
-        if command in ("install", "upgrade", "activate", "rollback", "remove", "verify"):
+        if command in ("install", "upgrade", "activate", "rollback", "verify"):
             child.add_argument("name", metavar="NAME")
         if command == "deactivate":
             child.add_argument("names", metavar="NAME", nargs="+")
-        if command in ("activate", "remove"):
+        if command == "activate":
             child.add_argument("build_id", metavar="BUILD-ID")
         if command == "verify":
             child.add_argument("build_id", metavar="BUILD-ID", nargs="?")
@@ -823,7 +766,24 @@ def arguments():
                                help="override the LLVM stage link pool limit")
         if command == "clean":
             child.add_argument("--release-rollback", action="store_true", help="release inactive rollback history instead of cleaning caches")
+        if command == "remove":
+            child.usage = "kervlo remove NAME BUILD-ID | kervlo remove [NAME] --all [--dry-run] [-y]"
+            child.add_argument("name", metavar="NAME", nargs="?")
+            child.add_argument("build_id", metavar="BUILD-ID", nargs="?")
+            child.add_argument("--all", action="store_true",
+                               help="remove all builds of NAME or reset all installations when NAME is omitted")
+        if command == "autoremove":
+            child.epilog = PRIVATE_NOTICE
+        if command in ("remove", "autoremove", "purge"):
+            child.add_argument("--dry-run", action="store_true", help="print a read-only bulk removal plan")
+            child.add_argument("-y", "--yes", action="store_true", help="skip confirmation for bulk removal")
     args = parser.parse_args()
+    if args.command == "remove":
+        if args.all:
+            if args.build_id is not None:
+                parser.error("remove --all does not accept a build ID")
+        elif args.name is None or args.build_id is None or args.dry_run or args.yes:
+            parser.error("use remove NAME BUILD-ID or remove [NAME] --all with optional --dry-run or --yes")
     names = args.names if args.command == "deactivate" else [getattr(args, "name", None)]
     seen = set()
     for name in names:
@@ -855,6 +815,8 @@ def main():
     if command == "install-cli":
         install_cli(home)
         return 0
+    if command in ("remove", "autoremove", "purge"):
+        return remove_installations(Store(home, cache=command == "purge"), args)
     building = command in ("install", "upgrade")
     write = command not in ("list", "verify")
     # Resolve and reject unavailable build requests before creating any managed directories.
@@ -894,9 +856,6 @@ def main():
             return list_status
         active = store.active()
         selected = active_builds(store, active)
-        if command == "remove":
-            remove(store, args.name, args.build_id)
-            return 0
         if command == "clean":
             if args.release_rollback:
                 release_history(store, active)
