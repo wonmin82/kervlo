@@ -28,6 +28,8 @@ Initial implementation and integration are **static verification only**. Use alr
 
 Record exact commands, SHA/tree, actual pass/fail/skip/unavailable/not-run and reasons. Distinguish static code implementation from demonstrated runtime behavior. Missing tools are limitations, not passing results. No fabricated evidence, suppressed failures, or weakening mandatory CI/merge conditions. If an existing CI would execute prohibited checks, report the conflict before triggering it. Future native verification requires explicit authorization. Never test actual user resources.
 
+Keep approved security and safety rules, user-data protections, verification scope, local software-installation limits, required features, completion criteria, and Git and PR permissions in force. Obtain explicit user authorization for policy changes in these areas. Documentation corrections may align wording with the approved behavior.
+
 ## 5. Git workflow
 
 Before edits inspect repository root, branch, `git status --short`, staged/unstaged/untracked changes and relevant issues/PRs. Preserve user work; no auto-stash/reset/overwrite/deletion. For independent development, fetch and start from the latest target, normally `origin/main`. Do not fetch or branch needlessly for review/planning. Offline, disclose stale refs. Check worktrees before switching/rewriting.

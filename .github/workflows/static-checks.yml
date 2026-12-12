@@ -33,6 +33,7 @@ jobs:
             git show --format= --check HEAD
           fi
       - name: Provision ShellCheck on the runner if needed
+        if: ${{ runner.environment == 'github-hosted' }}
         shell: bash
         env:
           HOMEBREW_NO_AUTO_UPDATE: '1'
