@@ -28,6 +28,8 @@ Initial implementation and integration are **static verification only**. Use alr
 
 Record exact commands, SHA/tree, actual pass/fail/skip/unavailable/not-run and reasons. Distinguish static code implementation from demonstrated runtime behavior. Missing tools are limitations, not passing results. No fabricated evidence, suppressed failures, or weakening mandatory CI/merge conditions. If an existing CI would execute prohibited checks, report the conflict before triggering it. Future native verification requires explicit authorization. Never test actual user resources.
 
+Verify the Android Repo launcher signature during recipe registration and updates, and record the evidence and exact artifact checksum. Installation checks the pinned SHA-256 for every source.
+
 Keep approved security and safety rules, user-data protections, verification scope, local software-installation limits, required features, completion criteria, and Git and PR permissions in force. Obtain explicit user authorization for policy changes in these areas. Documentation corrections may align wording with the approved behavior.
 
 ## 5. Git workflow

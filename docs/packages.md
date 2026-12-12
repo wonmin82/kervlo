@@ -8,7 +8,44 @@ The `provenance` field in each recipe points to the checksum record for the sele
 
 Ninja, Vim and Cppcheck use the exact upstream tag archives identified in pinned Homebrew formula commits. Gettext's GNU archive is listed as a mirror for the same hash in its pinned formula. Ncurses and libssh2 use pinned FreeBSD distinfo where the upstream offers detached signatures without a comparable SHA-256 listing. Android Repo's launcher hash comes from a fixed /e/OS image revision for the exact Google Storage URL. Wget's SHA-256 comes from the maintainer's archived release announcement. GLib and Midnight Commander publish version-specific checksum files.
 
-Android Repo validates the SHA-256 and requires a detached signature from Google fingerprint `8BB9AD793E8E6153AF0F9A4416530D5E920F5C65`. See the [official signing instructions](https://source.android.com/docs/setup/start/requirements). CMake and Git publish signed checksum manifests. Expat, libcurl, libevent, LLVM, Meson, OpenSSL, PCRE2, zlib, zstd, ncurses, libssh2 and Wget publish detached release signatures. For these sources Kervlo enforces the pinned SHA-256. This review did not verify those signatures with trusted release keys. Vim has a signed Git tag and uses the pinned distribution hash for archive bytes. The reviewed libffi, pkgconf, tmux and utf8proc release assets did not list detached signatures for the selected files. Main archives and supplementary inputs are both checked before extraction.
+Kervlo checks pinned SHA-256 digests at installation and on cache reuse. Maintainers verify Android Repo's detached launcher signature when registering or updating the pin. CMake and Git publish signed checksum manifests. Expat, libcurl, libevent, LLVM, Meson, OpenSSL, PCRE2, zlib, zstd, ncurses, libssh2 and Wget publish detached release signatures. For these sources Kervlo enforces the pinned SHA-256. This review did not verify those signatures with trusted release keys. Vim has a signed Git tag and uses the pinned distribution hash for archive bytes. The reviewed libffi, pkgconf, tmux and utf8proc release assets did not list detached signatures for the selected files. Main archives and supplementary inputs are both checked before extraction.
+
+### Verify the Android Repo release pin
+
+The [official 2.65 release](https://gerrit.googlesource.com/git-repo/+/refs/tags/v2.65) identifies the version. The exact [launcher](https://storage.googleapis.com/git-repo-downloads/repo-2.65) and [detached signature](https://storage.googleapis.com/git-repo-downloads/repo-2.65.asc) are published by Google. The current pin in [repo.sh](../packages/repo.sh) comes from a [fixed /e/OS image revision](https://gitlab.e.foundation/e/os/docker-lineage-cicd/-/blob/d7edbf2cdc98be2acfadcaec53759dc7ab5513ba/Dockerfile.community). This records the expected checksum for the exact URL. **Maintainer OpenPGP verification of the launcher bytes is pending.** The Repo pin's release approval and Phase 2 closeout require that evidence.
+
+When approving a new pin, confirm the signed release and full trusted fingerprint in Google's [AOSP signing instructions](https://source.android.com/docs/setup/start/requirements). Use that published fingerprint as the trust anchor when obtaining the public key. A keyserver is a delivery mechanism. Stop and investigate any disagreement in version, fingerprint, signature or digest.
+
+Run this procedure as a maintainer with existing tools in a separate, authorized disposable verification environment. For the current pin, start at the Kervlo checkout root.
+
+```sh
+(
+    set -eu
+    umask 077
+    expected_signer=8BB9AD793E8E6153AF0F9A4416530D5E920F5C65
+    expected_sha=$(sed -n 's/^sha256=//p' packages/repo.sh)
+    verify_dir=$(mktemp -d)
+    mkdir "$verify_dir/gnupg"
+    gpg --homedir "$verify_dir/gnupg" --batch --recv-keys "$expected_signer"
+    artifact=https://storage.googleapis.com/git-repo-downloads/repo-2.65
+    curl -q --fail --silent --show-error --proto '=https' -o "$verify_dir/repo" "$artifact"
+    curl -q --fail --silent --show-error --proto '=https' -o "$verify_dir/repo.asc" "$artifact.asc"
+    gpg --homedir "$verify_dir/gnupg" --batch --status-fd 1 --verify \
+        "$verify_dir/repo.asc" "$verify_dir/repo" > "$verify_dir/status"
+    awk -v expected="$expected_signer" '
+        $1 == "[GNUPG:]" && $2 == "VALIDSIG" && ($3 == expected || $12 == expected) { valid = 1 }
+        END { exit !valid }
+    ' "$verify_dir/status"
+    actual_sha=$(shasum -a 256 "$verify_dir/repo" | awk '{ print $1 }')
+    if [ "$actual_sha" != "$expected_sha" ]; then
+        printf '%s\n' "SHA-256 does not match the reviewed recipe pin" >&2
+        exit 1
+    fi
+    printf 'Verified digest %s. Evidence directory %s\n' "$actual_sha" "$verify_dir"
+)
+```
+
+For a future version, use its exact artifact and signature URLs, verify the signer first, then derive and record the recipe SHA-256 from those exact verified bytes. Compare with any independently published digest and investigate mismatches before approving the pin. Record the version, both URLs, public-key source, full signing and primary fingerprints, SHA-256, verification outcome and date or review revision. This procedure applies to launcher approval. The upstream Repo client retains its separate verification of signed client releases during initialization and updates.
 
 ## Features and activation
 
@@ -17,13 +54,14 @@ Android Repo validates the SHA-256 and requires a detached signature from Google
 | CMake | Host GNU Make bootstrap, HTTPS using pinned OpenSSL, CTest and CPack. Upstream discovers resources relative to its executable path. The curses GUI is excluded. |
 | Ninja | Native bootstrap independent of CMake. The pinned bootstrap compiles its initial tool serially. A version-specific patch forwards the effective job count to that tool's self-rebuild using Ninja's `-j` flag. CMake bootstraps before dependent CMake recipes, including zstd and Expat. |
 | LLVM | Clang, Clang tools, LLD, compiler-rt, libc++, libc++abi, libunwind, CPU OpenMP and Polly. Linux additionally builds the native LLDB CLI and lldb-server. Clang uses canonical executable discovery for resource and internal tool lookup. |
+| libcurl | Host Perl renders upstream manuals through `env perl`. The recipe keeps managed include paths in `CPPFLAGS` for configure and Automake without duplicating them in compiler flags. |
 | Git | HTTPS, OpenSSL, compression, Expat, PCRE2, selected prebuilt manuals and host Perl. Upstream runtime-prefix discovery resolves git-core, templates and remote helpers. Tcl/Tk Git GUI, generated HTML and translations are excluded. |
 | Vim | Huge terminal build, multibyte, cscope, wide curses, Lua and dynamic Python 3 using a validated host development installation. Vim uses the installed runtime prefix. The exported `vimdiff` entry keeps its invocation name. GUI, Ruby, Tcl and Perl integration are deferred. |
 | tmux | Wide curses, libevent and restored utf8proc. Optional systemd integration, utmp helper, sixel and jemalloc are excluded. |
-| Wget | OpenSSL TLS and zlib. IDN and PSL remain deferred because adding libidn2, libpsl and their data and library closure requires separate package and feature review. |
+| Wget | OpenSSL TLS, zlib, PCRE2 and the included regex implementation. IRI/IDN, PSL and NLS are disabled. Disabling optional Metalink also skips its GPGME probe. |
 | Cppcheck | Upstream 2.23.0 restores PCRE2 rules with an exact managed PCRE2. Bundled TinyXML2. The macOS activation wrapper uses the installed command path because upstream's `_NSGetExecutablePath` result can name a profile symlink. Linux uses `/proc/self/exe`. GUI and generated man pages are excluded. |
 | Midnight Commander | GLib search, editor, viewer and SFTP through libssh2. Compiled libexec location and the profile's version-matched wrapper path. Legacy undelete VFS and Doxygen-generated manuals are excluded. |
-| Android Repo | Official signed launcher, pinned Git and host Python. Its installed shell launcher scopes Git to that exact build and execs the selected interpreter. Upstream Repo uses the Android checkout to initialize and update its own client. |
+| Android Repo | Official launcher with a pinned SHA-256, exact managed Git and host Python. Its installed shell launcher scopes Git to that exact build and execs the selected interpreter. Upstream Repo uses the Android checkout to initialize and update its own client. |
 
 The managed graph keeps CMake, Ninja, pkgconf and Meson as build-time tools where recipes use them. Exact runtime prefixes protect consumers through libcurl, Expat, zlib, zstd, OpenSSL, PCRE2, libevent, ncurses, GLib, libffi, gettext, libssh2, Lua and utf8proc as declared. Static archives and shared libraries remain inside the owning prefixes.
 
@@ -45,7 +83,7 @@ The pinned OpenMP build and driver sources define the runtime and header directo
 
 ## Add or update a recipe
 
-Create a trusted Bash file named after the package in `packages/`. Set `version`, `url`, `sha256`, `provenance`, `adapter`, `upstream` and a regular expression `tag_pattern` with a single version capture. Declare package names in `build` and `runtime`, additional system executables in `host`, and public entries in `bin`, `man` and optional `helpers`. A build-only tool must provide `bin/NAME` and is linked into the worker PATH after verification. A `wrappers` entry may select a binary export that needs an exec wrapper. The wrapper preserves arguments and invokes that exact build and command name. Private recipes leave the export arrays empty. Signature declarations pair a detached HTTPS signature with the documented 40-digit signer fingerprint. A recipe can declare the minimum host Python version with `python_min`.
+Create a trusted Bash file named after the package in `packages/`. Set `version`, `url`, `sha256`, `provenance`, `adapter`, `upstream` and a regular expression `tag_pattern` with a single version capture. Declare package names in `build` and `runtime`, additional system executables in `host`, and public entries in `bin`, `man` and optional `helpers`. A build-only tool must provide `bin/NAME` and is linked into the worker PATH after verification. A `wrappers` entry may select a binary export that needs an exec wrapper. The wrapper preserves arguments and invokes that exact build and command name. Private recipes leave the export arrays empty. A recipe can declare the minimum host Python version with `python_min`.
 
 Use `external=(python)` for a generated `bin/NAME` launcher which execs the selected host Python, `external=(python-embed)` for a required shared Vim-style CPython ABI, or `external=(perl)` with `perl_min` for Git's system Perl helpers. A tool needed during both build and runtime can have a build declaration in addition to its external runtime declaration. Keep managed runtime dependencies in `runtime` and leave build-only tools in `build`. [Git's Perl requirements](https://github.com/git/git/blob/v2.56.1/INSTALL).
 
@@ -86,7 +124,7 @@ The following work needs separate authorization and remains pending. Use disposa
 | R27 | Native macOS and Linux, ARM64 and x86-64. Verified pinned sources and a case-insensitive volume for collision checks. | Extract reviewed input archives, including Git's supplemental manuals. Confirm confined link chains, independent hard-link payload copies, and rejection of unsafe entries before creating any output. | Pending |
 | R28 | All four native targets, host compiler and SDK or glibc, pinned CMake and Ninja. | Record compilers and linkers for each LLVM stage, compare core Stage 2 and Stage 3 configuration, and confirm only Stage 3 is published. Check installed resource discovery, `llvm-config`, default host C++ ABI and opt-in private libc++. | Pending |
 | R29 | All four native targets with the selected managed dependencies and host Python development files. Linux for LLDB. | Check Vim runtime and Lua/Python, tmux utf8proc, Cppcheck PCRE2 rules and data lookup, LLVM CPU OpenMP with normal and private libc++ drivers, Polly, and Linux LLDB with its native server. | Pending |
-| R30 | All four native targets and isolated alternate interpreter or library builds for negative tests. | Compare loader choices with the audited files. On Linux test missing strong and weak version nodes on the exact providers. On both OSes confirm stable Perl and Python launcher paths, reject changed declared host files, and check Vim's shared Python ABI. Exercise CMake HTTPS, Git HTTPS and SSH, Wget TLS, MC SFTP and the signed Android Repo launcher with test credentials and endpoints. | Pending |
+| R30 | All four native targets and isolated alternate interpreter or library builds for negative tests. | Compare loader choices with the audited files. On Linux test missing strong and weak version nodes on the exact providers. On both OSes confirm stable Perl and Python launcher paths, reject changed declared host files, and check Vim's shared Python ABI. Exercise CMake HTTPS, Git HTTPS and SSH, Wget TLS, MC SFTP and Android Repo client release verification with test credentials and endpoints. | Pending |
 | R31 | All four native targets with multiple verified independent builds and profiles in a disposable store. | Check install, exact reuse, verify, activation, rollback, reference-protected removal, cleanup and recovery after an interruption or profile damage. Confirm failed operations preserve the old activation and unmanaged data. | Pending |
 
 - **R30.** In a disposable environment with multiple packages sharing Python or Perl, change the interpreter, shared library, module or symlink target and check that the affected builds fail exact fingerprint verification. Verify an unchanged build independently, including a build of the same package where available.
@@ -147,3 +185,48 @@ Run these cases as a non-root user in a disposable native Ubuntu or macOS enviro
 | R66 marker finalization | Interrupt after partial payload removal and immediately before and after marker unlink. Check retry with the marker present, final directory removal failure, and empty and nonempty markerless entries. Confirm that cleanup preserves markerless entries without recreating a marker. Follow the manual recovery procedure only for an identified entry under the original lock. |
 
 Repeat package-wide removal, `autoremove`, full removal, `clean --release-rollback` and `purge` with protected and unprotected builds. Confirm exact dependency protection, the preserved lock inode and the unrelated sentinel. Keep the CPU and adapter checks above as a separate regression.
+
+### Ubuntu ARM64 build failures and retest
+
+The reported run covered 26 recipes. The logs confirmed three direct native-build blockers and an Android Repo installation prerequisite failure. Git stopped at its libcurl dependency. Midnight Commander, tmux and Vim stopped at ncurses. Repo stopped at its former keyring prerequisite before it could reach Git. LLVM 23.1.7 was still building when these logs were reported. Package results without explicit evidence remain unconfirmed.
+
+Use a separate checkout at the reviewed revision and a disposable non-root store and cache. Run the checks below after the existing LLVM test has finished. Record the checkout revision, architecture, package build IDs and the first failing step if a retest fails.
+
+```sh
+kervlo doctor libcurl
+kervlo doctor ncurses
+kervlo doctor wget
+
+kervlo install libcurl
+kervlo install ncurses
+kervlo install wget
+
+kervlo install git
+kervlo install tmux
+kervlo install vim
+kervlo install mc
+```
+
+Once maintainer signature evidence for Repo 2.65 has been recorded, retest with the old environment variables unset.
+
+```sh
+(
+    unset KERVLO_GPGV KERVLO_KEYRING
+    kervlo doctor repo
+    kervlo install repo
+)
+```
+
+| Review | Pending native verification |
+| --- | --- |
+| R67 | On Ubuntu ARM64 and macOS, check that an unavailable Perl is diagnosed by `doctor libcurl` and that a safe Perl is visible in the worker PATH. Confirm manual rendering, verify the exact installed libcurl build, and check Git over HTTPS. |
+| R68 | Confirm `sleep` is visible to configure and Make in the native worker. Rebuild wide ncurses and verify tmux, Vim and Midnight Commander with their selected features. Check another Autotools recipe using the shared worker tools. |
+| R69 | Confirm Wget configure accepts its flags, leaves IRI/IDN and Metalink/GPGME disabled, and selects the managed OpenSSL, zlib and PCRE2. Verify HTTPS and regex operation. |
+| R70 | Record the launcher signature and checksum verification first. Check Repo installation and version reporting with the old signature variables unset. Compare upstream client verification during initialization. In a disposable cache, confirm checksum mismatch rejection. Inspect old installation records with a historical signature and with a null value. |
+| R71 | Inspect curl's compile commands for managed include paths through `CPPFLAGS`. Verify C/C++ headers, optimization, prefix maps and linker search roots. Continue adapter checks for CMake, Meson, Git and custom Make consumers, and record LLVM stage and nested build results separately. |
+| R72 | Run `openssl version -a` and `openssl list -providers` using the exact OpenSSL installation, and exercise TLS with certificate and hostname verification against a test endpoint. Inspect `OPENSSLDIR`, `MODULESDIR` and engine locations and confirm resource lookup after scratch is gone. |
+| R73 | Check tmux with its exact libevent build. Assess the private `event_rpcgen.py` separately by invoking it with a compatible Python on a test RPC definition and checking the generated sources. Confirm no public export or managed consumer needs a PATH-resolved Python for the helper. |
+
+OpenSSL's configured certificate directory is a host path. Its engine and module directories derive from the final prefix, and the recipe selects `no-module`. The upstream build also embeds a compiler-flags string that can contain Kervlo's path-mapping input. The observed unclassified-string diagnostic can come from that build information. The specific binary occurrence and resource lookup need a native run. [OpenSSL install paths](https://github.com/openssl/openssl/blob/openssl-3.5.10/Configurations/unix-Makefile.tmpl), [embedded compiler flags](https://github.com/openssl/openssl/blob/openssl-3.5.10/util/mkbuildinf.pl).
+
+Libevent installs `event_rpcgen.py` to generate C code for RPC definitions. The upstream helper uses `/usr/bin/env python` and is private to its prefix. The pinned tmux configure probes libevent libraries and headers. The managed recipe graph declares no consumer of the generator. Its PATH-dependent interpreter diagnostic remains visible for direct helper use. [Libevent install rule](https://github.com/libevent/libevent/blob/release-2.1.13-stable/Makefile.am), [RPC generator](https://github.com/libevent/libevent/blob/release-2.1.13-stable/event_rpcgen.py), [tmux configure](https://github.com/tmux/tmux/blob/3.8a/configure.ac).

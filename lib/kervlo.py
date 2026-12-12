@@ -19,7 +19,7 @@ from audit import Audit, output
 from host_tools import SYSTEM_PATH, capture_runtime, host_file, perl_version, probe, python_library, verify_external
 from removal import PRIVATE_NOTICE, clean, exact_build, release_history, remove_installations
 from resources import DEFAULT_LINK_JOBS, MAX_JOBS, Parallelism, detect_resources, parallelism, print_parallelism
-from source import archive, digest, extract, https, metadata, verify_signature
+from source import archive, digest, extract, https, metadata
 from store import (
     ID, NAME, RECORD, VERSION, Store, checked, confined, directory, exists,
     exports, external_requirements, identity_hash, inventory, matches, mode_safe_home, ref,
@@ -37,7 +37,7 @@ readlink rm rmdir sed sleep sort stat strip tail tar tee test touch tr true unam
 MAKE_ADAPTERS = {"make", "autotools", "cmake"}
 EXPORT_FIELDS = ("bin", "man", "helpers", "wrappers")
 RECIPE_FIELDS = {"version", "url", "sha256", "adapter", "upstream", "tag_pattern",
-                 "disabled", "signature", "python_min", "perl_min", "native", "provenance"}
+                 "disabled", "python_min", "perl_min", "native", "provenance"}
 RECIPE_LISTS = {"build", "runtime", "external", "host", "bin", "man", "helpers", "wrappers", "patch", "extra"}
 
 
@@ -121,10 +121,6 @@ def recipe(name):
     re.compile(result["tag_pattern"])
     if "disabled" not in result:
         token(ID, result.get("sha256"), "source SHA-256")
-    if "signature" in result:
-        signature_url, _, fingerprint = result["signature"].partition(" ")
-        https(signature_url)
-        require(re.fullmatch(r"[0-9A-F]{40}", fingerprint), f"invalid signer fingerprint: {name}")
     if "python_min" in result:
         require(re.fullmatch(r"3\.[0-9]+", result["python_min"]), f"invalid Python minimum: {name}")
     require(set(result["external"]) <= {"python", "python-embed", "perl"}
@@ -236,20 +232,6 @@ def job_overrides(args):
     return result
 
 
-def verifier_paths():
-    verifier = os.environ.get("KERVLO_GPGV") or shutil.which("gpgv", path=SYSTEM_PATH)
-    keyring = os.environ.get("KERVLO_KEYRING")
-    require(verifier and keyring, "signed recipes require gpgv and KERVLO_KEYRING for the upstream release key")
-    for value in (verifier, keyring):
-        path = Path(value)
-        require(path.is_absolute(), f"signature prerequisite must be an absolute path: {path}")
-        info = path.resolve(strict=True).stat()
-        require(stat.S_ISREG(info.st_mode) and info.st_uid in (0, os.getuid())
-                and not info.st_mode & 0o7022, f"unsafe signature prerequisite: {path}")
-    require(os.access(verifier, os.X_OK), f"signature verifier is not executable: {verifier}")
-    return verifier, keyring
-
-
 def llvm_extra_target(host):
     target = os.environ.get("KERVLO_LLVM_EXTRA_TARGET", "")
     require(target in ("", "X86", "AArch64"), "KERVLO_LLVM_EXTRA_TARGET must be X86 or AArch64")
@@ -350,7 +332,7 @@ class Builder:
                     "recipe": package["digest"], "patches": patches,
                     "engine": self.engine, "host": build_host, "options": build_options,
                     "runtime": dependencies["runtime"], "build_only": dependencies["build"],
-                    "prefix_root": str(self.store.root), "signature": package.get("signature"),
+                    "prefix_root": str(self.store.root), "signature": None,
                     "exports": {key: package[key] for key in EXPORT_FIELDS}}
         build = (name, package["version"], identity_hash(identity))
         self.plan[name] = (build, identity, package)
@@ -398,9 +380,6 @@ class Builder:
                       for url, sha in identity["source"]]
             try:
                 with self.store.scratch(work_root, "work") as work:
-                    if identity["signature"]:
-                        url, fingerprint = identity["signature"].split()
-                        verify_signature(inputs[0], url, fingerprint, *verifier_paths(), work)
                     with self.store.scratch(self.store.state / "staging", "stage") as stage:
                         self.build(build, identity, package, prefix, runtime, inputs, work, stage, tools)
             except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, tarfile.TarError, KeyboardInterrupt):
@@ -626,8 +605,6 @@ def requirements(name, package, host):
     if "python_min" in package:
         minimum = tuple(map(int, package["python_min"].split(".")))
         require(sys.version_info[:2] >= minimum, f"{name} requires Python {package['python_min']}+; set KERVLO_PYTHON")
-    if "signature" in package:
-        verifier_paths()
     tools = INSTALL_TOOLS | set(package["host"])
     if package["adapter"] in MAKE_ADAPTERS:
         tools.add("make")

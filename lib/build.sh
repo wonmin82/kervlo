@@ -48,7 +48,6 @@ if [[ $command == describe ]]; then
     [[ -z ${provenance-} ]] || emit provenance "$provenance"
     [[ -z ${python_min-} ]] || emit python_min "$python_min"
     [[ -z ${perl_min-} ]] || emit perl_min "$perl_min"
-    [[ -z ${signature-} ]] || emit signature "$signature"
     if [[ -n ${disabled-} ]]; then
         emit disabled "$disabled"
     else

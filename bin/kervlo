@@ -31,5 +31,4 @@ fi
 exec /usr/bin/env -i PATH="$PATH" LC_ALL=C HOME="${HOME-}" \
     KERVLO_JOBS="${KERVLO_JOBS-}" KERVLO_LINK_JOBS="${KERVLO_LINK_JOBS-}" \
     KERVLO_LLVM_EXTRA_TARGET="${KERVLO_LLVM_EXTRA_TARGET-}" \
-    KERVLO_GPGV="${KERVLO_GPGV-}" KERVLO_KEYRING="${KERVLO_KEYRING-}" \
     "$python" -E -s -S -B "$directory/../lib/kervlo.py" "$@"

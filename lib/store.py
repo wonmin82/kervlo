@@ -462,6 +462,7 @@ class Store:
         require(set(entry) == keys and ref(entry["build"]) == build
                 and isinstance(entry["files"], dict), f"invalid installation record: {prefix}")
         identity = entry["identity"]
+        # Keep the historical signature field in the exact identity hash.
         identity_keys = {
             "schema", "name", "version", "source", "recipe", "patches", "engine", "host",
             "options", "runtime", "build_only", "prefix_root", "exports", "signature",

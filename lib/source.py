@@ -67,22 +67,6 @@ def archive(cache, url, checksum, regular):
     return target
 
 
-def verify_signature(artifact, url, fingerprint, verifier, keyring, work):
-    key_home = work / "gpg"
-    key_home.mkdir(exist_ok=True)
-    signature_path = key_home / "signature"
-    with signature_path.open("xb") as stream:
-        subprocess.run(curl(url, "--max-time", "40", "--max-filesize", "65536"),
-                       stdout=stream, check=True)
-    status = subprocess.check_output(
-        [verifier, "--homedir", str(key_home), "--keyring", keyring, "--status-fd", "1",
-         str(signature_path), str(artifact)], text=True,
-    )
-    signatures = [line.split() for line in status.splitlines() if line.startswith("[GNUPG:] VALIDSIG ")]
-    if not any(fingerprint in (fields[2], fields[-1]) for fields in signatures):
-        raise ValueError(f"signature did not match the pinned upstream signer: {url}")
-
-
 def components(value):
     if (re.match(r"^(?:/|[A-Za-z]:)", value) or "\\" in value
             or any(unicodedata.category(char) in ("Cc", "Cs") for char in value)):
