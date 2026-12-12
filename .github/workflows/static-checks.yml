@@ -48,6 +48,7 @@ jobs:
           for path in "${scripts[@]}"; do
             /bin/bash -n "$path" || exit 1
           done
+          printf 'Bash syntax checked %s scripts.\n' "${#scripts[@]}"
           if command -v shellcheck >/dev/null 2>&1; then
             shellcheck -x "${scripts[@]}"
           else
@@ -55,6 +56,7 @@ jobs:
             exit 1
           fi
       - name: Parse Python sources without importing or executing them
+        if: ${{ !cancelled() }}
         shell: bash
         run: |
           python3 -I -S -B - <<'PY'
