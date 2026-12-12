@@ -396,12 +396,18 @@ class Builder:
             directory(prefix.parent, True, private=True)
             inputs = [archive(downloads, url, sha, lambda path: checked(path, stat.S_ISREG, private=True))
                       for url, sha in identity["source"]]
-            with self.store.scratch(work_root, "work") as work:
-                if identity["signature"]:
-                    url, fingerprint = identity["signature"].split()
-                    verify_signature(inputs[0], url, fingerprint, *verifier_paths(), work)
-                with self.store.scratch(self.store.state / "staging", "stage") as stage:
-                    self.build(build, identity, package, prefix, runtime, inputs, work, stage, tools)
+            try:
+                with self.store.scratch(work_root, "work") as work:
+                    if identity["signature"]:
+                        url, fingerprint = identity["signature"].split()
+                        verify_signature(inputs[0], url, fingerprint, *verifier_paths(), work)
+                    with self.store.scratch(self.store.state / "staging", "stage") as stage:
+                        self.build(build, identity, package, prefix, runtime, inputs, work, stage, tools)
+            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, tarfile.TarError, KeyboardInterrupt):
+                with contextlib.suppress(OSError, ValueError, RuntimeError):
+                    self.store.record(build)
+                    print(f"installation already published at {prefix}", file=sys.stderr)
+                raise
             self.verified.add(build)
 
     def build(self, build, identity, package, prefix, runtime, inputs, work, stage, tools):

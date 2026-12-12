@@ -8,7 +8,7 @@ import stat
 import sys
 
 from store import (
-    ID, MARKER, checked, directory, exists, matches, purge, ref, require, require_cleaner, scratch_directories,
+    ID, MARKER, checked, directory, exists, inspect_scratch, matches, purge, ref, require, require_cleaner,
     writable_directory,
 )
 
@@ -89,9 +89,7 @@ def cleanup_plan(store):
                 info = checked(item, stat.S_ISREG, private=True)
                 writable_directory(parent, info.st_dev)
             else:
-                scratch_directories(item, role)
-                info = directory(item, private=True)
-                writable_directory(parent, info.st_dev)
+                info = inspect_scratch(item, role)
             targets.append((item, role, info))
     return targets, preserved
 
@@ -104,7 +102,7 @@ def clear_cleanup_targets(targets, *, report=False):
         if role is None:
             path.unlink()
         else:
-            purge(path, role)
+            purge(path, role, expected)
         if report:
             print(f"cleared {path}", flush=True)
 

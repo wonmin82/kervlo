@@ -8,6 +8,7 @@ import re
 import shlex
 import shutil
 import stat
+import sys
 import tempfile
 import uuid
 from pathlib import Path
@@ -74,9 +75,10 @@ def writable_directory(path, device=None):
 
 
 @contextlib.contextmanager
-def opened_directory(path):
-    info = directory(path)
-    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+def opened_directory(path, *, parent_fd=None, expected=None):
+    info = directory(path) if parent_fd is None else expected
+    fd = os.open(path if parent_fd is None else path.name,
+                 os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
     try:
         opened = os.fstat(fd)
         require(os.path.samestat(info, opened) and opened.st_uid == UID and opened.st_mode == info.st_mode,
@@ -292,36 +294,111 @@ def require_cleaner():
     require(shutil.rmtree.avoids_symlink_attacks, "Python lacks descriptor-based tree removal")
 
 
-def scratch_directories(path, role):
-    directory(path, private=True)
-    marker(path, role)
+def scratch_entry(parent_fd, path, device, expected=None):
+    info = os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False)
+    require(info.st_uid == UID and info.st_dev == device, f"external or unowned scratch entry: {path}")
+    if expected is not None:
+        require(os.path.samestat(info, expected) and info.st_mode == expected.st_mode,
+                f"scratch entry changed during cleanup: {path}")
+    return info
+
+
+def scratch_marker(fd, path, role, device):
+    try:
+        info = scratch_entry(fd, path / MARKER, device)
+    except FileNotFoundError as error:
+        contents = "nonempty" if os.listdir(fd) else "empty"
+        raise ValueError(f"markerless {contents} scratch directory preserved: {path}; "
+                         "see usage.md for locked manual recovery") from error
+    require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and not info.st_mode & 0o7022,
+            f"unsafe scratch marker: {path / MARKER}")
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    with os.fdopen(os.open(MARKER, flags, dir_fd=fd), "rb") as stream:
+        opened = os.fstat(stream.fileno())
+        require(os.path.samestat(info, opened) and opened.st_mode == info.st_mode
+                and opened.st_uid == UID and opened.st_nlink == 1,
+                f"scratch marker changed: {path / MARKER}")
+        content = f"kervlo 1 {role}\n".encode()
+        require(stream.read(len(content) + 1) == content, f"unrecognized scratch marker: {path / MARKER}")
+    return info
+
+
+@contextlib.contextmanager
+def opened_scratch(path, role, expected=None):
     require_cleaner()
-    dirs = [path]
-    for child, info in walk(path):
+    require(role in ("stage", "work") and re.fullmatch(rf"{role}-[a-z0-9_]{{8}}", path.name)
+            and path.parent.name == ("staging" if role == "stage" else "work")
+            and path.parent.resolve(strict=True) == path.parent,
+            f"unexpected scratch location: {path}")
+    parent_info = writable_directory(path.parent)
+    with opened_directory(path.parent) as parent_fd:
+        parent = os.fstat(parent_fd)
+        require(os.path.samestat(parent_info, parent) and parent_info.st_mode == parent.st_mode,
+                f"scratch parent changed during cleanup: {path.parent}")
+        require(not parent.st_mode & 0o077, f"expected a private scratch parent: {path.parent}")
+        info = scratch_entry(parent_fd, path, parent.st_dev, expected)
+        require(stat.S_ISDIR(info.st_mode) and not info.st_mode & 0o7077,
+                f"expected a private scratch directory: {path}")
+        with opened_directory(path, parent_fd=parent_fd, expected=info) as fd:
+            yield parent_fd, fd, info, scratch_marker(fd, path, role, info.st_dev)
+
+
+def scratch_contents(fd, path, device, *, planned=None, root=False):
+    """Inspect or remove the same entries through verified directory descriptors."""
+    names = set(os.listdir(fd))
+    if root:
+        names.discard(MARKER)
+    if planned is not None:
+        require(names == planned.keys(), f"scratch contents changed during cleanup: {path}")
+        if stat.S_IMODE(os.fstat(fd).st_mode) != MOVABLE_ROOT:
+            os.fchmod(fd, MOVABLE_ROOT)
+    entries = {}
+    for name in sorted(names):
+        child = path / name
+        expected, subtree = planned[name] if planned is not None else (None, None)
+        info = scratch_entry(fd, child, device, expected)
         if stat.S_ISDIR(info.st_mode):
-            directory(child)
-            dirs.append(child)
-    if role == "work":
-        for item in dirs:
-            require(os.access(item, os.W_OK | os.X_OK), f"scratch directory is not writable: {item}")
-    return dirs
+            with opened_directory(child, parent_fd=fd, expected=info) as child_fd:
+                children = scratch_contents(child_fd, child, device, planned=subtree)
+                if planned is not None:
+                    scratch_entry(fd, child, device, os.fstat(child_fd))
+                    os.rmdir(name, dir_fd=fd)
+        else:
+            require(any(kind(info.st_mode) for kind in (stat.S_ISREG, stat.S_ISLNK, stat.S_ISFIFO, stat.S_ISSOCK)),
+                    f"unsupported scratch entry type: {child}")
+            children = None
+            if planned is not None:
+                os.unlink(name, dir_fd=fd)
+        if planned is None:
+            entries[name] = (info, children)
+    return entries
 
 
-def purge(path, role):
-    """Remove marked scratch contents without following their links."""
-    dirs = scratch_directories(path, role)
-    if role == "stage":
-        for directory_path in dirs:
-            directory_path.chmod(0o700)
-    # Keep the marker until the contents have been removed so cleanup can resume.
-    for item in sorted(path.iterdir()):
-        if item.name != MARKER:
-            if stat.S_ISDIR(item.lstat().st_mode):
-                shutil.rmtree(item)
-            else:
-                item.unlink()
-    (path / MARKER).unlink()
-    path.rmdir()
+def inspect_scratch(path, role):
+    """Validate reachable contents without changing modes."""
+    with opened_scratch(path, role) as (_, fd, info, _):
+        scratch_contents(fd, path, info.st_dev, root=True)
+        return info
+
+
+def purge(path, role, expected):
+    """Remove an inspected scratch tree without following its links."""
+    try:
+        with opened_scratch(path, role, expected) as (parent_fd, fd, info, flag):
+            entries = scratch_contents(fd, path, info.st_dev, root=True)
+            scratch_entry(parent_fd, path, info.st_dev, info)
+            scratch_contents(fd, path, info.st_dev, planned=entries, root=True)
+            scratch_entry(parent_fd, path, info.st_dev, os.fstat(fd))
+            scratch_entry(fd, path / MARKER, info.st_dev, flag)
+            # The marker remains until all payload has been removed.
+            require(set(os.listdir(fd)) == {MARKER}, f"scratch payload remains: {path}")
+            os.unlink(MARKER, dir_fd=fd)
+            os.rmdir(path.name, dir_fd=parent_fd)
+    except KeyboardInterrupt:
+        print(f"scratch cleanup interrupted at {path}; see usage.md for recovery", file=sys.stderr)
+        raise
+    except (OSError, ValueError, RuntimeError) as error:
+        raise ValueError(f"scratch cleanup failed at {path}: {error}; see usage.md for recovery") from error
 
 
 class Store:
@@ -586,35 +663,59 @@ class Store:
 
     @contextlib.contextmanager
     def scratch(self, parent, role):
+        require((role == "stage" and parent == self.state / "staging")
+                or (role == "work" and self.cache is not None and parent == self.cache / "work"),
+                f"unexpected scratch parent: {parent}")
+        writable_directory(parent)
         path = Path(tempfile.mkdtemp(prefix=f"{role}-", dir=parent))
+        expected = directory(path, private=True)
         mark(path, role)
+        original = None
         try:
             yield path
+        except BaseException as error:
+            original = error
+            raise
         finally:
-            purge(path, role)
+            try:
+                purge(path, role, expected)
+            except KeyboardInterrupt:
+                if original is not None and not isinstance(original, KeyboardInterrupt):
+                    print(f"operation failed before cleanup was interrupted: {original}", file=sys.stderr)
+                raise
+            except ValueError as error:
+                if original is None:
+                    raise
+                print(f"{error}; preserving the original operation failure", file=sys.stderr)
 
     def activate(self, builds, previous):
         links, helpers, dirs = self.profile_entries(builds)
         profile_id = uuid.uuid4().hex
-        with self.scratch(self.state / "staging", "stage") as scratch:
-            path = scratch / "profile"
-            path.mkdir()
-            for relative in sorted(dirs):
-                (path / relative).mkdir()
-            for relative, target in links.items():
-                (path / relative).symlink_to(target)
-            for relative, contents in helpers.items():
-                helper = path / relative
-                helper.write_bytes(contents)
-                helper.chmod(0o500)
-            write_data(path / RECORD, {"schema": 1, "id": profile_id, "previous": previous,
-                                       "builds": sorted(builds)})
-            self._read_profile(path, profile_id)
-            require(not exists(self.profiles / profile_id), "profile ID collision")
-            (scratch / "next").symlink_to(f"profiles/{profile_id}")
-            require(self.active() == previous, "active profile changed while building")
-            path.rename(self.profiles / profile_id)
-            os.replace(scratch / "next", self.root / "active")
+        try:
+            with self.scratch(self.state / "staging", "stage") as scratch:
+                path = scratch / "profile"
+                path.mkdir()
+                for relative in sorted(dirs):
+                    (path / relative).mkdir()
+                for relative, target in links.items():
+                    (path / relative).symlink_to(target)
+                for relative, contents in helpers.items():
+                    helper = path / relative
+                    helper.write_bytes(contents)
+                    helper.chmod(0o500)
+                write_data(path / RECORD, {"schema": 1, "id": profile_id, "previous": previous,
+                                           "builds": sorted(builds)})
+                self._read_profile(path, profile_id)
+                require(not exists(self.profiles / profile_id), "profile ID collision")
+                (scratch / "next").symlink_to(f"profiles/{profile_id}")
+                require(self.active() == previous, "active profile changed while building")
+                path.rename(self.profiles / profile_id)
+                os.replace(scratch / "next", self.root / "active")
+        except (OSError, ValueError, RuntimeError, KeyboardInterrupt):
+            with contextlib.suppress(OSError, ValueError, RuntimeError):
+                if self.active() == profile_id:
+                    print(f"active profile already switched to {profile_id}", file=sys.stderr)
+            raise
         return profile_id
 
 
