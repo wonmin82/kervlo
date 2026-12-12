@@ -430,9 +430,7 @@ class Builder:
         write_data(image / RECORD, {"schema": 2, "build": build, "identity": identity,
                                     "exports": declared, "files": files, "provenance": provenance})
         (image / RECORD).chmod(0o400)
-        image.chmod(0o500)
-        require(not exists(prefix), f"installation prefix appeared while building: {prefix}")
-        image.rename(prefix)
+        self.store.publish(image, build)
 
     def provenance(self, identity, paths):
         host = identity["host"]
@@ -593,9 +591,8 @@ def remove(store, name, build_id):
         if other != build:
             require(build not in store.dependencies([other]), f"build is required by {other[0]} {other[2]}")
     store.record(build, verify=True)
-    prefix = store.prefix(build)
     with store.scratch(store.state / "staging", "stage") as scratch:
-        prefix.rename(scratch / "removed")
+        store.stage_removal(build, scratch)
     print(f"removed {name} {build_id}")
 
 

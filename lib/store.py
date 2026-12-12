@@ -25,6 +25,8 @@ BUILD_DIR = re.compile(rf"({VERSION.pattern[:-2]})-({ID.pattern[:-2]})\Z")
 MARKER = ".kervlo-owner"
 RECORD = ".kervlo.json"
 UID = os.getuid()
+SEALED_ROOT = 0o500
+MOVABLE_ROOT = 0o700
 
 
 def require(condition, message):
@@ -62,6 +64,26 @@ def directory(path, create=False, *, private=False):
         except FileExistsError:
             pass
     return checked(path, stat.S_ISDIR, private=private)
+
+
+@contextlib.contextmanager
+def opened_directory(path):
+    info = directory(path)
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        opened = os.fstat(fd)
+        require(os.path.samestat(info, opened) and opened.st_uid == UID and opened.st_mode == info.st_mode,
+                f"directory changed during operation: {path}")
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def same_directory(path, fd):
+    try:
+        return os.path.samestat(path.lstat(), os.fstat(fd))
+    except FileNotFoundError:
+        return False
 
 
 def mode_safe_home():
@@ -314,7 +336,12 @@ class Store:
         prefix = self.prefix(build)
         directory(prefix.parent, private=True)
         info = directory(prefix)
-        require(not info.st_mode & 0o222, f"writable installation root: {prefix}")
+        require(stat.S_IMODE(info.st_mode) == SEALED_ROOT,
+                f"incomplete or unprotected installation root: {prefix}; expected 0500, "
+                "see usage.md for interrupted installation or removal recovery")
+        return self._read_installation(prefix, build, verify=verify)
+
+    def _read_installation(self, prefix, build, *, verify):
         require(stat.S_IMODE(checked(prefix / RECORD, stat.S_ISREG).st_mode) == 0o400,
                 f"unexpected installation record mode: {prefix}")
         entry = data(prefix / RECORD)
@@ -356,6 +383,50 @@ class Store:
             require(inventory(prefix) == entry["files"], f"installation inventory has changed: {prefix}")
             self.export_targets(prefix, entry["exports"])
         return entry
+
+    def publish(self, image, build):
+        prefix = self.prefix(build)
+        directory(prefix.parent, private=True)
+        with opened_directory(image) as fd:
+            os.fchmod(fd, MOVABLE_ROOT)
+            self._read_installation(image, build, verify=False)
+            try:
+                require(not exists(prefix), f"installation prefix appeared while building: {prefix}")
+                require(same_directory(image, fd), f"staged installation directory changed: {image}")
+                image.rename(prefix)
+                require(same_directory(prefix, fd), f"installation directory changed during publication: {prefix}")
+                self._read_installation(prefix, build, verify=True)
+                os.fchmod(fd, SEALED_ROOT)
+                require(same_directory(prefix, fd), f"installation directory changed before verification: {prefix}")
+                self.record(build)
+            except BaseException:
+                # A signal can arrive immediately after rename, before control returns to Python.
+                if same_directory(prefix, fd):
+                    try:
+                        os.fchmod(fd, MOVABLE_ROOT)
+                        require(not exists(image), f"staging path reappeared: {image}")
+                        prefix.rename(image)
+                    except (OSError, ValueError) as error:
+                        raise ValueError(f"could not return installation to staging: {prefix}: {error}; "
+                                         "see usage.md for interrupted installation recovery") from error
+                raise
+
+    def stage_removal(self, build, scratch):
+        prefix = self.prefix(build)
+        with opened_directory(prefix) as fd:
+            require(stat.S_IMODE(os.fstat(fd).st_mode) == SEALED_ROOT,
+                    f"installation root is not sealed: {prefix}")
+            try:
+                os.fchmod(fd, MOVABLE_ROOT)
+                require(same_directory(prefix, fd), f"installation directory changed before removal: {prefix}")
+                prefix.rename(scratch / "removed")
+            finally:
+                if same_directory(prefix, fd) and stat.S_IMODE(os.fstat(fd).st_mode) != SEALED_ROOT:
+                    try:
+                        os.fchmod(fd, SEALED_ROOT)
+                    except OSError as error:
+                        raise ValueError(f"could not restore installation protection: {prefix}: {error}; "
+                                         "see usage.md for interrupted removal recovery") from error
 
     def builds(self, name=None):
         if not exists(self.root):
