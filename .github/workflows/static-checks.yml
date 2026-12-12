@@ -32,7 +32,28 @@ jobs:
           else
             git show --format= --check HEAD
           fi
-      - name: Check Bash syntax and lint without installing tools
+      - name: Provision ShellCheck on the runner if needed
+        shell: bash
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+          HOMEBREW_NO_INSTALL_CLEANUP: '1'
+        run: |
+          if ! command -v shellcheck >/dev/null 2>&1; then
+            case "$RUNNER_OS" in
+              macOS) brew install --force-bottle shellcheck ;;
+              Linux)
+                sudo apt-get update
+                sudo apt-get install -y --no-install-recommends shellcheck
+                ;;
+              *)
+                printf 'Unsupported runner OS: %s\n' "$RUNNER_OS" >&2
+                exit 1
+                ;;
+            esac
+          fi
+          shellcheck --version
+      - name: Check Bash syntax and lint
+        if: ${{ !cancelled() }}
         shell: bash
         run: |
           scripts=()
@@ -49,12 +70,7 @@ jobs:
             /bin/bash -n "$path" || exit 1
           done
           printf 'Bash syntax checked %s scripts.\n' "${#scripts[@]}"
-          if command -v shellcheck >/dev/null 2>&1; then
-            shellcheck -x "${scripts[@]}"
-          else
-            printf '%s\n' 'ShellCheck unavailable; lint not run. No tool installed.'
-            exit 1
-          fi
+          shellcheck -x "${scripts[@]}"
       - name: Parse Python sources without importing or executing them
         if: ${{ !cancelled() }}
         shell: bash

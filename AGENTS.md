@@ -6,7 +6,7 @@ Follow explicit user and applicable path-specific instructions within scope. Ins
 
 Kervlo is an independent rootless source-build and installation framework targeting native macOS and Linux (ARM64 and x86-64). Default branch: `main`. Keep the engine small, recipes explicit, and contracts documented. Prefer correct, safe, simple, portable, maintainable solutions; reuse standard features. Avoid duplicate inventories, speculative abstractions, unnecessary options, dependencies, and compatibility layers.
 
-Do not invoke external package managers or implicitly install host prerequisites. Preserve the host SDK, ABI, and system toolchain. Use independent package/build prefixes, exact dependency identities, controlled build environments, and selective executable exports. Do not introduce global compiler, header, or dynamic-library search paths, shared active libraries/headers, or Dotfiles dependencies. Native isolation is not a security sandbox or proof of reproducibility.
+Kervlo must never invoke external package managers or implicitly install host prerequisites. Preserve the host SDK, ABI, and system toolchain. Use independent package/build prefixes, exact dependency identities, controlled build environments, and selective executable exports. Do not introduce global compiler, header, or dynamic-library search paths, shared active libraries/headers, or Dotfiles dependencies. Native isolation is not a security sandbox or proof of reproducibility.
 
 ## 2. Coding and portability
 
@@ -24,7 +24,7 @@ Repository implementation does not authorize actual package builds, deployment, 
 
 ## 4. Verification
 
-Initial implementation and integration are **static verification only**. Use already available tools: `bash -n`, `zsh -n` if relevant, ShellCheck, `git diff --check`, static reviews of recipe/source metadata, dependency graphs, CMake options, architecture, path safety, failure handling, portability, and documentation. Official docs and release metadata may be read; do not download build sources/dependencies, configure, compile, install, execute package/CLI/runtime fixtures, launch services, deploy or benchmark. Do not install missing verification tools, even in CI. Git operations and static-check tools are permitted within authorized scope.
+Initial implementation and integration are **static verification only**. Use already available tools for local verification, including `bash -n`, `zsh -n` if relevant, ShellCheck and `git diff --check`. Review recipe and source metadata, dependency graphs, CMake options, architecture, path safety, failure handling, portability and documentation. GitHub-hosted CI runners may install missing tools required by the static workflow from the runner's package repositories. Official docs and release metadata may be read. Do not download Kervlo build sources or dependencies, configure, compile or install packages, execute package/CLI/runtime fixtures, launch services, deploy or benchmark. Git operations and static-check tools are permitted within authorized scope.
 
 Record exact commands, SHA/tree, actual pass/fail/skip/unavailable/not-run and reasons. Distinguish static code implementation from demonstrated runtime behavior. Missing tools are limitations, not passing results. No fabricated evidence, suppressed failures, or weakening mandatory CI/merge conditions. If an existing CI would execute prohibited checks, report the conflict before triggering it. Future native verification requires explicit authorization. Never test actual user resources.
 
