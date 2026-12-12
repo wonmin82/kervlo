@@ -313,14 +313,26 @@ class Builder:
         self.plan[name] = (build, identity, package)
         return build
 
-    def install(self):
-        # Check all missing-build prerequisites and verify reused nodes before any build.
-        pending = {}
-        for build, identity, package in self.plan.values():
+    def install(self, requested):
+        # An exact reuse needs its recorded runtime closure, even if its former build tools were removed.
+        needed = set()
+
+        def include(build):
+            if build in needed:
+                return
+            needed.add(build)
             if exists(self.store.prefix(build)):
                 verify_builds(self.store, [build], self.host, self.verified)
                 print(f"reuse {build[0]} {build[1]} {build[2]}", file=sys.stderr)
-            else:
+                return
+            identity = self.plan[build[0]][1]
+            for dependency in identity["build_only"] + identity["runtime"]:
+                include(ref(list(dependency)))
+
+        include(requested)
+        pending = {}
+        for build, identity, package in self.plan.values():
+            if build in needed and build not in self.verified:
                 pending[build] = (requirements(build[0], package, self.host), identity, package)
         if not pending:
             return
@@ -708,7 +720,7 @@ def main():
                 require(args.name in selected, f"{args.name} is not active; use install first")
             builder = Builder(store, host, recipes)
             build = builder.visit(args.name)
-            builder.install()
+            builder.install(build)
             declared = store.record(build)["exports"]
             if not any(declared.values()):
                 print(f"installed private package {build[0]} {build[2]}")
