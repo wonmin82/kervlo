@@ -1,0 +1,9 @@
+--- a/configure.py
++++ b/configure.py
+@@ -807,4 +807,6 @@
+     if options.verbose:
+         rebuild_args.append('-v')
++    if jobs := os.environ.get('KERVLO_JOBS'):
++        rebuild_args.extend(['-j', jobs])
+
+     subprocess.check_call(rebuild_args)

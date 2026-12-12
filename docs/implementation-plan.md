@@ -54,10 +54,10 @@ Default layout:
 | Command | Contract |
 | --- | --- |
 | `kervlo list` | Supported, installed, and active package information |
-| `kervlo doctor [NAME]` | Inspect prerequisites across supported recipes or the selected dependency graph, without installation |
+| `kervlo doctor [NAME] [-j N] [--link-jobs N]` | Inspect prerequisites and preview resource-aware job limits without installation |
 | `kervlo check` | Read-only upstream release metadata check |
-| `kervlo install NAME` | Pinned source build and install, activate declared exports on success |
-| `kervlo upgrade NAME` | Reviewed pinned new build; preserve old build on failure |
+| `kervlo install NAME [-j N] [--link-jobs N]` | Pinned source build and install, activate declared exports on success |
+| `kervlo upgrade NAME [-j N] [--link-jobs N]` | Reviewed pinned new build; preserve old build on failure |
 | `kervlo activate NAME BUILD-ID` | Switch to an eligible installed build |
 | `kervlo deactivate NAME [NAME ...]` | Remove the named packages' exports in one verified profile switch |
 | `kervlo rollback NAME` | Restore previous eligible activation |
@@ -92,6 +92,8 @@ LLVM: official stable monorepo release; Stage 1 host compiler -> Stage 2 Stage 1
 - Keep exact build dependencies and output-affecting options in identity. Worker parallelism controls execution. Ordinary cache cleaning preserves rollback history. Releasing inactive history requires an explicit option.
 - Track declared external runtime tools separately from host build prerequisites. Verify their stable paths and compatibility before relying on installed records. Record relevant host build provenance separately from identity and preserve the meaning of previous record schemas.
 - Compare ELF version requirements with definitions in the exact provider selected by the supported loader policy. Keep the engine-wide identity hash and lightweight read-only version lookups. Provide a fail-closed recovery procedure for damaged activation state.
+- Keep the installation root owner-writable only during a managed move and pre-seal validation. Require an exactly protected root before treating a prefix as installed. Restore protection if a removal fails before the move.
+- Choose per-package execution limits from visible CPU and physical memory, including Linux cgroups. Resolve each explicit override from CLI first and the environment second. Record actual job counts in provenance and exclude resource measurements and parallelism from identity.
 
 ## Phase 3: Dotfiles integration
 

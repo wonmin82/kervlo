@@ -15,7 +15,7 @@ Android Repo validates the SHA-256 and requires a detached signature from Google
 | Package | Selected features and legacy decisions |
 | --- | --- |
 | CMake | Host GNU Make bootstrap, HTTPS using pinned OpenSSL, CTest and CPack. Upstream discovers resources relative to its executable path. The curses GUI is excluded. |
-| Ninja | Native bootstrap independent of CMake. CMake bootstraps before dependent CMake recipes, including zstd and Expat. |
+| Ninja | Native bootstrap independent of CMake. The pinned bootstrap compiles its initial tool serially. A version-specific patch forwards the effective job count to that tool's self-rebuild using Ninja's `-j` flag. CMake bootstraps before dependent CMake recipes, including zstd and Expat. |
 | LLVM | Clang, Clang tools, LLD, compiler-rt, libc++, libc++abi, libunwind, CPU OpenMP and Polly. Linux additionally builds the native LLDB CLI and lldb-server. Clang uses canonical executable discovery for resource and internal tool lookup. |
 | Git | HTTPS, OpenSSL, compression, Expat, PCRE2, selected prebuilt manuals and host Perl. Upstream runtime-prefix discovery resolves git-core, templates and remote helpers. Tcl/Tk Git GUI, generated HTML and translations are excluded. |
 | Vim | Huge terminal build, multibyte, cscope, wide curses, Lua and dynamic Python 3 using a validated host development installation. Vim uses the installed runtime prefix. The exported `vimdiff` entry keeps its invocation name. GUI, Ruby, Tcl and Perl integration are deferred. |
@@ -35,7 +35,7 @@ The managed graph keeps CMake, Ninja, pkgconf and Meson as build-time tools wher
 | 2 | Stage 1 Clang and Clang++ | Explicit host linker | `stage-2`, installed privately in `bootstrap-2`. Builds the complete selected project and runtime configuration. |
 | 3 | Stage 2 Clang and Clang++ | Explicit host linker | `stage-3`, staged against the final package prefix. Only this stage is published. |
 
-The CMake option arrays for Stages 2 and 3 share project, runtime, target and parallelism settings. Compilers, build directories, intended prefixes and runtime search entries vary by stage. LLVM targets the host X86 or AArch64 backend. You can add the other backend with `KERVLO_LLVM_EXTRA_TARGET=X86` or `KERVLO_LLVM_EXTRA_TARGET=AArch64`. This adds code generation, while cross SDKs and cross runtimes remain a separate setup.
+The CMake option arrays for Stages 2 and 3 share project, runtime, target and parallelism settings. All three stages use the same stage-wide build limit and compile and link pools. LLVM's runtime and compiler-rt builtins use nested CMake builds, which inherit a serial default from the LLVM worker while each outer stage uses an explicit `--parallel` limit. Details and memory accounting are in the [parallel build policy](usage.md#parallel-builds). Compilers, build directories, intended prefixes and runtime search entries vary by stage. LLVM targets the host X86 or AArch64 backend. You can add the other backend with `KERVLO_LLVM_EXTRA_TARGET=X86` or `KERVLO_LLVM_EXTRA_TARGET=AArch64`. This adds code generation, while cross SDKs and cross runtimes remain a separate setup.
 
 macOS Clang defaults to the selected Apple SDK, Apple system linker and SDK C++ headers and runtime. Linux Clang defaults to the host glibc, libstdc++ and system linker. The custom libc++ headers and libraries live outside default compiler lookup directories. Use the exported `kervlo-clang-libc++` driver when you want the private libc++ configuration and runtime paths. Generic `cc`, `c++`, `ld`, `ar`, `nm` and `strip` are excluded from the activation profile.
 
@@ -91,3 +91,31 @@ The following work needs separate authorization and remains pending. Use disposa
 
 - **R30.** In a disposable environment with multiple packages sharing Python or Perl, change the interpreter, shared library, module or symlink target and check that the affected builds fail exact fingerprint verification. Verify an unchanged build independently, including a build of the same package where available.
 - **R31.** Deactivate one package, several packages in a single switch, and all active packages to leave an empty profile. Try missing, malformed, duplicate and inactive names, including requests with some valid names. Confirm that each rejected request or failed retained dependency check leaves the previous activation intact. Deactivate all packages affected by a shared runtime change and reinstall them. Confirm the previous profile still protects its builds and dependencies. Interrupt a switch before and after the active-link replacement and check that the visible profile is complete. Verify a specific build ID under a read-only lock with a different invalid build and damaged activation present, then confirm that no profile or install record changed.
+
+### Ninja publication and removal
+
+On the earlier Ubuntu build, a user observed Ninja 1.13.2 link successfully, then package publication failed with `EACCES` while moving the image. The patched code still needs a native retest. Use a new, disposable non-root account or container with a dedicated store. Run the following with the updated checkout's CLI available as `kervlo`.
+
+```sh
+kervlo doctor ninja
+kervlo doctor ninja -j 4
+kervlo install ninja
+build_id="$(kervlo list | awk '$1 == "active" && $2 == "ninja" { print $4 }')"
+kervlo verify ninja "$build_id"
+prefix="$HOME/.local/kervlo/packages/ninja/1.13.2-$build_id"
+stat -c '%a %n' "$prefix" "$prefix/.kervlo.json"
+kervlo install ninja -j 1
+kervlo deactivate ninja
+```
+
+Expect Ubuntu to report root mode `500` and record mode `400`. On macOS, use `stat -f '%Lp %N'` in place of GNU `stat`. The second install should log reuse of the same ID and preserve its recorded provenance. Run `kervlo remove ninja "$build_id"` separately and expect status 1 while the previous profile still references that build. Only in the disposable store, run `kervlo clean --release-rollback` and repeat removal. Release drops all inactive rollback profiles. Check that the exact prefix is gone and the active profile is intact.
+
+In disposable stores on both platforms, also interrupt publication before and after rename and before the final mode change. A writable prefix must fail verification and activation. Check that a failed removal rename restores mode `0500` and that successfully moved removal data can be cleared from marked staging. Observe the retained profile and a separate unreferenced user file through each case to confirm both are preserved.
+
+### Resource and adapter verification
+
+| Environment | Pending procedure and success criteria |
+| --- | --- |
+| Native macOS and glibc Linux, ARM64 and x86-64 | Compare `doctor` to the OS CPU and physical memory counters. Repeat under low free memory or missing telemetry in isolation and confirm resource warnings and the one-job automatic fallback when a required reading is unavailable. |
+| Disposable Linux Docker or VM with cgroup v1 or v2 | Compare `doctor` to affinity, CPU set, quota, physical memory and current cgroup readings. Cover fractional quotas, finite and unlimited limits, parent limits and usage, hidden ancestors and partial visibility. Confirm the visible lower bounds control automatic jobs. |
+| Disposable builds with Make, CMake, Meson, Ninja and LLVM | Compare `doctor llvm` and `doctor llvm -j 8 --link-jobs 1` with the per-package launch logs. Exercise empty or invalid values, environment-only settings and conflicting CLI values. Observe recursive Make jobserver behavior, Ninja's serial bootstrap and capped self-rebuild, and bounded LLVM stage and nested runtimes. Check that overrides change provenance for new builds and preserve an otherwise identical build ID and any reused provenance. |

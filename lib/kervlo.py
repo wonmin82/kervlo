@@ -17,6 +17,7 @@ from pathlib import Path
 
 from audit import Audit, output
 from host_tools import SYSTEM_PATH, capture_runtime, host_file, perl_version, probe, python_library, verify_external
+from resources import MAX_JOBS, Parallelism, detect_resources, gib, parallelism, print_parallelism
 from source import archive, digest, extract, https, metadata, verify_signature
 from store import (
     ID, NAME, RECORD, VERSION, Store, checked, confined, directory, exists,
@@ -212,10 +213,26 @@ def check_updates(recipes):
     return int(failed)
 
 
-def bounded_jobs(key, default):
-    value = os.environ.get(key) or str(default)
-    require(re.fullmatch(r"[0-9]{1,4}", value) and 1 <= int(value) <= 1024, f"invalid {key}: {value!r}")
+def job_count(value):
+    if not re.fullmatch(r"[0-9]{1,4}", value) or not 1 <= int(value) <= MAX_JOBS:
+        raise argparse.ArgumentTypeError(f"expected an integer from 1 to {MAX_JOBS}, got {value!r}")
     return int(value)
+
+
+def job_overrides(args):
+    result = []
+    for option, key in (("jobs", "KERVLO_JOBS"), ("link_jobs", "KERVLO_LINK_JOBS")):
+        value = getattr(args, option)
+        if value is not None:
+            result.append((value, "command line"))
+        elif value := os.environ.get(key):
+            try:
+                result.append((job_count(value), "environment"))
+            except argparse.ArgumentTypeError as error:
+                raise ValueError(f"invalid {key}: {error}") from error
+        else:
+            result.append((None, "auto"))
+    return result
 
 
 def verifier_paths():
@@ -232,13 +249,11 @@ def verifier_paths():
     return verifier, keyring
 
 
-def options(host):
-    jobs = bounded_jobs("KERVLO_JOBS", min(os.cpu_count() or 1, 1024))
-    link = bounded_jobs("KERVLO_LINK_JOBS", 1)
+def llvm_extra_target(host):
     target = os.environ.get("KERVLO_LLVM_EXTRA_TARGET", "")
     require(target in ("", "X86", "AArch64"), "KERVLO_LLVM_EXTRA_TARGET must be X86 or AArch64")
     native = "X86" if host["arch"] == "x86_64" else "AArch64"
-    return jobs, link, target if target != native else ""
+    return target if target != native else ""
 
 
 def python_embedding(host):
@@ -292,14 +307,15 @@ def spawn(command, environment, work):
 
 
 class Builder:
-    def __init__(self, store, host, recipes):
+    def __init__(self, store, host, recipes, overrides):
         require(re.fullmatch(r"/[A-Za-z0-9_./+-]+", sys.executable),
                 "build Python interpreter path must use portable path characters")
         self.store = store
         self.host = host
         self.native_host = None
         self.recipes = recipes
-        self.jobs, self.link_jobs, self.extra_target = options(host)
+        self.overrides = overrides
+        self.extra_target = llvm_extra_target(host)
         self.engine = {file.relative_to(ROOT).as_posix(): digest(file) for file in
                        sorted([ROOT / "bin/kervlo", *ROOT.glob("lib/*.py"), ROOT / "lib/build.sh"])}
         self.plan = {}
@@ -377,7 +393,6 @@ class Builder:
             runtime = [self.store.prefix(item) for item in self.store.dependencies(direct)]
             prefix = self.store.prefix(build)
             directory(prefix.parent, True, private=True)
-            print(f"build {build[0]} {build[1]} {build[2]}", file=sys.stderr)
             inputs = [archive(downloads, url, sha, lambda path: checked(path, stat.S_ISREG, private=True))
                       for url, sha in identity["source"]]
             with self.store.scratch(work_root, "work") as work:
@@ -389,7 +404,6 @@ class Builder:
             self.verified.add(build)
 
     def build(self, build, identity, package, prefix, runtime, inputs, work, stage, tools):
-        provenance = self.provenance(identity, tools)
         dest = stage / "dest"
         dest.mkdir()
         image = dest / prefix.relative_to("/")
@@ -412,6 +426,15 @@ class Builder:
         recipe_path = ROOT / "packages" / f"{build[0]}.sh"
         require(not recipe_path.is_symlink() and digest(recipe_path) == identity["recipe"],
                 f"recipe changed during planning: {build[0]}")
+        print(f"build {build[0]} {build[1]} {build[2]}", file=sys.stderr)
+        if needs_native(package):
+            settings = parallelism(detect_resources(self.host["os"]), build[0] == "llvm", self.overrides)
+            print_parallelism("Build parallelism", settings, sys.stderr)
+        else:
+            settings = Parallelism(1, 1, "not applicable", "not applicable", [])
+            print("  Compilation and link jobs do not apply to this recipe.", file=sys.stderr)
+        env.update(KERVLO_JOBS=str(settings.jobs), KERVLO_LINK_JOBS=str(settings.link_jobs))
+        provenance = self.provenance(identity, tools, settings)
         spawn(["/bin/bash", "-p", str(ROOT / "lib/build.sh"), "build", build[0]], env, work)
         verify_external(identity["external"], self.host)
         # A DESTDIR image may only contain the path to the final prefix and its descendants.
@@ -432,7 +455,7 @@ class Builder:
         (image / RECORD).chmod(0o400)
         self.store.publish(image, build)
 
-    def provenance(self, identity, paths):
+    def provenance(self, identity, paths, settings):
         host = identity["host"]
         tools = {"python": {"path": sys.executable, "version": platform.python_version()}}
         native_tools = dict(host.get("tools", {}))
@@ -457,7 +480,7 @@ class Builder:
             tools["perl"] = {"path": paths["perl"],
                              "version": runtime_perl["version"] if runtime_perl else perl_version(paths["perl"])}
         sdk = {"path": host["sdk"], "version": host["sdk_version"]} if host.get("sdk") else None
-        return {"tools": tools, "sdk": sdk, "jobs": self.jobs, "link_jobs": self.link_jobs}
+        return {"tools": tools, "sdk": sdk, "jobs": settings.jobs, "link_jobs": settings.link_jobs}
 
     def environment(self, identity, prefix, runtime, work, paths):
         home, temporary, tools = (work / name for name in ("home", "tmp", "tools"))
@@ -508,7 +531,6 @@ class Builder:
                    PKG_CONFIG=f"{pkgconf}/bin/pkgconf" if pkgconf else "/usr/bin/false",
                    PKG_CONFIG_LIBDIR=os.pathsep.join(pc_dirs) or str(work / "empty-pc"),
                    PKG_CONFIG_PATH="", KERVLO_CMAKE_PREFIXES=";".join(map(str, runtime)),
-                   KERVLO_JOBS=str(self.jobs), KERVLO_LINK_JOBS=str(self.link_jobs),
                    KERVLO_LLVM_EXTRA_TARGET=identity["options"].get("extra_target", ""),
                    KERVLO_ARCH=self.host["arch"], KERVLO_OS=self.host["os"],
                    KERVLO_PYTHON=sys.executable)
@@ -675,7 +697,7 @@ def requirements(name, package, host):
     return paths
 
 
-def doctor(host, name=None):
+def doctor(host, name, overrides):
     recipes = None if name else catalog()
     status = 0
     print(f"Core: Bash 3.2+ | Python {platform.python_version()} | {host['os']} {host['arch']}")
@@ -701,6 +723,30 @@ def doctor(host, name=None):
             else:
                 roots.append(item_name)
     selected = dependency_order(roots, lookup)
+    resources = detect_resources(host["os"])
+    print(f"System resources ({host['os']} {host['arch']})")
+    for label, value in (
+        ("Logical CPUs", resources.logical), ("CPU affinity", resources.affinity),
+        ("cgroup CPU set", resources.cpuset),
+        ("cgroup CPU quota", f"{float(resources.quota):.2f} CPUs" if resources.quota is not None else None),
+        ("Visible effective CPUs", resources.cpus), ("Physical memory", gib(resources.physical)),
+        ("Visible effective memory limit", gib(resources.limit)),
+        ("Visible available memory", gib(resources.available)), ("Build memory budget", gib(resources.budget)),
+    ):
+        print(f"  {label}: {value if value is not None else 'unavailable or not limited'}")
+    print("Automatic build parallelism")
+    automatic = ((None, "auto"), (None, "auto"))
+    print_parallelism("General packages", parallelism(resources, False, automatic), sys.stdout)
+    print_parallelism("LLVM", parallelism(resources, True, automatic), sys.stdout)
+    print("Effective build parallelism for selected recipes")
+    general = [item_name for item_name, item in selected.items() if needs_native(item) and item_name != "llvm"]
+    if general:
+        print_parallelism(", ".join(general), parallelism(resources, False, overrides), sys.stdout)
+    if "llvm" in selected:
+        print_parallelism("llvm", parallelism(resources, True, overrides), sys.stdout)
+    nonnative = [item_name for item_name, item in selected.items() if not needs_native(item)]
+    if nonnative:
+        print(f"  Compilation and link jobs do not apply: {', '.join(nonnative)}")
     if any(needs_native(item) for item in selected.values()):
         try:
             current = toolchain(host)
@@ -763,6 +809,11 @@ def arguments():
             child.add_argument("build_id", metavar="BUILD-ID")
         if command == "verify":
             child.add_argument("build_id", metavar="BUILD-ID", nargs="?")
+        if command in ("install", "upgrade", "doctor"):
+            child.add_argument("-j", "--jobs", metavar="N", type=job_count,
+                               help="override general compile jobs or LLVM's total stage job limit")
+            child.add_argument("--link-jobs", metavar="N", type=job_count,
+                               help="override the LLVM stage link pool limit")
         if command == "clean":
             child.add_argument("--release-rollback", action="store_true", help="release inactive rollback history instead of cleaning caches")
     args = parser.parse_args()
@@ -788,8 +839,9 @@ def main():
     args = arguments()
     command = args.command
     host = host_platform()
+    overrides = job_overrides(args) if command in ("install", "upgrade", "doctor") else None
     if command == "doctor":
-        return doctor(host, args.name)
+        return doctor(host, args.name, overrides)
     if command == "check":
         return check_updates(catalog())
     home = mode_safe_home()
@@ -847,7 +899,7 @@ def main():
         if building:
             if command == "upgrade":
                 require(args.name in selected, f"{args.name} is not active; use install first")
-            builder = Builder(store, host, recipes)
+            builder = Builder(store, host, recipes, overrides)
             build = builder.visit(args.name)
             builder.install(build)
             declared = store.record(build)["exports"]

@@ -17,6 +17,9 @@ if [[ ${KERVLO_OS-} == Linux ]]; then
 fi
 
 recipe_build() {
+    # ExternalProject launches nested CMake builds. Reserve one parent
+    # Ninja slot for each serial nested build instead of spawning a second pool.
+    export CMAKE_BUILD_PARALLEL_LEVEL=1
     local targets=X86
     [[ $KERVLO_ARCH != arm64 ]] || targets=AArch64
     if [[ -n $KERVLO_LLVM_EXTRA_TARGET ]]; then

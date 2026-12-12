@@ -29,10 +29,10 @@ The optional `install-cli` command creates a symlink from `~/.local/bin/kervlo` 
 | Command | Behavior | Writes managed state |
 | --- | --- | --- |
 | `list` | Print recipe pins, unavailable recipes, installed build IDs and active builds | No |
-| `doctor [NAME]` | Inspect prerequisites for the catalog or the named package and its dependencies | No |
+| `doctor [NAME] [-j N] [--link-jobs N]` | Inspect prerequisites and preview resource-aware job limits for the catalog or a dependency graph | No |
 | `check` | Read upstream release metadata and report newer candidates or failed lookups | No |
-| `install NAME` | Build or reuse the reviewed pin, then activate its declared exports | Yes |
-| `upgrade NAME` | Require an active package, build or reuse the reviewed pin and switch exports after verification | Yes |
+| `install NAME [-j N] [--link-jobs N]` | Build or reuse the reviewed pin, then activate its declared exports | Yes |
+| `upgrade NAME [-j N] [--link-jobs N]` | Require an active package, build or reuse the reviewed pin and switch exports after verification | Yes |
 | `activate NAME BUILD-ID` | Publish a profile using a verified installed build and its declared exports | Yes |
 | `deactivate NAME [NAME ...]` | Remove the named active packages' exports in one profile switch | Yes |
 | `rollback NAME` | Select the first different build for that package in retained profile history | Yes |
@@ -50,6 +50,36 @@ Use the full lowercase 64-character build ID from `list`. Private build and libr
 `check` reads one configured response per recipe and reports candidates for review. It uses a recipe-specific stable release filter and selects among versions visible in that response. Upstream ordering, extra API pages and unconventional version formats can affect the result. Failed lookups return 1. The Android lookup reports upstream Repo tags, which can advance independently of the signed standalone launcher. `upgrade` uses the committed pin and checksum, including when the recipe changes at the same upstream version.
 
 Exit status 0 indicates success. Status 1 indicates an unsupported environment, a failed operation, a conflicting or invalid path, or a busy store. Status 2 indicates CLI usage errors. Status 130 indicates an interrupt. Errors include the relevant name, path or failed prerequisite where available.
+
+## Parallel builds
+
+`doctor` shows visible resources, automatic defaults for general packages and LLVM, and effective settings for the selected recipes. `install`, `upgrade`, and `doctor` support `-j N` or `--jobs N` and `--link-jobs N`. Each value resolves independently in this order.
+
+1. Command-line option.
+2. Nonempty `KERVLO_JOBS` or `KERVLO_LINK_JOBS`, respectively.
+3. The resource-aware default.
+
+Values must be integers from 1 to 1024. Invalid options return status 2. A malformed environment value returns status 1 when it supplies the setting. An explicit limit is preserved and may produce a resource warning. The link limit applies to LLVM's stage-level Ninja link pool. Other recipes report it as inapplicable. The caller's Make, CMake and upstream build-tool environment does not control worker parallelism.
+
+```sh
+kervlo doctor
+kervlo doctor llvm
+kervlo doctor llvm -j 8 --link-jobs 1
+kervlo install ninja
+kervlo install ninja -j 4
+KERVLO_JOBS=6 kervlo install tmux
+kervlo install llvm -j 8 --link-jobs 1
+kervlo upgrade llvm --jobs 6 --link-jobs 1
+kervlo install ninja -j 1
+```
+
+On Linux the CPU limit is the smallest visible bound from logical CPUs, process affinity, cpusets and CPU quotas. Fractional quotas round down and the minimum is one job. Kervlo finds the process's v1 or v2 cgroup paths through `/proc/self/cgroup` and `/proc/self/mountinfo`, and reads limits up through each visible mount root. On macOS the CPU count comes from the system and physical memory comes from `sysctl hw.memsize`.
+
+The effective memory limit is the smaller of physical memory and finite visible cgroup limits. Linux availability uses `MemAvailable` and the remaining memory at every finite visible cgroup, using that group's own current usage. macOS uses current free pages from `vm_stat` as a conservative snapshot. Swap provides no budget. Hidden cgroup ancestors can impose further limits. When necessary readings are incomplete, the automatic setting falls back to one job and prints the reason. [Linux cgroup v2](https://docs.kernel.org/admin-guide/cgroup-v2.html), [Linux cgroup v1 memory controller](https://docs.kernel.org/admin-guide/cgroup-v1/memory.html).
+
+The budget is the smaller of 75% of the effective memory limit and currently available memory. General builds budget 2 GiB per job. LLVM budgets 4 GiB per compile and 16 GiB per link, with at most two automatic jobs in the stage link pool. LLVM's `-j` also limits the total slots in each stage. A serial nested runtime or builtins build occupies one of those slots and can add one concurrent link beyond the stage link pool. The estimate for `N` stage slots and a link pool of `L` is `4 N + 12 × min(N, L + 1)` GiB. Automatic selection favors stage slots, adding a second pool slot when it fits at the chosen parallelism. The minimum setting is one, with a warning if it still exceeds the budget. These estimates are heuristics. Individual jobs and other processes can consume more memory.
+
+Each new native build resamples resources just before the worker starts. LLVM's ordinary build dependencies use the general policy. The console shows each new build's effective settings and their sources. Results can differ from an earlier `doctor` preview. A reused installation reports reuse and keeps its original provenance.
 
 ## Storage and build identity
 
@@ -72,11 +102,11 @@ Each recipe declares dependency names. The planner resolves versions from the si
 
 Build identity includes sources, recipe and patch contents, the whole engine and build worker, host toolchain and SDK, ABI options, LLVM targets, features, declared external runtime pins and exact dependency identities. Even an engine edit unrelated to a package's outputs can cause a new build, including a full LLVM rebuild. Use explicit activation to continue using a previously verified build ID. Compile and link parallelism stay outside identity. Build IDs are reuse keys. Independent builds may produce different bytes.
 
-New installs use installation record schema 2 and identity schema 3. Installation record schema 1 with identity schema 1 or 2 retains its original hash and exports. Kervlo leaves those records untouched and reports that their external runtime inspection has limited coverage. New records also log the selected compiler, linker/binutils, SDK, Python, GNU Make and Perl where used, including tool versions where available. Compile and link job counts appear in this build provenance, which is written after a successful build and kept outside identity.
+New installs use installation record schema 2 and identity schema 3. Installation record schema 1 with identity schema 1 or 2 retains its original hash and exports. Kervlo leaves those records untouched and reports that their external runtime inspection has limited coverage. New records also log the selected compiler, linker/binutils, SDK, Python, GNU Make and Perl where used, including tool versions where available. Provenance records the job limits used for that package. For a recipe without independent link control, `link_jobs: 1` is a compatibility value. For a recipe that performs no compilation, `jobs: 1` is also a compatibility value. Resource measurements, settings and their sources are outside identity.
 
-Builds configure against the final prefix and install into a same-filesystem staging image. Kervlo validates the image, seals files and directories against incidental writes and publishes by rename. A package prefix is eligible for activation only after its ownership, inventory, exports and runtime references verify. Plain JSON records are data. Downloads, installed records and profile state are never sourced as shell scripts.
+Builds configure against the final prefix and install into a same-filesystem staging image. Kervlo seals files and subdirectories, writes the record with mode `0400`, moves the owner-writable image root by rename, validates the installed inventory and seals the root to `0500`. The owned prefix and record must have these exact modes before reuse or activation. Plain JSON records are data. Downloads, installed records and profile state are never sourced as shell scripts.
 
-The worker uses a temporary allowlist of host commands and verified named build tools with private `HOME` and `TMPDIR`. Persistent configuration uses stable absolute host paths or exact managed prefixes. A persistent managed helper must be a runtime dependency. It clears inherited compiler, loader, package discovery, proxy and custom certificate variables. Toolchain flags and pkg-config directories apply to the build process. CMake registry lookup is disabled, project discovery is scoped to the declared prefixes and system paths, and known external prefixes are ignored. Meson refuses fallback downloads. `KERVLO_JOBS` and `KERVLO_LINK_JOBS` accept integers from 1 through 1024. Compile parallelism defaults to the CPU count and LLVM link parallelism defaults to one job.
+The worker uses a temporary allowlist of host commands and verified named build tools with private `HOME` and `TMPDIR`. Persistent configuration uses stable absolute host paths or exact managed prefixes. A persistent managed helper must be a runtime dependency. It clears inherited compiler, loader, package discovery, proxy and custom certificate variables. Toolchain flags and pkg-config directories apply to the build process. CMake registry lookup is disabled, project discovery is scoped to the declared prefixes and system paths, and known external prefixes are ignored. Meson refuses fallback downloads.
 
 The compiler and SDK retain their implicit header and library defaults. Upstream configure logic, host utilities and system loader settings still influence the result. Exact build IDs describe inputs and support integrity checking. Independent native builds can produce different bytes.
 
@@ -114,6 +144,12 @@ Use the same options with `kervlo-clang-libc++` if you also want the private C++
 - The supported Midnight Commander helper is `~/.local/kervlo/active/bin/kervlo-mc-wrapper-path`. It prints an absolute path to the wrapper installed with that profile's `mc`. Consume this result when initializing the wrapper and retain that profile while using it. Both entry points follow the active profile. Avoid resolving them on opposite sides of a profile switch.
 
 The public Dotfiles contract is the active bin directory, active manual directory, optional CLI link and the Midnight Commander path helper. Kervlo never edits shell startup files or existing legacy installs. It never creates active library, header or pkg-config directories. A build, its activation and its cleanup are separate operations. User processes or filesystem changes outside Kervlo's lock can race with Kervlo. Keep managed paths on local filesystems and free of manually added files.
+
+### Recover an interrupted installation or removal
+
+Installation publication keeps the image root at `0700` during the same-filesystem move so Linux can update the directory's parent entry. It seals the root only after checking the final inventory. On an ordinary publication failure or handled interruption, Kervlo tries to move that exact directory back into marked staging. Removal checks references and inventory first, then temporarily grants owner write permission on the root. If the move fails, Kervlo restores the root's original protection. After a successful move, cleanup uses the marked staging path.
+
+A forced exit or filesystem error can leave a writable, incomplete prefix. Kervlo rejects it for reuse and activation and reports the path. After the lock is released, `clean` can clear interrupted data that is already in marked staging. For an incomplete prefix under `packages`, inspect the reported path under the [same lock and ownership checks used for profile recovery](#recover-a-damaged-activation-profile). Check the installation record against the directory name and inspect retained profiles and installed runtime references. If the directory is recognized as managed and unreferenced, preserve it by renaming just that directory into a fresh private quarantine outside the store on the same filesystem. Then release the lock and retry the install. Stop if its identity, contents, ownership or references cannot be established. Leave existing permissions and user files in place. An interrupted operation can also leave a fully sealed build, which the next reuse verifies normally.
 
 ### Recover after a host runtime change
 

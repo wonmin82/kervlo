@@ -7,6 +7,7 @@ provenance=https://github.com/Homebrew/homebrew-core/blob/496a519bbc38ff14223996
 upstream=https://api.github.com/repos/ninja-build/ninja/releases/latest
 tag_pattern='^v([0-9]+\.[0-9]+\.[0-9]+)$'
 adapter=bootstrap
+patch=(bootstrap-jobs.patch)
 bin=(ninja)
 
 recipe_build() {
