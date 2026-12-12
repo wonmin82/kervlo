@@ -59,10 +59,10 @@ Default layout:
 | `kervlo install NAME` | Pinned source build and install, activate declared exports on success |
 | `kervlo upgrade NAME` | Reviewed pinned new build; preserve old build on failure |
 | `kervlo activate NAME BUILD-ID` | Switch to an eligible installed build |
-| `kervlo deactivate NAME` | Remove exports without uninstalling |
+| `kervlo deactivate NAME [NAME ...]` | Remove the named packages' exports in one verified profile switch |
 | `kervlo rollback NAME` | Restore previous eligible activation |
 | `kervlo remove NAME BUILD-ID` | Remove only unreferenced managed installation |
-| `kervlo verify NAME` | Inspect installed state and dependencies; documented verification scope |
+| `kervlo verify NAME [BUILD-ID]` | Inspect all installed builds of a package or one exact build and its runtime dependencies |
 | `kervlo clean`, `kervlo clean --release-rollback` | Clean managed download/work/staging data or explicitly release inactive rollback profiles |
 | `kervlo --help` | Document arguments, defaults, errors and exit codes |
 

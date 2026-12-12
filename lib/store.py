@@ -406,6 +406,9 @@ class Store:
 
     def profile(self, profile_id):
         path = self.profiles / token(PROFILE, profile_id, "profile ID")
+        return self._read_profile(path, profile_id)
+
+    def _read_profile(self, path, profile_id):
         directory(path)
         entry = data(path / RECORD)
         require(isinstance(entry, dict) and set(entry) == {"schema", "id", "previous", "builds"}
@@ -502,11 +505,11 @@ class Store:
                 helper.chmod(0o500)
             write_data(path / RECORD, {"schema": 1, "id": profile_id, "previous": previous,
                                        "builds": sorted(builds)})
+            self._read_profile(path, profile_id)
             require(not exists(self.profiles / profile_id), "profile ID collision")
-            path.rename(self.profiles / profile_id)
-            self.profile(profile_id)
-            require(self.active() == previous, "active profile changed while building")
             (scratch / "next").symlink_to(f"profiles/{profile_id}")
+            require(self.active() == previous, "active profile changed while building")
+            path.rename(self.profiles / profile_id)
             os.replace(scratch / "next", self.root / "active")
         return profile_id
 

@@ -545,7 +545,14 @@ def verify_builds(store, builds, host, verified=None):
             require(old and new and old[1] == new[1] and int(old[2]) <= int(new[2]),
                     f"installed build requires {recorded}, current host reports {current}: {prefix}")
         if identity["schema"] == 3:
-            verify_external(identity["external"], host)
+            try:
+                verify_external(identity["external"], host)
+            except (OSError, ValueError, RuntimeError) as error:
+                raise ValueError(
+                    f"external runtime check failed for {prefix}: {error}. "
+                    "If multiple active packages are affected, pass all affected active package names "
+                    "to one 'kervlo deactivate' command before reinstalling."
+                ) from error
         else:
             if embed := identity["host"].get("python_embed"):
                 require(isinstance(embed, dict) and isinstance(embed.get("library"), str)
@@ -569,7 +576,8 @@ def active_builds(store, active):
 
 def exact_build(store, name, build_id):
     candidates = [build for build, _ in store.builds(name) if build[2] == build_id]
-    require(len(candidates) == 1, f"expected one installed build of {name} with ID {build_id}")
+    require(candidates, f"no installed build of {name} with ID {build_id}")
+    require(len(candidates) == 1, f"multiple installed builds of {name} with ID {build_id}")
     return candidates[0]
 
 
@@ -740,27 +748,40 @@ def arguments():
         "install": "install the reviewed pin and activate its exports",
         "upgrade": "build the reviewed pin for an active package and switch its exports",
         "activate": "activate an eligible installation by full build ID",
-        "deactivate": "remove package exports from the active profile",
+        "deactivate": "remove one or more packages' exports in a single profile switch",
         "rollback": "activate an older build from retained profile history",
         "remove": "remove a managed installation with no references",
-        "verify": "check installed files and native loader references",
+        "verify": "check one exact build or all builds of a package and their runtime dependencies",
         "clean": "clear managed cache and interrupted scratch data",
         "install-cli": "link this checkout at ~/.local/bin/kervlo",
     }.items():
         child = commands.add_parser(command, help=help_text, description=help_text)
         if command == "doctor":
             child.add_argument("name", metavar="NAME", nargs="?")
-        if command in ("install", "upgrade", "activate", "deactivate", "rollback", "remove", "verify"):
+        if command in ("install", "upgrade", "activate", "rollback", "remove", "verify"):
             child.add_argument("name", metavar="NAME")
+        if command == "deactivate":
+            child.add_argument("names", metavar="NAME", nargs="+")
         if command in ("activate", "remove"):
             child.add_argument("build_id", metavar="BUILD-ID")
+        if command == "verify":
+            child.add_argument("build_id", metavar="BUILD-ID", nargs="?")
         if command == "clean":
             child.add_argument("--release-rollback", action="store_true", help="release inactive rollback history instead of cleaning caches")
     args = parser.parse_args()
-    for pattern, value, label in ((NAME, getattr(args, "name", None), "name"),
-                                  (ID, getattr(args, "build_id", None), "build ID")):
-        if value is not None and not matches(pattern, value):
-            parser.error(f"invalid {label}: {value!r}")
+    names = args.names if args.command == "deactivate" else [getattr(args, "name", None)]
+    seen = set()
+    for name in names:
+        if name is None:
+            continue
+        if not matches(NAME, name):
+            parser.error(f"invalid name: {name!r}")
+        if name in seen:
+            parser.error(f"duplicate package name: {name!r}")
+        seen.add(name)
+    build_id = getattr(args, "build_id", None)
+    if build_id is not None and not matches(ID, build_id):
+        parser.error(f"invalid build ID: {build_id!r}")
     return args
 
 
@@ -791,10 +812,15 @@ def main():
         return 0
     with store.locked(write):
         if command == "verify":
-            builds = [build for build, _ in store.builds(args.name)]
-            require(builds, f"no installed builds of {args.name}")
-            verify_builds(store, builds, host)
-            print(f"verified {len(builds)} installation(s) of {args.name}")
+            if args.build_id is None:
+                builds = [build for build, _ in store.builds(args.name)]
+                require(builds, f"no installed builds of {args.name}")
+                verify_builds(store, builds, host)
+                print(f"verified {len(builds)} installation(s) of {args.name}")
+            else:
+                build = exact_build(store, args.name, args.build_id)
+                verify_builds(store, [build], host)
+                print(f"verified {args.name} build {args.build_id}")
             return 0
         if command == "list":
             list_status = 0
@@ -852,8 +878,10 @@ def main():
                     break
             require(build is not None, f"no retained previous installation of {args.name}; activate an installed build by ID")
         if command == "deactivate":
-            require(args.name in selected, f"{args.name} is not active")
-            del selected[args.name]
+            for name in args.names:
+                require(name in selected, f"{name} is not active")
+            for name in args.names:
+                del selected[name]
         else:
             require(any(store.record(build)["exports"].values()), f"{args.name} has no public exports")
             if selected.get(args.name) == build:

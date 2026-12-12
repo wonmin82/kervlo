@@ -12,7 +12,9 @@
 
 Use ARM64 tools in an ARM64 shell on Apple Silicon. Kervlo targets native macOS and glibc Linux on ARM64 and x86-64. It rejects Rosetta and non-native compiler targets. Read-only listing and update checks do not probe compilers or SDKs. Planning a native build still identifies the native compiler and SDK for exact reuse. The build-tool prerequisites are checked only for planned builds that need to run.
 
-Use the absolute path of a compatible interpreter in `KERVLO_PYTHON` when system Python is unsuitable. Recipes with a persistent Python reference require native CPython and an executable path using the portable build-path characters described below. Vim requires a compatible native shared Python library, its development headers and Makefile, and the matching standard library. It records the exact host Python development installation and uses a fixed library path at runtime. Preserve that installation for existing Vim builds and preserve the interpreter path for installed Python launchers.
+Use the absolute path of a compatible interpreter in `KERVLO_PYTHON` when system Python is unsuitable. Recipes with a persistent Python reference require native CPython 3.9 or later, with any higher recipe minimum listed above. The executable path must be stable and use only ASCII letters, digits, slashes, dots, underscores, plus or hyphen. The resolved executable must be a regular, executable file owned by root or your user, without set-ID, sticky, group-write or other-write permissions. Parent directories of both the selected path and its resolved target must be owned by root or your user and disallow group and other writes. The runtime files Kervlo pins also follow the file ownership and mode rules.
+
+Python from Homebrew, mise, Python.org or another provider is eligible when its actual paths, ownership, permissions, version and ABI meet these conditions. Pick a compatible installation when a diagnostic identifies an unsafe path. Kervlo leaves host Python paths, ownership and permissions under your control. Vim also needs a compatible native shared Python library, development headers, config Makefile and matching standard library. It records the host development installation and uses the exact shared library at runtime.
 
 Android Repo requires a trusted OpenPGP keyring. Set `KERVLO_KEYRING` to an absolute path containing the release key whose full fingerprint is listed in the [package guide](packages.md). Use `KERVLO_GPGV` for an absolute path to an already provisioned `gpgv` outside the system PATH. The keyring stays under the caller's control. Kervlo verifies the full signer fingerprint.
 
@@ -32,16 +34,18 @@ The optional `install-cli` command creates a symlink from `~/.local/bin/kervlo` 
 | `install NAME` | Build or reuse the reviewed pin, then activate its declared exports | Yes |
 | `upgrade NAME` | Require an active package, build or reuse the reviewed pin and switch exports after verification | Yes |
 | `activate NAME BUILD-ID` | Publish a profile using a verified installed build and its declared exports | Yes |
-| `deactivate NAME` | Remove a package's exports from the next profile | Yes |
+| `deactivate NAME [NAME ...]` | Remove the named active packages' exports in one profile switch | Yes |
 | `rollback NAME` | Select the first different build for that package in retained profile history | Yes |
 | `remove NAME BUILD-ID` | Remove one verified build with no retained profile or installed runtime references | Yes |
-| `verify NAME` | Inspect every installation of the package and the recorded runtime closure | No |
+| `verify NAME [BUILD-ID]` | Inspect every installation of the package or one exact build, including each selected build's runtime dependencies | No |
 | `clean` | Clear managed downloads and interrupted work or staging data | Yes |
 | `clean --release-rollback` | Release inactive profile history | Yes |
 | `install-cli` | Create the optional CLI link described above | Yes |
 | `--help` | Display the command list. Use `COMMAND --help` for arguments | No |
 
 Use the full lowercase 64-character build ID from `list`. Private build and library recipes install without activating any commands. Installing or upgrading to the build already active is an idempotent request. `install` and `upgrade` resolve the current reviewed build identity, including native compiler, linker and SDK where selected, even when the result is reusable. `activate` by exact build ID and `verify` use installed records and the tools required to inspect them. Those commands work without a build SDK or compiler.
+
+`verify NAME` reports the number of installations verified. `verify NAME BUILD-ID` reports the selected ID and checks its inventory, external runtime and loader requirements, and exact runtime closure. Another build's runtime failure affects the result only if the selected build depends on it. Unsafe store paths and invalid installation records can still block the lookup. Both forms use a read-only store lock and work independently of the active profile. A missing build or a failed verification returns 1. A malformed build ID returns 2.
 
 `check` reads one configured response per recipe and reports candidates for review. It uses a recipe-specific stable release filter and selects among versions visible in that response. Upstream ordering, extra API pages and unconventional version formats can affect the result. Failed lookups return 1. The Android lookup reports upstream Repo tags, which can advance independently of the signed standalone launcher. `upgrade` uses the committed pin and checksum, including when the recipe changes at the same upstream version.
 
@@ -84,7 +88,7 @@ On macOS the auditor uses `lipo` and `otool` for the native slice and Mach-O loa
 
 Installed script interpreters and code, pkg-config, CMake, libtool and configuration fields are checked for effective temporary or undeclared managed paths. A path found only in an opaque native binary is reported for review. Debug paths, diagnostics and other embedded strings can be informational. The installed branch of `llvm-config` calculates its directories from the final prefix even though its binary retains build-tree strings. A full OS loader simulation, static archive provenance, user loader overrides, dynamic plugins and arbitrary script or resource lookup remain outside static inspection. The controlled build environment runs trusted upstream code with your user permissions.
 
-Declared external tools are checked during installation, activation, build-tool reuse and explicit verification. Kervlo records the selected interpreter's absolute and resolved paths, version and executable fingerprint. It rechecks ownership, permissions, executable access and exact file fingerprints without executing installed launchers or tools named by installed records. For Python it also pins a standard-library marker and the shared library when present. Vim requires its shared library and recorded Python ABI. For Git, Kervlo checks and pins the core Perl modules listed in the selected Git release's installation requirements. Changing a pinned file or symlink target requires a reviewed rebuild against the current host tool, even if the new file is ABI-compatible. Matching fingerprints cover the recorded files. Other standard-library modules and dependencies of the host interpreter can still change.
+Declared external tools are checked during installation, activation, build-tool reuse and explicit verification. Kervlo records the selected interpreter's absolute and resolved paths, version and executable fingerprint. It rechecks ownership, permissions, executable access and exact file fingerprints without executing installed launchers or tools named by installed records. For Python it also pins a standard-library marker and the shared library when present. Vim requires its shared library and recorded Python ABI. For Git, Kervlo checks and pins the core Perl modules listed in the selected Git release's installation requirements. An OS update, Python patch release, Perl security update, Perl module change, Python shared library change or retargeted symlink can change a fingerprint even when the ABI is compatible. Rebuild against the reviewed inputs to obtain a new build ID if a pinned file or target changes. The old record retains its original fingerprints. Matching fingerprints cover the recorded files. Other standard-library modules and dependencies of the host interpreter can still change.
 
 Kervlo checks the interpreter in the Meson and Android Repo launchers and the declared Perl path in Git Perl shebangs. It checks `/bin/sh` for generated profile helpers and wrappers. A plain `/usr/bin/env` shebang can resolve differently in the user's PATH. The audit checks any matching system executable and reports lookups where the interpreter depends on PATH or env options. Arbitrary upstream helper calls remain outside this inspection.
 
@@ -111,13 +115,30 @@ Use the same options with `kervlo-clang-libc++` if you also want the private C++
 
 The public Dotfiles contract is the active bin directory, active manual directory, optional CLI link and the Midnight Commander path helper. Kervlo never edits shell startup files or existing legacy installs. It never creates active library, header or pkg-config directories. A build, its activation and its cleanup are separate operations. User processes or filesystem changes outside Kervlo's lock can race with Kervlo. Keep managed paths on local filesystems and free of manually added files.
 
+### Recover after a host runtime change
+
+`deactivate` accepts one or more active package names. Invalid or repeated names produce a usage error. If any requested package is inactive, or any remaining package or its exact runtime dependencies fails verification, Kervlo rejects the whole request. A successful request creates one complete profile and switches the active link once. You can name every active package to select an empty profile. The previous profile retains its rollback history and keeps its referenced builds and dependencies protected from removal.
+
+If a host Perl update invalidates Git while Android Repo still depends on that exact Git build, deactivate both before reinstalling against the current host runtime. Use the same approach for multiple active packages affected by a Python change.
+
+```sh
+# Deactivate affected packages in one profile switch.
+kervlo deactivate git repo
+
+# Build or reuse packages against the current host runtime.
+kervlo install git
+kervlo install repo
+```
+
+Include all affected active packages in the request. Any remaining package that still depends on an invalid build will cause verification to fail. Retained profiles can still reference an invalid runtime, so rollback to them can fail. If an interruption occurs around the switch, check `list` before retrying. Use the damaged-profile procedure below when an export is missing or the profile structure fails verification.
+
 ### Recover a damaged activation profile
 
 1. Run `kervlo list` and note the diagnostic and installed build IDs. A damaged active profile produces status 1 with installed rows and no active designation. `kervlo verify NAME` can inspect installed builds independently of the active profile. Inspect which export, wrapper, installation or record is missing or changed before moving anything.
 2. Stop other Kervlo operations and suspend shell integration that uses the active profile. Inspect `~/.local/kervlo`, `profiles` and `state` without following unexpected symlinks. The store and those subdirectories must be owned private directories. The store's owned regular `.kervlo-owner` file must contain exactly the line `kervlo 1 store`. Confirm that `state/lock` is an owned, single-link regular file with mode 0600. Obtain the existing lock exclusively with a nonblocking `fcntl.flock` on its open descriptor using `O_NOFOLLOW`. Hold the descriptor open through step 4. A busy or unsafe lock is a stop condition. Leave the lock file in place.
 3. Inspect `active` as a link. Its owner must be you and its literal target must be `profiles/` followed by a 32-character lowercase hexadecimal ID. Inspect the target without following unexpected links. A profile directory and its regular `.kervlo.json` must be owned by you, with schema 1 and a matching `id`. Inspect the recorded `previous` and `builds` fields and retain a copy of each known-good package and build ID you want to restore. Stop if you find an unowned path, an unrecognized marker, an unsafe target or unexpected user data. Have the entry reviewed before moving it.
 4. When the link is recognized as managed, rename the broken `active` symlink itself to a fresh private quarantine directory outside the managed store and on the same filesystem. Leave a missing target alone. If a damaged profile directory blocks history or removal, preserve it by renaming it to the same quarantine only after confirming its ownership, record and expected entry paths. If its record is unreadable or the directory contents cannot be accounted for, keep it in place and stop there. Leave all installation prefixes and valid profiles intact.
-5. Release the lock. Re-run `verify NAME` for the selected installed packages and restore each valid selection with `activate NAME BUILD-ID`. If verification identifies a particular damaged install among several versions, exact activation independently verifies the nominated build and its runtime closure. Check `list` again. When restoring from an absent active link the new profile starts a new rollback chain. Valid older profiles remain on disk and continue to protect their builds until explicitly released. Retain the quarantined data and stop if the same diagnostic reappears.
+5. Release the lock. Run `verify NAME BUILD-ID` for each selected installed build and restore verified selections with `activate NAME BUILD-ID`. Check `list` again. When restoring from an absent active link the new profile starts a new rollback chain. Valid older profiles remain on disk and continue to protect their builds until explicitly released. Retain the quarantined data and stop if the same diagnostic reappears.
 
 After inspecting the store paths in step 2, you can hold the lock in one terminal with the host's Python and carry out the inspection and quarantine in another. Press Enter in the first terminal when done.
 

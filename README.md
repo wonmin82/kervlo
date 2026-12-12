@@ -14,6 +14,8 @@ Run the CLI from a stable checkout or explicitly link it into your local command
 
 Use `doctor` for catalog-wide diagnostics or pass a package name to check the prerequisites of that package and its dependencies before planning a build.
 
+Use `kervlo verify NAME` to inspect all installed builds of a package or `kervlo verify NAME BUILD-ID` to inspect one build and its recorded runtime dependencies. Get the full build ID from `kervlo list`.
+
 Add `~/.local/kervlo/active/bin` and `~/.local/kervlo/active/share/man` to your shell configuration when you are ready to use the selected builds. The optional CLI link is `~/.local/bin/kervlo`. The [operator guide](docs/usage.md) covers host prerequisites, commands, recovery, and the Midnight Commander helper.
 
 Kervlo works independently of [Dotfiles](https://github.com/wonmin82/dotfiles). The [implementation plan](docs/implementation-plan.md) specifies the phase requirements. [Issue #1](https://github.com/wonmin82/kervlo/issues/1) tracks Kervlo and [Dotfiles #47](https://github.com/wonmin82/dotfiles/issues/47) tracks shell integration.

@@ -25,10 +25,12 @@ def host_file(path, *, executable=False):
     for parent in {*path.parents, *resolved.parents}:
         info = parent.stat()
         require(stat.S_ISDIR(info.st_mode) and info.st_uid in (0, os.getuid()) and not info.st_mode & 0o022,
-                f"unsafe host tool directory: {parent}")
+                f"unsafe host tool directory {parent}: expected a directory owned by root or your user "
+                "without group or other write permission")
     info = resolved.stat()
     require(stat.S_ISREG(info.st_mode) and info.st_uid in (0, os.getuid()) and not info.st_mode & 0o7022,
-            f"unsafe host runtime file: {resolved}")
+            f"unsafe host runtime file {resolved}: expected a regular file owned by root or your user "
+            "without special mode bits or group or other write permission")
     require(not executable or os.access(path, os.X_OK), f"host runtime tool is not executable: {path}")
     return resolved
 
@@ -85,7 +87,8 @@ def capture_runtime(name, package, host, embed=None):
                 and {"aarch64": "arm64"}.get(platform.machine(), platform.machine()) == host["arch"],
                 f"{name} requires native CPython")
         require(re.fullmatch(r"/[A-Za-z0-9_./+-]+", sys.executable),
-                f"{name} requires a Python executable path with portable build-path characters")
+                f"{name} requires an absolute Python executable path with portable build-path characters: "
+                f"{sys.executable}")
         library = Path(embed["library"]) if embed else python_library()
         stdlib = Path(sysconfig.get_path("stdlib"))
         spec = {"file": fingerprint(sys.executable, executable=True), "version": platform.python_version(),
