@@ -23,7 +23,7 @@ Track implementation in [wonmin82/kervlo#1](https://github.com/wonmin82/kervlo/i
 
 ### P2-04 to P2-06: Dependencies and build environment
 
-- Declare exact package/version identities, build/runtime/host dependencies and optional features. Resolve deterministic DAG order; reject cycles, missing recipes and ambiguous build IDs. Reuse compatible exact installs. Record actual dependency build IDs, including those required transitively at runtime. No version-range solver or central database.
+- Declare build and runtime dependency names, host prerequisites and selected features. Resolve exact versions from the single package catalog and record the resolved version and build ID in each installation. Resolve deterministic DAG order; reject cycles, missing recipes and ambiguous build IDs. Reuse compatible exact installs. Record actual dependency build IDs, including those required transitively at runtime. No version-range solver or central database.
 - Use a controlled environment, explicit host and managed tools, temporary HOME/TMPDIR, scoped flags, SDK and compiler selection. Preserve proxy/certificate support only as explicitly allowed; never silently inherit arbitrary toolchain variables. Bound pkg-config and CMake search paths/registries; account for implicit compiler/system defaults. No global LD_LIBRARY_PATH, DYLD_LIBRARY_PATH, LD_RUN_PATH, LIBRARY_PATH, CPATH, PKG_CONFIG_PATH, CMAKE_PREFIX_PATH, CC/CXX or SDKROOT changes. Detect unexpected external dependencies; no absolute isolation claims.
 - Support necessary Make, Autotools, CMake, bootstrap and custom recipes. Add adapters (e.g. Meson for GLib) only if required by selected features and document their dependencies. Separate jobs and link parallelism where applicable. Use upstream supported options and host ABI; no automatic host package installation.
 
@@ -63,7 +63,7 @@ Default layout:
 | `kervlo rollback NAME` | Restore previous eligible activation |
 | `kervlo remove NAME BUILD-ID` | Remove only unreferenced managed installation |
 | `kervlo verify NAME` | Inspect installed state and dependencies; documented verification scope |
-| `kervlo clean` | Explicitly clean safe managed work/cache/eligible profile artifacts |
+| `kervlo clean`, `kervlo clean --release-rollback` | Clean managed download/work/staging data or explicitly release inactive rollback profiles |
 | `kervlo --help` | Document arguments, defaults, errors and exit codes |
 
 Provide a user-authorized CLI installation method (e.g. a checked link to a stable checkout), preserving existing `~/.local/bin/kervlo` if unmanaged. No automatic deployment or shell edits.
@@ -80,8 +80,16 @@ LLVM: official stable monorepo release; Stage 1 host compiler -> Stage 2 Stage 1
 
 - Reject root installation; no sudo. Validate identifiers and owned paths, archive extraction, symlinks/hardlinks, file types, permissions, lock handling, cleanup, failure recovery, interrupted installs, references and profile replacement. Avoid unsafe globbing/recursive deletes. Explicitly document same-user races and trusted-source execution boundary; no security sandbox claim.
 - Document actual architecture, packaging contract, CLI usage, host prerequisites, platform support matrix, migration, cleanup, rollback, security limitations, and runtime verification follow-ups. Include legacy feature correspondence and source/checksum provenance. Keep README status honest.
-- Static verification only as defined in AGENTS.md. Use existing tools locally. GitHub-hosted runners may install missing static verification tools from their package repositories. No Kervlo package source or dependency downloads, configuration, builds, installation, runtime tests or fixtures, CLI execution for validation, performance measurement or deployment. Read official docs and release metadata only. Report exact commands, the checked source revision, skipped checks, missing tools and failures. Inspect workflow coverage as implementation evolves.
+- Static verification only as defined in AGENTS.md. Use existing tools locally. Only GitHub-hosted runners may install missing static verification tools from their package repositories. Use existing tools on self-hosted runners. No Kervlo package source or dependency downloads, configuration, builds, installation, runtime tests or fixtures, CLI execution for validation, performance measurement or deployment. Read official docs and release metadata only. Report exact commands, the checked source revision, actual tool versions, skipped checks, missing tools and failures. Inspect workflow coverage as implementation evolves.
 - Submit one dedicated implementation PR against `main`, branch `codex/<issue-number>-implement-kervlo`, reference Dotfiles #47, no auto-close or auto-merge. Respect approval/CI requirements. Report runtime verification pending and all remaining scope/defects. No merge without explicit authorization.
+
+### Phase 2 review decisions
+
+- Validate tar member identities and all link targets before extraction. Create regular files and directories before links, and copy hard-linked regular payloads into independent files.
+- Use symlinks for ordinary exports. When upstream needs its own invocation path, allow an explicit exec wrapper bound to the selected build ID.
+- Audit each installed object's own supported native loader context and reject effective temporary paths. Report unclassified embedded paths separately for runtime follow-up.
+- Verify reused build tools and their runtime closures before building consumers. Distinguish host requirements for core commands and selected adapters and recipes. Keep persistent tool references on verified stable paths.
+- Keep exact build dependencies and output-affecting options in identity. Worker parallelism controls execution. Ordinary cache cleaning preserves rollback history. Releasing inactive history requires an explicit option.
 
 ## Phase 3: Dotfiles integration
 
