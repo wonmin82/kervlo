@@ -29,7 +29,7 @@ The optional `install-cli` command creates a symlink from `~/.local/bin/kervlo` 
 | Command | Behavior | Writes managed state |
 | --- | --- | --- |
 | `list` | Print recipe pins, unavailable recipes, installed build IDs and active builds | No |
-| `doctor [NAME] [-j N] [--link-jobs N]` | Inspect prerequisites and preview resource-aware job limits for the catalog or a dependency graph | No |
+| `doctor [NAME] [-j N] [--link-jobs N]` | Inspect prerequisites and preview CPU-based job limits for the catalog or a dependency graph | No |
 | `check` | Read upstream release metadata and report newer candidates or failed lookups | No |
 | `install NAME [-j N] [--link-jobs N]` | Build or reuse the reviewed pin, then activate its declared exports | Yes |
 | `upgrade NAME [-j N] [--link-jobs N]` | Require an active package, build or reuse the reviewed pin and switch exports after verification | Yes |
@@ -53,18 +53,19 @@ Exit status 0 indicates success. Status 1 indicates an unsupported environment, 
 
 ## Parallel builds
 
-`doctor` shows visible resources, automatic defaults for general packages and LLVM, and effective settings for the selected recipes. `install`, `upgrade`, and `doctor` support `-j N` or `--jobs N` and `--link-jobs N`. Each value resolves independently in this order.
+`doctor` shows visible CPU limits, shared automatic build jobs, the default LLVM link pool, and effective settings for the selected recipes. `install`, `upgrade`, and `doctor` support `-j N` or `--jobs N` and `--link-jobs N`. Each value resolves independently in this order.
 
 1. Command-line option.
 2. Nonempty `KERVLO_JOBS` or `KERVLO_LINK_JOBS`, respectively.
-3. The resource-aware default.
+3. The effective CPU count for build jobs and one for LLVM link jobs.
 
-Values must be integers from 1 to 1024. Invalid options return status 2. A malformed environment value returns status 1 when it supplies the setting. An explicit limit is preserved and may produce a resource warning. The link limit applies to LLVM's stage-level Ninja link pool. Other recipes report it as inapplicable. The caller's Make, CMake and upstream build-tool environment does not control worker parallelism.
+Values must be integers from 1 to 1024. Invalid options return status 2. A malformed environment value returns status 1 when it supplies the setting. An explicit build job count above the detected CPU limit is preserved and reported. The link limit applies to LLVM's stage-level Ninja link pool. Other recipes report it as inapplicable. Kervlo supplies the selected job counts through the isolated worker environment.
 
 ```sh
 kervlo doctor
 kervlo doctor llvm
-kervlo doctor llvm -j 8 --link-jobs 1
+kervlo doctor llvm -j 8 --link-jobs 2
+KERVLO_JOBS=4 KERVLO_LINK_JOBS=2 kervlo doctor llvm -j 8
 kervlo install ninja
 kervlo install ninja -j 4
 KERVLO_JOBS=6 kervlo install tmux
@@ -73,13 +74,13 @@ kervlo upgrade llvm --jobs 6 --link-jobs 1
 kervlo install ninja -j 1
 ```
 
-On Linux the CPU limit is the smallest visible bound from logical CPUs, process affinity, cpusets and CPU quotas. Fractional quotas round down and the minimum is one job. Kervlo finds the process's v1 or v2 cgroup paths through `/proc/self/cgroup` and `/proc/self/mountinfo`, and reads limits up through each visible mount root. On macOS the CPU count comes from the system and physical memory comes from `sysctl hw.memsize`.
+On macOS Kervlo uses the logical CPU count. On Linux it takes the smallest available bound from logical CPUs, process affinity, cpusets and CPU quotas. It uses `/proc/self/cgroup` and `/proc/self/mountinfo` to locate v1 and v2 controllers and reads the CPU limits through each visible mount root. Hidden ancestors can impose further limits. Fractional quotas round down. Automatic jobs are clamped to 1–1024.
 
-The effective memory limit is the smaller of physical memory and finite visible cgroup limits. Linux availability uses `MemAvailable` and the remaining memory at every finite visible cgroup, using that group's own current usage. macOS uses current free pages from `vm_stat` as a conservative snapshot. Swap provides no budget. Hidden cgroup ancestors can impose further limits. When necessary readings are incomplete, the automatic setting falls back to one job and prints the reason. [Linux cgroup v2](https://docs.kernel.org/admin-guide/cgroup-v2.html), [Linux cgroup v1 memory controller](https://docs.kernel.org/admin-guide/cgroup-v1/memory.html).
+If a CPU reading fails, Kervlo reports the missing information and uses the remaining readings, including any readable cgroup ancestors. With no usable CPU reading, automatic jobs default to one. The automatic setting uses CPU inputs alone. Kervlo performs no memory probes or build memory estimates. Use an override to reduce or increase parallelism for your environment.
 
-The budget is the smaller of 75% of the effective memory limit and currently available memory. General builds budget 2 GiB per job. LLVM budgets 4 GiB per compile and 16 GiB per link, with at most two automatic jobs in the stage link pool. LLVM's `-j` also limits the total slots in each stage. A serial nested runtime or builtins build occupies one of those slots and can add one concurrent link beyond the stage link pool. The estimate for `N` stage slots and a link pool of `L` is `4 N + 12 × min(N, L + 1)` GiB. Automatic selection favors stage slots, adding a second pool slot when it fits at the chosen parallelism. The minimum setting is one, with a warning if it still exceeds the budget. These estimates are heuristics. Individual jobs and other processes can consume more memory.
+General packages and LLVM use the same CPU default. LLVM's `-j` limits the total slots in each stage and `--link-jobs` controls the stage-level Ninja link pool, which defaults to one. The overall Stage limit still caps that pool. Nested LLVM runtime and builtins builds run one job at a time.
 
-Each new native build resamples resources just before the worker starts. LLVM's ordinary build dependencies use the general policy. The console shows each new build's effective settings and their sources. Results can differ from an earlier `doctor` preview. A reused installation reports reuse and keeps its original provenance.
+Each new native build rereads CPU limits just before the worker starts. The console shows the effective settings and their sources. Results can differ from an earlier `doctor` preview. To preview default jobs with both overrides unset, run `(unset KERVLO_JOBS KERVLO_LINK_JOBS; kervlo doctor llvm)`. A reused installation reports reuse and keeps its original provenance.
 
 ## Storage and build identity
 

@@ -17,7 +17,7 @@ from pathlib import Path
 
 from audit import Audit, output
 from host_tools import SYSTEM_PATH, capture_runtime, host_file, perl_version, probe, python_library, verify_external
-from resources import MAX_JOBS, Parallelism, detect_resources, gib, parallelism, print_parallelism
+from resources import DEFAULT_LINK_JOBS, MAX_JOBS, Parallelism, detect_resources, parallelism, print_parallelism
 from source import archive, digest, extract, https, metadata, verify_signature
 from store import (
     ID, NAME, RECORD, VERSION, Store, checked, confined, directory, exists,
@@ -428,8 +428,11 @@ class Builder:
                 f"recipe changed during planning: {build[0]}")
         print(f"build {build[0]} {build[1]} {build[2]}", file=sys.stderr)
         if needs_native(package):
-            settings = parallelism(detect_resources(self.host["os"]), build[0] == "llvm", self.overrides)
+            resources = detect_resources(self.host["os"])
+            settings = parallelism(resources, build[0] == "llvm", self.overrides)
             print_parallelism("Build parallelism", settings, sys.stderr)
+            for message in resources.diagnostics:
+                print(f"    Note: {message}", file=sys.stderr)
         else:
             settings = Parallelism(1, 1, "not applicable", "not applicable", [])
             print("  Compilation and link jobs do not apply to this recipe.", file=sys.stderr)
@@ -725,19 +728,23 @@ def doctor(host, name, overrides):
     selected = dependency_order(roots, lookup)
     resources = detect_resources(host["os"])
     print(f"System resources ({host['os']} {host['arch']})")
-    for label, value in (
-        ("Logical CPUs", resources.logical), ("CPU affinity", resources.affinity),
-        ("cgroup CPU set", resources.cpuset),
-        ("cgroup CPU quota", f"{float(resources.quota):.2f} CPUs" if resources.quota is not None else None),
-        ("Visible effective CPUs", resources.cpus), ("Physical memory", gib(resources.physical)),
-        ("Visible effective memory limit", gib(resources.limit)),
-        ("Visible available memory", gib(resources.available)), ("Build memory budget", gib(resources.budget)),
-    ):
-        print(f"  {label}: {value if value is not None else 'unavailable or not limited'}")
+    print(f"  Logical CPUs: {resources.logical or 'unavailable'}")
+    if host["os"] == "Linux":
+        print(f"  CPU affinity: {resources.affinity or 'unavailable'}")
+        quota = f"{float(resources.quota):.2f} CPUs" if resources.quota is not None else None
+        for controller, label, value in (("cpuset", "CPU set", resources.cpuset), ("cpu", "CPU quota", quota)):
+            incomplete = controller in resources.incomplete_controllers
+            if value is None:
+                value = "unavailable" if incomplete else "no visible limit"
+            elif incomplete:
+                value = f"{value} (partial)"
+            print(f"  cgroup {label}: {value}")
+    print(f"  Visible effective CPUs: {resources.cpus or 'unavailable'}")
+    for message in resources.diagnostics:
+        print(f"  Note: {message}")
     print("Automatic build parallelism")
-    automatic = ((None, "auto"), (None, "auto"))
-    print_parallelism("General packages", parallelism(resources, False, automatic), sys.stdout)
-    print_parallelism("LLVM", parallelism(resources, True, automatic), sys.stdout)
+    print(f"  Build jobs: {resources.auto_jobs}")
+    print(f"  LLVM link jobs: {DEFAULT_LINK_JOBS}")
     print("Effective build parallelism for selected recipes")
     general = [item_name for item_name, item in selected.items() if needs_native(item) and item_name != "llvm"]
     if general:

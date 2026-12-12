@@ -14,7 +14,7 @@ Run the CLI from a stable checkout or explicitly link it into your local command
 
 Use `doctor` for catalog-wide diagnostics or pass a package name to check the prerequisites of that package and its dependencies before planning a build.
 
-Kervlo chooses build jobs from the CPU and memory available to each build. Preview the detected limits and a command-line override with `kervlo doctor llvm -j 8 --link-jobs 1`. See the [parallel build policy](docs/usage.md#parallel-builds) for container limits and override precedence.
+Kervlo chooses build jobs from visible CPU limits. Preview the detected limits and an override with `kervlo doctor llvm -j 8 --link-jobs 2`. See the [parallel build policy](docs/usage.md#parallel-builds) for container limits and override precedence.
 
 Use `kervlo verify NAME` to inspect all installed builds of a package or `kervlo verify NAME BUILD-ID` to inspect one build and its recorded runtime dependencies. Get the full build ID from `kervlo list`.
 
