@@ -51,7 +51,7 @@ recipe_build() {
     local full=(
         "-DLLVM_ENABLE_PROJECTS=$projects"
         '-DLLVM_ENABLE_RUNTIMES=compiler-rt;libunwind;libcxxabi;libcxx;openmp'
-        -DOPENMP_ENABLE_LIBOMPTARGET=OFF -DLIBOMP_OMPT_SUPPORT=OFF -DLLVM_POLLY_LINK_INTO_TOOLS=ON
+        -DLLVM_POLLY_LINK_INTO_TOOLS=ON
         -DLIBCXX_INCLUDE_TESTS=OFF -DLIBCXXABI_INCLUDE_TESTS=OFF -DLIBUNWIND_INCLUDE_TESTS=OFF
         -DLIBCXXABI_USE_LLVM_UNWINDER=ON
         -DLIBCXX_INSTALL_INCLUDE_DIR=include/kervlo-cxx/v1
@@ -69,8 +69,11 @@ recipe_build() {
     local first="$KERVLO_WORK/bootstrap-1" second="$KERVLO_WORK/bootstrap-2"
     local out1="$KERVLO_WORK/stage-1" out2="$KERVLO_WORK/stage-2" out3="$KERVLO_WORK/stage-3"
     local runtime_linker="-DCMAKE_LINKER=$LD;-DCMAKE_SHARED_LINKER_FLAGS=-fuse-ld=$LD;-DCMAKE_EXE_LINKER_FLAGS=-fuse-ld=$LD"
+    # Clang searches its own lib directory when linking with -fopenmp=libomp.
+    local openmp="-DOPENMP_INSTALL_LIBDIR=lib;-DLIBOMP_ENABLE_SHARED=ON;-DOPENMP_ENABLE_LIBOMPTARGET=OFF;-DLIBOMP_OMPT_SUPPORT=OFF"
     cmake_configure "$KERVLO_SOURCE/llvm" "$out1" "$first" "${baseline[@]}" \
         '-DLLVM_ENABLE_PROJECTS=clang;lld' -DLLVM_ENABLE_RUNTIMES=compiler-rt \
+        "-DRUNTIMES_CMAKE_ARGS=-DCMAKE_LINKER=$LD" \
         -DCOMPILER_RT_BUILD_SANITIZERS=OFF -DCOMPILER_RT_BUILD_XRAY=OFF \
         -DCOMPILER_RT_BUILD_LIBFUZZER=OFF
     cmake_build "$out1"
@@ -79,16 +82,23 @@ recipe_build() {
     CC="$first/bin/clang" CXX="$first/bin/clang++" \
         LDFLAGS="$LDFLAGS -fuse-ld=$LD" \
         cmake_configure "$KERVLO_SOURCE/llvm" "$out2" "$second" "${baseline[@]}" "${full[@]}" \
-        "-DRUNTIMES_CMAKE_ARGS=$runtime_linker;-DCMAKE_INSTALL_RPATH=$second/lib/kervlo-cxx"
+        "-DRUNTIMES_CMAKE_ARGS=$runtime_linker;$openmp;-DCMAKE_INSTALL_RPATH=$second/lib/kervlo-cxx"
     cmake_build "$out2"
     "$KERVLO_DEP_CMAKE/bin/cmake" --install "$out2"
 
     CC="$second/bin/clang" CXX="$second/bin/clang++" \
         LDFLAGS="$LDFLAGS -fuse-ld=$LD" \
         cmake_configure "$KERVLO_SOURCE/llvm" "$out3" "$KERVLO_PREFIX" "${baseline[@]}" "${full[@]}" \
-        "-DRUNTIMES_CMAKE_ARGS=$runtime_linker;-DCMAKE_INSTALL_RPATH=$KERVLO_PREFIX/lib/kervlo-cxx"
+        "-DRUNTIMES_CMAKE_ARGS=$runtime_linker;$openmp;-DCMAKE_INSTALL_RPATH=$KERVLO_PREFIX/lib/kervlo-cxx"
     cmake_build "$out3"
     cmake_install "$out3"
+
+    local omp_library=libomp.so
+    [[ $KERVLO_OS != Darwin ]] || omp_library=libomp.dylib
+    if [[ ! -f $KERVLO_IMAGE/lib/$omp_library || ! -f $KERVLO_IMAGE/lib/clang/${version%%.*}/include/omp.h ]]; then
+        printf '%s\n' 'LLVM staging is missing the expected OpenMP library or Clang resource header.' >&2
+        return 1
+    fi
 
     mkdir -p "$KERVLO_IMAGE/share/kervlo"
     cat > "$KERVLO_IMAGE/share/kervlo/libcxx.cfg" <<'CONFIG'
