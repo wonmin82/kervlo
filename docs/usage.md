@@ -8,14 +8,17 @@
 | Native build adapters | Native Apple Clang and an Apple SDK on macOS, or GCC/G++ and glibc development files on Linux. Selected adapters use GNU Make, the host linker and basic Unix tools, or exact managed CMake, Ninja and Meson builds. |
 | Native artifact inspection | `otool` and `lipo` on macOS, or GNU `readelf` and glibc on Linux |
 | Selected packages | Perl for Git and OpenSSL, Python 3.10+ for Meson and GLib consumers, Python development files for Vim, and OpenPGP prerequisites for Android Repo. A recipe with patches requires `patch`. |
+| External runtime tools | The selected native CPython for Meson and Android Repo, a shared CPython ABI for Vim, and system Perl 5.26+ with required core modules for Git helpers |
 
 Use ARM64 tools in an ARM64 shell on Apple Silicon. Kervlo targets native macOS and glibc Linux on ARM64 and x86-64. It rejects Rosetta and non-native compiler targets. Read-only listing and update checks do not probe compilers or SDKs. Planning a native build still identifies the native compiler and SDK for exact reuse. The build-tool prerequisites are checked only for planned builds that need to run.
 
-Use the absolute path of a compatible interpreter in `KERVLO_PYTHON` when system Python is unsuitable. Vim requires a compatible native shared Python library, its development headers and Makefile, and the matching standard library. It records the exact host Python development installation and uses a fixed library path at runtime. Preserve that installation for existing Vim builds and preserve the interpreter path for installed Python launchers.
+Use the absolute path of a compatible interpreter in `KERVLO_PYTHON` when system Python is unsuitable. Recipes with a persistent Python reference require native CPython and an executable path using the portable build-path characters described below. Vim requires a compatible native shared Python library, its development headers and Makefile, and the matching standard library. It records the exact host Python development installation and uses a fixed library path at runtime. Preserve that installation for existing Vim builds and preserve the interpreter path for installed Python launchers.
 
 Android Repo requires a trusted OpenPGP keyring. Set `KERVLO_KEYRING` to an absolute path containing the release key whose full fingerprint is listed in the [package guide](packages.md). Use `KERVLO_GPGV` for an absolute path to an already provisioned `gpgv` outside the system PATH. The keyring stays under the caller's control. Kervlo verifies the full signer fingerprint.
 
-`doctor` reports core, native adapter and package-specific prerequisites. An unrelated package's prerequisites do not affect planning. `HOME` must be an owned canonical absolute directory other than `/` using only ASCII letters, digits, slashes, dots, underscores, plus or hyphen. Symlink aliases, spaces and Unicode paths are unsupported.
+`doctor` reports core, native adapter, package-specific build and external runtime prerequisites across enabled recipes. Disabled recipes are listed separately. `doctor NAME` limits package checks to that recipe and its dependency graph. For example, `doctor git` can succeed without the Android Repo keyring. Both forms return 1 on a missing in-scope prerequisite or an invalid dependency graph. A named disabled or unknown recipe also returns 1. An unrelated package's prerequisites do not affect build planning. Both forms probe installed host tools and leave the store and cache untouched.
+
+`HOME` must be an owned canonical absolute directory other than `/` using only ASCII letters, digits, slashes, dots, underscores, plus or hyphen. Symlink aliases, spaces and Unicode paths are unsupported.
 
 ## CLI
 
@@ -24,7 +27,7 @@ The optional `install-cli` command creates a symlink from `~/.local/bin/kervlo` 
 | Command | Behavior | Writes managed state |
 | --- | --- | --- |
 | `list` | Print recipe pins, unavailable recipes, installed build IDs and active builds | No |
-| `doctor` | Inspect host tools and package-specific prerequisites | No |
+| `doctor [NAME]` | Inspect prerequisites for the catalog or the named package and its dependencies | No |
 | `check` | Read upstream release metadata and report newer candidates or failed lookups | No |
 | `install NAME` | Build or reuse the reviewed pin, then activate its declared exports | Yes |
 | `upgrade NAME` | Require an active package, build or reuse the reviewed pin and switch exports after verification | Yes |
@@ -38,7 +41,9 @@ The optional `install-cli` command creates a symlink from `~/.local/bin/kervlo` 
 | `install-cli` | Create the optional CLI link described above | Yes |
 | `--help` | Display the command list. Use `COMMAND --help` for arguments | No |
 
-Use the full lowercase 64-character build ID from `list`. Private build and library recipes install without activating any commands. Installing or upgrading to the build already active is an idempotent request. `check` reports candidates for review. `upgrade` uses the committed pin and checksum, including when the recipe changes at the same upstream version. The Android lookup reports upstream Repo tags, which can advance independently of the standalone signed launcher.
+Use the full lowercase 64-character build ID from `list`. Private build and library recipes install without activating any commands. Installing or upgrading to the build already active is an idempotent request. `install` and `upgrade` resolve the current reviewed build identity, including native compiler, linker and SDK where selected, even when the result is reusable. `activate` by exact build ID and `verify` use installed records and the tools required to inspect them. Those commands work without a build SDK or compiler.
+
+`check` reads one configured response per recipe and reports candidates for review. It uses a recipe-specific stable release filter and selects among versions visible in that response. Upstream ordering, extra API pages and unconventional version formats can affect the result. Failed lookups return 1. The Android lookup reports upstream Repo tags, which can advance independently of the signed standalone launcher. `upgrade` uses the committed pin and checksum, including when the recipe changes at the same upstream version.
 
 Exit status 0 indicates success. Status 1 indicates an unsupported environment, a failed operation, a conflicting or invalid path, or a busy store. Status 2 indicates CLI usage errors. Status 130 indicates an interrupt. Errors include the relevant name, path or failed prerequisite where available.
 
@@ -61,7 +66,9 @@ The Bash entry point resolves the checkout and starts the Python standard-librar
 
 Each recipe declares dependency names. The planner resolves versions from the single checked-out catalog, orders builds before their consumers and records exact version and build ID edges for both build-only tools and runtime dependencies. A catalog update cannot change the edges in an installed record. Reuse verifies the installed inventories, native loader references and exact transitive runtime builds before giving tools to consumers. The result is reused only during the same locked operation. An exact reuse does not rebuild or retain its former build-only tools.
 
-Build identity describes sources, recipe and patch contents, engine policy, host toolchain and SDK, ABI options, LLVM target selection, features, and exact dependency identities. Compile and link parallelism do not affect new build IDs. Existing schema-1 records retain their original identity hashes and exports. New plans use identity schema 2, so installing a reviewed pin can produce a new build alongside a retained old one. Engine changes can also require rebuilds. Build IDs give a reuse key rather than a guarantee of bit-for-bit reproducibility.
+Build identity includes sources, recipe and patch contents, the whole engine and build worker, host toolchain and SDK, ABI options, LLVM targets, features, declared external runtime pins and exact dependency identities. Even an engine edit unrelated to a package's outputs can cause a new build, including a full LLVM rebuild. Use explicit activation to continue using a previously verified build ID. Compile and link parallelism stay outside identity. Build IDs are reuse keys. Independent builds may produce different bytes.
+
+New installs use installation record schema 2 and identity schema 3. Installation record schema 1 with identity schema 1 or 2 retains its original hash and exports. Kervlo leaves those records untouched and reports that their external runtime inspection has limited coverage. New records also log the selected compiler, linker/binutils, SDK, Python, GNU Make and Perl where used, including tool versions where available. Compile and link job counts appear in this build provenance, which is written after a successful build and kept outside identity.
 
 Builds configure against the final prefix and install into a same-filesystem staging image. Kervlo validates the image, seals files and directories against incidental writes and publishes by rename. A package prefix is eligible for activation only after its ownership, inventory, exports and runtime references verify. Plain JSON records are data. Downloads, installed records and profile state are never sourced as shell scripts.
 
@@ -71,11 +78,27 @@ The compiler and SDK retain their implicit header and library defaults. Upstream
 
 ## Loader policy
 
-Kervlo checks ELF64, native machine, the glibc interpreter and `DT_NEEDED` using `readelf`. Every object must resolve its own dependencies. `DT_RUNPATH` takes precedence over its `DT_RPATH`. The auditor accepts confined absolute search directories and `$ORIGIN` relative paths. Each non-system library needs an unambiguous candidate in the exact runtime closure. Host glibc and compiler runtime names resolve to native root-owned files under the standard library directories after following symlinks. An executable's RUNPATH does not supply search paths to its libraries.
+Kervlo checks ELF64, native machine, the glibc interpreter and `DT_NEEDED` using GNU `readelf`. Every object must resolve its own dependencies. `DT_RUNPATH` takes precedence over its `DT_RPATH`. The auditor accepts confined absolute search directories and `$ORIGIN` relative paths. Each non-system library needs an unambiguous candidate in the exact runtime closure. Host glibc and compiler runtime names resolve to native root-owned files under the standard library directories after following symlinks. An executable's RUNPATH does not supply search paths to its libraries. For each versioned dependency the auditor compares exact version names requested by the consumer, including GLIBC, GLIBCXX, CXXABI, GCC and managed names, with version definitions in the selected provider file. Any missing strong requirement blocks verification. A missing weak requirement produces a diagnostic. This check covers version nodes. Exact symbol, relocation and native ABI validation still require runtime verification.
 
 On macOS the auditor uses `lipo` and `otool` for the native slice and Mach-O load commands. System loads may refer to libraries and frameworks in the dyld shared cache. Managed loads use a confined absolute install name, `@loader_path`, or `@rpath` resolved from the loading object's own LC_RPATH. `@executable_path` is supported in the main executable's own load commands. A library that needs a parent's context is rejected. LC_ID_DYLIB identifies a name and the audit resolves the corresponding load for each consumer.
 
 Installed script interpreters and code, pkg-config, CMake, libtool and configuration fields are checked for effective temporary or undeclared managed paths. A path found only in an opaque native binary is reported for review. Debug paths, diagnostics and other embedded strings can be informational. The installed branch of `llvm-config` calculates its directories from the final prefix even though its binary retains build-tree strings. A full OS loader simulation, static archive provenance, user loader overrides, dynamic plugins and arbitrary script or resource lookup remain outside static inspection. The controlled build environment runs trusted upstream code with your user permissions.
+
+Declared external tools are checked during installation, activation, build-tool reuse and explicit verification. Kervlo records the selected interpreter's absolute and resolved paths, version and executable fingerprint. It rechecks ownership, permissions, executable access and exact file fingerprints without executing installed launchers or tools named by installed records. For Python it also pins a standard-library marker and the shared library when present. Vim requires its shared library and recorded Python ABI. For Git, Kervlo checks and pins the core Perl modules listed in the selected Git release's installation requirements. Changing a pinned file or symlink target requires a reviewed rebuild against the current host tool, even if the new file is ABI-compatible. Matching fingerprints cover the recorded files. Other standard-library modules and dependencies of the host interpreter can still change.
+
+Kervlo checks the interpreter in the Meson and Android Repo launchers and the declared Perl path in Git Perl shebangs. It checks `/bin/sh` for generated profile helpers and wrappers. A plain `/usr/bin/env` shebang can resolve differently in the user's PATH. The audit checks any matching system executable and reports lookups where the interpreter depends on PATH or env options. Arbitrary upstream helper calls remain outside this inspection.
+
+## Compile with LLVM OpenMP
+
+For the currently selected LLVM build, pass the following options when compiling and linking a CPU OpenMP program.
+
+```sh
+llvm_prefix="$(llvm-config --prefix)"
+clang -fopenmp=libomp -Wl,-rpath,"$llvm_prefix/lib" example.c -o example
+clang++ -fopenmp=libomp -Wl,-rpath,"$llvm_prefix/lib" example.cc -o example
+```
+
+Use the same options with `kervlo-clang-libc++` if you also want the private C++ runtime. The driver picks up the installed `omp.h` from its resource directory and searches the LLVM build's own `lib` when linking. The explicit RPATH lets the new executable find that build's `libomp` at runtime on Linux and macOS. Clang's `-frtlib-add-rpath` searches target and standard-library directories and does not reliably supply this flat install directory. macOS still uses the selected Apple SDK and Apple linker. Linux still uses the system linker and glibc. This contract is pending native verification. Keep the exact LLVM prefix available while your own executables use it. Kervlo's removal checks cover references from its managed installs and profiles.
 
 ## Activation, migration and recovery
 
@@ -87,5 +110,31 @@ Installed script interpreters and code, pkg-config, CMake, libtool and configura
 - The supported Midnight Commander helper is `~/.local/kervlo/active/bin/kervlo-mc-wrapper-path`. It prints an absolute path to the wrapper installed with that profile's `mc`. Consume this result when initializing the wrapper and retain that profile while using it. Both entry points follow the active profile. Avoid resolving them on opposite sides of a profile switch.
 
 The public Dotfiles contract is the active bin directory, active manual directory, optional CLI link and the Midnight Commander path helper. Kervlo never edits shell startup files or existing legacy installs. It never creates active library, header or pkg-config directories. A build, its activation and its cleanup are separate operations. User processes or filesystem changes outside Kervlo's lock can race with Kervlo. Keep managed paths on local filesystems and free of manually added files.
+
+### Recover a damaged activation profile
+
+1. Run `kervlo list` and note the diagnostic and installed build IDs. A damaged active profile produces status 1 with installed rows and no active designation. `kervlo verify NAME` can inspect installed builds independently of the active profile. Inspect which export, wrapper, installation or record is missing or changed before moving anything.
+2. Stop other Kervlo operations and suspend shell integration that uses the active profile. Inspect `~/.local/kervlo`, `profiles` and `state` without following unexpected symlinks. The store and those subdirectories must be owned private directories. The store's owned regular `.kervlo-owner` file must contain exactly the line `kervlo 1 store`. Confirm that `state/lock` is an owned, single-link regular file with mode 0600. Obtain the existing lock exclusively with a nonblocking `fcntl.flock` on its open descriptor using `O_NOFOLLOW`. Hold the descriptor open through step 4. A busy or unsafe lock is a stop condition. Leave the lock file in place.
+3. Inspect `active` as a link. Its owner must be you and its literal target must be `profiles/` followed by a 32-character lowercase hexadecimal ID. Inspect the target without following unexpected links. A profile directory and its regular `.kervlo.json` must be owned by you, with schema 1 and a matching `id`. Inspect the recorded `previous` and `builds` fields and retain a copy of each known-good package and build ID you want to restore. Stop if you find an unowned path, an unrecognized marker, an unsafe target or unexpected user data. Have the entry reviewed before moving it.
+4. When the link is recognized as managed, rename the broken `active` symlink itself to a fresh private quarantine directory outside the managed store and on the same filesystem. Leave a missing target alone. If a damaged profile directory blocks history or removal, preserve it by renaming it to the same quarantine only after confirming its ownership, record and expected entry paths. If its record is unreadable or the directory contents cannot be accounted for, keep it in place and stop there. Leave all installation prefixes and valid profiles intact.
+5. Release the lock. Re-run `verify NAME` for the selected installed packages and restore each valid selection with `activate NAME BUILD-ID`. If verification identifies a particular damaged install among several versions, exact activation independently verifies the nominated build and its runtime closure. Check `list` again. When restoring from an absent active link the new profile starts a new rollback chain. Valid older profiles remain on disk and continue to protect their builds until explicitly released. Retain the quarantined data and stop if the same diagnostic reappears.
+
+After inspecting the store paths in step 2, you can hold the lock in one terminal with the host's Python and carry out the inspection and quarantine in another. Press Enter in the first terminal when done.
+
+```sh
+python3 -I -S -c '
+import fcntl, os, stat, sys
+fd = os.open(sys.argv[1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+try:
+    info = os.fstat(fd)
+    if not (stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
+            and info.st_nlink == 1 and stat.S_IMODE(info.st_mode) == 0o600):
+        raise SystemExit("Unsafe Kervlo lock")
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    input("Kervlo lock held. Press Enter after the inspection and quarantine. ")
+finally:
+    os.close(fd)
+' "$HOME/.local/kervlo/state/lock"
+```
 
 See the [package guide](packages.md) for recipe authoring, legacy feature decisions and native verification follow-ups.

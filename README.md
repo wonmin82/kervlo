@@ -8,8 +8,11 @@ Run the CLI from a stable checkout or explicitly link it into your local command
 
 ```sh
 /path/to/kervlo/bin/kervlo --help
+/path/to/kervlo/bin/kervlo doctor git
 /path/to/kervlo/bin/kervlo install-cli
 ```
+
+Use `doctor` for catalog-wide diagnostics or pass a package name to check the prerequisites of that package and its dependencies before planning a build.
 
 Add `~/.local/kervlo/active/bin` and `~/.local/kervlo/active/share/man` to your shell configuration when you are ready to use the selected builds. The optional CLI link is `~/.local/bin/kervlo`. The [operator guide](docs/usage.md) covers host prerequisites, commands, recovery, and the Midnight Commander helper.
 

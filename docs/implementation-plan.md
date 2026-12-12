@@ -54,7 +54,7 @@ Default layout:
 | Command | Contract |
 | --- | --- |
 | `kervlo list` | Supported, installed, and active package information |
-| `kervlo doctor` | Host prerequisite diagnostics, no installation |
+| `kervlo doctor [NAME]` | Inspect prerequisites across supported recipes or the selected dependency graph, without installation |
 | `kervlo check` | Read-only upstream release metadata check |
 | `kervlo install NAME` | Pinned source build and install, activate declared exports on success |
 | `kervlo upgrade NAME` | Reviewed pinned new build; preserve old build on failure |
@@ -90,6 +90,8 @@ LLVM: official stable monorepo release; Stage 1 host compiler -> Stage 2 Stage 1
 - Audit each installed object's own supported native loader context and reject effective temporary paths. Report unclassified embedded paths separately for runtime follow-up.
 - Verify reused build tools and their runtime closures before building consumers. Distinguish host requirements for core commands and selected adapters and recipes. Keep persistent tool references on verified stable paths.
 - Keep exact build dependencies and output-affecting options in identity. Worker parallelism controls execution. Ordinary cache cleaning preserves rollback history. Releasing inactive history requires an explicit option.
+- Track declared external runtime tools separately from host build prerequisites. Verify their stable paths and compatibility before relying on installed records. Record relevant host build provenance separately from identity and preserve the meaning of previous record schemas.
+- Compare ELF version requirements with definitions in the exact provider selected by the supported loader policy. Keep the engine-wide identity hash and lightweight read-only version lookups. Provide a fail-closed recovery procedure for damaged activation state.
 
 ## Phase 3: Dotfiles integration
 
