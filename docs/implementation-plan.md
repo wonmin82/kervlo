@@ -1,6 +1,6 @@
 # Kervlo implementation plan
 
-Status: Phase 1 design baseline; implementation and runtime verification pending. The initial implementation is a new project, not a Git-history migration. Existing Dotfiles buildpkg scripts are reference material only. Respect their licensing; write new implementation rather than blindly copying code.
+This document preserves the Phase 1 design specification. See the [operator guide](usage.md) and [package and verification guide](packages.md) for delivered behavior and open items. The initial implementation is a new project, not a Git-history migration. Existing Dotfiles buildpkg scripts are reference material only. Respect their licensing; write new implementation rather than blindly copying code.
 
 ## Phases
 
@@ -11,7 +11,7 @@ Status: Phase 1 design baseline; implementation and runtime verification pending
 | 3 | Dotfiles | Optional shell integration, legacy migration preparation, static verification, one implementation PR |
 | 4 | Both | Cross-repository review, fixes, migration plan, authorized merge and closeout; runtime verification remains pending |
 
-Track Dotfiles integration in [wonmin82/dotfiles#47](https://github.com/wonmin82/dotfiles/issues/47). Link the Kervlo implementation issue and PR once created. Do not merge or delete branches or close issues without explicit authorization. Integrate Kervlo first; do not bypass Dotfiles required CI. Each repository uses its own AGENTS.md and Git history.
+Track implementation in [wonmin82/kervlo#1](https://github.com/wonmin82/kervlo/issues/1) and Dotfiles integration in [wonmin82/dotfiles#47](https://github.com/wonmin82/dotfiles/issues/47). Do not merge or delete branches or close issues without explicit authorization. Integrate Kervlo first; do not bypass Dotfiles required CI. Each repository uses its own AGENTS.md and Git history.
 
 ## Phase 2 requirements and acceptance criteria
 

@@ -1,0 +1,436 @@
+"""Owned paths, installation records, locks, and activation profiles."""
+
+import contextlib
+import fcntl
+import json
+import os
+import re
+import shlex
+import shutil
+import stat
+import tempfile
+import uuid
+from pathlib import Path
+
+from source import digest
+
+
+NAME = re.compile(r"[a-z][a-z0-9-]{0,47}\Z")
+VERSION = re.compile(r"[0-9][a-zA-Z0-9._-]{0,47}\Z")
+ID = re.compile(r"[0-9a-f]{64}\Z")
+PROFILE = re.compile(r"[0-9a-f]{32}\Z")
+EXPORT = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.+-]*\Z")
+MAN = re.compile(r"share/man/man([1-9][a-z]?)/[A-Za-z0-9][A-Za-z0-9_.+-]*\.\1(?:\.gz)?\Z")
+BUILD_DIR = re.compile(rf"({VERSION.pattern[:-2]})-({ID.pattern[:-2]})\Z")
+MARKER = ".kervlo-owner"
+RECORD = ".kervlo.json"
+UID = os.getuid()
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def matches(pattern, value):
+    return isinstance(value, str) and pattern.fullmatch(value) is not None
+
+
+def token(pattern, value, label):
+    require(matches(pattern, value), f"invalid {label}: {value!r}")
+    return value
+
+
+def exists(path):
+    return os.path.lexists(path)
+
+
+def checked(path, kind, *, private=False):
+    info = path.lstat()
+    require(kind(info.st_mode) and info.st_uid == UID and not info.st_mode & 0o7022,
+            f"unexpected type, ownership or mode: {path}")
+    require(not private or not info.st_mode & 0o077, f"expected a private path: {path}")
+    if kind is stat.S_ISREG:
+        require(info.st_nlink == 1, f"unexpected hard link: {path}")
+    return info
+
+
+def directory(path, create=False, *, private=False):
+    if create and not exists(path):
+        try:
+            path.mkdir(mode=0o700)
+        except FileExistsError:
+            pass
+    return checked(path, stat.S_ISDIR, private=private)
+
+
+def mode_safe_home():
+    value = os.environ.get("HOME", "")
+    path = Path(value)
+    # These prefixes are also transported in compiler arguments and CMake lists.
+    require(path.is_absolute() and path != Path("/") and re.fullmatch(r"/[A-Za-z0-9_./+-]+", value),
+            "HOME must be an absolute path with portable build-path characters")
+    canonical = path.resolve(strict=True)
+    require(path == canonical and value == str(path), "HOME must be a canonical directory")
+    directory(path)
+    return path
+
+
+def marker(path, role):
+    flag = path / MARKER
+    checked(flag, stat.S_ISREG)
+    require(flag.read_bytes() == f"kervlo 1 {role}\n".encode(),
+            f"unrecognized directory marker: {path}")
+
+
+def mark(path, role):
+    with (path / MARKER).open("x") as stream:
+        stream.write(f"kervlo 1 {role}\n")
+
+
+def managed_root(parent, create, role):
+    root = parent / "kervlo"
+    if not exists(parent) and not create:
+        return root
+    directory(parent, create)
+    if create and not exists(root):
+        try:
+            root.mkdir(mode=0o700)
+        except FileExistsError:
+            pass
+        else:
+            mark(root, role)
+    if exists(root):
+        directory(root, private=True)
+        marker(root, role)
+    return root
+
+
+def unique_pairs(pairs):
+    result = {}
+    for key, value in pairs:
+        require(key not in result, f"duplicate metadata key: {key!r}")
+        result[key] = value
+    return result
+
+
+def data(path):
+    checked(path, stat.S_ISREG)
+    require(path.stat().st_size <= 64 * 1024 * 1024, f"metadata too large: {path}")
+    with path.open(encoding="utf-8") as stream:
+        return json.load(stream, object_pairs_hook=unique_pairs)
+
+
+def write_data(path, value):
+    with path.open("x", encoding="utf-8") as stream:
+        json.dump(value, stream, sort_keys=True, separators=(",", ":"))
+        stream.write("\n")
+        stream.flush()
+        os.fsync(stream.fileno())
+
+
+def ref(value):
+    require(isinstance(value, list) and len(value) == 3, f"invalid build reference: {value!r}")
+    return token(NAME, value[0], "name"), token(VERSION, value[1], "version"), token(ID, value[2], "build ID")
+
+
+def exports(value):
+    require(isinstance(value, dict) and set(value) == {"bin", "man", "helpers"}, "invalid exports")
+    for key, pattern in (("bin", EXPORT), ("man", MAN), ("helpers", EXPORT)):
+        entries = value[key]
+        require(isinstance(entries, list) and all(matches(pattern, entry) for entry in entries)
+                and len(set(entries)) == len(entries), f"invalid {key} exports")
+    return value
+
+
+def inside(path, base):
+    return path == base or base in path.parents
+
+
+def confined(path, base):
+    resolved = path.resolve(strict=True)
+    require(inside(resolved, base), f"link escapes installation: {path}")
+    return resolved
+
+
+def walk(path):
+    def raise_error(error):
+        raise error
+
+    device = path.lstat().st_dev
+    for parent, dirs, files in os.walk(path, followlinks=False, onerror=raise_error):
+        for name in sorted(dirs + files):
+            child = Path(parent) / name
+            info = child.lstat()
+            require(info.st_dev == device and info.st_uid == UID, f"external or unowned entry: {child}")
+            yield child, info
+
+
+def inventory(root, *, seal=False):
+    directory(root)
+    result = {}
+    directories = []
+    seen = set()
+    for path, info in walk(root):
+        relative = path.relative_to(root).as_posix()
+        require(not re.search(r"[\x00-\x1f\x7f]", relative), f"unsafe installed name: {path}")
+        require(relative.casefold() not in seen, f"ambiguous installed path: {path}")
+        seen.add(relative.casefold())
+        if relative == RECORD:
+            checked(path, stat.S_ISREG)
+            continue
+        if stat.S_ISLNK(info.st_mode):
+            target = os.readlink(path)
+            require(not Path(target).is_absolute() and inside(Path(os.path.normpath(path.parent / target)), root),
+                    f"non-local installed symlink: {path}")
+            confined(path, root)
+            result[relative] = ["link", target]
+            continue
+        kind = stat.S_ISDIR if stat.S_ISDIR(info.st_mode) else stat.S_ISREG
+        checked(path, kind)
+        mode = stat.S_IMODE(info.st_mode) & ~0o222
+        require(seal or not info.st_mode & 0o222, f"writable published entry: {path}")
+        if kind is stat.S_ISDIR:
+            directories.append((path, mode))
+            result[relative] = ["dir", mode]
+        else:
+            result[relative] = ["file", mode, digest(path)]
+            if seal:
+                path.chmod(mode)
+    if seal:
+        for path, mode in reversed(directories):
+            path.chmod(mode)
+    return result
+
+
+def purge(path, *, frozen=False):
+    """Unlink only a tree already authorized by its marker or checked inventory."""
+    directory(path)
+    dirs = []
+    for child, info in walk(path):
+        if stat.S_ISDIR(info.st_mode):
+            dirs.append(child)
+    if frozen:
+        for directory_path in [path, *dirs]:
+            directory_path.chmod(0o700)
+    # Supported hosts must supply the descriptor-based rmtree implementation.
+    require(shutil.rmtree.avoids_symlink_attacks, "Python lacks descriptor-based tree removal")
+    shutil.rmtree(path)
+
+
+class Store:
+    def __init__(self, home, *, write=False, cache=False):
+        self.root = managed_root(home / ".local", write, "store")
+        self.cache = managed_root(home / ".cache", False, "cache") if cache else None
+        self.state = self.root / "state"
+        self.packages = self.root / "packages"
+        self.profiles = self.root / "profiles"
+
+    @contextlib.contextmanager
+    def locked(self, write):
+        if not exists(self.root):
+            require(not write, "install store missing")
+            yield
+            return
+        directory(self.state, write, private=True)
+        flags = os.O_NOFOLLOW | (os.O_CREAT | os.O_RDWR if write else os.O_RDONLY)
+        try:
+            fd = os.open(self.state / "lock", flags, 0o600)
+        except FileNotFoundError as error:
+            raise ValueError("store initialization incomplete; inspect state before recovery") from error
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            require(stat.S_ISREG(info.st_mode) and info.st_uid == UID and info.st_nlink == 1
+                    and stat.S_IMODE(info.st_mode) == 0o600, "unsafe store lock")
+            try:
+                fcntl.flock(stream, (fcntl.LOCK_EX if write else fcntl.LOCK_SH) | fcntl.LOCK_NB)
+            except BlockingIOError as error:
+                raise ValueError("store is busy; retry after the other command exits") from error
+            for path in (self.packages, self.profiles, self.state / "staging"):
+                directory(path, write, private=True)
+            yield
+
+    def prefix(self, build):
+        name, version, build_id = ref(list(build))
+        return self.packages / name / f"{version}-{build_id}"
+
+    def record(self, build, *, verify=False):
+        prefix = self.prefix(build)
+        directory(prefix.parent, private=True)
+        info = directory(prefix)
+        require(not info.st_mode & 0o222, f"writable installation root: {prefix}")
+        require(stat.S_IMODE(checked(prefix / RECORD, stat.S_ISREG).st_mode) == 0o400,
+                f"unexpected installation record mode: {prefix}")
+        entry = data(prefix / RECORD)
+        require(isinstance(entry, dict)
+                and set(entry) == {"schema", "build", "identity", "exports", "files"}
+                and entry["schema"] == 1 and ref(entry["build"]) == build
+                and isinstance(entry["files"], dict), f"invalid installation record: {prefix}")
+        identity = entry["identity"]
+        require(isinstance(identity, dict) and set(identity) == {
+            "schema", "name", "version", "source", "recipe", "patches", "engine", "host",
+            "options", "runtime", "build_only", "prefix_root", "exports", "signature",
+        } and identity["schema"] == 1 and identity["name"] == build[0]
+                and identity["version"] == build[1] and identity["prefix_root"] == str(self.root)
+                and identity_hash(identity) == build[2], f"invalid installation identity: {prefix}")
+        for key in ("runtime", "build_only"):
+            require(isinstance(identity[key], list), f"invalid dependency records: {prefix}")
+            dependencies = [ref(item) for item in identity[key]]
+            require(len({item[0] for item in dependencies}) == len(dependencies),
+                    f"ambiguous recorded dependency: {prefix}")
+        require(exports(entry["exports"]) == identity["exports"], f"exports differ from build identity: {prefix}")
+        if verify:
+            require(inventory(prefix) == entry["files"], f"installation inventory has changed: {prefix}")
+            self.export_targets(prefix, entry["exports"])
+        return entry
+
+    def builds(self, name=None):
+        if not exists(self.root):
+            return
+        for package in sorted(self.packages.iterdir()):
+            if name and package.name != name:
+                continue
+            token(NAME, package.name, "stored package name")
+            directory(package, private=True)
+            for path in sorted(package.iterdir()):
+                match = BUILD_DIR.fullmatch(path.name)
+                require(match, f"unrecognized package entry: {path}")
+                build = (package.name, *match.groups())
+                yield build, self.record(build)
+
+    def dependencies(self, builds, *, verify=False):
+        result = {}
+        visiting = set()
+
+        def visit(build):
+            require(build not in visiting, f"runtime dependency cycle: {build[0]}")
+            if build in result:
+                return
+            visiting.add(build)
+            entry = self.record(build, verify=verify)
+            for item in entry["identity"]["runtime"]:
+                visit(ref(item))
+            visiting.remove(build)
+            result[build] = entry
+
+        for build in builds:
+            visit(build)
+        return result
+
+    def active(self):
+        link = self.root / "active"
+        if not exists(link):
+            return None
+        require(link.is_symlink() and link.lstat().st_uid == UID, f"unexpected active entry: {link}")
+        value = os.readlink(link)
+        require(value.startswith("profiles/"), f"unexpected active target: {value}")
+        profile = token(PROFILE, value[len("profiles/"):], "active profile ID")
+        self.profile(profile)
+        return profile
+
+    def profile(self, profile_id):
+        path = self.profiles / token(PROFILE, profile_id, "profile ID")
+        directory(path)
+        entry = data(path / RECORD)
+        require(isinstance(entry, dict) and set(entry) == {"schema", "id", "previous", "builds"}
+                and entry["schema"] == 1 and entry["id"] == profile_id
+                and isinstance(entry["builds"], list), f"invalid profile record: {path}")
+        if entry["previous"] is not None:
+            token(PROFILE, entry["previous"], "previous profile")
+            require(entry["previous"] != profile_id, f"profile refers to itself: {path}")
+        builds = [ref(item) for item in entry["builds"]]
+        require(len({item[0] for item in builds}) == len(builds), f"ambiguous profile: {path}")
+        links, helpers, dirs = self.profile_entries(builds)
+        found = {RECORD}
+        for child, info in walk(path):
+            relative = child.relative_to(path).as_posix()
+            if relative in dirs:
+                directory(child)
+            elif relative in links:
+                require(stat.S_ISLNK(info.st_mode) and os.readlink(child) == str(links[relative]),
+                        f"unexpected profile link: {child}")
+            elif relative in helpers:
+                checked(child, stat.S_ISREG)
+                require(child.read_bytes() == helpers[relative] and info.st_mode & 0o100,
+                        f"unexpected profile helper: {child}")
+            else:
+                require(relative == RECORD, f"unmanaged profile entry: {child}")
+            found.add(relative)
+        require(found == dirs | links.keys() | helpers.keys() | {RECORD}, f"incomplete profile: {path}")
+        return entry, builds
+
+    def export_targets(self, prefix, declared):
+        programs = {}
+        for executable in declared["bin"]:
+            path = prefix / "bin" / executable
+            target = confined(path, prefix)
+            info = checked(target, stat.S_ISREG)
+            require(info.st_mode & 0o100, f"export not executable: {path}")
+            programs[f"bin/{executable}"] = path
+        for manual in declared["man"]:
+            path = prefix / manual
+            checked(confined(path, prefix), stat.S_ISREG)
+            programs[manual] = path
+        helpers = {}
+        for helper in declared["helpers"]:
+            path = prefix / "share" / "kervlo" / helper
+            checked(confined(path, prefix), stat.S_ISREG)
+            target = shlex.quote(str(path))
+            helpers[f"bin/{helper}"] = f"#!/bin/sh\nprintf '%s\\n' {target}\n".encode()
+        return programs, helpers
+
+    def profile_entries(self, builds):
+        dirs = {"bin", "share", "share/man"}
+        links = {}
+        helpers = {}
+        destinations = set()
+        for build in builds:
+            entry = self.record(build)
+            package_links, package_helpers = self.export_targets(self.prefix(build), entry["exports"])
+            for relative in [*package_links, *package_helpers]:
+                require(relative.casefold() not in destinations, f"export name conflict: {relative}")
+                destinations.add(relative.casefold())
+                if relative.startswith("share/man/"):
+                    dirs.add(str(Path(relative).parent))
+            links.update(package_links)
+            helpers.update(package_helpers)
+        return links, helpers, dirs
+
+    @contextlib.contextmanager
+    def scratch(self, parent, role):
+        path = Path(tempfile.mkdtemp(prefix=f"{role}-", dir=parent))
+        mark(path, role)
+        try:
+            yield path
+        finally:
+            purge(path, frozen=role == "stage")
+
+    def activate(self, builds, previous):
+        links, helpers, dirs = self.profile_entries(builds)
+        profile_id = uuid.uuid4().hex
+        with self.scratch(self.state / "staging", "stage") as scratch:
+            path = scratch / "profile"
+            path.mkdir()
+            for relative in sorted(dirs):
+                (path / relative).mkdir()
+            for relative, target in links.items():
+                (path / relative).symlink_to(target)
+            for relative, contents in helpers.items():
+                helper = path / relative
+                helper.write_bytes(contents)
+                helper.chmod(0o500)
+            write_data(path / RECORD, {"schema": 1, "id": profile_id, "previous": previous,
+                                       "builds": sorted(builds)})
+            require(not exists(self.profiles / profile_id), "profile ID collision")
+            path.rename(self.profiles / profile_id)
+            self.profile(profile_id)
+            require(self.active() == previous, "active profile changed while building")
+            (scratch / "next").symlink_to(f"profiles/{profile_id}")
+            os.replace(scratch / "next", self.root / "active")
+        return profile_id
+
+
+def identity_hash(identity):
+    import hashlib
+
+    return hashlib.sha256(json.dumps(identity, sort_keys=True, separators=(",", ":")).encode()).hexdigest()

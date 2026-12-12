@@ -1,27 +1,20 @@
 # Kervlo
 
-Craft your own software environment.
+Kervlo builds reviewed source releases as an ordinary user, installs them into independent prefixes, and exposes selected commands through a local activation profile. It uses the host compiler, SDK, linker and system ABI. Each installed build records its exact dependencies.
 
-**Build from source. Install in isolation. Run natively.**
+The Phase 2 implementation targets native macOS and glibc Linux on ARM64 and x86-64. Installation, activation, ABI compatibility, and runtime behavior still require native verification. The [package guide](docs/packages.md) records source provenance and blocked recipes.
 
-Kervlo is a planned lightweight, rootless, source-based package manager for Linux and macOS. It will build pinned upstream sources into independent prefixes, manage explicit dependencies, and expose selected executables without replacing operating-system files or globally injecting compiler and library search paths.
+Run the CLI from a stable checkout or explicitly link it into your local command directory.
 
-## Status
+```sh
+/path/to/kervlo/bin/kervlo --help
+/path/to/kervlo/bin/kervlo install-cli
+```
 
-Repository initialization (Phase 1). The CLI and package recipes are not implemented yet. Initial implementation will undergo static verification only; native build, installation, activation, ABI compatibility, and runtime verification remain pending.
+Add `~/.local/kervlo/active/bin` and `~/.local/kervlo/active/share/man` to your shell configuration when you are ready to use the selected builds. The optional CLI link is `~/.local/bin/kervlo`. The [operator guide](docs/usage.md) covers host prerequisites, commands, recovery, and the Midnight Commander helper.
 
-## Design
-
-- Bash 3.2 or later; native macOS and Linux on ARM64 and x86-64 are target platforms, not verified compatibility claims.
-- No invocation of external package managers, implicit privilege escalation, or system-library replacement. The host supplies a documented bootstrap compiler, SDK/system ABI, and base utilities.
-- Pinned official sources, independently installed package/build prefixes, exact dependency references, controlled build environments, and selective command activation.
-- LLVM uses a three-stage self-hosted build, preserving the host ABI by default.
-- Independent of [Dotfiles](https://github.com/wonmin82/dotfiles). Shell integration is optional.
-
-The planned stable interface is `~/.local/kervlo/active/bin` and `~/.local/kervlo/active/share/man`. The optional CLI entry point is `~/.local/bin/kervlo`. Kervlo does not edit shell startup files automatically.
-
-See [implementation plan](docs/implementation-plan.md) for the planned CLI, architecture, package scope, migration, and verification policy. See [AGENTS.md](AGENTS.md) for development instructions. Dotfiles integration is tracked in [dotfiles #47](https://github.com/wonmin82/dotfiles/issues/47).
+Kervlo works independently of [Dotfiles](https://github.com/wonmin82/dotfiles). The [implementation plan](docs/implementation-plan.md) specifies the phase requirements. [Issue #1](https://github.com/wonmin82/kervlo/issues/1) tracks Kervlo and [Dotfiles #47](https://github.com/wonmin82/dotfiles/issues/47) tracks shell integration.
 
 ## License
 
-MIT. See [LICENSE](LICENSE). Third-party source packages retain their own licenses; this license covers original Kervlo code and documentation.
+[MIT](LICENSE). Upstream packages retain their own licenses.
