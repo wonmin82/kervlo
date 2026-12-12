@@ -2,7 +2,7 @@
 
 Kervlo builds reviewed source releases as an ordinary user, installs them into independent prefixes, and exposes selected commands through a local activation profile. It uses the host compiler, SDK, linker and system ABI. Each installed build records its exact dependencies.
 
-The Phase 2 implementation targets native macOS and glibc Linux on ARM64 and x86-64. Installation, activation, ABI compatibility, and runtime behavior still require native verification. The [package guide](docs/packages.md) records source provenance and blocked recipes.
+The Phase 2 implementation targets native macOS and glibc Linux on ARM64 and x86-64. Installation, activation, ABI compatibility, and runtime behavior still require native verification. The [package guide](docs/packages.md) records source provenance, selected versions and feature limits.
 
 Run the CLI from a stable checkout or explicitly link it into your local command directory.
 
