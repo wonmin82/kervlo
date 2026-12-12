@@ -32,7 +32,7 @@ INSTALL_TOOLS = {"bash", "cat", "chmod", "cp", "install", "mkdir", "sh"}
 NATIVE_BUILD_TOOLS = set("""
 awk basename bzip2 cksum cmp comm cut date diff dirname echo env expr false
 file find getconf grep gzip head hostname ln ls mktemp mv od paste printf pwd
-readlink rm rmdir sed sort stat strip tail tar tee test touch tr true uname uniq wc xargs
+readlink rm rmdir sed sleep sort stat strip tail tar tee test touch tr true uname uniq wc xargs
 """.split())
 MAKE_ADAPTERS = {"make", "autotools", "cmake"}
 EXPORT_FIELDS = ("bin", "man", "helpers", "wrappers")
@@ -642,6 +642,9 @@ def requirements(name, package, host):
         else:
             system_tool("readelf")
     paths = {tool: system_tool(tool) for tool in sorted(tools)}
+    for tool in ("perl", "sleep"):
+        if tool in paths:
+            host_file(Path(paths[tool]), executable=True)
     if "make" in paths:
         require(output(paths["make"], "--version").startswith("GNU Make"), f"{name} requires GNU Make")
     return paths

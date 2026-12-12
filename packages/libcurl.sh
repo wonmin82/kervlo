@@ -7,10 +7,16 @@ provenance=https://api.github.com/repos/curl/curl/releases/assets/854168773
 upstream=https://api.github.com/repos/curl/curl/releases/latest
 tag_pattern='^curl-([0-9]+_[0-9]+_[0-9]+)$'
 adapter=autotools
+host=(perl)
 build=(pkgconf)
 runtime=(openssl zlib zstd)
 
 recipe_prepare() {
+    # curl's configure and Automake targets use CPPFLAGS for managed headers.
+    # Drop the duplicate include suffix supplied for adapters that need it.
+    if [[ -n $CPPFLAGS ]]; then
+        export CFLAGS="${CFLAGS%" $CPPFLAGS"}" CXXFLAGS="${CXXFLAGS%" $CPPFLAGS"}"
+    fi
     configure_args=(
         "--with-openssl=$KERVLO_DEP_OPENSSL" "--with-zlib=$KERVLO_DEP_ZLIB"
         "--with-zstd=$KERVLO_DEP_ZSTD" --enable-shared --disable-static

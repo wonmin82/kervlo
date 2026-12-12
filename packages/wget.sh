@@ -14,6 +14,6 @@ man=(share/man/man1/wget.1)
 
 recipe_prepare() {
     configure_args=("--with-ssl=openssl" "--with-libssl-prefix=$KERVLO_DEP_OPENSSL"
-                    --without-libpsl --without-libidn2 --disable-nls --without-gpgme
+                    --without-libpsl --without-metalink --disable-iri --disable-nls
                     --with-included-regex)
 }
