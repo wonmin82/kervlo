@@ -16,6 +16,7 @@ tag_pattern=
 sha256=
 build=()
 runtime=()
+external=()
 host=()
 bin=()
 man=()
@@ -46,7 +47,7 @@ if [[ $command == describe ]]; then
     [[ -z ${native-} ]] || emit native "$native"
     [[ -z ${provenance-} ]] || emit provenance "$provenance"
     [[ -z ${python_min-} ]] || emit python_min "$python_min"
-    [[ -z ${python_embed-} ]] || emit python_embed "$python_embed"
+    [[ -z ${perl_min-} ]] || emit perl_min "$perl_min"
     [[ -z ${signature-} ]] || emit signature "$signature"
     if [[ -n ${disabled-} ]]; then
         emit disabled "$disabled"
@@ -55,6 +56,7 @@ if [[ $command == describe ]]; then
     fi
     emit build "${build[@]}"
     emit runtime "${runtime[@]}"
+    emit external "${external[@]}"
     emit host "${host[@]}"
     emit bin "${bin[@]}"
     emit man "${man[@]}"

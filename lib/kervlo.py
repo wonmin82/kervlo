@@ -16,16 +16,16 @@ import tarfile
 from pathlib import Path
 
 from audit import Audit, output
+from host_tools import SYSTEM_PATH, capture_runtime, host_file, perl_version, probe, python_library, verify_external
 from source import archive, digest, extract, https, metadata, verify_signature
 from store import (
     ID, NAME, RECORD, VERSION, Store, checked, confined, directory, exists,
-    exports, identity_hash, inventory, marker, matches, mode_safe_home, purge, ref,
+    exports, external_requirements, identity_hash, inventory, marker, matches, mode_safe_home, purge, ref,
     require, token, write_data, managed_root,
 )
 
 
 ROOT = Path(__file__).resolve().parent.parent
-SYSTEM_PATH = "/usr/bin:/bin:/usr/sbin:/sbin"
 INSTALL_TOOLS = {"bash", "cat", "chmod", "cp", "install", "mkdir", "sh"}
 NATIVE_BUILD_TOOLS = set("""
 awk basename bzip2 cksum cmp comm cut date diff dirname echo env expr false
@@ -35,8 +35,8 @@ readlink rm rmdir sed sort stat strip tail tar tee test touch tr true uname uniq
 MAKE_ADAPTERS = {"make", "autotools", "cmake"}
 EXPORT_FIELDS = ("bin", "man", "helpers", "wrappers")
 RECIPE_FIELDS = {"version", "url", "sha256", "adapter", "upstream", "tag_pattern",
-                 "disabled", "signature", "python_min", "python_embed", "native", "provenance"}
-RECIPE_LISTS = {"build", "runtime", "host", "bin", "man", "helpers", "wrappers", "patch", "extra"}
+                 "disabled", "signature", "python_min", "perl_min", "native", "provenance"}
+RECIPE_LISTS = {"build", "runtime", "external", "host", "bin", "man", "helpers", "wrappers", "patch", "extra"}
 
 
 def system_tool(name):
@@ -125,7 +125,12 @@ def recipe(name):
         require(re.fullmatch(r"[0-9A-F]{40}", fingerprint), f"invalid signer fingerprint: {name}")
     if "python_min" in result:
         require(re.fullmatch(r"3\.[0-9]+", result["python_min"]), f"invalid Python minimum: {name}")
-    require(result.get("python_embed", "yes") == "yes", f"invalid Python embedding field: {name}")
+    require(set(result["external"]) <= {"python", "python-embed", "perl"}
+            and not {"python", "python-embed"} <= set(result["external"]),
+            f"invalid external runtime declarations: {name}")
+    require(("perl" in result["external"]) == ("perl_min" in result)
+            and ("perl_min" not in result or re.fullmatch(r"5\.[0-9]+\.[0-9]+", result["perl_min"])),
+            f"external Perl requires a valid minimum version: {name}")
     require(result["adapter"] in ("make", "autotools", "cmake", "bootstrap", "custom", "script"),
             f"unrecognized build adapter: {name}")
     exports({key: result[key] for key in EXPORT_FIELDS})
@@ -151,6 +156,28 @@ def catalog():
     return {path.stem: recipe(path.stem) for path in sorted((ROOT / "packages").glob("*.sh"))}
 
 
+def dependency_order(names, lookup):
+    ordered = {}
+    stack = []
+
+    def visit(name):
+        require(name not in stack, f"dependency cycle: {' -> '.join([*stack, name])}")
+        if name in ordered:
+            return
+        package = lookup(name)
+        require(package is not None, f"missing recipe: {name}")
+        require("disabled" not in package, f"{name} unavailable: {package.get('disabled', '')}")
+        stack.append(name)
+        for dependency in package["build"] + package["runtime"]:
+            visit(dependency)
+        stack.pop()
+        ordered[name] = package
+
+    for name in names:
+        visit(name)
+    return ordered
+
+
 def check_updates(recipes):
     failed = False
     for name, package in recipes.items():
@@ -158,7 +185,16 @@ def check_updates(recipes):
             data = metadata(package["upstream"])
             if package["upstream"].startswith(("https://api.github.com/", "https://gitlab.gnome.org/api/")):
                 release = json.loads(data)
-                data = release["tag_name"] if isinstance(release, dict) else "\n".join(tag["name"] for tag in release)
+                if isinstance(release, dict):
+                    require(isinstance(release.get("tag_name"), str)
+                            and not release.get("prerelease") and not release.get("draft"),
+                            "upstream did not return a stable release")
+                    data = release["tag_name"]
+                else:
+                    require(isinstance(release, list) and all(isinstance(tag, dict)
+                            and isinstance(tag.get("name"), str) for tag in release),
+                            "invalid upstream tag list")
+                    data = "\n".join(tag["name"] for tag in release)
             versions = re.findall(package["tag_pattern"], data)
             require(versions and all(matches(VERSION, version) for version in versions),
                     "no stable version in upstream metadata")
@@ -209,15 +245,8 @@ def python_embedding(host):
     include = Path(sysconfig.get_path("include")) / "Python.h"
     platform_include = Path(sysconfig.get_path("platinclude")) / "pyconfig.h"
     config_dir = Path(sysconfig.get_config_var("LIBPL") or "")
-    libdir = Path(sysconfig.get_config_var("LIBDIR") or "")
     prefix = Path(sys.prefix)
-    candidates = [libdir / name for key in ("LDLIBRARY", "INSTSONAME")
-                  if (name := sysconfig.get_config_var(key)) and ".a" != Path(name).suffix]
-    framework = sysconfig.get_config_var("PYTHONFRAMEWORK")
-    if framework:
-        candidates.append(prefix / framework)
-    library = next((path.resolve(strict=True) for path in candidates
-                    if path.is_absolute() and path.is_file()), None)
+    library = python_library()
     require(library and include.is_file() and platform_include.is_file() and config_dir.is_absolute()
             and (config_dir / "Makefile").is_file()
             and Path(sysconfig.get_path("stdlib")).is_dir(),
@@ -274,21 +303,16 @@ class Builder:
         self.engine = {file.relative_to(ROOT).as_posix(): digest(file) for file in
                        sorted([ROOT / "bin/kervlo", *ROOT.glob("lib/*.py"), ROOT / "lib/build.sh"])}
         self.plan = {}
-        self.visiting = []
         self.verified = set()
 
     def visit(self, name):
-        package = self.recipes.get(name)
-        require(package is not None, f"missing recipe: {name}")
-        require(name not in self.visiting, f"dependency cycle: {' -> '.join([*self.visiting, name])}")
-        require("disabled" not in package, f"{name} unavailable: {package.get('disabled', '')}")
-        if name in self.plan:
-            return self.plan[name][0]
-        self.visiting.append(name)
-        dependencies = {}
-        for kind in ("build", "runtime"):
-            dependencies[kind] = [self.visit(item) for item in package[kind]]
-        self.visiting.pop()
+        for package_name, package in dependency_order([name], self.recipes.get).items():
+            self.plan_build(package_name, package)
+        return self.plan[name][0]
+
+    def plan_build(self, name, package):
+        dependencies = {kind: [self.plan[item][0] for item in package[kind]]
+                        for kind in ("build", "runtime")}
         patches = {}
         for patch in package["patch"]:
             path = ROOT / "patches" / name / package["version"] / patch
@@ -300,10 +324,12 @@ class Builder:
             if self.native_host is None:
                 self.native_host = toolchain(self.host)
             build_host = self.native_host
-        if package.get("python_embed"):
-            build_host = {**build_host, "python_embed": python_embedding(self.host)}
+        embed = python_embedding(self.host) if "python-embed" in package["external"] else None
+        if embed:
+            build_host = {**build_host, "python_embed": embed}
+        external = external_requirements(capture_runtime(name, package, self.host, embed))
         build_options = {"extra_target": self.extra_target} if name == "llvm" else {}
-        identity = {"schema": 2, "name": name, "version": package["version"], "source": sources,
+        identity = {"schema": 3, "external": external, "name": name, "version": package["version"], "source": sources,
                     "recipe": package["digest"], "patches": patches,
                     "engine": self.engine, "host": build_host, "options": build_options,
                     "runtime": dependencies["runtime"], "build_only": dependencies["build"],
@@ -336,6 +362,7 @@ class Builder:
                 pending[build] = (requirements(build[0], package, self.host), identity, package)
         if not pending:
             return
+        system_tool("curl")
         require(self.store.cache is not None, "cache not initialized")
         self.store.cache = managed_root(self.store.cache.parent, True, "cache")
         work_root = self.store.cache / "work"
@@ -343,6 +370,7 @@ class Builder:
         for path in (work_root, downloads):
             directory(path, True, private=True)
         for build, (tools, identity, package) in pending.items():
+            verify_external(identity["external"], self.host)
             direct = [ref(list(item)) for item in identity["runtime"]]
             used = direct + [ref(list(item)) for item in identity["build_only"]]
             verify_builds(self.store, used, self.host, self.verified)
@@ -361,6 +389,7 @@ class Builder:
             self.verified.add(build)
 
     def build(self, build, identity, package, prefix, runtime, inputs, work, stage, tools):
+        provenance = self.provenance(identity, tools)
         dest = stage / "dest"
         dest.mkdir()
         image = dest / prefix.relative_to("/")
@@ -384,6 +413,7 @@ class Builder:
         require(not recipe_path.is_symlink() and digest(recipe_path) == identity["recipe"],
                 f"recipe changed during planning: {build[0]}")
         spawn(["/bin/bash", "-p", str(ROOT / "lib/build.sh"), "build", build[0]], env, work)
+        verify_external(identity["external"], self.host)
         # A DESTDIR image may only contain the path to the final prefix and its descendants.
         cursor = dest
         for component in prefix.relative_to("/").parts:
@@ -395,13 +425,41 @@ class Builder:
         declared = identity["exports"]
         files = inventory(image, seal=True)
         self.store.export_targets(image, declared)
-        Audit(self.host, image, prefix, runtime, package_root=self.store.packages).inspect(image, [work, stage], declared)
-        write_data(image / RECORD, {"schema": 1, "build": build, "identity": identity,
-                                    "exports": declared, "files": files})
+        Audit(self.host, image, prefix, runtime, package_root=self.store.packages,
+              external=identity["external"]).inspect(image, [work, stage], declared)
+        write_data(image / RECORD, {"schema": 2, "build": build, "identity": identity,
+                                    "exports": declared, "files": files, "provenance": provenance})
         (image / RECORD).chmod(0o400)
         image.chmod(0o500)
         require(not exists(prefix), f"installation prefix appeared while building: {prefix}")
         image.rename(prefix)
+
+    def provenance(self, identity, paths):
+        host = identity["host"]
+        tools = {"python": {"path": sys.executable, "version": platform.python_version()}}
+        native_tools = dict(host.get("tools", {}))
+        if "as" in paths:
+            native_tools["as"] = paths["as"]
+        for tool, path in native_tools.items():
+            version = ""
+            if tool in ("cc", "cxx"):
+                version = host["compiler"][0 if tool == "cc" else 1].splitlines()[0]
+            elif self.host["os"] == "Linux":
+                try:
+                    version = probe(path, "--version").splitlines()[0]
+                except (subprocess.CalledProcessError, IndexError):
+                    pass
+            tools[tool] = {"path": path, "version": version}
+        if "make" in paths:
+            tools["make"] = {"path": paths["make"], "version": probe(paths["make"], "--version").splitlines()[0]}
+        if "perl" in paths:
+            runtime_perl = identity["external"].get("perl")
+            require(not runtime_perl or paths["perl"] == runtime_perl["file"]["path"],
+                    "Git build Perl differs from the recorded runtime Perl")
+            tools["perl"] = {"path": paths["perl"],
+                             "version": runtime_perl["version"] if runtime_perl else perl_version(paths["perl"])}
+        sdk = {"path": host["sdk"], "version": host["sdk_version"]} if host.get("sdk") else None
+        return {"tools": tools, "sdk": sdk, "jobs": self.jobs, "link_jobs": self.link_jobs}
 
     def environment(self, identity, prefix, runtime, work, paths):
         home, temporary, tools = (work / name for name in ("home", "tmp", "tools"))
@@ -480,19 +538,28 @@ def verify_builds(store, builds, host, verified=None):
                 f"installation platform differs from current host: {prefix}")
         if host["os"] == "Linux" and identity["host"].get("abi"):
             recorded = identity["host"]["abi"]
+            require(isinstance(recorded, str), f"invalid installed glibc ABI record: {prefix}")
             current = output(system_tool("getconf"), "GNU_LIBC_VERSION").strip()
             pattern = r"glibc ([0-9]+)\.([0-9]+)"
             old, new = re.fullmatch(pattern, recorded), re.fullmatch(pattern, current)
             require(old and new and old[1] == new[1] and int(old[2]) <= int(new[2]),
                     f"installed build requires {recorded}, current host reports {current}: {prefix}")
-        if embed := identity["host"].get("python_embed"):
-            require(isinstance(embed, dict) and embed == python_embedding(host),
-                    f"select the original host Python development installation for {prefix}")
+        if identity["schema"] == 3:
+            verify_external(identity["external"], host)
+        else:
+            if embed := identity["host"].get("python_embed"):
+                require(isinstance(embed, dict) and isinstance(embed.get("library"), str)
+                        and matches(ID, embed.get("checksum")), f"invalid legacy Python ABI record: {prefix}")
+                require(digest(host_file(Path(embed["library"]))) == embed["checksum"],
+                        f"legacy host Python shared library changed: {prefix}")
+            print(f"kervlo: {prefix} predates explicit external runtime records; launcher coverage is limited",
+                  file=sys.stderr)
         store.record(build, verify=True)
         direct = [ref(item) for item in identity["runtime"]]
         runtime = [store.prefix(item) for item in store.dependencies(direct)]
         forgotten = [store.root / "state/staging", store.root.parent.parent / ".cache/kervlo/work"]
-        Audit(host, prefix, prefix, runtime, package_root=store.packages).inspect(prefix, forgotten, record["exports"])
+        Audit(host, prefix, prefix, runtime, package_root=store.packages,
+              external=identity.get("external")).inspect(prefix, forgotten, record["exports"])
         verified.add(build)
 
 
@@ -597,36 +664,65 @@ def requirements(name, package, host):
                 system_tool(tool)
         else:
             system_tool("readelf")
-    system_tool("curl")
     paths = {tool: system_tool(tool) for tool in sorted(tools)}
     if "make" in paths:
         require(output(paths["make"], "--version").startswith("GNU Make"), f"{name} requires GNU Make")
     return paths
 
 
-def doctor(host, recipes):
+def doctor(host, name=None):
+    recipes = None if name else catalog()
+    status = 0
     print(f"Core: Bash 3.2+ | Python {platform.python_version()} | {host['os']} {host['arch']}")
     try:
         system_tool("curl")
-        current = toolchain(host)
-        print(f"Native adapter: {current['abi']} | {current['compiler_target']}")
-        if current["sdk"]:
-            print(f"Apple SDK {current['sdk_version']} at {current['sdk']}")
-        status = 0
-    except (OSError, ValueError, subprocess.SubprocessError) as error:
-        print(f"Core download or native adapter requirement: {error}", file=sys.stderr)
+    except ValueError as error:
+        print(f"Core download prerequisite: {error}", file=sys.stderr)
         status = 1
-    for name, item in recipes.items():
-        if "disabled" in item:
-            print(f"{name} unavailable: {item['disabled']}")
-            continue
+    try:
+        mode_safe_home()
+    except (OSError, ValueError, RuntimeError) as error:
+        print(f"Core storage prerequisite: {error}", file=sys.stderr)
+        status = 1
+    if name:
+        lookup = recipe
+        roots = [name]
+    else:
+        lookup = recipes.get
+        roots = []
+        for item_name, item in recipes.items():
+            if "disabled" in item:
+                print(f"Disabled recipe {item_name}: {item['disabled']}")
+            else:
+                roots.append(item_name)
+    selected = dependency_order(roots, lookup)
+    if any(needs_native(item) for item in selected.values()):
         try:
-            requirements(name, item, host)
-            if item.get("python_embed"):
-                python_embedding(host)
+            current = toolchain(host)
+            print(f"Native adapters: {current['abi']} | {current['compiler_target']}")
+            if current["sdk"]:
+                print(f"Apple SDK {current['sdk_version']} at {current['sdk']}")
         except (OSError, ValueError, subprocess.SubprocessError) as error:
-            print(f"{name} build prerequisite: {error}", file=sys.stderr)
+            print(f"Native adapter prerequisite: {error}", file=sys.stderr)
             status = 1
+    for item_name, item in selected.items():
+        try:
+            requirements(item_name, item, host)
+            print(f"Build prerequisites ({item_name}, {item['adapter']}): available")
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            print(f"Build prerequisite ({item_name}): {error}", file=sys.stderr)
+            status = 1
+        if item["external"]:
+            try:
+                embed = python_embedding(host) if "python-embed" in item["external"] else None
+                external = capture_runtime(item_name, item, host, embed)
+                verify_external(external, host)
+                print(f"External runtime prerequisites ({item_name}): " +
+                      ", ".join(f"{kind} {spec['version']} at {spec['file']['path']}"
+                                for kind, spec in external.items()))
+            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+                print(f"External runtime prerequisite ({item_name}): {error}", file=sys.stderr)
+                status = 1
     return status
 
 
@@ -639,7 +735,7 @@ def arguments():
     commands = parser.add_subparsers(dest="command", required=True)
     for command, help_text in {
         "list": "list recipe, installed and active versions",
-        "doctor": "inspect host build prerequisites",
+        "doctor": "inspect build and runtime prerequisites for the catalog or one package",
         "check": "read upstream release metadata without changing Kervlo state",
         "install": "install the reviewed pin and activate its exports",
         "upgrade": "build the reviewed pin for an active package and switch its exports",
@@ -652,6 +748,8 @@ def arguments():
         "install-cli": "link this checkout at ~/.local/bin/kervlo",
     }.items():
         child = commands.add_parser(command, help=help_text, description=help_text)
+        if command == "doctor":
+            child.add_argument("name", metavar="NAME", nargs="?")
         if command in ("install", "upgrade", "activate", "deactivate", "rollback", "remove", "verify"):
             child.add_argument("name", metavar="NAME")
         if command in ("activate", "remove"):
@@ -672,9 +770,10 @@ def main():
     args = arguments()
     command = args.command
     host = host_platform()
-    if command in ("doctor", "check"):
-        recipes = catalog()
-        return doctor(host, recipes) if command == "doctor" else check_updates(recipes)
+    if command == "doctor":
+        return doctor(host, args.name)
+    if command == "check":
+        return check_updates(catalog())
     home = mode_safe_home()
     if command == "install-cli":
         install_cli(home)
@@ -691,21 +790,28 @@ def main():
     if command == "clean" and not exists(store.root):
         return 0
     with store.locked(write):
-        active = store.active()
-        selected = active_builds(store, active)
-        if command == "list":
-            for name, item in recipes.items():
-                status = item.get("disabled", "available")
-                print(f"recipe\t{name}\t{item['version']}\t{status}")
-            for build, _ in store.builds():
-                print("\t".join(["active" if selected.get(build[0]) == build else "installed", *build]))
-            return 0
         if command == "verify":
             builds = [build for build, _ in store.builds(args.name)]
             require(builds, f"no installed builds of {args.name}")
             verify_builds(store, builds, host)
             print(f"verified {len(builds)} installation(s) of {args.name}")
             return 0
+        if command == "list":
+            list_status = 0
+            try:
+                selected = active_builds(store, store.active())
+            except (OSError, ValueError, RuntimeError) as error:
+                print(f"kervlo: {error}", file=sys.stderr)
+                selected = {}
+                list_status = 1
+            for name, item in recipes.items():
+                status = item.get("disabled", "available")
+                print(f"recipe\t{name}\t{item['version']}\t{status}")
+            for build, _ in store.builds():
+                print("\t".join(["active" if selected.get(build[0]) == build else "installed", *build]))
+            return list_status
+        active = store.active()
+        selected = active_builds(store, active)
         if command == "remove":
             remove(store, args.name, args.build_id)
             return 0

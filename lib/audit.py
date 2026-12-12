@@ -3,11 +3,14 @@
 import os
 import platform
 import re
+import shlex
+import shutil
 import stat
 import subprocess
 import sys
 from pathlib import Path
 
+from host_tools import SYSTEM_PATH, host_file
 from store import confined, inside, require, walk
 
 
@@ -25,16 +28,61 @@ def output(*command):
     return subprocess.check_output(command, text=True, encoding="utf-8", errors="replace")
 
 
+def parse_elf_versions(info, file):
+    """Parse GNU readelf's separate VERNEED and VERDEF tables."""
+    headers = list(re.finditer(r"^Version (symbols|definition|needs) section '[^'\n]+' "
+                               r"contains ([0-9]+) entr(?:y|ies):\s*$", info, re.M))
+    diagnostic = f"invalid or unsupported GNU readelf version information: {file}"
+    require(headers or "No version information found in this file." in info, diagnostic)
+    tables = {}
+    for index, header in enumerate(headers):
+        kind, count = header[1], int(header[2])
+        require(kind not in tables, diagnostic)
+        end = headers[index + 1].start() if index + 1 < len(headers) else len(info)
+        tables[kind] = (count, info[header.end():end])
+    requirements, definitions = {}, set()
+    for kind, tag in (("needs", "VERNEED"), ("definition", "VERDEF")):
+        dynamic = re.findall(rf"\({tag}NUM\)\s+([0-9]+)\s*$", info, re.M)
+        count, section = tables.get(kind, (0, ""))
+        if re.search(rf"\({tag}(?:NUM)?\)", info):
+            require(dynamic == [str(count)] and count > 0, diagnostic)
+        if kind == "definition":
+            names = re.findall(r"^\s*(?:0x)?[0-9a-f]+:\s+Rev:\s+\d+\s+Flags:.*?\s+Index:\s+\d+"
+                               r"\s+Cnt:\s+\d+\s+Name:\s+(\S+)\s*$", section, re.M)
+            require(len(names) == count and len(set(names)) == count, diagnostic)
+            definitions.update(names)
+        else:
+            groups = list(re.finditer(r"^\s*(?:0x)?[0-9a-f]+:\s+Version:\s+\d+\s+File:\s+(\S+)"
+                                      r"\s+Cnt:\s+(\d+)\s*$", section, re.M))
+            require(len(groups) == count, diagnostic)
+            for index, group in enumerate(groups):
+                end = groups[index + 1].start() if index + 1 < len(groups) else len(section)
+                entries = re.findall(r"^\s*(?:0x)?[0-9a-f]+:\s+Name:\s+(\S+)\s+Flags:\s+([^\n]+?)"
+                                     r"\s+Version:\s+\d+\s*$", section[group.end():end], re.M)
+                require(group[1] not in requirements and len(entries) == int(group[2]), diagnostic)
+                versions = {}
+                for name, flags in entries:
+                    bits = {flag.strip().upper() for flag in flags.split("|")}
+                    require(bits == {"NONE"} or bits == {"WEAK"}, diagnostic)
+                    require(name not in versions, diagnostic)
+                    versions[name] = "WEAK" in bits
+                requirements[group[1]] = versions
+    return requirements, definitions
+
+
 class Audit:
-    def __init__(self, host, image, prefix, runtime, *, package_root):
+    def __init__(self, host, image, prefix, runtime, *, package_root, external=None):
         self.os = host["os"]
         self.arch = host["arch"]
         self.prefix = prefix
         self.package_root = os.fsencode(package_root) + b"/"
         self.elf_headers = set()
         self.elf_sonames = {}
+        self.elf_versions = {}
         self.macho_headers = set()
         self.locations = {prefix: image, **{path: path for path in runtime}}
+        self.external = external or {}
+        self.script_tools = set()
 
     def location(self, path, *, directory=False):
         require(path.is_absolute(), f"loader path must be absolute: {path}")
@@ -93,7 +141,15 @@ class Audit:
                         and not info.st_mode & 0o022, f"untrusted host ABI library: {path}")
                 candidates.add(resolved)
         require(len(candidates) == 1, f"missing or ambiguous host ABI library in {file}: {soname}")
-        self.elf_library(next(iter(candidates)), soname)
+        provider = next(iter(candidates))
+        self.elf_library(provider, soname)
+        return provider
+
+    def versions(self, file):
+        if file not in self.elf_versions:
+            info = output("readelf", "-W", "--dynamic", "--version-info", str(file))
+            self.elf_versions[file] = parse_elf_versions(info, file)
+        return self.elf_versions[file]
 
     def elf(self, file, logical):
         require(self.os == "Linux", f"ELF on a non-Linux host: {file}")
@@ -102,8 +158,9 @@ class Audit:
         interpreters = re.findall(r"Requesting program interpreter: ([^\]]+)\]", info)
         require(not interpreters or interpreters == [ELF_LOADERS[self.arch]], f"unexpected ELF interpreter: {file}")
         if interpreters:
-            self.system_elf(Path(interpreters[0]).name, file)
-            self.elf_arch(Path(interpreters[0]).resolve(strict=True))
+            interpreter = Path(interpreters[0])
+            require(interpreter.resolve(strict=True) == self.system_elf(interpreter.name, file),
+                    f"ELF interpreter resolves to a different host library: {file}")
         require(not re.search(r"\((?:AUDIT|DEPAUDIT|FILTER|AUXILIARY)\)", info), f"unsupported ELF loader hook: {file}")
         tags = dict(re.findall(r"\((RUNPATH|RPATH)\)[^\n]*\[([^\]]*)\]", info))
         search = []
@@ -116,16 +173,30 @@ class Audit:
                 # An absent directory cannot satisfy a dependency.
                 if self.location(path, directory=True) is not None and tag == ("RUNPATH" if "RUNPATH" in tags else "RPATH"):
                     search.append(path)
-        for needed in re.findall(r"\(NEEDED\)[^\n]*\[([^\]]*)\]", info):
+        dependencies = re.findall(r"\(NEEDED\)[^\n]*\[([^\]]*)\]", info)
+        versions, _ = self.versions(file)
+        require(versions.keys() <= set(dependencies), f"ELF version requirements lack a DT_NEEDED entry: {file}")
+        for needed in dependencies:
             require("/" not in needed and "$" not in needed and needed not in ("", ".", ".."),
                     f"unsupported ELF dependency name in {file}: {needed}")
             candidates = {target for path in search if (target := self.location(path / needed)) is not None}
             require(len(candidates) <= 1, f"ambiguous ELF dependency in {file}: {needed}")
             # Each object resolves its own dependencies, independently of inherited loader state.
             if candidates:
-                self.elf_library(next(iter(candidates)), needed)
+                provider = next(iter(candidates))
+                self.elf_library(provider, needed)
             else:
-                self.system_elf(needed, file)
+                provider = self.system_elf(needed, file)
+            if needed in versions:
+                _, definitions = self.versions(provider)
+                for name, weak in versions[needed].items():
+                    if name in definitions:
+                        continue
+                    problem = f"{file} needs ELF version {name} from {needed}; {provider} does not define it"
+                    if weak:
+                        print(f"kervlo: weak requirement: {problem}", file=sys.stderr)
+                    else:
+                        raise ValueError(problem)
 
     def macho(self, file, logical):
         require(self.os == "Darwin", f"Mach-O on a non-macOS host: {file}")
@@ -217,13 +288,44 @@ class Audit:
                 return True
         return False
 
+    def shebang(self, line, file):
+        fields = line[2:].strip().split(maxsplit=1)
+        require(fields and fields[0].startswith(b"/"), f"script has no absolute interpreter: {file}")
+        interpreter = Path(os.fsdecode(fields[0]))
+        via_env = interpreter == Path("/usr/bin/env")
+        command = os.fsdecode(fields[1]) if via_env and len(fields) == 2 else ""
+        if perl := self.external.get("perl"):
+            if interpreter.name == "perl" or (via_env and command == "perl"):
+                require(interpreter == Path(perl["file"]["path"]),
+                        f"script does not use the recorded Perl interpreter: {file}")
+        if interpreter not in self.script_tools and any(inside(interpreter, prefix) for prefix in self.locations):
+            tool = self.location(interpreter)
+            require(tool and os.access(tool, os.X_OK), f"missing executable managed interpreter: {file}")
+            self.script_tools.add(interpreter)
+        elif interpreter not in self.script_tools:
+            declared = {Path(item["file"]["path"]) for item in self.external.values()}
+            require(interpreter in declared or any(interpreter.parent == Path(directory)
+                    for directory in SYSTEM_PATH.split(os.pathsep)),
+                    f"undeclared external interpreter {interpreter}: {file}")
+            host_file(interpreter, executable=True)
+            self.script_tools.add(interpreter)
+        if via_env:
+            if re.fullmatch(r"[A-Za-z0-9_.+-]+", command) and (path := shutil.which(command, path=SYSTEM_PATH)):
+                path = Path(path)
+                if path not in self.script_tools:
+                    host_file(path, executable=True)
+                    self.script_tools.add(path)
+            else:
+                print(f"kervlo: /usr/bin/env interpreter depends on the user's PATH or options: {file}",
+                      file=sys.stderr)
+
     def inspect_text(self, file, forbidden, *, script):
         for number, raw in enumerate(file.read_bytes().splitlines(), 1):
             line = raw.strip()
             if script and number == 1:
-                interpreter = line[2:].split(maxsplit=1)
-                require(interpreter and interpreter[0].startswith(b"/"),
-                        f"script has no absolute interpreter: {file}")
+                require(not self.effective_path(line, forbidden), f"temporary or undeclared interpreter: {file}")
+                self.shebang(line, file)
+                continue
             elif not line or line.startswith(b"#"):
                 continue
             elif file.suffix == ".pc" and line.startswith((b"Name:", b"Description:", b"URL:", b"Version:")):
@@ -238,6 +340,15 @@ class Audit:
 
     def inspect(self, image, forbidden, exports):
         forbidden = [os.fsencode(path) for path in forbidden]
+        if exports["helpers"] or exports.get("wrappers"):
+            host_file(Path("/bin/sh"), executable=True)
+        if python := self.external.get("python"):
+            launcher = confined(image / python["launcher"], image)
+            require(launcher.is_file() and os.access(launcher, os.X_OK), f"invalid installed launcher: {launcher}")
+            commands = [shlex.split(line) for line in launcher.read_text().splitlines()
+                        if line.startswith("exec ")]
+            require(len(commands) == 1 and commands[0][1:2] == [python["file"]["path"]],
+                    f"installed Python launcher differs from its recorded interpreter: {launcher}")
         for file, info in walk(image):
             if not stat.S_ISREG(info.st_mode):
                 continue

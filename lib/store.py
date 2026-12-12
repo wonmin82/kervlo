@@ -145,6 +145,60 @@ def exports(value):
     return value
 
 
+def external_requirements(value):
+    require(isinstance(value, dict) and set(value) <= {"python", "python-embed", "perl"},
+            "invalid external runtime requirements")
+
+    def stable_path(path):
+        return (isinstance(path, str) and Path(path).is_absolute()
+                and str(Path(path)) == path and ".." not in Path(path).parts
+                and not re.search(r"[\x00-\x1f\x7f]", path))
+
+    def valid_file(entry):
+        return (isinstance(entry, dict) and set(entry) == {"path", "resolved", "sha256"}
+                and stable_path(entry["path"]) and stable_path(entry["resolved"]) and matches(ID, entry["sha256"]))
+
+    for kind, entry in value.items():
+        expected = {"file", "version", "minimum"}
+        if kind == "perl":
+            expected.add("modules")
+        else:
+            expected |= {"arch", "stdlib", "library"}
+            expected |= {"abi", "prefix"} if kind == "python-embed" else {"launcher"}
+        require(isinstance(entry, dict) and set(entry) == expected and valid_file(entry["file"])
+                and all(isinstance(entry[key], str) and re.fullmatch(r"[0-9]+\.[0-9]+(?:\.[0-9]+)?", entry[key])
+                        for key in ("version", "minimum")), f"invalid external runtime record: {kind}")
+        if kind == "perl":
+            require(isinstance(entry["modules"], list) and entry["modules"]
+                    and all(valid_file(item) for item in entry["modules"]), "invalid Perl module records")
+        else:
+            require(entry["arch"] in ("arm64", "x86_64") and valid_file(entry["stdlib"])
+                    and (entry["library"] is None or valid_file(entry["library"])),
+                    f"invalid external Python files: {kind}")
+        if kind == "python":
+            launcher = entry["launcher"]
+            require(isinstance(launcher, str) and launcher.startswith("bin/") and matches(EXPORT, launcher[4:]),
+                    "invalid pinned Python launcher path")
+        if kind == "python-embed":
+            require(entry["library"] is not None and stable_path(entry["prefix"])
+                    and isinstance(entry["abi"], str) and bool(entry["abi"]), "invalid embedded Python ABI record")
+    return value
+
+
+def build_provenance(value):
+    require(isinstance(value, dict) and set(value) == {"tools", "sdk", "jobs", "link_jobs"},
+            "invalid build provenance")
+    require(isinstance(value["tools"], dict) and all(
+        isinstance(entry, dict) and set(entry) == {"path", "version"} and isinstance(entry["path"], str)
+        and Path(entry["path"]).is_absolute() and isinstance(entry["version"], str)
+        for entry in value["tools"].values()), "invalid provenance tools")
+    require(all(type(value[key]) is int and 1 <= value[key] <= 1024 for key in ("jobs", "link_jobs")),
+            "invalid provenance job counts")
+    sdk = value["sdk"]
+    require(sdk is None or (isinstance(sdk, dict) and set(sdk) == {"path", "version"}
+            and all(isinstance(item, str) for item in sdk.values())), "invalid SDK provenance")
+
+
 def inside(path, base):
     return path == base or base in path.parents
 
@@ -235,7 +289,7 @@ class Store:
             yield
             return
         directory(self.state, write, private=True)
-        flags = os.O_NOFOLLOW | (os.O_CREAT | os.O_RDWR if write else os.O_RDONLY)
+        flags = os.O_NOFOLLOW | os.O_NONBLOCK | (os.O_CREAT | os.O_RDWR if write else os.O_RDONLY)
         try:
             fd = os.open(self.state / "lock", flags, 0o600)
         except FileNotFoundError as error:
@@ -264,23 +318,34 @@ class Store:
         require(stat.S_IMODE(checked(prefix / RECORD, stat.S_ISREG).st_mode) == 0o400,
                 f"unexpected installation record mode: {prefix}")
         entry = data(prefix / RECORD)
-        require(isinstance(entry, dict)
-                and set(entry) == {"schema", "build", "identity", "exports", "files"}
-                and entry["schema"] == 1 and ref(entry["build"]) == build
+        require(isinstance(entry, dict) and type(entry.get("schema")) is int
+                and entry["schema"] in (1, 2), f"unknown installation schema: {prefix}")
+        keys = {"schema", "build", "identity", "exports", "files"}
+        if entry["schema"] == 2:
+            keys.add("provenance")
+        require(set(entry) == keys and ref(entry["build"]) == build
                 and isinstance(entry["files"], dict), f"invalid installation record: {prefix}")
         identity = entry["identity"]
-        require(isinstance(identity, dict) and set(identity) == {
+        identity_keys = {
             "schema", "name", "version", "source", "recipe", "patches", "engine", "host",
             "options", "runtime", "build_only", "prefix_root", "exports", "signature",
-        } and identity["schema"] in (1, 2) and isinstance(identity["host"], dict)
+        }
+        if entry["schema"] == 2:
+            identity_keys.add("external")
+            build_provenance(entry["provenance"])
+        require(isinstance(identity, dict) and set(identity) == identity_keys and type(identity["schema"]) is int
+                and identity["schema"] in ((3,) if entry["schema"] == 2 else (1, 2))
+                and isinstance(identity["host"], dict)
                 and identity["name"] == build[0]
                 and identity["version"] == build[1] and identity["prefix_root"] == str(self.root)
                 and identity_hash(identity) == build[2], f"invalid installation identity: {prefix}")
-        if identity["schema"] == 2:
+        if identity["schema"] == 3:
+            external_requirements(identity["external"])
+        if identity["schema"] in (2, 3):
             options = identity["options"]
             require(isinstance(options, dict) and (options == {} if build[0] != "llvm"
                     else set(options) == {"extra_target"} and options["extra_target"] in ("", "X86", "AArch64")),
-                    f"invalid schema 2 build options: {prefix}")
+                    f"invalid build options: {prefix}")
         for key in ("runtime", "build_only"):
             require(isinstance(identity[key], list), f"invalid dependency records: {prefix}")
             dependencies = [ref(item) for item in identity[key]]
@@ -329,11 +394,14 @@ class Store:
         link = self.root / "active"
         if not exists(link):
             return None
-        require(link.is_symlink() and link.lstat().st_uid == UID, f"unexpected active entry: {link}")
-        value = os.readlink(link)
-        require(value.startswith("profiles/"), f"unexpected active target: {value}")
-        profile = token(PROFILE, value[len("profiles/"):], "active profile ID")
-        self.profile(profile)
+        try:
+            require(link.is_symlink() and link.lstat().st_uid == UID, f"unexpected active entry: {link}")
+            value = os.readlink(link)
+            require(value.startswith("profiles/"), f"unexpected active target: {value}")
+            profile = token(PROFILE, value[len("profiles/"):], "active profile ID")
+            self.profile(profile)
+        except (OSError, ValueError, RuntimeError) as error:
+            raise ValueError(f"damaged activation at {link}: {error}; see usage.md for profile recovery") from error
         return profile
 
     def profile(self, profile_id):
@@ -341,7 +409,7 @@ class Store:
         directory(path)
         entry = data(path / RECORD)
         require(isinstance(entry, dict) and set(entry) == {"schema", "id", "previous", "builds"}
-                and entry["schema"] == 1 and entry["id"] == profile_id
+                and type(entry["schema"]) is int and entry["schema"] == 1 and entry["id"] == profile_id
                 and isinstance(entry["builds"], list), f"invalid profile record: {path}")
         if entry["previous"] is not None:
             token(PROFILE, entry["previous"], "previous profile")

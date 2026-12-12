@@ -8,6 +8,7 @@ provenance=https://gitlab.e.foundation/e/os/docker-lineage-cicd/-/blob/d7edbf2cd
 upstream='https://gerrit.googlesource.com/git-repo/+refs/tags?format=JSON'
 tag_pattern='"v([0-9]+\.[0-9]+(?:\.[0-9]+)?)":'
 adapter=script
+external=(python)
 runtime=(git)
 bin=(repo)
 

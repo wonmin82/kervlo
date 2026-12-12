@@ -7,6 +7,7 @@ provenance=https://api.github.com/repos/mesonbuild/meson/releases/assets/5824263
 upstream=https://api.github.com/repos/mesonbuild/meson/releases/latest
 tag_pattern='^([0-9]+\.[0-9]+\.[0-9]+)$'
 adapter=custom
+external=(python)
 native=no
 python_min=3.10
 
