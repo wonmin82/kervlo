@@ -1,16 +1,18 @@
 """Inspect native loader metadata without running installed programs."""
 
 import os
+import platform
 import re
 import stat
 import subprocess
+import sys
 from pathlib import Path
 
 from store import confined, inside, require, walk
 
 
 LINUX_ABI = re.compile(
-    r"(?:lib(?:c|m|dl|pthread|rt|resolv|util|anl|gcc_s|stdc\+\+|atomic|tinfo|ncursesw?)"
+    r"(?:lib(?:c|m|dl|pthread|rt|resolv|util|anl|gcc_s|stdc\+\+|atomic)"
     r"\.so(?:\.[0-9]+)+|ld-linux-(?:aarch64|x86-64)\.so\.[12])\Z"
 )
 MACHO_MAGIC = {b"\xfe\xed\xfa\xce", b"\xfe\xed\xfa\xcf", b"\xce\xfa\xed\xfe", b"\xcf\xfa\xed\xfe",
@@ -24,10 +26,14 @@ def output(*command):
 
 
 class Audit:
-    def __init__(self, host, image, prefix, runtime):
+    def __init__(self, host, image, prefix, runtime, *, package_root):
         self.os = host["os"]
         self.arch = host["arch"]
         self.prefix = prefix
+        self.package_root = os.fsencode(package_root) + b"/"
+        self.elf_headers = set()
+        self.elf_sonames = {}
+        self.macho_headers = set()
         self.locations = {prefix: image, **{path: path for path in runtime}}
 
     def location(self, path, *, directory=False):
@@ -44,18 +50,60 @@ class Audit:
                 return result
         if self.os == "Darwin" and not directory and path == normalized and str(path).startswith(MACHO_SYSTEM):
             # Dyld's shared cache need not expose these files in the filesystem.
+            if os.path.lexists(path):
+                resolved = path.resolve(strict=True)
+                require(str(resolved).startswith(MACHO_SYSTEM) and resolved.is_file(),
+                        f"system library escapes approved paths: {path}")
             return path
         raise ValueError(f"undeclared loader path: {path}")
 
-    def elf(self, file, logical):
-        require(self.os == "Linux", f"ELF on a non-Linux host: {file}")
-        info = output("readelf", "-W", "-h", "-l", "-d", str(file))
+    def elf_arch(self, file, info=None):
+        if file in self.elf_headers:
+            return
+        if info is None:
+            info = output("readelf", "-W", "-h", str(file))
         expected = {"x86_64": "Advanced Micro Devices X86-64", "arm64": "AArch64"}[self.arch]
         require(re.search(r"^\s*Machine:\s+" + re.escape(expected) + r"\s*$", info, re.M)
                 and re.search(r"^\s*Class:\s+ELF64\s*$", info, re.M)
                 and "little endian" in info, f"unexpected ELF architecture: {file}")
+        self.elf_headers.add(file)
+
+    def elf_library(self, file, needed):
+        if file not in self.elf_sonames:
+            info = output("readelf", "-W", "-h", "-d", str(file))
+            self.elf_arch(file, info)
+            require(re.search(r"^\s*Type:\s+DYN\b", info, re.M),
+                    f"ELF dependency is not a shared object: {file}")
+            self.elf_sonames[file] = re.findall(r"\(SONAME\)[^\n]*\[([^\]]*)\]", info)
+        require(self.elf_sonames[file] in ([], [needed]), f"ELF SONAME mismatch for {needed}: {file}")
+
+    def system_elf(self, soname, file):
+        require(LINUX_ABI.fullmatch(soname), f"undeclared ELF dependency in {file}: {soname}")
+        multiarch = "aarch64-linux-gnu" if self.arch == "arm64" else "x86_64-linux-gnu"
+        roots = [Path(path) for path in ("/lib", "/lib64", "/usr/lib", "/usr/lib64")]
+        roots += [Path("/lib") / multiarch, Path("/usr/lib") / multiarch]
+        roots = {path.resolve(strict=True) for path in roots if path.is_dir()} & set(roots)
+        candidates = set()
+        for directory in roots:
+            path = directory / soname
+            if path.is_file():
+                resolved = path.resolve(strict=True)
+                info = resolved.stat()
+                require(resolved.parent in roots and stat.S_ISREG(info.st_mode) and info.st_uid == 0
+                        and not info.st_mode & 0o022, f"untrusted host ABI library: {path}")
+                candidates.add(resolved)
+        require(len(candidates) == 1, f"missing or ambiguous host ABI library in {file}: {soname}")
+        self.elf_library(next(iter(candidates)), soname)
+
+    def elf(self, file, logical):
+        require(self.os == "Linux", f"ELF on a non-Linux host: {file}")
+        info = output("readelf", "-W", "-h", "-l", "-d", str(file))
+        self.elf_arch(file, info)
         interpreters = re.findall(r"Requesting program interpreter: ([^\]]+)\]", info)
         require(not interpreters or interpreters == [ELF_LOADERS[self.arch]], f"unexpected ELF interpreter: {file}")
+        if interpreters:
+            self.system_elf(Path(interpreters[0]).name, file)
+            self.elf_arch(Path(interpreters[0]).resolve(strict=True))
         require(not re.search(r"\((?:AUDIT|DEPAUDIT|FILTER|AUXILIARY)\)", info), f"unsupported ELF loader hook: {file}")
         tags = dict(re.findall(r"\((RUNPATH|RPATH)\)[^\n]*\[([^\]]*)\]", info))
         search = []
@@ -71,18 +119,19 @@ class Audit:
         for needed in re.findall(r"\(NEEDED\)[^\n]*\[([^\]]*)\]", info):
             require("/" not in needed and "$" not in needed and needed not in ("", ".", ".."),
                     f"unsupported ELF dependency name in {file}: {needed}")
-            if any(self.location(path / needed) is not None for path in search):
-                continue
-            # Evaluate each object separately; an executable's RUNPATH is not inherited.
-            system_dirs = (Path("/lib"), Path("/lib64"), Path("/usr/lib"), Path("/usr/lib64"),
-                           Path("/usr/lib") / ("aarch64-linux-gnu" if self.arch == "arm64" else "x86_64-linux-gnu"))
-            require(LINUX_ABI.fullmatch(needed) and any((path / needed).is_file() for path in system_dirs),
-                    f"unresolved or undeclared ELF dependency in {file}: {needed}")
+            candidates = {target for path in search if (target := self.location(path / needed)) is not None}
+            require(len(candidates) <= 1, f"ambiguous ELF dependency in {file}: {needed}")
+            # Each object resolves its own dependencies, independently of inherited loader state.
+            if candidates:
+                self.elf_library(next(iter(candidates)), needed)
+            else:
+                self.system_elf(needed, file)
 
     def macho(self, file, logical):
         require(self.os == "Darwin", f"Mach-O on a non-macOS host: {file}")
-        archs = output("lipo", "-archs", str(file)).split()
-        require(self.arch in archs, f"missing native Mach-O slice: {file}")
+        self.macho_arch(file)
+        executable = bool(re.search(r"\b(?:MH_)?EXECUTE\b",
+                                    output("otool", "-arch", self.arch, "-hv", str(file))))
         commands = output("otool", "-arch", self.arch, "-l", str(file))
         search = []
         loads = []
@@ -90,10 +139,17 @@ class Audit:
             command = re.search(r"^\s*cmd (LC_\w+)\s*$", block, re.M)
             require(command, f"unrecognized Mach-O load command: {file}")
             command = command[1]
-            if command == "LC_RPATH":
+            if command in ("LC_BUILD_VERSION", "LC_VERSION_MIN_MACOSX"):
+                if command == "LC_BUILD_VERSION":
+                    require(re.search(r"^\s*platform (?:macos|1)\s*$", block, re.M | re.I),
+                            f"unexpected Mach-O target platform: {file}")
+                minimum = re.search(r"^\s*(?:minos|version) ([0-9.]+)\s*$", block, re.M)
+                require(minimum and self.macos_compatible(minimum[1]),
+                        f"Mach-O deployment target exceeds current macOS: {file}")
+            elif command == "LC_RPATH":
                 value = re.search(r"^\s*path (.+) \(offset \d+\)$", block, re.M)
                 require(value, f"missing Mach-O rpath: {file}")
-                path = self.macho_path(value[1], logical)
+                path = self.macho_path(value[1], logical, executable)
                 # lib paths recorded by the recipe may be absent in some prefixes.
                 self.location(path, directory=True)
                 search.append(path)
@@ -110,37 +166,96 @@ class Audit:
                 raise ValueError(f"unexpected Mach-O loader environment: {file}")
         for command, value in loads:
             if value.startswith("@rpath/"):
-                candidates = [base / value[len("@rpath/"):] for base in search]
+                suffix = Path(value[len("@rpath/"):])
+                require(suffix.parts and not suffix.is_absolute() and ".." not in suffix.parts,
+                        f"unsafe Mach-O install name in {file}: {value}")
+                # An ID is a label. It has no consumer or runpath stack of its own.
                 if command == "LC_ID_DYLIB":
-                    candidates = [logical.parent / value[len("@rpath/"):]]
+                    continue
+                candidates = [base / suffix for base in search]
             else:
-                candidates = [self.macho_path(value, logical)]
-            resolved = next((target for path in candidates if (target := self.location(path)) is not None), None)
-            require(resolved is not None, f"unresolved Mach-O dependency in {file}: {value}")
+                candidates = [self.macho_path(value, logical, executable)]
+            resolved = {target for path in candidates if (target := self.location(path)) is not None}
+            require(len(resolved) == 1, f"unresolved or ambiguous Mach-O dependency in {file}: {value}")
             if command == "LC_ID_DYLIB":
-                require(resolved == file, f"Mach-O install name does not identify its library: {file}")
+                require(resolved == {file}, f"Mach-O install name does not identify its library: {file}")
+            else:
+                target = next(iter(resolved))
+                if not str(target).startswith(MACHO_SYSTEM):
+                    self.macho_arch(target)
+
+    def macho_arch(self, file):
+        if file not in self.macho_headers:
+            require(self.arch in output("lipo", "-archs", str(file)).split(),
+                    f"missing native Mach-O slice: {file}")
+            self.macho_headers.add(file)
 
     @staticmethod
-    def macho_path(value, logical):
-        if value.startswith("@loader_path/"):
-            return logical.parent / value[len("@loader_path/"):]
+    def macos_compatible(minimum):
+        def version(value):
+            parts = tuple(map(int, value.split(".")))
+            return parts + (0,) * (3 - len(parts))
+
+        host = platform.mac_ver()[0]
+        return bool(host) and version(minimum) <= version(host)
+
+    @staticmethod
+    def macho_path(value, logical, executable):
+        anchor, _, suffix = value.partition("/")
+        if anchor == "@loader_path" or (anchor == "@executable_path" and executable):
+            require(suffix and not suffix.startswith("/"), f"invalid Mach-O path in {logical}: {value}")
+            return logical.parent / suffix
         require(value.startswith("/"), f"unsupported Mach-O loader path in {logical}: {value}")
         return Path(value)
 
+    def effective_path(self, line, forbidden):
+        if any(prefix in line for prefix in forbidden):
+            return True
+        # Installed helpers/configuration may reference the owning or runtime prefixes.
+        for match in re.finditer(re.escape(self.package_root) + rb"[a-z][a-z0-9-]*/[A-Za-z0-9._-]+-[0-9a-f]{64}(?=/|[^a-zA-Z0-9]|$)", line):
+            if not any(match[0] == os.fsencode(prefix) for prefix in self.locations):
+                return True
+        return False
+
+    def inspect_text(self, file, forbidden, *, script):
+        for number, raw in enumerate(file.read_bytes().splitlines(), 1):
+            line = raw.strip()
+            if script and number == 1:
+                interpreter = line[2:].split(maxsplit=1)
+                require(interpreter and interpreter[0].startswith(b"/"),
+                        f"script has no absolute interpreter: {file}")
+            elif not line or line.startswith(b"#"):
+                continue
+            elif file.suffix == ".pc" and line.startswith((b"Name:", b"Description:", b"URL:", b"Version:")):
+                continue
+            elif file.suffix == ".la" and not line.startswith((b"dependency_libs=", b"libdir=", b"dlname=",
+                                                               b"library_names=", b"old_library=")):
+                continue
+            elif file.suffix == ".cmake" and re.fullmatch(rb"message\([^)]*\)", line, re.I):
+                continue
+            require(not self.effective_path(line, forbidden),
+                    f"temporary or undeclared managed path in installed integration: {file}:{number}")
+
     def inspect(self, image, forbidden, exports):
+        forbidden = [os.fsencode(path) for path in forbidden]
         for file, info in walk(image):
             if not stat.S_ISREG(info.st_mode):
                 continue
             with file.open("rb") as stream:
                 magic = stream.read(4)
             logical = self.prefix / file.relative_to(image)
+            native = magic == b"\x7fELF" or magic in MACHO_MAGIC
             if magic == b"\x7fELF":
                 self.elf(file, logical)
             elif magic in MACHO_MAGIC:
                 self.macho(file, logical)
-            if (magic == b"\x7fELF" or magic in MACHO_MAGIC or (info.st_mode & 0o111)
-                    or file.suffix in (".pc", ".la", ".cmake")):
-                reject_paths(file, forbidden)
+            script = bool(info.st_mode & 0o111 and magic.startswith(b"#!"))
+            if script or file.suffix in (".pc", ".la", ".cmake", ".cfg"):
+                self.inspect_text(file, forbidden, script=script)
+            elif native and contains_paths(file, lambda data: self.effective_path(data, forbidden),
+                                           max(map(len, [*forbidden, self.package_root])) + 180):
+                print(f"kervlo: informational or unclassified build path in {file}; "
+                      "check resource and helper lookup during native verification", file=sys.stderr)
         for command in exports["bin"]:
             file = confined(image / "bin" / command, image)
             with file.open("rb") as stream:
@@ -149,14 +264,12 @@ class Audit:
                     f"export is neither a native program nor a script: {file}")
 
 
-def reject_paths(file, prefixes):
-    needles = [os.fsencode(prefix) for prefix in prefixes]
-    if not needles:
-        return
-    overlap = max(map(len, needles)) - 1
+def contains_paths(file, matches_path, overlap):
     with file.open("rb") as stream:
         tail = b""
         for chunk in iter(lambda: stream.read(1024 * 1024), b""):
             data = tail + chunk
-            require(not any(needle in data for needle in needles), f"temporary build path in {file}")
+            if matches_path(data):
+                return True
             tail = data[-overlap:]
+    return False

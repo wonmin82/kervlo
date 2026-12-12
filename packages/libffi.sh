@@ -3,6 +3,7 @@
 version=3.8.3
 url=https://github.com/libffi/libffi/releases/download/v3.8.3/libffi-3.8.3.tar.gz
 sha256=ec4eced49619165c5a18a66b00a0a501250e74eb1b0e7b6547c8beabf95a98e2
+provenance=https://api.github.com/repos/libffi/libffi/releases/assets/832232988
 upstream=https://api.github.com/repos/libffi/libffi/releases/latest
 tag_pattern='^v([0-9]+\.[0-9]+\.[0-9]+)$'
 adapter=autotools

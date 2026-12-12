@@ -3,11 +3,12 @@
 version=1.25.0
 url=https://ftp.gnu.org/gnu/wget/wget-1.25.0.tar.gz
 sha256=766e48423e79359ea31e41db9e5c289675947a7fcf2efdcedb726ac9d0da3784
+provenance=https://www.mail-archive.com/info-gnu%40gnu.org/msg03333.html
 upstream=https://ftp.gnu.org/gnu/wget/
 tag_pattern='wget-([0-9]+\.[0-9]+(?:\.[0-9]+)?)\.tar\.gz"'
 adapter=autotools
-build=(pkgconf@3.0.11)
-runtime=(openssl@3.5.10 zlib@1.4 pcre2@10.49)
+build=(pkgconf)
+runtime=(openssl zlib pcre2)
 bin=(wget)
 man=(share/man/man1/wget.1)
 

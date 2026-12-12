@@ -3,11 +3,12 @@
 version=4.8.33
 url=https://ftp.osuosl.org/pub/midnightcommander/mc-4.8.33.tar.xz
 sha256=cae149d42f844e5185d8c81d7db3913a8fa214c65f852200a9d896b468af164c
+provenance=https://ftp.osuosl.org/pub/midnightcommander/mc-4.8.33.sha256
 upstream=https://ftp.osuosl.org/pub/midnightcommander/
 tag_pattern='mc-([0-9]+\.[0-9]+\.[0-9]+)\.sha256"'
 adapter=autotools
-build=(pkgconf@3.0.11)
-runtime=(glib@2.90.2 ncurses@6.6 libssh2@1.11.1)
+build=(pkgconf)
+runtime=(glib ncurses libssh2)
 configure_args=(--with-screen=ncursesw --without-x --without-gpm-mouse
                 --with-search-engine=glib --enable-vfs-sftp --disable-vfs-undelfs --disable-nls)
 bin=(mc mcedit mcview)

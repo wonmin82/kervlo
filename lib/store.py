@@ -135,11 +135,13 @@ def ref(value):
 
 
 def exports(value):
-    require(isinstance(value, dict) and set(value) == {"bin", "man", "helpers"}, "invalid exports")
-    for key, pattern in (("bin", EXPORT), ("man", MAN), ("helpers", EXPORT)):
-        entries = value[key]
+    require(isinstance(value, dict) and set(value) in ({"bin", "man", "helpers"},
+                                                       {"bin", "man", "helpers", "wrappers"}), "invalid exports")
+    for key, pattern in (("bin", EXPORT), ("man", MAN), ("helpers", EXPORT), ("wrappers", EXPORT)):
+        entries = value.get(key, [])
         require(isinstance(entries, list) and all(matches(pattern, entry) for entry in entries)
                 and len(set(entries)) == len(entries), f"invalid {key} exports")
+    require(set(value.get("wrappers", [])) <= set(value["bin"]), "wrapper must name an exported executable")
     return value
 
 
@@ -270,9 +272,15 @@ class Store:
         require(isinstance(identity, dict) and set(identity) == {
             "schema", "name", "version", "source", "recipe", "patches", "engine", "host",
             "options", "runtime", "build_only", "prefix_root", "exports", "signature",
-        } and identity["schema"] == 1 and identity["name"] == build[0]
+        } and identity["schema"] in (1, 2) and isinstance(identity["host"], dict)
+                and identity["name"] == build[0]
                 and identity["version"] == build[1] and identity["prefix_root"] == str(self.root)
                 and identity_hash(identity) == build[2], f"invalid installation identity: {prefix}")
+        if identity["schema"] == 2:
+            options = identity["options"]
+            require(isinstance(options, dict) and (options == {} if build[0] != "llvm"
+                    else set(options) == {"extra_target"} and options["extra_target"] in ("", "X86", "AArch64")),
+                    f"invalid schema 2 build options: {prefix}")
         for key in ("runtime", "build_only"):
             require(isinstance(identity[key], list), f"invalid dependency records: {prefix}")
             dependencies = [ref(item) for item in identity[key]]
@@ -361,23 +369,28 @@ class Store:
 
     def export_targets(self, prefix, declared):
         programs = {}
+        generated = {}
         for executable in declared["bin"]:
             path = prefix / "bin" / executable
             target = confined(path, prefix)
             info = checked(target, stat.S_ISREG)
             require(info.st_mode & 0o100, f"export not executable: {path}")
-            programs[f"bin/{executable}"] = path
+            if executable in declared.get("wrappers", []):
+                generated[f"bin/{executable}"] = f'#!/bin/sh\nexec {shlex.quote(str(path))} "$@"\n'.encode()
+            else:
+                programs[f"bin/{executable}"] = path
         for manual in declared["man"]:
             path = prefix / manual
             checked(confined(path, prefix), stat.S_ISREG)
             programs[manual] = path
-        helpers = {}
         for helper in declared["helpers"]:
             path = prefix / "share" / "kervlo" / helper
             checked(confined(path, prefix), stat.S_ISREG)
             target = shlex.quote(str(path))
-            helpers[f"bin/{helper}"] = f"#!/bin/sh\nprintf '%s\\n' {target}\n".encode()
-        return programs, helpers
+            relative = f"bin/{helper}"
+            require(relative not in generated, f"export name conflict: {relative}")
+            generated[relative] = f"#!/bin/sh\nprintf '%s\\n' {target}\n".encode()
+        return programs, generated
 
     def profile_entries(self, builds):
         dirs = {"bin", "share", "share/man"}

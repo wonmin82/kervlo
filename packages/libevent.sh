@@ -3,6 +3,7 @@
 version=2.1.13-stable
 url=https://github.com/libevent/libevent/releases/download/release-2.1.13-stable/libevent-2.1.13-stable.tar.gz
 sha256=f7e9383b8c0baa81b687e5b5eecc01beefaf1b19b64151d95ed61647fe7a315c
+provenance=https://api.github.com/repos/libevent/libevent/releases/assets/463198287
 upstream=https://api.github.com/repos/libevent/libevent/releases/latest
 tag_pattern='^release-([0-9]+\.[0-9]+\.[0-9]+-stable)$'
 adapter=autotools

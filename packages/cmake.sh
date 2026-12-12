@@ -3,10 +3,12 @@
 version=4.5.1
 url=https://github.com/Kitware/CMake/releases/download/v4.5.1/cmake-4.5.1.tar.gz
 sha256=a79bf33cbe05686fdf79c2bbbcfe5e8e62ad16d3d540fa737cbedfeed41fb69e
+provenance=https://api.github.com/repos/Kitware/CMake/releases/assets/768374020
 upstream=https://api.github.com/repos/Kitware/CMake/releases/latest
 tag_pattern='^v([0-9]+\.[0-9]+\.[0-9]+)$'
 adapter=bootstrap
-runtime=(openssl@3.5.10)
+host=(make)
+runtime=(openssl)
 bin=(cmake ctest cpack)
 
 recipe_build() {

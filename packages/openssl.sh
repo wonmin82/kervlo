@@ -3,9 +3,11 @@
 version=3.5.10
 url=https://github.com/openssl/openssl/releases/download/openssl-3.5.10/openssl-3.5.10.tar.gz
 sha256=809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03
+provenance=https://api.github.com/repos/openssl/openssl/releases/assets/817771483
 upstream='https://api.github.com/repos/openssl/openssl/tags?per_page=100'
 tag_pattern='(?m)^openssl-(3\.5\.[0-9]+)$'
 adapter=custom
+host=(make perl)
 
 recipe_build() {
     local target cert_root=/etc/ssl
@@ -19,7 +21,7 @@ recipe_build() {
     if [[ -d /etc/pki/tls && $KERVLO_OS == Linux ]]; then
         cert_root=/etc/pki/tls
     fi
-    perl ./Configure "$target" "--prefix=$KERVLO_PREFIX" "--openssldir=$cert_root" --libdir=lib \
+    "$KERVLO_HOST_PERL" ./Configure "$target" "--prefix=$KERVLO_PREFIX" "--openssldir=$cert_root" --libdir=lib \
         no-shared no-module no-tests -fPIC
     make_build
     make "DESTDIR=$KERVLO_DESTDIR" install_sw

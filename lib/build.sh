@@ -20,6 +20,7 @@ host=()
 bin=()
 man=()
 helpers=()
+wrappers=()
 patch=()
 extra=()
 configure_args=()
@@ -42,7 +43,10 @@ if [[ $command == describe ]]; then
     emit adapter "$adapter"
     emit upstream "$upstream"
     emit tag_pattern "$tag_pattern"
+    [[ -z ${native-} ]] || emit native "$native"
+    [[ -z ${provenance-} ]] || emit provenance "$provenance"
     [[ -z ${python_min-} ]] || emit python_min "$python_min"
+    [[ -z ${python_embed-} ]] || emit python_embed "$python_embed"
     [[ -z ${signature-} ]] || emit signature "$signature"
     if [[ -n ${disabled-} ]]; then
         emit disabled "$disabled"
@@ -55,6 +59,7 @@ if [[ $command == describe ]]; then
     emit bin "${bin[@]}"
     emit man "${man[@]}"
     emit helpers "${helpers[@]}"
+    emit wrappers "${wrappers[@]}"
     emit patch "${patch[@]}"
     emit extra "${extra[@]}"
     exit 0
@@ -76,6 +81,7 @@ make_install() {
 cmake_configure() {
     local src=$1 out=$2 prefix=$3
     shift 3
+    local install_rpath="$prefix/lib${KERVLO_INSTALL_RPATH#"$KERVLO_PREFIX/lib"}"
     local args=(
         -DCMAKE_BUILD_TYPE=Release
         "-DCMAKE_INSTALL_PREFIX=$prefix"
@@ -89,12 +95,15 @@ cmake_configure() {
         -DCMAKE_EXPORT_NO_PACKAGE_REGISTRY=ON
         -DCMAKE_FIND_USE_CMAKE_ENVIRONMENT_PATH=OFF
         -DCMAKE_FIND_USE_SYSTEM_ENVIRONMENT_PATH=OFF
-        "-DCMAKE_MAKE_PROGRAM=$KERVLO_HOST_MAKE"
+        "-DCMAKE_INSTALL_RPATH=$install_rpath" -DCMAKE_INSTALL_RPATH_USE_LINK_PATH=OFF
         '-DCMAKE_SYSTEM_IGNORE_PREFIX_PATH=/usr/local;/opt/homebrew;/opt/local'
         "-DPKG_CONFIG_EXECUTABLE=$PKG_CONFIG"
         -DPKG_CONFIG_USE_CMAKE_PREFIX_PATH=OFF
         -DFETCHCONTENT_FULLY_DISCONNECTED=ON
     )
+    if [[ -n ${KERVLO_HOST_MAKE-} ]]; then
+        args+=("-DCMAKE_MAKE_PROGRAM=$KERVLO_HOST_MAKE")
+    fi
     if [[ $KERVLO_OS == Darwin ]]; then
         args+=("-DCMAKE_OSX_SYSROOT=$SDKROOT" "-DCMAKE_OSX_ARCHITECTURES=$KERVLO_ARCH")
     fi
