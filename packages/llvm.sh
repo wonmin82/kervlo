@@ -16,6 +16,24 @@ if [[ ${KERVLO_OS-} == Linux ]]; then
     bin+=(lldb lldb-server)
 fi
 
+write_native_gcc_config() {
+    local bin_dir=$1 target
+    local config_targets=("$KERVLO_LLVM_GCC_TARGET")
+    if [[ $KERVLO_LLVM_GCC_TARGET == x86_64-unknown-linux-gnu ]]; then
+        config_targets+=(x86_64-pc-linux-gnu)
+    fi
+    mkdir -p "$bin_dir"
+    if [[ ! -d $bin_dir || -L $bin_dir ]]; then
+        printf 'Unsafe Clang configuration directory: %s\n' "$bin_dir" >&2
+        return 1
+    fi
+    # Limit the default to these native glibc target spellings.
+    for target in "${config_targets[@]}"; do
+        (set -o noclobber; printf '%s\n' "--gcc-install-dir=$KERVLO_LLVM_GCC_INSTALL_DIR" \
+            > "$bin_dir/$target.cfg")
+    done
+}
+
 recipe_build() {
     # ExternalProject launches nested CMake builds. Reserve one parent
     # Ninja slot for each serial nested build instead of spawning a second pool.
@@ -71,6 +89,15 @@ recipe_build() {
     fi
     local first="$KERVLO_WORK/bootstrap-1" second="$KERVLO_WORK/bootstrap-2"
     local out1="$KERVLO_WORK/stage-1" out2="$KERVLO_WORK/stage-2" out3="$KERVLO_WORK/stage-3"
+    if [[ $KERVLO_OS == Linux ]]; then
+        : "${KERVLO_LLVM_GCC_INSTALL_DIR:?missing validated LLVM GCC installation}"
+        : "${KERVLO_LLVM_GCC_TARGET:?missing native LLVM GCC target}"
+        baseline+=("-DLLVM_DEFAULT_TARGET_TRIPLE=$KERVLO_LLVM_GCC_TARGET")
+        # ExternalProject invokes Clang from each build tree for runtimes and builtins.
+        write_native_gcc_config "$out1/bin"
+        write_native_gcc_config "$out2/bin"
+        write_native_gcc_config "$out3/bin"
+    fi
     local runtime_linker="-DCMAKE_LINKER=$LD;-DCMAKE_SHARED_LINKER_FLAGS=-fuse-ld=$LD;-DCMAKE_EXE_LINKER_FLAGS=-fuse-ld=$LD"
     # Clang searches its own lib directory when linking with -fopenmp=libomp.
     local openmp="-DOPENMP_INSTALL_LIBDIR=lib;-DLIBOMP_ENABLE_SHARED=ON;-DOPENMP_ENABLE_LIBOMPTARGET=OFF;-DLIBOMP_OMPT_SUPPORT=OFF"
@@ -81,6 +108,9 @@ recipe_build() {
         -DCOMPILER_RT_BUILD_LIBFUZZER=OFF
     cmake_build "$out1"
     "$KERVLO_DEP_CMAKE/bin/cmake" --install "$out1"
+    if [[ $KERVLO_OS == Linux ]]; then
+        write_native_gcc_config "$first/bin"
+    fi
 
     CC="$first/bin/clang" CXX="$first/bin/clang++" \
         LDFLAGS="$LDFLAGS -fuse-ld=$LD" \
@@ -88,6 +118,9 @@ recipe_build() {
         "-DRUNTIMES_CMAKE_ARGS=$runtime_linker;$openmp;-DCMAKE_INSTALL_RPATH=$second/lib/kervlo-cxx"
     cmake_build "$out2"
     "$KERVLO_DEP_CMAKE/bin/cmake" --install "$out2"
+    if [[ $KERVLO_OS == Linux ]]; then
+        write_native_gcc_config "$second/bin"
+    fi
 
     CC="$second/bin/clang" CXX="$second/bin/clang++" \
         LDFLAGS="$LDFLAGS -fuse-ld=$LD" \
@@ -95,6 +128,9 @@ recipe_build() {
         "-DRUNTIMES_CMAKE_ARGS=$runtime_linker;$openmp;-DCMAKE_INSTALL_RPATH=$KERVLO_PREFIX/lib/kervlo-cxx"
     cmake_build "$out3"
     cmake_install "$out3"
+    if [[ $KERVLO_OS == Linux ]]; then
+        write_native_gcc_config "$KERVLO_IMAGE/bin"
+    fi
 
     local omp_library=libomp.so
     [[ $KERVLO_OS != Darwin ]] || omp_library=libomp.dylib

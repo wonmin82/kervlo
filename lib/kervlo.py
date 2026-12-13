@@ -17,6 +17,7 @@ from pathlib import Path
 
 from audit import Audit, output
 from build_test import run_build_test
+from gcc_tools import gcc_development
 from host_tools import SYSTEM_PATH, capture_runtime, host_file, perl_version, probe, python_library, verify_external
 from removal import PRIVATE_NOTICE, clean, exact_build, release_history, remove_installations
 from resources import DEFAULT_LINK_JOBS, MAX_JOBS, Parallelism, detect_resources, parallelism, print_parallelism
@@ -90,7 +91,9 @@ def toolchain(host):
     triple = output(tools["cc"], "-dumpmachine").strip()
     target = triple.split("-", 1)[0]
     require({"aarch64": "arm64"}.get(target, target) == host["arch"], f"non-native compiler: {triple}")
-    require(output(tools["cxx"], "-dumpmachine").strip() == triple, "C and C++ targets disagree")
+    cxx_triple = output(tools["cxx"], "-dumpmachine").strip()
+    require(cxx_triple == triple, f"C and C++ targets disagree: {tools['cc']} ({triple}), "
+            f"{tools['cxx']} ({cxx_triple}). Provide a matching native compiler pair.")
     return {**host, "tools": tools, "sdk": sdk, "sdk_version": sdk_version, "abi": abi,
             "host_release": platform.release(), "compiler_target": triple,
             "compiler": [output(tools[key], "--version").strip() for key in ("cc", "cxx")],
@@ -357,6 +360,8 @@ class Builder:
             if self.native_host is None:
                 self.native_host = toolchain(self.host)
             build_host = self.native_host
+        if name == "llvm" and self.host["os"] == "Linux":
+            build_host = {**build_host, "gcc_installation": gcc_development(build_host, system_tool("readelf"))}
         embed = python_embedding(self.host) if "python-embed" in package["external"] else None
         if embed:
             build_host = {**build_host, "python_embed": embed}
@@ -513,6 +518,14 @@ class Builder:
                     "Git build Perl differs from the recorded runtime Perl")
             tools["perl"] = {"path": paths["perl"],
                              "version": runtime_perl["version"] if runtime_perl else perl_version(paths["perl"])}
+        if gcc := host.get("gcc_installation"):
+            tools["gcc_installation"] = {
+                "path": gcc["directory"],
+                "version": (f"{gcc['release']} ({host['compiler_target']}). Bootstrap and installed Clang "
+                            f"use --gcc-install-dir via {gcc['driver_target']}.cfg"),
+            }
+            for name, item in gcc["inputs"].items():
+                tools[f"gcc_{name}"] = {"path": item["path"], "version": ""}
         sdk = {"path": host["sdk"], "version": host["sdk_version"]} if host.get("sdk") else None
         return {"tools": tools, "sdk": sdk, "jobs": settings.jobs, "link_jobs": settings.link_jobs}
 
@@ -572,6 +585,8 @@ class Builder:
                    KERVLO_PYTHON=sys.executable)
         if build_host.get("sdk"):
             env["SDKROOT"] = build_host["sdk"]
+        if gcc := build_host.get("gcc_installation"):
+            env.update(KERVLO_LLVM_GCC_INSTALL_DIR=gcc["directory"], KERVLO_LLVM_GCC_TARGET=gcc["driver_target"])
         if embed := build_host.get("python_embed"):
             env.update(KERVLO_PYTHON_LIBRARY=embed["library"], KERVLO_PYTHON_CONFIG=embed["config"])
         return env
@@ -747,6 +762,20 @@ def doctor(host, name, overrides):
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             print(f"Native adapter prerequisite: {error}", file=sys.stderr)
             status = 1
+        else:
+            if "llvm" in selected and host["os"] == "Linux":
+                try:
+                    gcc = gcc_development(current, system_tool("readelf"))
+                    print(f"LLVM native GCC {gcc['release']} | {current['compiler_target']}")
+                    print(f"  GCC: {current['tools']['cc']}")
+                    print(f"  G++: {current['tools']['cxx']}")
+                    print(f"  Installation: {gcc['directory']}")
+                    print(f"  libstdc++ development input: {gcc['inputs']['libstdc++.so']['path']}")
+                    print("  C++ headers and native startup objects: found by read-only checks")
+                    print(f"  Bootstrap and installed drivers: {gcc['driver_target']}.cfg")
+                except (OSError, ValueError, subprocess.SubprocessError) as error:
+                    print(error, file=sys.stderr)
+                    status = 1
     for item_name, item in selected.items():
         try:
             _, rust = requirements(item_name, item, host)

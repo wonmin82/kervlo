@@ -32,9 +32,10 @@ def optional_host_absent(path):
     return resolve_host_path(path, optional_leaf=True) is None
 
 
-def resolve_host_path(path, *, optional_leaf=False):
+def resolve_host_path(path, *, optional_leaf=False, allow_parent=False):
     """Resolve host path components with ownership and directory checks at each hop."""
-    require(path.is_absolute() and ".." not in path.parts, f"expected stable absolute host path: {path}")
+    require(path.is_absolute() and (allow_parent or ".." not in path.parts),
+            f"expected stable absolute host path: {path}")
     parent = Path("/")
     check_host_directory(parent, parent.lstat())
     remaining = deque(path.parts[1:])
