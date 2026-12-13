@@ -19,6 +19,7 @@ from audit import Audit, output
 from host_tools import SYSTEM_PATH, capture_runtime, host_file, perl_version, probe, python_library, verify_external
 from removal import PRIVATE_NOTICE, clean, exact_build, release_history, remove_installations
 from resources import DEFAULT_LINK_JOBS, MAX_JOBS, Parallelism, detect_resources, parallelism, print_parallelism
+from rust_tools import RUST_TOOLS, check_cargo_config, rust_toolchain
 from source import archive, digest, extract, https, metadata
 from store import (
     ID, NAME, RECORD, VERSION, Store, checked, confined, directory, exists,
@@ -370,10 +371,10 @@ class Builder:
         for build, identity, package in self.plan.values():
             if build in needed and build not in self.verified:
                 try:
-                    tools = requirements(build[0], package, self.host)
+                    tools, rust = requirements(build[0], package, self.host)
                 except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
                     raise ValueError(f"{build[0]} build prerequisite: {error}") from error
-                pending[build] = (tools, identity, package)
+                pending[build] = (tools, rust, identity, package)
         if not pending:
             return
         system_tool("curl")
@@ -383,7 +384,7 @@ class Builder:
         downloads = self.store.cache / "downloads"
         for path in (work_root, downloads):
             directory(path, True, private=True)
-        for build, (tools, identity, package) in pending.items():
+        for build, (tools, rust, identity, package) in pending.items():
             verify_external(identity["external"], self.host)
             direct = [ref(list(item)) for item in identity["runtime"]]
             used = direct + [ref(list(item)) for item in identity["build_only"]]
@@ -396,7 +397,7 @@ class Builder:
             try:
                 with self.store.scratch(work_root, "work") as work:
                     with self.store.scratch(self.store.state / "staging", "stage") as stage:
-                        self.build(build, identity, package, prefix, runtime, inputs, work, stage, tools)
+                        self.build(build, identity, package, prefix, runtime, inputs, work, stage, tools, rust)
             except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, tarfile.TarError, KeyboardInterrupt):
                 with contextlib.suppress(OSError, ValueError, RuntimeError):
                     self.store.record(build)
@@ -404,7 +405,7 @@ class Builder:
                 raise
             self.verified.add(build)
 
-    def build(self, build, identity, package, prefix, runtime, inputs, work, stage, tools):
+    def build(self, build, identity, package, prefix, runtime, inputs, work, stage, tools, rust):
         dest = stage / "dest"
         dest.mkdir()
         image = dest / prefix.relative_to("/")
@@ -412,6 +413,9 @@ class Builder:
         unpack.mkdir()
         source = inputs[0] if package["adapter"] == "script" else extract(inputs[0], unpack)
         env = self.environment(identity, prefix, runtime, work, tools)
+        if rust:
+            env.update(CARGO_HOME=str(work / "home" / ".cargo"), CARGO_NET_OFFLINE="true",
+                       RUSTC=tools["rustc"])
         env.update(KERVLO_SOURCE=str(source), KERVLO_DESTDIR=str(dest),
                    KERVLO_IMAGE=str(image), KERVLO_PREFIX=str(prefix), KERVLO_WORK=str(work))
         for index, extra in enumerate(inputs[1:]):
@@ -438,7 +442,7 @@ class Builder:
             settings = Parallelism(1, 1, "not applicable", "not applicable", [])
             print("  Compilation and link jobs do not apply to this recipe.", file=sys.stderr)
         env.update(KERVLO_JOBS=str(settings.jobs), KERVLO_LINK_JOBS=str(settings.link_jobs))
-        provenance = self.provenance(identity, tools, settings)
+        provenance = self.provenance(identity, tools, settings, rust)
         spawn(["/bin/bash", "-p", str(ROOT / "lib/build.sh"), "build", build[0]], env, work)
         verify_external(identity["external"], self.host)
         # A DESTDIR image may only contain the path to the final prefix and its descendants.
@@ -459,9 +463,11 @@ class Builder:
         (image / RECORD).chmod(0o400)
         self.store.publish(image, build)
 
-    def provenance(self, identity, paths, settings):
+    def provenance(self, identity, paths, settings, rust):
         host = identity["host"]
         tools = {"python": {"path": sys.executable, "version": platform.python_version()}}
+        if rust:
+            tools.update(rust.tools)
         native_tools = dict(host.get("tools", {}))
         if "as" in paths:
             native_tools["as"] = paths["as"]
@@ -636,7 +642,14 @@ def requirements(name, package, host):
                 system_tool(tool)
         else:
             tools.add("readelf")
-    paths = {tool: system_tool(tool) for tool in sorted(tools)}
+    rust = None
+    paths = {tool: system_tool(tool) for tool in sorted(tools - RUST_TOOLS)}
+    if tools & RUST_TOOLS:
+        require(RUST_TOOLS <= tools, f"{name} must declare Cargo and rustc together")
+        check_cargo_config()
+        inspection_tool = paths["lipo" if host["os"] == "Darwin" else "readelf"]
+        rust = rust_toolchain(host, inspection_tool)
+        paths.update({tool: info["path"] for tool, info in rust.tools.items()})
     for tool in ("perl", "pod2man", "sleep"):
         if tool in paths:
             host_file(Path(paths[tool]), executable=True)
@@ -645,7 +658,7 @@ def requirements(name, package, host):
     if "bison" in paths:
         require(probe(paths["bison"], "--version").startswith("bison (GNU Bison)"),
                 f"{name} requires GNU Bison")
-    return paths
+    return paths, rust
 
 
 def doctor(host, name, overrides):
@@ -713,8 +726,14 @@ def doctor(host, name, overrides):
             status = 1
     for item_name, item in selected.items():
         try:
-            requirements(item_name, item, host)
+            _, rust = requirements(item_name, item, host)
             print(f"Build prerequisites ({item_name}, {item['adapter']}): available")
+            if rust:
+                print(f"  Rust toolchain ({rust.origin}) | {rust.target}")
+                for info in rust.tools.values():
+                    print(f"    {info['version']} at {info['path']}")
+                print(f"    Sysroot {rust.sysroot}")
+                print("    Cargo uses a fresh private home and offline mode")
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             print(f"Build prerequisite ({item_name}): {error}", file=sys.stderr)
             status = 1

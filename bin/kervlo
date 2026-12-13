@@ -1,5 +1,6 @@
 #!/bin/bash -p
 # Resolve an optional CLI symlink without depending on GNU readlink -f.
+caller_path=${PATH-}
 export PATH=/usr/bin:/bin:/usr/sbin:/sbin LC_ALL=C
 if (( BASH_VERSINFO[0] < 3 || (BASH_VERSINFO[0] == 3 && BASH_VERSINFO[1] < 2) || EUID == 0 )); then
     printf '%s\n' 'kervlo: Bash 3.2 or later and an ordinary user are required' >&2
@@ -28,7 +29,13 @@ if [[ $python != /* || ! -x $python ]]; then
     printf '%s\n' 'kervlo: provision Python 3.9+ on the system PATH first' >&2
     exit 1
 fi
-exec /usr/bin/env -i PATH="$PATH" LC_ALL=C HOME="${HOME-}" \
+rust_environment=("KERVLO_RUST_PATH=$caller_path")
+for key in KERVLO_RUST_TOOLCHAIN RUSTUP_HOME RUSTUP_TOOLCHAIN; do
+    if [[ -n ${!key+x} ]]; then
+        rust_environment+=("$key=${!key}")
+    fi
+done
+exec /usr/bin/env -i "${rust_environment[@]}" PATH="$PATH" LC_ALL=C HOME="${HOME-}" \
     KERVLO_JOBS="${KERVLO_JOBS-}" KERVLO_LINK_JOBS="${KERVLO_LINK_JOBS-}" \
     KERVLO_LLVM_EXTRA_TARGET="${KERVLO_LLVM_EXTRA_TARGET-}" \
     "$python" -E -s -S -B "$directory/../lib/kervlo.py" "$@"

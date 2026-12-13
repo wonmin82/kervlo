@@ -86,6 +86,27 @@ General packages and LLVM use the same CPU default. LLVM's `-j` limits the total
 
 Each new native build rereads CPU limits just before the worker starts. The console shows the effective settings and their sources. Results can differ from an earlier `doctor` preview. To preview default jobs with both overrides unset, run `(unset KERVLO_JOBS KERVLO_LINK_JOBS; kervlo doctor llvm)`. A reused installation reports reuse and keeps its original provenance.
 
+## Host Rust for Git
+
+A new build of Git 2.56.1 needs both Cargo and rustc from one installed native toolchain. The same prerequisite applies when building Git for Android Repo. Use `kervlo doctor git` or `kervlo doctor repo` to see the selected executables, versions, native target and sysroot. Doctor checks what a new build would require.
+
+1. Set `KERVLO_RUST_TOOLCHAIN` to an absolute bin directory containing the real binaries when you need an explicit selection. An empty, invalid or unsafe selection fails.
+2. With the override unset, Kervlo uses the active pair in your PATH. System and Homebrew executables and active mise or rustup environments can be found here. The Rust search skips empty and relative PATH entries. Both executables must resolve to a consistent native toolchain in safe directories.
+3. With no active candidate, Kervlo looks in `/usr/bin`, `/bin`, `/usr/sbin` and `/sbin`. An incomplete or unsafe active pair produces a prerequisite error.
+
+For recognized rustup proxies, Kervlo reads the installed pair selected by `RUSTUP_TOOLCHAIN` and `RUSTUP_HOME`, or by the ordinary installed rustup default when neither a project toolchain file nor a directory override can alter it. Active mise works when it exposes the real bin directory or rustup proxies with their active selectors. For a shim-only setup, an unresolved project or directory override, a custom named toolchain, or an unsupported settings layout, supply the actual bin directory.
+
+```bash
+KERVLO_RUST_TOOLCHAIN=/path/to/installed/rust/bin kervlo doctor git
+KERVLO_RUST_TOOLCHAIN=/path/to/installed/rust/bin kervlo install git
+```
+
+Kervlo reads the installed Rust files without invoking rustup or mise and leaves toolchain provisioning and updates to you. The worker exposes only the verified pair and gives Cargo a fresh private home and offline mode. An existing `/.cargo/config` or `/.cargo/config.toml` prevents an isolated build. Offline mode controls Cargo's fetching and provides no OS-level network sandbox.
+
+The record describes the Cargo and rustc actually used. A Rust-only upgrade or removal leaves the exact build ID unchanged at a fixed Kervlo revision. Exact reuse keeps the original provenance, and verifying, activating, rolling back or removing an existing Git build requires no Rust. The engine-wide hash can still change build IDs after a Kervlo update.
+
+Git's optional `git p4` integration uses `/usr/bin/env python3`. Running that helper requires Python 3 and the Perforce client on your runtime PATH. Git's required Perl runtime is unchanged.
+
 ## Storage and build identity
 
 ```text

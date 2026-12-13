@@ -28,6 +28,13 @@ def output(*command):
     return subprocess.check_output(command, text=True, encoding="utf-8", errors="replace")
 
 
+def check_elf_arch(file, arch, info):
+    expected = {"x86_64": "Advanced Micro Devices X86-64", "arm64": "AArch64"}[arch]
+    require(re.search(r"^\s*Machine:\s+" + re.escape(expected) + r"\s*$", info, re.M)
+            and re.search(r"^\s*Class:\s+ELF64\s*$", info, re.M)
+            and "little endian" in info, f"unexpected ELF architecture: {file}")
+
+
 def parse_elf_versions(info, file):
     """Parse GNU readelf's separate VERNEED and VERDEF tables."""
     headers = list(re.finditer(r"^Version (symbols|definition|needs) section '[^'\n]+' "
@@ -112,10 +119,7 @@ class Audit:
             return
         if info is None:
             info = output("readelf", "-W", "-h", str(file))
-        expected = {"x86_64": "Advanced Micro Devices X86-64", "arm64": "AArch64"}[self.arch]
-        require(re.search(r"^\s*Machine:\s+" + re.escape(expected) + r"\s*$", info, re.M)
-                and re.search(r"^\s*Class:\s+ELF64\s*$", info, re.M)
-                and "little endian" in info, f"unexpected ELF architecture: {file}")
+        check_elf_arch(file, self.arch, info)
         self.elf_headers.add(file)
 
     def elf_library(self, file, needed):

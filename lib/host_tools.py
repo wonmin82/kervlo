@@ -29,11 +29,17 @@ def check_host_directory(path, info):
 def optional_host_absent(path):
     """Check each directory and alias before accepting an absent interpreter leaf."""
     check_host_directory(path.parent, path.parent.stat())
+    return resolve_host_path(path, optional_leaf=True) is None
+
+
+def resolve_host_path(path, *, optional_leaf=False):
+    """Resolve host path components with ownership and directory checks at each hop."""
+    require(path.is_absolute() and ".." not in path.parts, f"expected stable absolute host path: {path}")
     parent = Path("/")
     check_host_directory(parent, parent.lstat())
     remaining = deque(path.parts[1:])
     aliases = 0
-    allow_missing_leaf = True
+    allow_missing_leaf = optional_leaf
     while remaining:
         part = remaining.popleft()
         if part == "..":
@@ -45,12 +51,12 @@ def optional_host_absent(path):
         except FileNotFoundError:
             if not remaining and allow_missing_leaf:
                 require(str(parent) in SYSTEM_TOOL_DIRS, f"absent interpreter resolves outside system tools: {entry}")
-                return True
+                return None
             raise
         if stat.S_ISLNK(info.st_mode):
             aliases += 1
             require(aliases <= 40 and info.st_uid in (0, os.getuid()),
-                    f"unsafe or unresolvable host interpreter link: {entry}")
+                    f"unsafe or unresolvable host path link: {entry}")
             # Once the interpreter itself is a link, a missing target is an error.
             if not remaining:
                 allow_missing_leaf = False
@@ -61,7 +67,9 @@ def optional_host_absent(path):
         elif remaining:
             check_host_directory(entry, info)
             parent = entry
-    return False
+        else:
+            return entry
+    return parent
 
 
 def host_file(path, *, executable=False):
