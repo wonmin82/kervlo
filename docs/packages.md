@@ -382,7 +382,7 @@ The reported three-stage build adds evidence for the previous GCC fix on one hos
 From a successful Linux x86-64 run with i386 CRT generation, set `clang_bin` to the actual installed executable and inspect the two private objects.
 
 ```bash
-resource_dir=$("$clang_bin" -print-resource-dir")
+resource_dir=$("$clang_bin" -print-resource-dir)
 find "$resource_dir" -type f \
     \( -name 'clang_rt.crtbegin-i386.o' -o -name 'clang_rt.crtend-i386.o' \) \
     -exec readelf -W -h -l -d -S {} \;
@@ -404,18 +404,33 @@ Keep the native C/C++ and host libstdc++ checks, private libc++, compiler-rt bui
 
 ### Host private-group retest (R188–R199)
 
-The reported GLib 2.90.2 build-test failed in dependency planning. GLib uses Meson as a build dependency, and Meson's `python` external runtime pins the selected CPython and its shared library. The old permission mask rejected a user-owned, regular `0775` mise Python library. The reported mode and ownership explain the rejection. The account's primary and supplementary membership, NSS configuration, filesystem and ACL eligibility in that run remain unverified. An installation's umask can affect mode, and the original install process was not observed.
+The initial GLib 2.90.2 build-test failed in dependency planning. GLib uses Meson as a build dependency, and Meson's `python` external runtime pins the selected CPython and its shared library. The old permission mask rejected a user-owned, regular `0775` mise Python 3.15.3 library whose GID matched the process's primary GID. Decision B introduced private-group proof. The user's follow-up reported `unsupported NSS configuration` from that policy's files-only requirement. The actual NSS provider configuration remains unconfirmed. R200–R208 supersede the private-group proof and retain the diagnostics and integrity work. [Earlier implementation and failure evidence](https://github.com/wonmin82/kervlo/issues/1#issuecomment-7671025698).
 
-Keep the reported library's original mode when validating the exception. In an approved disposable non-root environment, select the actual Python installation and run `kervlo doctor meson`, `kervlo doctor glib` and `kervlo build-test glib`. Confirm Meson's recorded executable, standard-library marker and shared-library fingerprints, successful GLib publication and installed verification in the retained test HOME. Check `kervlo doctor vim`, `kervlo doctor repo` and `kervlo build-test vim repo` for the Python embedding and launcher paths. A retest with `0755` exercises the existing non-group-writable path. See [account and file inspections](usage.md#host-tool-and-runtime-permissions).
+### Primary-group host permission retest (R200–R208)
+
+In an approved non-root test environment, select the actual Python installation and keep the library's original `0775` mode. The command below illustrates the Linux mise layout. The [host permission guide](usage.md#host-tool-and-runtime-permissions) gives the corresponding macOS inspection command.
+
+```bash
+python_prefix="$HOME/.local/share/mise/installs/python/3.15.3"
+export KERVLO_PYTHON="$python_prefix/bin/python3"
+"$KERVLO_PYTHON" --version
+stat -L -c 'Mode: %a Owner: %u Group: %g Type: %F' "$python_prefix/lib/libpython3.15.so.1.0"
+id
+kervlo doctor meson
+kervlo doctor glib
+kervlo build-test glib
+```
+
+Confirm that the owner's UID and the process's primary GID match the file, and compare its mode before and after the run. Check Meson's recorded executable, standard-library marker and shared-library fingerprints. Confirm GLib publication and verify the installation from the retained test HOME. Check `kervlo doctor vim`, `kervlo doctor repo` and `kervlo build-test vim repo` for Python embedding and launcher regressions. A retest with `0755` exercises the non-group-writable path.
 
 | Case | Expected result |
 | --- | --- |
 | Root-owned `0755` host executable and user-owned `0644` or `0755` runtime | Existing acceptance, including required executable access. |
-| Linux user-owned `0775` parent and `0664` or `0775` file, private primary group, supported filesystem and absent access ACL | Accept if the remaining checks pass. Cover mise Python, host build tools, GCC development inputs and Rust selections. |
-| Root-owned group-writable file or parent, supplementary group, shared primary GID or additional explicit group member | Reject. Matching IDs or names alone do not establish privacy. |
-| Missing or ambiguous entries, non-files or mixed NSS, unavailable or extended POSIX ACL, unsupported filesystem | Reject the exception. Ordinary non-group-writable paths still use their existing checks. |
-| Other-write, disallowed special file mode bits, unsafe symlink hop or ancestor, missing or non-executable tool | Reject with the relevant path or component and failure reason. |
-| Group becomes shared after installation or a pinned runtime changes | Reject verify, reuse, activation or rollback as applicable. Removal still follows Store integrity and reference checks. |
-| Group-writable managed Store or host ABI provider, or group-writable path on macOS | Existing rejection. Cover ARM64 and x86-64 on both supported operating systems. |
+| User-owned `0775` parent and `0664` or `0775` file in the primary group on Linux or macOS | Accept with matching real and effective credentials and all remaining checks. Cover differing numeric UID and GID, macOS `staff` and shared primary groups, mise Python, Perl, GCC and Rust host inputs. |
+| `files`, `files systemd` or LDAP/SSSD, an ACL, or a filesystem excluded by the earlier private-group policy | Eligibility follows the same file metadata and process credential checks. |
+| Root-owned group-writable file or directory, user-owned group-writable path with a non-primary GID, or inconsistent credentials | Reject with the specific reason. A user-owned path without group write can still pass with a non-primary GID. |
+| Other owner, other-write, disallowed special file mode bits, wrong type, unsafe symlink or ancestor, missing or non-executable tool | Reject with the relevant path or component and failure reason. |
+| Group becomes shared after installation, or a recorded file/target fingerprint changes | Membership alone does not change this permission decision. A fingerprint mismatch still blocks verify, reuse, activation or rollback as applicable. |
+| Group-writable managed Store/cache or system ABI provider, or invalid inventory | Existing rejection. Preserve native ELF/Mach-O checks, the LLVM CRT rule, build-test isolation and reference-protected removal. |
 
-All native cases for this change are pending. Keep the earlier LLVM and other package retests and Repo 2.65 signature evidence pending.
+Native cases on Linux and macOS ARM64 and x86-64 remain pending. The previous LLVM and other native retests and Repo 2.65 maintainer signature evidence also remain pending.

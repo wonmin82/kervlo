@@ -18,27 +18,26 @@ Python from Homebrew, mise, Python.org or another provider is eligible when its 
 
 ### Host tool and runtime permissions
 
-The engine requires regular host tool and runtime files owned by root or the current user, with executable access where needed. It rejects set-ID and sticky bits on these files and other-write permissions on files and directories. It checks the type, ownership and write permissions of path ancestors and the ownership of followed symlinks. The existing strict rule rejects group write unless every condition below holds.
+The engine requires regular host tool and runtime files owned by root or the current user, with executable access where needed. It rejects set-ID and sticky bits on these files and other-write permissions on files and directories. It checks the type, ownership and write permissions of path ancestors and the ownership of followed symlinks.
 
-- The path is on Linux, owned by the current ordinary user and belongs to the user's primary group. Real and effective credentials agree with the local account. Root-owned group-writable paths and paths owned by a supplementary group fail.
-- NSS uses only `files` for `passwd` and `group`, and for `initgroups` when explicitly configured. Kervlo checks the trusted local account records against NSS. The owner's account and group records must be unambiguous. It checks all local accounts for another primary GID match and checks the group's explicit supplementary members. Matching numeric UID and GID, or matching account and group names, is insufficient.
-- The path's mount and device match an unambiguous ext4, XFS or Btrfs filesystem and the Linux POSIX access ACL is absent. Kervlo reads `system.posix_acl_access` without following a final symlink and confirms an absent result against the xattr listing. Existing access ACLs and failed or unsupported ACL inspection block the exception. A directory's default ACL affects newly created entries. The access ACL of each existing entry determines eligibility.
+On Linux and macOS, a group-writable host file or directory must belong to the current ordinary user and the process's primary group. The real and effective user IDs must agree, and so must the real and effective group IDs. The UID and GID can differ numerically. Group write on root-owned paths or paths belonging to a different group is rejected, even if that group is one of the user's supplementary groups.
 
-An NSS configuration such as Ubuntu's `files systemd` can expose dynamic or externally supplied accounts, so it falls outside this exception, along with SSSD, LDAP, AD, and other mixed account sources. Overlay, network and unrecognized filesystems also fall outside it. On macOS, including Homebrew paths using a shared group such as `staff`, the strict group-write rule continues to apply. Kervlo leaves NSS, ACLs, umask, groups and modes under the operator's control. The policy checks the visible account and filesystem configuration. It provides no guarantee about credentials retained by running processes or principals outside the current namespace. [NSS configuration](https://man7.org/linux/man-pages/man5/nsswitch.conf.5.html) · [Ubuntu nss-systemd](https://manpages.ubuntu.com/manpages/noble/man8/nss-systemd.8.html) · [POSIX ACLs](https://man7.org/linux/man-pages/man5/acl.5.html) · [mountinfo](https://man7.org/linux/man-pages/man5/proc_pid_mountinfo.5.html)
+Treat the primary group's members as trusted for these host inputs. A shared group such as `staff` can qualify on macOS when it is the process's primary group. Group membership, NSS configuration, ACLs and filesystem types are outside this check. Other group members or principals with access through ACLs or filesystem-specific permissions may be able to change the host files. Kervlo leaves host permissions and account configuration under the operator's control. [Python credential APIs](https://docs.python.org/3.9/library/os.html#os.getgid) · [POSIX ACL semantics on Linux](https://man7.org/linux/man-pages/man5/acl.5.html)
 
-Membership and ACL eligibility are read again when the engine checks a group-writable host path. A later membership change can block verification even with the same file fingerprint. Host ABI providers, the Store and cache, profiles, staging, metadata, markers and locks keep their own strict checks. Removal relies on the Store's inventory and reference protections.
+Kervlo rechecks applicable path permissions and recorded external runtime fingerprints during use. A group membership change alone leaves this permission decision unchanged. File ownership, group, mode or fingerprint changes can still affect verification. Host ABI providers, the Store and cache, profiles, staging, metadata, markers and locks keep their strict checks. Removal relies on the Store's inventory and reference protections.
 
-For a reported Linux path, set `file` to the actual tool, runtime file or parent identified by the diagnostic. These read-only commands help identify the mode, owner, active group and account sources. NSS enumeration alone cannot establish group privacy across arbitrary providers.
+Set `file` to the tool, runtime file or parent identified by the diagnostic. Compare its octal mode, owner UID and GID with the process IDs. On Linux, run the following commands.
 
 ```bash
 stat -L -c 'Mode: %a Owner: %u Group: %g Type: %F' "$file"
 id
-getent group "$(id -g)"
-getent passwd | awk -F: -v gid="$(id -g)" '$4 == gid'
-grep -E '^(passwd|group|initgroups):' /etc/nsswitch.conf
-if command -v getfacl >/dev/null 2>&1; then
-    getfacl -p "$file"
-fi
+```
+
+On macOS, use the BSD `stat` format. [Apple stat manual](https://github.com/apple-oss-distributions/file_cmds/blob/main/stat/stat.1)
+
+```bash
+stat -L -f 'Mode: %OLp Owner: %u Group: %g Type: %HT' "$file"
+id
 ```
 
 Kervlo installs Android Repo using the pinned launcher checksum, the selected host Python and exact managed Git. The [maintainer release procedure](packages.md#verify-the-android-repo-release-pin) covers OpenPGP evidence for the pin. Repo's own commands, such as `repo init`, may require GnuPG for upstream client release verification. See the [AOSP requirements](https://source.android.com/docs/setup/start/requirements).
