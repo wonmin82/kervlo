@@ -51,8 +51,13 @@ def tool_paths(path_list):
             continue
         for name in sorted(RUST_TOOLS - found.keys()):
             candidate = Path(entry) / name
-            if present(candidate):
-                found[name] = candidate
+            if not present(candidate):
+                continue
+            # stat follows candidate links so missing or inaccessible targets still fail.
+            mode = candidate.stat().st_mode
+            if stat.S_ISDIR(mode) or (stat.S_ISREG(mode) and not mode & 0o111):
+                continue
+            found[name] = candidate
         if found.keys() == RUST_TOOLS:
             break
     return found
@@ -79,9 +84,10 @@ def resolve_pair(paths, origin):
     # A registered rustup proxy can be a hard link, symlink or copy of the dispatcher.
     proxies = []
     for name, path in paths.items():
-        sibling = path.with_name("rustup")
         tool = tools[name]
-        if tool.name == "rustup" or (present(sibling) and same_binary(tool, checked_file(sibling, executable=True))):
+        markers = dict.fromkeys((path.with_name("rustup"), tool.with_name("rustup")))
+        if tool.name == "rustup" or any(
+                present(marker) and same_binary(tool, checked_file(marker, executable=True)) for marker in markers):
             proxies.append(name)
     if proxies:
         require(len(proxies) == 2 and
@@ -92,6 +98,8 @@ def resolve_pair(paths, origin):
     require(tools["cargo"].parent == tools["rustc"].parent and
             not same_binary(tools["cargo"], tools["rustc"]),
             f"Cargo and rustc are not a consistent pair from one toolchain; {ADVICE}")
+    for name, path in paths.items():
+        require("shims" not in path.parts, f"unresolved version-manager shim for {name}: {path}; {ADVICE}")
     return tools
 
 
@@ -178,7 +186,8 @@ def tool_version(name, report):
     require(version, f"unrecognized {name} version: {report!r}")
     release = tuple(map(int, version.groups()))
     require(release >= MINIMUM_RUST, f"{name} requires version 1.49.0 or later; found {version[0].strip()}")
-    return release
+    designation = re.match(r"-(stable|beta|nightly)(?=[. +]|$)", report[version.end(3):])
+    return release, designation[1] if designation else None
 
 
 def rust_toolchain(host, inspection_tool):
@@ -201,8 +210,12 @@ def rust_toolchain(host, inspection_tool):
     rust_report = probe(str(tools["rustc"]), "--version", "--verbose")
     cargo_version = cargo_report.partition("\n")[0]
     rust_version = rust_report.partition("\n")[0]
-    require(tool_version("cargo", cargo_version)[:2] == tool_version("rustc", rust_version)[:2],
+    cargo_release, cargo_channel = tool_version("cargo", cargo_version)
+    rust_release, rust_channel = tool_version("rustc", rust_version)
+    require(cargo_release[:2] == rust_release[:2],
             f"Cargo and rustc release series differ: {cargo_version}; {rust_version}")
+    require(not (cargo_channel and rust_channel) or cargo_channel == rust_channel,
+            f"Cargo and rustc release channels differ: {cargo_version}; {rust_version}")
     actual_target = re.search(r"^host:\s*(\S+)\s*$", rust_report, re.M)
     require(actual_target and actual_target[1] == target,
             f"unsupported rustc host {actual_target[1] if actual_target else 'unknown'}; expected {target}")

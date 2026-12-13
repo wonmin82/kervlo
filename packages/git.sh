@@ -20,11 +20,28 @@ man=(share/man/man1/git.1 share/man/man1/git-clone.1 share/man/man1/git-config.1
      share/man/man7/gitrevisions.7)
 
 recipe_prepare() {
+    local curl_config="$KERVLO_DEP_LIBCURL/bin/curl-config"
+    local curl_libs curl_version
+    # The engine has already verified the exact libcurl inventory and runtime closure.
+    if [[ ! -f $curl_config || -L $curl_config || -L ${curl_config%/*} || ! -x $curl_config ]]; then
+        printf 'kervlo: expected the managed executable curl-config at %s\n' "$curl_config" >&2
+        return 1
+    fi
+    if ! curl_libs=$("$curl_config" --libs) || ! curl_version=$("$curl_config" --vernum); then
+        printf 'kervlo: managed curl-config query failed at %s\n' "$curl_config" >&2
+        return 1
+    fi
+    # The pinned shared curl 8.24.0 recipe emits exactly these two linker arguments.
+    if [[ $curl_libs != "-L$KERVLO_DEP_LIBCURL/lib -lcurl" || $curl_version != 081800 ]]; then
+        printf 'kervlo: unexpected version or shared link flags from %s\n' "$curl_config" >&2
+        return 1
+    fi
     export RUSTFLAGS="-Lnative=$KERVLO_DEP_ZLIB/lib -Clinker=cc"
     make_args=(
         "prefix=$KERVLO_PREFIX" "CC=$CC" "AR=$AR" "CFLAGS=$CFLAGS" "CPPFLAGS=$CPPFLAGS"
         "LDFLAGS=$LDFLAGS" "PERL_PATH=$KERVLO_HOST_PERL" "PYTHON_PATH=$KERVLO_PYTHON"
-        "CURLDIR=$KERVLO_DEP_LIBCURL" "EXPATDIR=$KERVLO_DEP_EXPAT"
+        "CURLDIR=$KERVLO_DEP_LIBCURL" "CURL_CONFIG=$curl_config" "CURL_LDFLAGS=$curl_libs"
+        "EXPATDIR=$KERVLO_DEP_EXPAT"
         "ZLIB_PATH=$KERVLO_DEP_ZLIB" "LIBPCREDIR=$KERVLO_DEP_PCRE2" "OPENSSLDIR=$KERVLO_DEP_OPENSSL"
         "PKG_CONFIG=$PKG_CONFIG" USE_LIBPCRE2=YesPlease NO_GETTEXT=YesPlease NO_TCLTK=YesPlease
         NO_INSTALL_HARDLINKS=YesPlease NO_CROSS_DIRECTORY_HARDLINKS=YesPlease
