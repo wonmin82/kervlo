@@ -30,10 +30,11 @@ from store import (
 ROOT = Path(__file__).resolve().parent.parent
 INSTALL_TOOLS = {"bash", "cat", "chmod", "cp", "install", "mkdir", "sh"}
 NATIVE_BUILD_TOOLS = set("""
-awk basename bzip2 cksum cmp comm cut date diff dirname echo env expr false
-file find getconf grep gzip head hostname ln ls mktemp mv od paste printf pwd
-readlink rm rmdir sed sleep sort stat strip tail tar tee test touch tr true uname uniq wc xargs
+awk basename bzip2 cksum cmp comm cut date dd diff dirname echo env expr false
+file find getconf grep gzip head hostname id ln ls mktemp mv od paste printf pwd
+readlink rm rmdir sed sleep sort stat strip tail tar tee test touch tr true uname uniq wc whoami xargs
 """.split())
+PYTHON_COMMANDS = ("python", "python3")
 MAKE_ADAPTERS = {"make", "autotools", "cmake"}
 EXPORT_FIELDS = ("bin", "man", "helpers", "wrappers")
 RECIPE_FIELDS = {"version", "url", "sha256", "adapter", "upstream", "tag_pattern",
@@ -139,6 +140,8 @@ def recipe(name):
     https(result["provenance"])
     for tool in result["host"]:
         token(NAME, tool, "host tool")
+    require(not set(PYTHON_COMMANDS).intersection(result["host"] + result["build"]),
+            f"recipe claims a reserved Python worker command: {name}")
     for patch in result["patch"]:
         require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*\.patch", patch), f"invalid patch name: {patch}")
     for extra in result["extra"]:
@@ -358,7 +361,11 @@ class Builder:
         pending = {}
         for build, identity, package in self.plan.values():
             if build in needed and build not in self.verified:
-                pending[build] = (requirements(build[0], package, self.host), identity, package)
+                try:
+                    tools = requirements(build[0], package, self.host)
+                except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+                    raise ValueError(f"{build[0]} build prerequisite: {error}") from error
+                pending[build] = (tools, identity, package)
         if not pending:
             return
         system_tool("curl")
@@ -482,8 +489,10 @@ class Builder:
         paths = {**paths, **native_tools}
         for tool, path in paths.items():
             (tools / tool).symlink_to(path)
-        (tools / "python3").symlink_to(sys.executable)
-        env = {f"KERVLO_HOST_{name.upper()}": path for name, path in paths.items() if name in ("make", "perl")}
+        for command in PYTHON_COMMANDS:
+            (tools / command).symlink_to(sys.executable)
+        env = {f"KERVLO_HOST_{name.upper()}": path for name, path in paths.items()
+               if name in ("awk", "make", "perl")}
         env.update({name.upper(): path for name, path in build_host.get("tools", {}).items()})
         for kind in ("build_only", "runtime"):
             for dep in identity[kind]:
@@ -617,13 +626,16 @@ def requirements(name, package, host):
             for tool in ("lipo", "otool"):
                 system_tool(tool)
         else:
-            system_tool("readelf")
+            tools.add("readelf")
     paths = {tool: system_tool(tool) for tool in sorted(tools)}
     for tool in ("perl", "sleep"):
         if tool in paths:
             host_file(Path(paths[tool]), executable=True)
     if "make" in paths:
         require(output(paths["make"], "--version").startswith("GNU Make"), f"{name} requires GNU Make")
+    if "bison" in paths:
+        require(probe(paths["bison"], "--version").startswith("bison (GNU Bison)"),
+                f"{name} requires GNU Bison")
     return paths
 
 
@@ -788,7 +800,8 @@ def arguments():
 
 def main():
     require(os.geteuid() != 0 and os.geteuid() == os.getuid(), "run as an ordinary user")
-    require(sys.version_info >= (3, 9), "Python 3.9 or later is required")
+    require(sys.version_info[0] == 3 and sys.version_info[:2] >= (3, 9),
+            "Python 3.9 or a newer Python 3 release is required")
     args = arguments()
     command = args.command
     host = host_platform()

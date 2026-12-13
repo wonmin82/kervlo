@@ -288,6 +288,13 @@ class Audit:
                 return True
         return False
 
+    def check_host_interpreter(self, interpreter, file):
+        try:
+            host_file(interpreter, executable=True)
+        except (OSError, ValueError, RuntimeError) as error:
+            raise ValueError(f"host interpreter {interpreter} required by installed script {file}: {error}") from error
+        self.script_tools.add(interpreter)
+
     def shebang(self, line, file):
         fields = line[2:].strip().split(maxsplit=1)
         require(fields and fields[0].startswith(b"/"), f"script has no absolute interpreter: {file}")
@@ -307,14 +314,12 @@ class Audit:
             require(interpreter in declared or any(interpreter.parent == Path(directory)
                     for directory in SYSTEM_PATH.split(os.pathsep)),
                     f"undeclared external interpreter {interpreter}: {file}")
-            host_file(interpreter, executable=True)
-            self.script_tools.add(interpreter)
+            self.check_host_interpreter(interpreter, file)
         if via_env:
             if re.fullmatch(r"[A-Za-z0-9_.+-]+", command) and (path := shutil.which(command, path=SYSTEM_PATH)):
                 path = Path(path)
                 if path not in self.script_tools:
-                    host_file(path, executable=True)
-                    self.script_tools.add(path)
+                    self.check_host_interpreter(path, file)
             else:
                 print(f"kervlo: /usr/bin/env interpreter depends on the user's PATH or options: {file}",
                       file=sys.stderr)
@@ -324,7 +329,7 @@ class Audit:
             line = raw.strip()
             if script and number == 1:
                 require(not self.effective_path(line, forbidden), f"temporary or undeclared interpreter: {file}")
-                self.shebang(line, file)
+                self.shebang(line, self.prefix / file.relative_to(self.locations[self.prefix]))
                 continue
             elif not line or line.startswith(b"#"):
                 continue
