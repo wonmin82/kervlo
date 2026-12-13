@@ -205,6 +205,16 @@ A private helper may declare one exact absolute host interpreter for its exact i
 
 Install and upgrade audit the build's policy. Exact reuse, verify, activation and rollback audit the policy saved with each selected build and its runtime dependencies. An older Vim record uses its original strict policy. Rebuilding from the current recipe can produce a new ID. See [recipe authoring](packages.md#optional-interpreter-declarations) for the exact form.
 
+## Linux GCC requirements for LLVM
+
+Use `kervlo doctor llvm` to see the native GCC/G++ paths, release and target, installation directory, development libstdc++ input and the target configuration selected for a new build. The preflight queries the already selected compiler pair. It checks their native frontends, GCC and glibc startup objects and libstdc++ headers and linker inputs. A runtime-only libstdc++ package is insufficient. If the selected pair is incomplete, provision a complete matching development installation. Kervlo leaves host package and alternatives management to you.
+
+The Linux build uses host GCC/G++ for Stage 1 and the same GCC installation for Stage 1's generated Clang, Stage 2 and Stage 3 Clang, and nested native runtimes and builtins. The final target-scoped `bin/x86_64-unknown-linux-gnu.cfg` or `bin/aarch64-unknown-linux-gnu.cfg` stays next to Clang's real executable. The x86-64 build also supplies `bin/x86_64-pc-linux-gnu.cfg`. Canonical prefix lookup works through ordinary activation symlinks. Clang searches the configuration for its effective target, including equivalent normalized native spellings. Other effective triples use Clang's regular detection. Explicit `--gcc-install-dir=DIR` takes precedence. For prefix-based GCC detection with `--gcc-toolchain=PREFIX`, or a separate sysroot with the same effective triple, pass `--no-default-config` as well. [Clang configuration selection](https://github.com/llvm/llvm-project/blob/llvmorg-23.1.7/clang/docs/UsersManual.md#configuration-files).
+
+The default is host libstdc++ on Linux. The separate `kervlo-clang-libc++` helper still loads its private libc++ configuration. macOS retains Apple Clang, its SDK and default libc++ without a Linux GCC configuration.
+
+Ordinary verification, activation and removal of existing installations use their stored records. If the pinned GCC development installation moves or is removed, compiler development use may need the original environment restored, an explicit GCC override, or a rebuild against the selected valid GCC. New Linux LLVM builds record that selection and a bounded set of development file paths and digests in host identity, and record the tools, paths and configuration policy in provenance. Existing installation and identity schema numbers remain unchanged.
+
 ## Compile with LLVM OpenMP
 
 For the currently selected LLVM build, pass the following options when compiling and linking a CPU OpenMP program.
