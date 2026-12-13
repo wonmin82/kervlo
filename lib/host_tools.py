@@ -11,7 +11,6 @@ from collections import deque
 from contextlib import contextmanager
 from pathlib import Path
 
-from host_permissions import require_local_filesystem, require_no_access_acl, require_private_group
 from source import digest
 from store import SYSTEM_TOOL_DIRS, require
 
@@ -47,19 +46,14 @@ def check_host_permissions(path, info, *, directory=False, selected=None):
     elif mode & stat.S_IWOTH:
         reason = "other-write permission is enabled"
     elif mode & stat.S_IWGRP:
-        try:
-            require(info.st_uid != 0, "group write on a root-owned path")
-            require(info.st_gid == gid, "group write on a path outside the current primary group")
-            require(sys.platform == "linux", "group write requires a supported Linux private-group account")
-            require(uid != 0 and uid == os.geteuid() and gid == os.getegid(),
-                    "group write requires consistent ordinary-user credentials")
-            require_private_group(uid, gid)
-            require_local_filesystem(path, info.st_dev)
-            require_no_access_acl(path)
-        except (OSError, ValueError) as error:
-            raise host_path_error(path, info, kind, f"{error}. Use a safely permissioned host tool installation.",
-                                  selected) from error
-        return
+        if info.st_uid == 0:
+            reason = "group write on a root-owned path"
+        elif info.st_gid != gid:
+            reason = "group write on a path outside the current primary group"
+        elif uid != os.geteuid() or gid != os.getegid():
+            reason = "group write requires matching real and effective user and group IDs"
+        else:
+            return
     else:
         return
     raise host_path_error(path, info, kind, reason, selected)
