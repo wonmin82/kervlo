@@ -296,6 +296,7 @@ class Audit:
         self.package = package
         self.optional = optional or {}
         self.script_tools = set()
+        self.subject = (None, "package_inspection")
 
     def location(self, path, *, directory=False):
         require(path.is_absolute(), f"loader path must be absolute: {path}")
@@ -572,6 +573,7 @@ class Audit:
                 raise ValueError(f"{reference} in installed integration {self.package}:{relative}:{number}")
 
     def inspect(self, image, forbidden, exports, *, diagnostics=False):
+        self.subject = (None, "package_inspection")
         forbidden = [os.fsencode(path) for path in forbidden]
         if diagnostics:
             binary_paths = BinaryPaths(forbidden, self.package_root, self.locations)
@@ -602,6 +604,8 @@ class Audit:
             logical = self.prefix / relative
             target_crt = relative in crt_paths
             target_shared = shared_paths.get(relative)
+            rule = "llvm_i386_crt" if target_crt else "llvm_i386_shared" if target_shared else "file_inspection"
+            self.subject = (relative, rule)
             if target_crt or target_shared:
                 label = "LLVM CRT" if target_crt else "LLVM target runtime"
                 require(stat.S_ISREG(info.st_mode) and confined(file, image) == file,
@@ -609,6 +613,7 @@ class Audit:
                 require((info.st_dev, info.st_ino) not in public,
                         f"{label} cannot be a public export target: {logical}")
             if not stat.S_ISREG(info.st_mode):
+                self.subject = (None, "package_inspection")
                 continue
             if target_shared:
                 check_i386_shared_runtime(file, logical, info, target_shared, image, self.prefix)
@@ -621,23 +626,30 @@ class Audit:
                 require(magic == b"\x7fELF", f"LLVM CRT is not an ELF object: {logical}")
                 check_i386_crt(file, logical, info.st_size)
             elif magic == b"\x7fELF" and not target_shared:
+                self.subject = (relative, "elf")
                 self.elf(file, logical)
             elif magic in MACHO_MAGIC:
+                self.subject = (relative, "mach_o")
                 self.macho(file, logical)
             script = bool(info.st_mode & 0o111 and magic.startswith(b"#!"))
             optional = self.optional.get(relative.as_posix())
             if optional is not None:
+                self.subject = (relative, "optional_interpreter")
                 require(script and info.st_mode & 0o100,
                         f"optional interpreter requires a regular executable script: {logical}")
                 require((info.st_dev, info.st_ino) not in public,
                         f"public export target cannot have an optional interpreter: {logical}")
                 pending.remove(relative.as_posix())
             if script or file.suffix in (".pc", ".la", ".cmake", ".cfg"):
+                self.subject = (relative, "installed_text")
                 self.inspect_text(file, relative, forbidden, script=script, optional=optional)
             if native and diagnostics:
+                self.subject = (relative, "optional_binary_paths")
                 binary_paths.report(file, self.package, relative)
+            self.subject = (None, "package_inspection")
         require(not pending, f"missing regular executable optional scripts for {self.package}: {', '.join(sorted(pending))}")
         for command in exports["bin"]:
+            self.subject = (Path("bin") / command, "public_export")
             file = confined(image / "bin" / command, image)
             with file.open("rb") as stream:
                 magic = stream.read(4)

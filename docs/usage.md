@@ -136,8 +136,20 @@ An attempt counts only when the child process is created. A normal exit establis
 | `logs/NAME.log` | Command, available timing and outcome data, and raw merged stdout/stderr |
 | `results.jsonl` | Flushed start and finish events. A start without a finish establishes only that the child started. |
 | `summary.json`, `summary.txt` | Results, actual durations and exit codes where available, counts, failed logs and runner errors from one model |
+| `diagnostics/host.json` | Start-of-run platform, kernel, distribution or macOS version, selected Python, available compiler/linker/SDK or glibc and GCC data, and job settings observed before installation |
+| `diagnostics/NAME/metadata.json` | Attempted package, failing build when known, failure phase, dependency identities, selected worker settings, retained files and collection warnings |
+| `diagnostics/NAME/work/` | Selected configuration diagnostics arranged by path relative to the worker workspace |
+| `diagnostics/NAME/audit.json` | Failed binary inspection rule, relative path and expected architecture where available, original error and bounded readelf or otool output |
 
 A unique matching installation record can establish the build ID, recorded job counts and Rust tool data. Reused builds retain historic provenance. The source fingerprint covers the launcher, engine, complete recipe catalog and version-specific patches in the selected plan. The execution fingerprint adds the requested names, plan, exclusions, job settings, LLVM target and diagnostics. Both are report metadata outside package identity. The runner compares sources before and after attempts and can miss a change reverted between comparisons. The Git revision can remain unknown.
+
+Failed attempts collect diagnostics by default. `--diagnostics` still requests the advisory native binary path scan during installed verification. The install child saves evidence before cleaning its worker scratch directory. For an audit failure it inspects the offending file while the staging or installed image is still accessible, without running the file. If a requested install fails while building a dependency, the directory follows the attempted name from the summary and `failed_build` identifies the dependency. Worker launch settings and the last observed shell checkpoint are separate from start-of-run host observations. A checkpoint describes the last observed step and can precede the actual failure inside a custom recipe or nested build. Unavailable host observations appear as empty fields with warnings when applicable.
+
+The collector looks for nested Autotools `config.log` files, CMake `CMakeCache.txt` and `CMakeFiles/CMakeConfigureLog.yaml`, `CMakeError.log` or `CMakeOutput.log`, and Meson `meson-logs/meson-log.txt` and `meson-info/intro-buildoptions.json`. LLVM examples include `work/stage-3/CMakeCache.txt` and the cache or log at each nested compiler-rt, runtimes or builtins path. Successful installs keep their ordinary package log and provenance. Failure evidence excludes whole trees, objects and libraries.
+
+Collection allows up to 64 configuration files, 2 MiB per file and 16 MiB of configuration evidence per attempt. It scans to 24 relative path components, with up to 150,000 entries for each usual build or source root and for the remaining workspace, and a 10-second scan budget. Work HOME, temporary tool directories and LLVM bootstrap installation trees are skipped. Metadata output has a separate limit, with up to 48 KiB from the binary inspection tool. Missing optional files are normal. Unsafe, changed, clipped or skipped evidence is reported where detected.
+
+In `summary.json`, each result's `diagnostics` object records `status`, `directory`, `collected_files`, `warnings` and `failure_phase`. File names are relative to the diagnostic directory. `complete` means selected evidence was collected without a reported limit or error. `partial` identifies gaps or an interrupted collection with evidence. `unavailable` can mean the install failed before relevant files existed. `failed` records a collection or manifest error. `not_applicable` covers successful and unattempted installs. `summary.txt` and the console show the directory and status for failed attempts. Collection status is independent of the install result.
 
 Exit codes are 0 for success, 1 for plan, install or runner failure, 2 for misuse and 130 for handled interruption. During installation the runner signals the child CLI first and bounds worker shutdown and output draining. During report staging and publication it checks interruption through the final path check after both reports are placed. A signal observed before that boundary cancels the in-progress publication and records exit 130 where publication can complete. After the boundary, the retained reports define the exit status even if console output fails or a late signal arrives. Reports are published one file at a time. Publication or cleanup failure can leave partial evidence.
 
@@ -149,6 +161,20 @@ To inspect a retained test installation, use the actual run path and the same se
 run="$HOME/kervlo-test-runs/<actual-run-id>"
 HOME="$run/home" kervlo verify openssl --diagnostics
 HOME="$run/home" kervlo verify libcurl --diagnostics
+```
+
+Read `summary.txt` first, then the package metadata and available configuration logs. Wget's primary `config.log` is under the extracted source directory. Vim's `src/auto/config.log` contains its configure compiler and linker probes. The source directory names depend on the upstream archives.
+
+```bash
+cat "$run/summary.txt"
+find "$run/diagnostics/wget/work" "$run/diagnostics/vim/work" -type f -name config.log -print
+```
+
+Diagnostic files are private and common credential patterns are redacted on a best-effort basis. Review the selected files before sharing. Configure logs, caches and the original raw package logs can contain sensitive values, local paths or private build details. After review, archive only the files needed for the report. For example, prepare a private archive with reviewed Wget and Vim diagnostics and the summary in the current directory.
+
+```bash
+(umask 077; tar -czf kervlo-wget-vim-diagnostics.tar.gz -C "$run" \
+  summary.txt diagnostics/host.json diagnostics/wget diagnostics/vim)
 ```
 
 ## Host Rust for Git

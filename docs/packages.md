@@ -405,13 +405,19 @@ Expect ELF32, Intel 80386, little-endian `REL`, zero program headers and no dyna
 | --- | --- |
 | Native x86-64 commands, shared libraries and CRT objects | Existing native audit, including actual loader, ABI and dependency inputs where applicable. |
 | Both exact i386 CRT paths with valid objects | Same acceptance during mandatory staging and installed audits, with inventory checks and no public export. |
-| i386 executable, PIE or shared library at an approved path | Reject even with the approved basename. |
-| Wrong class, machine, byte order, malformed header or section, program headers or a dynamic section | Reject. |
-| Wrong package, Linux ARM64, wrong resource path or unapproved basename | Preserve native-only architecture verification. |
-| Symlink at an approved path, exported alias, native dependency using the object as a shared provider, or modified installed inventory | Reject. |
+| Four exact i386 shared-runtime paths with valid DSOs | Same acceptance during staging and installed audit, exact reuse, dependency checks, activation and rollback. Inspect actual `DT_NEEDED`, `SONAME`, RPATH/RUNPATH and symbol version data. |
+| Executable, PIE, wrong ELF type or malformed or truncated headers, sections or dynamic metadata | Reject. Valid CRTs have no program headers or dynamic section. Valid DSOs have both. |
+| Wrong package, version, Linux ARM64, resource path or unapproved basename | Preserve native architecture verification. |
+| Loader hook, unexpected interpreter, search path, target ABI name, exported alias, symlink or modified inventory | Reject. A native executable trying to use the i386 DSO as a provider fails native architecture verification. |
 | Existing static archive, native ARM64 and macOS | Preserve current archive policy and platform-specific ELF and Mach-O verification. |
 
 Keep the native C/C++ and host libstdc++ checks, private libc++, compiler-rt builtins and CRT, ASan and UBSan, CPU OpenMP, resource discovery, LLVM tools, LLD, Polly, Linux LLDB and activation-link verification. If another artifact fails, record its exact path, class, type, machine and dependency information. All retest cases for this change remain pending.
+
+Before rerunning a costly build, check the previous run's package log for a publication message and use `HOME="$old_run/home" kervlo verify llvm` to check a published installation. A failing staging audit normally triggers scratch cleanup. An interrupted cleanup can leave evidence under the old run's managed staging directory. Kervlo has no command to verify or resume an unpublished staging image. Keep any such directory private and follow [locked scratch recovery](usage.md#recover-an-interrupted-installation-or-removal). An old build can still be verified by ID. Exact build reuse requires the same engine, recipe, dependencies, host inputs and prefix identity.
+
+### Failure diagnostics retest
+
+In an approved disposable non-root environment, run `kervlo build-test wget vim`, `kervlo build-test glib`, and `kervlo build-test llvm` as applicable. Cover both a build that passes and controlled failures of Autotools, nested CMake and Meson configure, plus a mandatory staging audit failure. Check Wget's source `config.log`, Vim's `src/auto/config.log` and the compiler/link probes inside it, separate LLVM stage and nested paths, Meson setup logs, and `audit.json` for the offending file. Check that the report and original failure code agree after scratch cleanup and that the files named in the summary still exist. Exercise an oversized log, inaccessible or unsafe file, an interrupted installation, diagnostic write failure and an early failure without configuration output. Confirm partial and unavailable evidence in the reports and continued dependency reuse after ordinary failures. Repeat with `--diagnostics` and run the complete catalog with `kervlo build-test`. These cases await native verification.
 
 ### Host private-group retest (R188–R199)
 

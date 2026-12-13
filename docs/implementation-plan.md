@@ -77,6 +77,8 @@ Provide a user-authorized CLI installation method (e.g. a checked link to a stab
 
 Approved R110–R155 extend the existing engine with a user-invoked sequential build test. Plan from the catalog before creating a run. Reuse the existing install entry point with the selected Python and Rust discovery context, a private HOME and an allowlisted environment. Continue ordinary install failures, stop on runner errors and interruption, and compare source fingerprints around attempts. Retain the test store, cache, logs, event journal and derived summaries. See the [operator contract](usage.md#native-build-tests).
 
+The build-test install child also collects bounded failure evidence before scratch cleanup. The runner records available host observations and adds evidence paths and collection status to the attempt reports. The `--diagnostics` flag still selects the existing advisory binary path scan. Native acceptance of failure retention is pending. See the [failure diagnostics retest](packages.md#failure-diagnostics-retest).
+
 R156–R167 separate observed package outcomes from runner errors and count attempts at successful process creation. Check isolated Store/cache roots without initializing them. Track separate source and execution fingerprints and preserve established outcomes through report publication. A signal observed before the final publication check is reflected in the run outcome. After that boundary the retained reports determine the exit status.
 
 ### P2-12 to P2-14: Recipes and LLVM

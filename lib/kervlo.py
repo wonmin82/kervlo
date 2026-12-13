@@ -16,6 +16,7 @@ import tarfile
 from pathlib import Path
 
 from audit import Audit, output
+from build_diagnostics import ERRORS as DIAGNOSTIC_ERRORS, FailureDiagnostics, redact
 from build_test import run_build_test
 from gcc_tools import gcc_development
 from host_tools import (SYSTEM_PATH, capture_runtime, host_directory, host_file, perl_version, probe, python_library,
@@ -66,14 +67,18 @@ def host_platform():
     return {"os": os_name, "arch": arch}
 
 
-def toolchain(host):
+def toolchain(host, *, fingerprint=True, timeout=None, env=None):
+    def inspect(*command):
+        return subprocess.check_output(command, text=True, encoding="utf-8", errors="replace",
+                                       timeout=timeout, env=env).strip()
+
     if host["os"] == "Darwin":
         xcrun = system_tool("xcrun")
-        tools = {name: output(xcrun, "--sdk", "macosx", "--find", tool).strip()
+        tools = {name: inspect(xcrun, "--sdk", "macosx", "--find", tool)
                  for name, tool in (("cc", "clang"), ("cxx", "clang++"), ("ld", "ld"),
                                     ("ar", "ar"), ("ranlib", "ranlib"), ("nm", "nm"))}
-        sdk = output(xcrun, "--sdk", "macosx", "--show-sdk-path").strip()
-        sdk_version = output(xcrun, "--sdk", "macosx", "--show-sdk-version").strip()
+        sdk = inspect(xcrun, "--sdk", "macosx", "--show-sdk-path")
+        sdk_version = inspect(xcrun, "--sdk", "macosx", "--show-sdk-version")
         require((Path(sdk) / "usr" / "include" / "stdio.h").is_file(), f"incomplete Apple SDK: {sdk}")
         abi = "Apple SDK libc++ and libSystem"
     else:
@@ -83,24 +88,70 @@ def toolchain(host):
         from audit import ELF_LOADERS
 
         require(Path(ELF_LOADERS[host["arch"]]).is_file(), "native glibc loader is required")
-        abi = output(system_tool("getconf"), "GNU_LIBC_VERSION").strip()
+        abi = inspect(system_tool("getconf"), "GNU_LIBC_VERSION")
         require(abi.startswith("glibc "), "glibc-based Linux is required")
         sdk, sdk_version = "", ""
         require(Path("/usr/include/stdio.h").is_file(), "missing Linux libc development headers")
     for path in tools.values():
         require(re.fullmatch(r"/[A-Za-z0-9_./+-]+", path), f"unsupported host tool path: {path}")
         host_file(Path(path), executable=True)
-    triple = output(tools["cc"], "-dumpmachine").strip()
+    triple = inspect(tools["cc"], "-dumpmachine")
     target = triple.split("-", 1)[0]
     require({"aarch64": "arm64"}.get(target, target) == host["arch"], f"non-native compiler: {triple}")
-    cxx_triple = output(tools["cxx"], "-dumpmachine").strip()
+    cxx_triple = inspect(tools["cxx"], "-dumpmachine")
     require(cxx_triple == triple, f"C and C++ targets disagree: {tools['cc']} ({triple}), "
             f"{tools['cxx']} ({cxx_triple}). Provide a matching native compiler pair.")
     return {**host, "tools": tools, "sdk": sdk, "sdk_version": sdk_version, "abi": abi,
             "host_release": platform.release(), "compiler_target": triple,
-            "compiler": [output(tools[key], "--version").strip() for key in ("cc", "cxx")],
-            "tool_digests": {name: digest(Path(path)) for name, path in tools.items()},
+            "compiler": [inspect(tools[key], "--version") for key in ("cc", "cxx")],
+            "tool_digests": {name: digest(Path(path)) for name, path in tools.items()} if fingerprint else {},
             "python": [sys.executable, platform.python_version()]}
+
+
+def build_test_host(host, overrides, plan, environment, checkpoint):
+    details = {**host, "kernel_version": platform.release(), "python": [sys.executable, platform.python_version()],
+               "os_version": None, "toolchain": None, "linker_version": None, "native_job_settings": None,
+               "warnings": []}
+
+    def observe(key, probe):
+        checkpoint()
+        try:
+            details[key] = probe()
+            if details[key] is None:
+                details["warnings"].append(f"{key} unavailable")
+        except DIAGNOSTIC_ERRORS as error:
+            details["warnings"].append(f"{key} unavailable: {redact(str(error))[:512]}")
+
+    def distribution():
+        path = host_file(Path("/etc/os-release"))
+        with path.open("rb") as stream:
+            os_release = stream.read(16 * 1024).decode("utf-8", "replace")
+        fields = dict(re.findall(r"^(ID|VERSION_ID|PRETTY_NAME)=(.*)$", os_release, re.M))
+        require(fields, "no distribution identifiers in os-release")
+        return {key: value.strip('\"\'') for key, value in fields.items()}
+
+    def job_settings():
+        resources = detect_resources(host["os"])
+        settings = {"native": parallelism(resources, False, overrides)}
+        if "llvm" in plan:
+            settings["llvm"] = parallelism(resources, True, overrides)
+        return {key: {"jobs": value.jobs, "link_jobs": value.link_jobs} for key, value in settings.items()}
+
+    linux = host["os"] == "Linux"
+    observe("os_version", distribution if linux else lambda: platform.mac_ver()[0] or None)
+    observe("native_job_settings", job_settings)
+    observe("toolchain", lambda: toolchain(host, fingerprint=False, timeout=3, env=environment))
+    if details["toolchain"]:
+        tools = details["toolchain"]["tools"]
+
+        def version(*command):
+            return subprocess.check_output(command, stdin=subprocess.DEVNULL, stderr=subprocess.STDOUT,
+                                           timeout=3, text=True, errors="replace", env=environment).strip() or None
+
+        observe("linker_version", lambda: version(tools["ld"], "--version" if linux else "-v"))
+        if linux:
+            observe("native_gcc_libgcc", lambda: version(tools["cc"], "-print-libgcc-file-name"))
+    return details
 
 
 def recipe(name):
@@ -339,7 +390,7 @@ def spawn(command, environment, work):
 
 
 class Builder:
-    def __init__(self, store, host, recipes, overrides, *, diagnostics=False):
+    def __init__(self, store, host, recipes, overrides, *, diagnostics=False, failure):
         require(re.fullmatch(r"/[A-Za-z0-9_./+-]+", sys.executable),
                 "build Python interpreter path must use portable path characters")
         self.store = store
@@ -348,6 +399,7 @@ class Builder:
         self.recipes = recipes
         self.overrides = overrides
         self.diagnostics = diagnostics
+        self.failure = failure
         self.extra_target = llvm_extra_target(host)
         self.engine = engine_digests(ROOT)
         self.plan = {}
@@ -355,6 +407,7 @@ class Builder:
 
     def visit(self, name):
         for package_name, package in dependency_order([name], self.recipes.get).items():
+            self.failure.step("build_planning", (package_name, package["version"], None))
             try:
                 self.plan_build(package_name, package)
             except ValueError as error:
@@ -401,7 +454,8 @@ class Builder:
                 return
             needed.add(build)
             if exists(self.store.prefix(build)):
-                verify_builds(self.store, [build], self.host, self.verified, diagnostics=self.diagnostics)
+                verify_builds(self.store, [build], self.host, self.verified, diagnostics=self.diagnostics,
+                              failure=self.failure)
                 print(f"reuse {build[0]} {build[1]} {build[2]}", file=sys.stderr)
                 return
             identity = self.plan[build[0]][1]
@@ -412,6 +466,7 @@ class Builder:
         pending = {}
         for build, identity, package in self.plan.values():
             if build in needed and build not in self.verified:
+                self.failure.step("build_prerequisite", build, identity)
                 try:
                     tools, rust = requirements(build[0], package, self.host)
                 except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
@@ -419,6 +474,7 @@ class Builder:
                 pending[build] = (tools, rust, identity, package)
         if not pending:
             return
+        self.failure.step("cache_setup", requested, self.plan[requested[0]][1])
         system_tool("curl")
         require(self.store.cache is not None, "cache not initialized")
         self.store.cache = managed_root(self.store.cache.parent, True, "cache")
@@ -427,21 +483,34 @@ class Builder:
         for path in (work_root, downloads):
             directory(path, True, private=True)
         for build, (tools, rust, identity, package) in pending.items():
+            self.failure.step("runtime_requirements", build, identity)
             verify_external(identity["external"], self.host)
             direct = [ref(list(item)) for item in identity["runtime"]]
             used = direct + [ref(list(item)) for item in identity["build_only"]]
-            verify_builds(self.store, used, self.host, self.verified, diagnostics=self.diagnostics)
+            verify_builds(self.store, used, self.host, self.verified, diagnostics=self.diagnostics,
+                          failure=self.failure)
+            self.failure.step("source_acquisition", build, identity)
             runtime = [self.store.prefix(item) for item in self.store.dependencies(direct)]
             prefix = self.store.prefix(build)
             directory(prefix.parent, True, private=True)
             inputs = [archive(downloads, url, sha, lambda path: checked(path, stat.S_ISREG, private=True))
                       for url, sha in identity["source"]]
-            try:
-                with self.store.scratch(work_root, "work") as work:
-                    with self.store.scratch(self.store.state / "staging", "stage") as stage:
-                        self.build(build, identity, package, prefix, runtime, inputs, work, stage, tools, rust)
+
+            def verify_published():
                 # Staging checks cannot establish the integrity of a published build.
-                verify_builds(self.store, [build], self.host, self.verified, diagnostics=self.diagnostics)
+                verify_builds(self.store, [build], self.host, self.verified, diagnostics=self.diagnostics,
+                              failure=self.failure)
+
+            try:
+                self.failure.step("scratch_setup", build, identity)
+                with self.store.scratch(work_root, "work") as work:
+                    with self.failure.capture(work):
+                        with self.store.scratch(self.store.state / "staging", "stage") as stage:
+                            self.build(build, identity, package, prefix, runtime, inputs, work, stage, tools, rust)
+                        if self.failure.enabled:
+                            verify_published()
+                if not self.failure.enabled:
+                    verify_published()
             except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, tarfile.TarError, KeyboardInterrupt):
                 with contextlib.suppress(OSError, ValueError, RuntimeError):
                     self.store.record(build)
@@ -449,6 +518,7 @@ class Builder:
                 raise
 
     def build(self, build, identity, package, prefix, runtime, inputs, work, stage, tools, rust):
+        self.failure.step("source_preparation", build, identity)
         dest = stage / "dest"
         dest.mkdir()
         image = dest / prefix.relative_to("/")
@@ -484,8 +554,12 @@ class Builder:
             settings = Parallelism(1, 1, "not applicable", "not applicable", [])
             print("  Compilation and link jobs do not apply to this recipe.", file=sys.stderr)
         env.update(KERVLO_JOBS=str(settings.jobs), KERVLO_LINK_JOBS=str(settings.link_jobs))
+        self.failure.step("worker_setup", build, identity, env, settings=settings)
         provenance = self.provenance(identity, tools, settings, rust)
+        self.failure.prepare_worker(work, env)
+        self.failure.step("worker")
         spawn(["/bin/bash", "-p", str(ROOT / "lib/build.sh"), "build", build[0]], env, work)
+        self.failure.step("staging_validation")
         verify_external(identity["external"], self.host)
         # A DESTDIR image may only contain the path to the final prefix and its descendants.
         cursor = dest
@@ -498,9 +572,11 @@ class Builder:
         declared = identity["exports"]
         files = inventory(image, seal=True)
         self.store.export_targets(image, declared, package=build[0])
-        Audit(self.host, image, prefix, runtime, package_root=self.store.packages, external=identity["external"],
-              package=build[0], optional=identity["optional_interpreters"]).inspect(
-                  image, forbidden_build_roots(self.store), declared)
+        self.failure.step("staging_audit")
+        audit = Audit(self.host, image, prefix, runtime, package_root=self.store.packages, external=identity["external"],
+                      package=build[0], optional=identity["optional_interpreters"])
+        inspect_build(audit, image, self.store, declared, failure=self.failure)
+        self.failure.step("publication")
         write_data(image / RECORD, {"schema": 2, "build": build, "identity": identity,
                                     "exports": declared, "files": files, "provenance": provenance})
         (image / RECORD).chmod(0o400)
@@ -610,7 +686,16 @@ def forbidden_build_roots(store):
     return [store.state / "staging", store.root.parent.parent / ".cache/kervlo/work"]
 
 
-def verify_builds(store, builds, host, verified=None, *, diagnostics=False):
+def inspect_build(audit, image, store, declared, *, diagnostics=False, failure=None):
+    try:
+        audit.inspect(image, forbidden_build_roots(store), declared, diagnostics=diagnostics)
+    except DIAGNOSTIC_ERRORS as error:
+        if failure is not None:
+            failure.note_audit(audit, image, error)
+        raise
+
+
+def verify_builds(store, builds, host, verified=None, *, diagnostics=False, failure=None):
     if verified is None:
         verified = set()
     dependencies = store.dependencies(build for build in builds if build not in verified)
@@ -619,6 +704,8 @@ def verify_builds(store, builds, host, verified=None, *, diagnostics=False):
             continue
         prefix = store.prefix(build)
         identity = record["identity"]
+        if failure is not None:
+            failure.step("installed_integrity", build, identity)
         require(all(identity["host"].get(key) == value for key, value in host.items()),
                 f"installation platform differs from current host: {prefix}")
         if host["os"] == "Linux" and identity["host"].get("abi"):
@@ -649,9 +736,11 @@ def verify_builds(store, builds, host, verified=None, *, diagnostics=False):
         store.record(build, verify=True)
         direct = [ref(item) for item in identity["runtime"]]
         runtime = [store.prefix(item) for item in store.dependencies(direct)]
-        Audit(host, prefix, prefix, runtime, package_root=store.packages, external=identity.get("external"),
-              package=build[0], optional=identity.get("optional_interpreters")).inspect(
-                  prefix, forbidden_build_roots(store), record["exports"], diagnostics=diagnostics)
+        if failure is not None:
+            failure.step("installed_audit")
+        audit = Audit(host, prefix, prefix, runtime, package_root=store.packages, external=identity.get("external"),
+                      package=build[0], optional=identity.get("optional_interpreters"))
+        inspect_build(audit, prefix, store, record["exports"], diagnostics=diagnostics, failure=failure)
         verified.add(build)
 
 
@@ -912,7 +1001,8 @@ def main():
         targets = args.names or [name for name in recipes if name not in excluded]
         plan = dependency_order(targets, recipes.get)
         require(plan, "build-test has no executable targets")
-        return run_build_test(ROOT, home, host, args, overrides, recipes, plan, excluded)
+        return run_build_test(ROOT, home, host, args, overrides, recipes, plan, excluded,
+                              lambda env, checkpoint: build_test_host(host, overrides, plan, env, checkpoint))
     if command == "install-cli":
         install_cli(home)
         return 0
@@ -925,6 +1015,16 @@ def main():
     if building:
         require(args.name in recipes, f"no trusted recipe for {args.name}")
         require("disabled" not in recipes[args.name], f"{args.name} unavailable: {recipes[args.name].get('disabled', '')}")
+    failure = None
+    if building:
+        failure = FailureDiagnostics(home, args.name, recipes[args.name]["version"], install=command == "install")
+        failure.step("store_setup")
+    with failure.capture() if failure is not None else contextlib.nullcontext():
+        return operate(args, home, host, recipes, overrides, failure, building, write)
+
+
+def operate(args, home, host, recipes, overrides, failure, building, write):
+    command = args.command
     uses_cache = building or (command == "clean" and not args.release_rollback)
     store = Store(home, write=command == "install", cache=uses_cache)
     if command == "clean" and not exists(store.root):
@@ -966,9 +1066,11 @@ def main():
         if building:
             if command == "upgrade":
                 require(args.name in selected, f"{args.name} is not active; use install first")
-            builder = Builder(store, host, recipes, overrides, diagnostics=args.diagnostics)
+            builder = Builder(store, host, recipes, overrides, diagnostics=args.diagnostics, failure=failure)
+            failure.step("build_planning")
             build = builder.visit(args.name)
             builder.install(build)
+            failure.step("activation_preparation", build)
             declared = store.record(build)["exports"]
             if not any(declared.values()):
                 print(f"installed private package {build[0]} {build[2]}")
@@ -1002,12 +1104,14 @@ def main():
             require(any(store.record(build)["exports"].values()), f"{args.name} has no public exports")
             if selected.get(args.name) == build:
                 verify_builds(store, [build], host, builder.verified if building else None,
-                              diagnostics=args.diagnostics)
+                              diagnostics=args.diagnostics, failure=failure)
                 print(f"{args.name} already active at {build[2]}")
                 return 0
             selected[args.name] = build
         verify_builds(store, selected.values(), host, builder.verified if building else None,
-                      diagnostics=args.diagnostics)
+                      diagnostics=args.diagnostics, failure=failure)
+        if failure is not None:
+            failure.step("activation", build)
         print(f"active profile {store.activate(selected.values(), active)}")
         return 0
 

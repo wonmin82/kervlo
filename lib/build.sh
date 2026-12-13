@@ -73,11 +73,23 @@ if [[ $command != build || -n ${disabled-} ]]; then
     exit 1
 fi
 
+diagnostic_step=0
+build_checkpoint() {
+    if [[ ${KERVLO_BUILD_CHECKPOINT-} == 1 ]]; then
+        diagnostic_step=$((diagnostic_step + 1))
+        "$KERVLO_PYTHON" -E -s -S -B "$lib/build_diagnostics.py" "$diagnostic_step" "$1" "${2-}" ||
+            printf '%s\n' 'kervlo: worker diagnostic checkpoint unavailable' >&2
+    fi
+    return 0
+}
+
 make_build() {
+    build_checkpoint build "$PWD"
     make -j "$KERVLO_JOBS" "${make_args[@]}"
 }
 
 make_install() {
+    build_checkpoint install "$PWD"
     make "${make_args[@]}" "DESTDIR=$KERVLO_DESTDIR" install
 }
 
@@ -110,14 +122,17 @@ cmake_configure() {
     if [[ $KERVLO_OS == Darwin ]]; then
         args+=("-DCMAKE_OSX_SYSROOT=$SDKROOT" "-DCMAKE_OSX_ARCHITECTURES=$KERVLO_ARCH")
     fi
+    build_checkpoint configure "$out"
     "$KERVLO_DEP_CMAKE/bin/cmake" -S "$src" -B "$out" "${args[@]}" "$@"
 }
 
 cmake_build() {
+    build_checkpoint build "$1"
     "$KERVLO_DEP_CMAKE/bin/cmake" --build "$1" --parallel "$KERVLO_JOBS"
 }
 
 cmake_install() {
+    build_checkpoint install "$1"
     DESTDIR=$KERVLO_DESTDIR "$KERVLO_DEP_CMAKE/bin/cmake" --install "$1"
 }
 
@@ -126,6 +141,7 @@ if [[ $adapter != script ]]; then
 fi
 
 if declare -F recipe_prepare >/dev/null; then
+    build_checkpoint prepare "$PWD"
     recipe_prepare
 fi
 
@@ -135,6 +151,7 @@ case $adapter in
         make_install
         ;;
     autotools)
+        build_checkpoint configure "$PWD"
         ./configure "--prefix=$KERVLO_PREFIX" "--libdir=$KERVLO_PREFIX/lib" "${configure_args[@]}"
         make_build
         make_install
@@ -145,11 +162,13 @@ case $adapter in
         cmake_install "$KERVLO_WORK/build"
         ;;
     bootstrap|custom|script)
+        build_checkpoint recipe "$PWD"
         recipe_build
         ;;
     *) exit 2 ;;
 esac
 
 if declare -F recipe_finish >/dev/null; then
+    build_checkpoint finish "$PWD"
     recipe_finish
 fi
