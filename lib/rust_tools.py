@@ -193,8 +193,8 @@ def rust_toolchain(host, inspection_tool):
         require(magic in MACHO_MAGIC if host["os"] == "Darwin" else magic == b"\x7fELF",
                 f"{name} is not a native executable for {host['os']}: {path}; {ADVICE}")
         if host["os"] == "Darwin":
-            require(arch in probe(inspection_tool, "-archs", str(path)).split(),
-                    f"unexpected Mach-O architecture for {name}: {path}; expected {arch}")
+            require(host["arch"] in probe(inspection_tool, "-archs", str(path)).split(),
+                    f"unexpected Mach-O architecture for {name}: {path}; expected {host['arch']}")
         else:
             check_elf_arch(path, host["arch"], probe(inspection_tool, "-W", "-h", str(path)))
     cargo_report = probe(str(tools["cargo"]), "--version")
