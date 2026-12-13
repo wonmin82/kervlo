@@ -401,3 +401,21 @@ Expect ELF32, Intel 80386, little-endian `REL`, zero program headers and no dyna
 | Existing static archive, native ARM64 and macOS | Preserve current archive policy and platform-specific ELF and Mach-O verification. |
 
 Keep the native C/C++ and host libstdc++ checks, private libc++, compiler-rt builtins and CRT, ASan and UBSan, CPU OpenMP, resource discovery, LLVM tools, LLD, Polly, Linux LLDB and activation-link verification. If another artifact fails, record its exact path, class, type, machine and dependency information. All retest cases for this change remain pending.
+
+### Host private-group retest (R188–R199)
+
+The reported GLib 2.90.2 build-test failed in dependency planning. GLib uses Meson as a build dependency, and Meson's `python` external runtime pins the selected CPython and its shared library. The old permission mask rejected a user-owned, regular `0775` mise Python library. The reported mode and ownership explain the rejection. The account's primary and supplementary membership, NSS configuration, filesystem and ACL eligibility in that run remain unverified. An installation's umask can affect mode, and the original install process was not observed.
+
+Keep the reported library's original mode when validating the exception. In an approved disposable non-root environment, select the actual Python installation and run `kervlo doctor meson`, `kervlo doctor glib` and `kervlo build-test glib`. Confirm Meson's recorded executable, standard-library marker and shared-library fingerprints, successful GLib publication and installed verification in the retained test HOME. Check `kervlo doctor vim`, `kervlo doctor repo` and `kervlo build-test vim repo` for the Python embedding and launcher paths. A retest with `0755` exercises the existing non-group-writable path. See [account and file inspections](usage.md#host-tool-and-runtime-permissions).
+
+| Case | Expected result |
+| --- | --- |
+| Root-owned `0755` host executable and user-owned `0644` or `0755` runtime | Existing acceptance, including required executable access. |
+| Linux user-owned `0775` parent and `0664` or `0775` file, private primary group, supported filesystem and absent access ACL | Accept if the remaining checks pass. Cover mise Python, host build tools, GCC development inputs and Rust selections. |
+| Root-owned group-writable file or parent, supplementary group, shared primary GID or additional explicit group member | Reject. Matching IDs or names alone do not establish privacy. |
+| Missing or ambiguous entries, non-files or mixed NSS, unavailable or extended POSIX ACL, unsupported filesystem | Reject the exception. Ordinary non-group-writable paths still use their existing checks. |
+| Other-write, disallowed special file mode bits, unsafe symlink hop or ancestor, missing or non-executable tool | Reject with the relevant path or component and failure reason. |
+| Group becomes shared after installation or a pinned runtime changes | Reject verify, reuse, activation or rollback as applicable. Removal still follows Store integrity and reference checks. |
+| Group-writable managed Store or host ABI provider, or group-writable path on macOS | Existing rejection. Cover ARM64 and x86-64 on both supported operating systems. |
+
+All native cases for this change are pending. Keep the earlier LLVM and other package retests and Repo 2.65 signature evidence pending.

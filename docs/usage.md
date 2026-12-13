@@ -12,9 +12,34 @@
 
 Use ARM64 tools in an ARM64 shell on Apple Silicon. Kervlo targets native macOS and glibc Linux on ARM64 and x86-64. It rejects Rosetta and non-native compiler targets. Read-only listing and update checks do not probe compilers or SDKs. Planning a native build still identifies the native compiler and SDK for exact reuse. The build-tool prerequisites are checked only for planned builds that need to run.
 
-Kervlo selects `python3` from the system tool path by default. Use an absolute `KERVLO_PYTHON` path to select another Python 3 interpreter. The host's unversioned `python` has no role in that selection. In the isolated worker, `python` and `python3` both name the selected interpreter, including through `/usr/bin/env`. These aliases exist only during the build. Python 2 is unsupported. Recipes with a persistent Python reference require native CPython 3.9 or later, with any higher recipe minimum listed above. The executable path must be stable and use only ASCII letters, digits, slashes, dots, underscores, plus or hyphen. The resolved executable must be a regular, executable file owned by root or your user, without set-ID, sticky, group-write or other-write permissions. Parent directories of both the selected path and its resolved target must be owned by root or your user and disallow group and other writes. The runtime files Kervlo pins also follow the file ownership and mode rules.
+Kervlo selects `python3` from the system tool path by default. Use an absolute `KERVLO_PYTHON` path to select another Python 3 interpreter. The host's unversioned `python` has no role in that selection. In the isolated worker, `python` and `python3` both name the selected interpreter, including through `/usr/bin/env`. These aliases exist only during the build. Python 2 is unsupported. Recipes with a persistent Python reference require native CPython 3.9 or later, with any higher recipe minimum listed above. The executable path must be stable and use only ASCII letters, digits, slashes, dots, underscores, plus or hyphen. The resolved interpreter, its runtime files and both paths' ancestors follow the [host permission rules](#host-tool-and-runtime-permissions).
 
 Python from Homebrew, mise, Python.org or another provider is eligible when its actual paths, ownership, permissions, version and ABI meet these conditions. Pick a compatible installation when a diagnostic identifies an unsafe path. Kervlo leaves host Python paths, ownership and permissions under your control. Vim also needs a compatible native shared Python library, development headers, config Makefile and matching standard library. It records the host development installation and uses the exact shared library at runtime.
+
+### Host tool and runtime permissions
+
+The engine requires regular host tool and runtime files owned by root or the current user, with executable access where needed. It rejects set-ID and sticky bits on these files and other-write permissions on files and directories. It checks the type, ownership and write permissions of path ancestors and the ownership of followed symlinks. The existing strict rule rejects group write unless every condition below holds.
+
+- The path is on Linux, owned by the current ordinary user and belongs to the user's primary group. Real and effective credentials agree with the local account. Root-owned group-writable paths and paths owned by a supplementary group fail.
+- NSS uses only `files` for `passwd` and `group`, and for `initgroups` when explicitly configured. Kervlo checks the trusted local account records against NSS. The owner's account and group records must be unambiguous. It checks all local accounts for another primary GID match and checks the group's explicit supplementary members. Matching numeric UID and GID, or matching account and group names, is insufficient.
+- The path's mount and device match an unambiguous ext4, XFS or Btrfs filesystem and the Linux POSIX access ACL is absent. Kervlo reads `system.posix_acl_access` without following a final symlink and confirms an absent result against the xattr listing. Existing access ACLs and failed or unsupported ACL inspection block the exception. A directory's default ACL affects newly created entries. The access ACL of each existing entry determines eligibility.
+
+An NSS configuration such as Ubuntu's `files systemd` can expose dynamic or externally supplied accounts, so it falls outside this exception, along with SSSD, LDAP, AD, and other mixed account sources. Overlay, network and unrecognized filesystems also fall outside it. On macOS, including Homebrew paths using a shared group such as `staff`, the strict group-write rule continues to apply. Kervlo leaves NSS, ACLs, umask, groups and modes under the operator's control. The policy checks the visible account and filesystem configuration. It provides no guarantee about credentials retained by running processes or principals outside the current namespace. [NSS configuration](https://man7.org/linux/man-pages/man5/nsswitch.conf.5.html) · [Ubuntu nss-systemd](https://manpages.ubuntu.com/manpages/noble/man8/nss-systemd.8.html) · [POSIX ACLs](https://man7.org/linux/man-pages/man5/acl.5.html) · [mountinfo](https://man7.org/linux/man-pages/man5/proc_pid_mountinfo.5.html)
+
+Membership and ACL eligibility are read again when the engine checks a group-writable host path. A later membership change can block verification even with the same file fingerprint. Host ABI providers, the Store and cache, profiles, staging, metadata, markers and locks keep their own strict checks. Removal relies on the Store's inventory and reference protections.
+
+For a reported Linux path, set `file` to the actual tool, runtime file or parent identified by the diagnostic. These read-only commands help identify the mode, owner, active group and account sources. NSS enumeration alone cannot establish group privacy across arbitrary providers.
+
+```bash
+stat -L -c 'Mode: %a Owner: %u Group: %g Type: %F' "$file"
+id
+getent group "$(id -g)"
+getent passwd | awk -F: -v gid="$(id -g)" '$4 == gid'
+grep -E '^(passwd|group|initgroups):' /etc/nsswitch.conf
+if command -v getfacl >/dev/null 2>&1; then
+    getfacl -p "$file"
+fi
+```
 
 Kervlo installs Android Repo using the pinned launcher checksum, the selected host Python and exact managed Git. The [maintainer release procedure](packages.md#verify-the-android-repo-release-pin) covers OpenPGP evidence for the pin. Repo's own commands, such as `repo init`, may require GnuPG for upstream client release verification. See the [AOSP requirements](https://source.android.com/docs/setup/start/requirements).
 
@@ -144,7 +169,7 @@ KERVLO_RUST_TOOLCHAIN=/path/to/installed/rust/bin kervlo install git
 
 Kervlo reads the installed Rust files without invoking rustup or mise and leaves toolchain provisioning and updates to you. The worker exposes only the verified pair and gives Cargo a fresh private home and offline mode. An existing `/.cargo/config` or `/.cargo/config.toml` prevents an isolated build. Offline mode controls Cargo's fetching and provides no OS-level network sandbox.
 
-The real executables and their ancestors must meet the existing ownership and mode checks. A group-writable Homebrew directory can be rejected, and an explicit override is subject to the same rules. Use a safely installed real toolchain if a package-manager wrapper, shim-only PATH, or rustup project selector cannot be resolved. Recognized rustup proxies are matched against the installed dispatcher, with no universal native shim classifier. The release check compares major/minor and rejects conflicting explicit stable, beta or nightly designations. A missing or unrecognized channel suffix leaves the channel unspecified.
+The real executables and their ancestors, including an explicit override, must meet the [host permission rules](#host-tool-and-runtime-permissions). Use a safely installed real toolchain if a package-manager wrapper, shim-only PATH, or rustup project selector cannot be resolved. Recognized rustup proxies are matched against the installed dispatcher, with no universal native shim classifier. The release check compares major/minor and rejects conflicting explicit stable, beta or nightly designations. A missing or unrecognized channel suffix leaves the channel unspecified.
 
 The record describes the Cargo and rustc actually used. A Rust-only upgrade or removal leaves the exact build ID unchanged at a fixed Kervlo revision. Exact reuse keeps the original provenance, and verifying, activating, rolling back or removing an existing Git build requires no Rust. The engine-wide hash can still change build IDs after a Kervlo update.
 
