@@ -51,7 +51,7 @@ For a future version, use its exact artifact and signature URLs, verify the sign
 
 | Package | Selected features and legacy decisions |
 | --- | --- |
-| CMake | Host GNU Make bootstrap, HTTPS using pinned OpenSSL, CTest and CPack. Upstream discovers resources relative to its executable path. The curses GUI is excluded. |
+| CMake | GNU Make bootstrap, CTest and CPack. Linux uses bundled curl with managed OpenSSL and disables host Libidn2 discovery. macOS retains upstream's system curl choice. The curses GUI is excluded. |
 | Ninja | Native bootstrap independent of CMake. The pinned bootstrap compiles its initial tool serially. A version-specific patch forwards the effective job count to that tool's self-rebuild using Ninja's `-j` flag. CMake bootstraps before dependent CMake recipes, including zstd and Expat. |
 | LLVM | Clang, Clang tools, LLD, compiler-rt, libc++, libc++abi, libunwind, CPU OpenMP and Polly. Linux additionally builds the native LLDB CLI and lldb-server. Clang uses canonical executable discovery for resource and internal tool lookup. |
 | libcurl | Host Perl renders upstream manuals through `env perl`. The recipe keeps managed include paths in `CPPFLAGS` for configure and Automake without duplicating them in compiler flags. The installed `curl-config --configure` report omits the worker's file-prefix-map flag. |
@@ -64,6 +64,26 @@ For a future version, use its exact artifact and signature URLs, verify the sign
 | Android Repo | Official launcher with a pinned SHA-256, exact managed Git and host Python. Its installed shell launcher scopes Git to that exact build and execs the selected interpreter. Upstream Repo uses the Android checkout to initialize and update its own client. |
 
 The managed graph keeps CMake, Ninja, pkgconf and Meson as build-time tools where recipes use them. Exact runtime prefixes protect consumers through libcurl, Expat, zlib, zstd, OpenSSL, PCRE2, libevent, ncurses, GLib, libffi, gettext, libssh2, Lua and utf8proc as declared. Static archives and shared libraries remain inside the owning prefixes.
+
+## CMake host dependencies and IDN
+
+In the user-reported build, mandatory ELF verification rejected `bin/cmake` because its `DT_NEEDED` contained undeclared `libidn2.so.0`. Bundled curl enables the optional Libidn2 lookup and can find host headers and libraries without pkg-config. The actual library path and a successful native retest remain unconfirmed. [Bundled curl IDN code](https://github.com/Kitware/CMake/blob/v4.5.1/Utilities/cmcurl/CMakeLists.txt#L1497-L1508), [Libidn2 finder](https://github.com/Kitware/CMake/blob/v4.5.1/Utilities/cmcurl/CMake/FindLibidn2.cmake).
+
+The recipe supplies `-DCMAKE_DISABLE_FIND_PACKAGE_Libidn2=TRUE` after the bootstrap separator, which forwards it to CMake's configure step. This disables the non-required lookup even though bundled curl sets `USE_LIBIDN2` as a normal variable. Bundled curl loses automatic IDNA conversion through libidn2. Ordinary HTTP/HTTPS, certificate verification, ASCII and Punycode hostnames, and Unicode filenames and paths retain their existing policies. The separate libcurl and Wget recipes retain theirs. [Bootstrap handoff](https://github.com/Kitware/CMake/blob/v4.5.1/bootstrap#L2109-L2116), [Lookup disable flag](https://cmake.org/cmake/help/v4.5/variable/CMAKE_DISABLE_FIND_PACKAGE_PackageName.html).
+
+| Dependency or feature | Pinned selection and native review scope |
+| --- | --- |
+| curl, nghttp2 and zlib | Linux builds bundled curl with vendored nghttp2 and zlib. On macOS upstream defaults to system curl and consequently system zlib. The existing SDK and system loader rules apply. |
+| libarchive, xz, zstd and bzip2 | Bundled libarchive receives vendored liblzma, zstd and bzip2 paths or targets and the selected zlib provider. |
+| Expat and libuv | Default utilities use bundled libraries. Libuv uses native platform libraries and threads. |
+| OpenSSL and certificates | The recipe provides the exact managed OpenSSL prefix, requests static libraries and retains the CA fallback. Linux bundled curl and bundled archive configuration use those settings. The macOS system curl retains its Apple-provided HTTPS backend. Static linkage need not appear as a SONAME. |
+| PSL, Brotli, SSH, LDAP and GSSAPI | Bundled curl disables these discovery paths upstream. |
+| libb2, LZ4, LZO, XML and PCRE | The CMake archive integration disables those host probes. It tries iconv in libc first and can fall back to a separate library. Native provider selection remains a check. |
+| Terminal and GUI | The recipe disables the curses dialog, and Qt defaults to off. Native SDK paths and platform frameworks retain the existing policy. |
+
+Review sources include the [top-level configuration](https://github.com/Kitware/CMake/blob/v4.5.1/CMakeLists.txt#L66-L122), [utility wiring](https://github.com/Kitware/CMake/blob/v4.5.1/Source/Modules/CMakeBuildUtilities.cmake), [native targets](https://github.com/Kitware/CMake/blob/v4.5.1/Source/CMakeLists.txt#L878-L905), and [bundled curl](https://github.com/Kitware/CMake/blob/v4.5.1/Utilities/cmcurl/CMakeLists.txt). Libidn2 is the evidenced unplanned provider. Actual native link lines and installed binaries still need inspection.
+
+CMake's GNU Make bootstrap depends on managed OpenSSL. Managed libcurl depends on zstd at runtime, and zstd uses CMake at build time. Switching CMake to managed libcurl would introduce a cycle.
 
 ## LLVM bootstrap and ABI
 
@@ -319,3 +339,9 @@ On a disposable non-root host, use `kervlo doctor git`, `kervlo build-test git r
 | Test execution and recovery | Cover catalog selection, dependencies and disabled recipes, independent run stores, a failed attempt followed by a successful dependency retry inside another install, activation failures, raw logs, write failures, source changes, Ctrl+C, SIGTERM and workers retaining output pipes. Confirm partial events and summaries reflect actual results. |
 
 The implementation and static checks do not establish native build completion, runtime acceptance or merge readiness. Keep applicable earlier retests on Linux and macOS ARM64 and x86-64.
+
+### CMake and build-test remediation retest
+
+Run `kervlo build-test cmake` and optionally repeat with `--diagnostics` in a separate disposable run. Check bootstrap, configure, CMake, CTest and CPack publication and activation. On Linux, use `readelf -d` on the actual retained executables and check `NEEDED` for `libidn2.so.0` and other unexpected host libraries. Inspect configured OpenSSL paths and link commands, verify ordinary HTTP/HTTPS and TLS, and test the consumer path with `kervlo build-test zstd`.
+
+Cover failed child creation, normal nonzero exit, provenance or source failure after an observed result, replaced Store/cache roots, active interruption and interruption during both summary publications. Confirm attempt counts, durations, report and console failure handling, and the source/execution fingerprint distinction. These cases, earlier Git and Repo tests, runtime acceptance, and Repo 2.65 maintainer signature evidence remain pending.

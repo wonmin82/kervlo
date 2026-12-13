@@ -77,9 +77,13 @@ Provide a user-authorized CLI installation method (e.g. a checked link to a stab
 
 Approved R110–R155 extend the existing engine with a user-invoked sequential build test. Plan from the catalog before creating a run. Reuse the existing install entry point with the selected Python and Rust discovery context, a private HOME and an allowlisted environment. Continue ordinary install failures, stop on runner errors and interruption, and compare source fingerprints around attempts. Retain the test store, cache, logs, event journal and derived summaries. See the [operator contract](usage.md#native-build-tests).
 
+R156–R167 separate observed package outcomes from runner errors and count attempts at successful process creation. Check isolated Store/cache roots without initializing them. Track separate source and execution fingerprints and preserve established outcomes through report publication. A signal observed before the final publication check is reflected in the run outcome. After that boundary the retained reports determine the exit status.
+
 ### P2-12 to P2-14: Recipes and LLVM
 
 Major packages: CMake (bootstrap, functional HTTPS/TLS for general use), Ninja, LLVM, Git, Vim, tmux, Wget, Cppcheck, Midnight Commander, Android repo (verified upstream script, not native compilation). Preserve legacy major functionality or document platform-specific limitations and deferred features explicitly. No automatic replacement of existing Python/Go/Rust ecosystem tools; keep legacy behavior separately until reviewed.
+
+CMake keeps bundled libraries where upstream selects them, the macOS system curl default and managed OpenSSL settings. Disable the optional bundled-curl Libidn2 lookup through bootstrap. Keep its existing dependency graph. See the [provider review](packages.md#cmake-host-dependencies-and-idn).
 
 Dependency candidates (verify actual requirements and platform support against target releases): pkgconf, zstd, zlib, OpenSSL, libcurl, libevent, ncurses, Expat, PCRE2, GLib, libssh2, Z3, SWIG, compatible Python and any necessary transitive build tools/libraries. Prefer explicitly allowed host SDK/system libraries when suitable. Do not treat this candidate list as an exhaustive dependency closure or promise every optional feature. Resolve bootstrap order without cycles (e.g. CMake bootstrap before Ninja; if CMake needs TLS, bootstrap OpenSSL with host tools or use a verified supported host TLS configuration). Do not disable TLS in the exported general-purpose CMake merely to simplify bootstrapping.
 
@@ -97,7 +101,7 @@ LLVM: official stable monorepo release; Stage 1 host compiler -> Stage 2 Stage 1
 
 - Validate tar member identities and all link targets before extraction. Create regular files and directories before links, and copy hard-linked regular payloads into independent files.
 - Use symlinks for ordinary exports. When upstream needs its own invocation path, allow an explicit exec wrapper bound to the selected build ID.
-- Audit each installed object's own supported native loader context and reject effective temporary paths. Scan for unclassified native binary path prefixes only when the command requests `--diagnostics`. Keep required audits and build identity independent of that option.
+- Audit each installed object's own supported native loader context and reject effective temporary paths. Scan for unclassified native binary path prefixes only when the command requests `--diagnostics`. Stage with the full managed work and staging restrictions and verify every newly published build. Run the optional byte scan only during installed verification, once per build per command. Keep required audits and build identity independent of that option.
 - Verify reused build tools and their runtime closures before building consumers. Distinguish host requirements for core commands and selected adapters and recipes. Keep persistent tool references on verified stable paths.
 - Keep exact build dependencies and output-affecting options in identity. Worker parallelism controls execution. Ordinary cache cleaning preserves rollback history. Releasing inactive history requires an explicit option.
 - Track declared external runtime tools separately from host build prerequisites. Verify their stable paths and compatibility before relying on installed records. Record relevant host build provenance separately from identity and preserve the meaning of previous record schemas.

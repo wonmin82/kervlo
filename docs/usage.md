@@ -102,20 +102,22 @@ The runner plans the selected packages and all their build and runtime dependenc
 
 Each run creates a private timestamped directory under `~/kervlo-test-runs/`. Ordinary `install` commands use that run's `home/.local/kervlo/` and `home/.cache/kervlo/`, so they can share dependencies within the run. Previous runs, the real store and cache, the user's active profile and shell configuration stay separate. The same selected Python executes the CLI engine from the invoking directory with system PATH, the original Rust discovery selectors and existing job/LLVM overrides. A missing Rust toolchain affects only recipes that need it. Path and environment isolation still lets trusted upstream code run with the user's permissions.
 
-Each planned package gets one top-level install attempt. An install can build, reuse, verify, publish and activate. `PASS` means the command exited successfully. `FAIL` may be caused by activation after successful publication. A later install can rebuild a dependency through the ordinary engine while the dependency's earlier result stays on record. The runner continues after ordinary install failures and stops after a source change, unsafe run path, logging or runner failure, or user interruption.
+The runner checks the isolated Store and cache parents and roots before and after attempts. It verifies ownership, modes, directory identities and managed markers without initializing missing state. During child initialization a newly created root can receive its marker. An unsafe or replaced path stops the run.
+
+An attempt counts only when the child process is created. A normal exit establishes `PASS` or `FAIL`, including an activation failure after publication. Preparation and launch failures leave the package `NOT_RUN`. User interruption of an active child gives `INTERRUPTED`. Runner-enforced shutdown leaves an unconfirmed outcome `RUNNING` with unresolved completion and any observed exit code. Source, reporting and provenance errors can fail the run while preserving an already observed package result. The runner continues after ordinary install failures. Later dependency reuse or rebuilding leaves earlier outcomes intact.
 
 | File | Contents |
 | --- | --- |
-| `run.json` | Report schema, run ID, host and selected Python, source fingerprint, requested settings, plan and exclusions |
-| `logs/NAME.log` | Command, start and finish data, merged stdout/stderr and result. Child bytes are preserved in the log. |
-| `results.jsonl` | Flushed start and terminal events. A start without a terminal event remains `RUNNING`. |
-| `summary.json`, `summary.txt` | Per-package outcomes, elapsed time, counts and failed log paths from the same result model |
+| `run.json` | Run, host, selected Python, both fingerprints, options, plan and exclusions |
+| `logs/NAME.log` | Command, available timing and outcome data, and raw merged stdout/stderr |
+| `results.jsonl` | Flushed start and finish events. A start without a finish establishes only that the child started. |
+| `summary.json`, `summary.txt` | Results, actual durations and exit codes where available, counts, failed logs and runner errors from one model |
 
-Requested job limits are separate from observed provenance. A successful attempt reports the build ID, recorded job counts and available Rust tool data when a unique matching installed record establishes them. Reused builds keep historic provenance. The source fingerprint compares launcher, engine, recipe and planned patch bytes before and after attempts. It also records the job and LLVM selections in the run fingerprint. It provides no atomic snapshot and can miss a change reverted between comparisons. The reports can identify the sources by fingerprint even when the Git revision is unknown.
+A unique matching installation record can establish the build ID, recorded job counts and Rust tool data. Reused builds retain historic provenance. The source fingerprint covers the launcher, engine, complete recipe catalog and version-specific patches in the selected plan. The execution fingerprint adds the requested names, plan, exclusions, job settings, LLVM target and diagnostics. Both are report metadata outside package identity. The runner compares sources before and after attempts and can miss a change reverted between comparisons. The Git revision can remain unknown.
 
-Exit codes are 0 for a normal run with every executable target passing, 1 for plan, install or runner failure, 2 for CLI misuse, and 130 for a handled Ctrl+C or SIGTERM. On interruption the runner signals the child CLI so it can clean up its worker session, drains output for a bounded interval and records `INTERRUPTED` and `NOT_RUN` as appropriate. It reports an incomplete shutdown or report error when detected. A forced kill, hung filesystem or host shutdown can leave only partial logs or events.
+Exit codes are 0 for success, 1 for plan, install or runner failure, 2 for misuse and 130 for handled interruption. During installation the runner signals the child CLI first and bounds worker shutdown and output draining. During report staging and publication it checks interruption through the final path check after both reports are placed. A signal observed before that boundary cancels the in-progress publication and records exit 130 where publication can complete. After the boundary, the retained reports define the exit status even if console output fails or a late signal arrives. Reports are published one file at a time. Publication or cleanup failure can leave partial evidence.
 
-Runs retain installations, profiles, downloads and reports. Disk usage can accumulate across runs. Reported free space is informational. Existing scratch cleanup still applies, and reports are published atomically per file where possible. Flush and publication do not guarantee power-loss durability.
+Runs retain installations, profiles, downloads and logs. Disk usage can accumulate. Free space is informational, and existing scratch cleanup still applies.
 
 To inspect a retained test installation, use the actual run path and the same selected Python as needed.
 
@@ -193,7 +195,7 @@ Kervlo checks the interpreter in the Meson and Android Repo launchers and the de
 
 ### Optional binary path diagnostics
 
-Add `--diagnostics` to `install`, `upgrade`, `verify`, `activate`, `rollback`, `deactivate` or `build-test`. The default skips the advisory native byte scan. Required inventory, native loader, runtime fingerprint, and script/configuration checks run in both modes.
+Add `--diagnostics` to `install`, `upgrade`, `verify`, `activate`, `rollback`, `deactivate` or `build-test`. The default skips the advisory native byte scan. Required inventory, native loader, runtime fingerprint, and script/configuration checks run in both modes. Both staging and installed audits check the full managed work and staging roots. Newly published builds receive installed verification, and the advisory scan runs only on installed artifacts once per build per command.
 
 The scan reads bounded blocks across chunk boundaries and reports up to ten distinct escaped temporary or undeclared managed prefixes per artifact. It recognizes managed build prefixes with the supported package, version and build-ID lengths. The reported bytes identify the matched prefix, without inferring an unobserved suffix or runtime use. Matches are advisory, and a requested scan I/O failure fails the operation. The switch is outside installation identity and provenance. Engine source changes still affect the engine-wide identity hash.
 
