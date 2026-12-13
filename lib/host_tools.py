@@ -8,8 +8,10 @@ import subprocess
 import sys
 import sysconfig
 from collections import deque
+from contextlib import contextmanager
 from pathlib import Path
 
+from host_permissions import require_local_filesystem, require_no_access_acl, require_private_group
 from source import digest
 from store import SYSTEM_TOOL_DIRS, require
 
@@ -20,15 +22,55 @@ PROBE_ENV = {"PATH": SYSTEM_PATH, "LC_ALL": "C"}
 GIT_PERL_MODULES = ("Digest::MD5", "File::Spec", "File::Temp", "Net::Domain", "Net::SMTP", "Time::HiRes")
 
 
-def check_host_directory(path, info):
-    require(stat.S_ISDIR(info.st_mode) and info.st_uid in (0, os.getuid()) and not info.st_mode & 0o022,
-            f"unsafe host tool directory {path}: expected a directory owned by root or your user "
-            "without group or other write permission")
+def host_path_error(path, info, kind, reason, selected):
+    types = {stat.S_IFREG: "regular file", stat.S_IFDIR: "directory", stat.S_IFLNK: "symbolic link",
+             stat.S_IFIFO: "FIFO", stat.S_IFSOCK: "socket", stat.S_IFCHR: "character device",
+             stat.S_IFBLK: "block device"}
+    origin = f" (selected path {selected})" if selected is not None and selected != path else ""
+    return ValueError(f"unsafe host {kind} {path}{origin}: {reason} "
+                      f"[type {types.get(stat.S_IFMT(info.st_mode), 'unknown')}, "
+                      f"mode {stat.S_IMODE(info.st_mode):04o}, owner UID {info.st_uid}, group GID {info.st_gid}, "
+                      f"current UID {os.getuid()}, primary GID {os.getgid()}]")
+
+
+def check_host_permissions(path, info, *, directory=False, selected=None):
+    kind = "parent/tool directory" if directory else "runtime/tool file"
+    expected = stat.S_ISDIR if directory else stat.S_ISREG
+    uid, gid = os.getuid(), os.getgid()
+    mode = info.st_mode
+    if not expected(mode):
+        reason = f"unexpected file type; expected {'a directory' if directory else 'a regular file'}"
+    elif info.st_uid not in (0, uid):
+        reason = "unexpected owner; expected root or the current user"
+    elif not directory and mode & 0o7000:
+        reason = "disallowed special file mode bits"
+    elif mode & stat.S_IWOTH:
+        reason = "other-write permission is enabled"
+    elif mode & stat.S_IWGRP:
+        try:
+            require(info.st_uid != 0, "group write on a root-owned path")
+            require(info.st_gid == gid, "group write on a path outside the current primary group")
+            require(sys.platform == "linux", "group write requires a supported Linux private-group account")
+            require(uid != 0 and uid == os.geteuid() and gid == os.getegid(),
+                    "group write requires consistent ordinary-user credentials")
+            require_private_group(uid, gid)
+            require_local_filesystem(path, info.st_dev)
+            require_no_access_acl(path)
+        except (OSError, ValueError) as error:
+            raise host_path_error(path, info, kind, f"{error}. Use a safely permissioned host tool installation.",
+                                  selected) from error
+        return
+    else:
+        return
+    raise host_path_error(path, info, kind, reason, selected)
+
+
+def check_host_directory(path, info, *, selected=None):
+    check_host_permissions(path, info, directory=True, selected=selected)
 
 
 def optional_host_absent(path):
     """Check each directory and alias before accepting an absent interpreter leaf."""
-    check_host_directory(path.parent, path.parent.stat())
     return resolve_host_path(path, optional_leaf=True) is None
 
 
@@ -37,7 +79,7 @@ def resolve_host_path(path, *, optional_leaf=False, allow_parent=False):
     require(path.is_absolute() and (allow_parent or ".." not in path.parts),
             f"expected stable absolute host path: {path}")
     parent = Path("/")
-    check_host_directory(parent, parent.lstat())
+    check_host_directory(parent, parent.lstat(), selected=path)
     remaining = deque(path.parts[1:])
     aliases = 0
     allow_missing_leaf = optional_leaf
@@ -56,8 +98,9 @@ def resolve_host_path(path, *, optional_leaf=False, allow_parent=False):
             raise
         if stat.S_ISLNK(info.st_mode):
             aliases += 1
-            require(aliases <= 40 and info.st_uid in (0, os.getuid()),
-                    f"unsafe or unresolvable host path link: {entry}")
+            if info.st_uid not in (0, os.getuid()) or aliases > 40:
+                reason = "too many link hops" if aliases > 40 else "unexpected symbolic link owner"
+                raise host_path_error(entry, info, "path link", reason, path)
             # Once the interpreter itself is a link, a missing target is an error.
             if not remaining:
                 allow_missing_leaf = False
@@ -66,7 +109,7 @@ def resolve_host_path(path, *, optional_leaf=False, allow_parent=False):
                 parent = Path("/")
             remaining.extendleft(reversed(target.parts[1:] if target.is_absolute() else target.parts))
         elif remaining:
-            check_host_directory(entry, info)
+            check_host_directory(entry, info, selected=path)
             parent = entry
         else:
             return entry
@@ -74,15 +117,21 @@ def resolve_host_path(path, *, optional_leaf=False, allow_parent=False):
 
 
 def host_file(path, *, executable=False):
-    require(path.is_absolute() and ".." not in path.parts, f"expected stable absolute host path: {path}")
-    resolved = path.resolve(strict=True)
-    for parent in {*path.parents, *resolved.parents}:
-        check_host_directory(parent, parent.stat())
-    info = resolved.stat()
-    require(stat.S_ISREG(info.st_mode) and info.st_uid in (0, os.getuid()) and not info.st_mode & 0o7022,
-            f"unsafe host runtime file {resolved}: expected a regular file owned by root or your user "
-            "without special mode bits or group or other write permission")
-    require(not executable or os.access(path, os.X_OK), f"host runtime tool is not executable: {path}")
+    try:
+        resolved = resolve_host_path(path)
+        info = resolved.lstat()
+    except FileNotFoundError as error:
+        raise FileNotFoundError(error.errno, f"missing host tool or runtime path while resolving {path}",
+                                error.filename or str(path)) from error
+    check_host_permissions(resolved, info, selected=path)
+    if executable and not os.access(path, os.X_OK):
+        raise host_path_error(resolved, info, "runtime/tool file", "host tool is not executable", path)
+    return resolved
+
+
+def host_directory(path):
+    resolved = resolve_host_path(path)
+    check_host_directory(resolved, resolved.lstat(), selected=path)
     return resolved
 
 
@@ -126,32 +175,44 @@ def check_fingerprint(item, *, executable=False):
             f"host runtime file changed: {item['path']}; rebuild against the current host tool")
 
 
+@contextmanager
+def runtime_context(kind, version=""):
+    try:
+        yield
+    except ValueError as error:
+        label = f"{kind} {version}" if version else kind
+        raise ValueError(f"external runtime {label}: {error}") from error
+
+
 def capture_runtime(name, package, host, embed=None):
     external = {}
     for kind in package["external"]:
         if kind == "perl":
-            path = "/usr/bin/perl"
-            external[kind] = {"file": fingerprint(path, executable=True), "version": perl_version(path),
-                              "minimum": package["perl_min"], "modules": perl_modules(path)}
+            with runtime_context(kind):
+                path = "/usr/bin/perl"
+                external[kind] = {"file": fingerprint(path, executable=True), "version": perl_version(path),
+                                  "minimum": package["perl_min"], "modules": perl_modules(path)}
             continue
-        require(sys.implementation.name == "cpython"
-                and {"aarch64": "arm64"}.get(platform.machine(), platform.machine()) == host["arch"],
-                f"{name} requires native CPython")
-        require(re.fullmatch(r"/[A-Za-z0-9_./+-]+", sys.executable),
-                f"{name} requires an absolute Python executable path with portable build-path characters: "
-                f"{sys.executable}")
-        library = Path(embed["library"]) if embed else python_library()
-        stdlib = Path(sysconfig.get_path("stdlib"))
-        spec = {"file": fingerprint(sys.executable, executable=True), "version": platform.python_version(),
-                "minimum": package.get("python_min", "3.9"), "arch": host["arch"],
-                "stdlib": fingerprint(stdlib / "encodings" / "__init__.py"),
-                "library": fingerprint(library) if library else None}
-        if kind == "python-embed":
-            spec.update(abi=sysconfig.get_config_var("SOABI"), prefix=sys.prefix)
-            require(spec["abi"] and spec["library"], "Vim requires an identifiable shared CPython ABI")
-        else:
-            spec["launcher"] = f"bin/{name}"
-        external[kind] = spec
+        version = platform.python_version()
+        with runtime_context(kind, version):
+            require(sys.implementation.name == "cpython"
+                    and {"aarch64": "arm64"}.get(platform.machine(), platform.machine()) == host["arch"],
+                    f"{name} requires native CPython")
+            require(re.fullmatch(r"/[A-Za-z0-9_./+-]+", sys.executable),
+                    f"{name} requires an absolute Python executable path with portable build-path characters: "
+                    f"{sys.executable}")
+            library = Path(embed["library"]) if embed else python_library()
+            stdlib = Path(sysconfig.get_path("stdlib"))
+            spec = {"file": fingerprint(sys.executable, executable=True), "version": version,
+                    "minimum": package.get("python_min", "3.9"), "arch": host["arch"],
+                    "stdlib": fingerprint(stdlib / "encodings" / "__init__.py"),
+                    "library": fingerprint(library) if library else None}
+            if kind == "python-embed":
+                spec.update(abi=sysconfig.get_config_var("SOABI"), prefix=sys.prefix)
+                require(spec["abi"] and spec["library"], "Vim requires an identifiable shared CPython ABI")
+            else:
+                spec["launcher"] = f"bin/{name}"
+            external[kind] = spec
     return external
 
 
@@ -160,19 +221,18 @@ def verify_external(requirements, host):
         return tuple(map(int, text.split(".")))
 
     for kind, spec in requirements.items():
-        path = spec["file"]["path"]
-        require(version(spec["version"]) >= version(spec["minimum"]),
-                f"{kind} at {path} is older than {spec['minimum']}")
-        check_fingerprint(spec["file"], executable=True)
-        if kind == "perl":
-            for module in spec["modules"]:
-                check_fingerprint(module)
-        else:
-            require(spec["arch"] == host["arch"], f"non-native Python recorded for {path}")
-            check_fingerprint(spec["stdlib"])
-            if spec["library"] is not None:
-                check_fingerprint(spec["library"])
-            if kind == "python-embed":
-                prefix = Path(spec["prefix"])
-                require(prefix.is_dir() and prefix.resolve().is_dir(),
-                        f"Vim's recorded Python home is missing: {prefix}")
+        with runtime_context(kind, spec["version"]):
+            path = spec["file"]["path"]
+            require(version(spec["version"]) >= version(spec["minimum"]),
+                    f"{kind} at {path} is older than {spec['minimum']}")
+            check_fingerprint(spec["file"], executable=True)
+            if kind == "perl":
+                for module in spec["modules"]:
+                    check_fingerprint(module)
+            else:
+                require(spec["arch"] == host["arch"], f"non-native Python recorded for {path}")
+                check_fingerprint(spec["stdlib"])
+                if spec["library"] is not None:
+                    check_fingerprint(spec["library"])
+                if kind == "python-embed":
+                    host_directory(Path(spec["prefix"]))

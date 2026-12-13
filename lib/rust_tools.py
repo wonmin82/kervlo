@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from audit import MACHO_MAGIC, check_elf_arch
-from host_tools import SYSTEM_PATH, check_host_directory, host_file, probe, resolve_host_path
+from host_tools import SYSTEM_PATH, host_directory, host_file, probe, resolve_host_path
 from source import digest
 from store import require
 
@@ -64,13 +64,12 @@ def tool_paths(path_list):
 
 
 def bin_paths(value):
-    directory = resolve_host_path(stable_path(value))
-    check_host_directory(directory, directory.lstat())
+    directory = host_directory(stable_path(value))
     return {name: directory / name for name in sorted(RUST_TOOLS) if present(directory / name)}
 
 
 def checked_file(path, *, executable=False):
-    return host_file(resolve_host_path(stable_path(str(path))), executable=executable)
+    return host_file(stable_path(str(path)), executable=executable)
 
 
 def same_binary(left, right):
@@ -133,8 +132,7 @@ def installed_rustup_bin(native_target):
     selector = os.environ.get("RUSTUP_TOOLCHAIN")
     if selector and selector.startswith("/"):
         return stable_path(selector) / "bin"
-    home = resolve_host_path(stable_path(os.environ.get("RUSTUP_HOME", str(Path.home() / ".rustup"))))
-    check_host_directory(home, home.lstat())
+    home = host_directory(stable_path(os.environ.get("RUSTUP_HOME", str(Path.home() / ".rustup"))))
     if not selector:
         cwd = Path.cwd()
         for directory in (cwd, *cwd.parents):
@@ -220,10 +218,8 @@ def rust_toolchain(host, inspection_tool):
     require(actual_target and actual_target[1] == target,
             f"unsupported rustc host {actual_target[1] if actual_target else 'unknown'}; expected {target}")
     try:
-        sysroot = resolve_host_path(stable_path(probe(str(tools["rustc"]), "--print", "sysroot")))
-        check_host_directory(sysroot, sysroot.lstat())
-        libdir = resolve_host_path(stable_path(probe(str(tools["rustc"]), "--print", "target-libdir")))
-        check_host_directory(libdir, libdir.lstat())
+        sysroot = host_directory(stable_path(probe(str(tools["rustc"]), "--print", "sysroot")))
+        libdir = host_directory(stable_path(probe(str(tools["rustc"]), "--print", "target-libdir")))
         require(libdir.is_relative_to(sysroot) and libdir.parts[-3:] == ("rustlib", target, "lib"),
                 f"native library directory is outside the expected sysroot: {libdir}")
     except (OSError, ValueError) as error:

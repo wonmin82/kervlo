@@ -78,7 +78,7 @@ def gcc_development(native, readelf):
     release = install = None
     try:
         for path in (cc, cxx, native["tools"]["ld"]):
-            host_file(resolve_host_path(Path(path)), executable=True)
+            host_file(Path(path), executable=True)
         release = probe(cxx, "-dumpfullversion")
         require(re.fullmatch(r"[0-9]+(?:\.[0-9]+){1,2}", release), f"unrecognized GCC version: {release!r}")
         require(probe(cc, "-dumpfullversion") == release
@@ -99,7 +99,7 @@ def gcc_development(native, readelf):
                 and re.fullmatch(r"[0-9]+(?:\.[0-9]+){0,2}", install.name)
                 and (release == install.name or release.startswith(install.name + ".")),
                 f"expected a native GCC target/version installation layout: {install}")
-        check_host_directory(install, install_real.stat())
+        check_host_directory(install_real, install_real.lstat(), selected=install)
 
         inputs = {"libgcc.a": libgcc}
         for driver, name in ((cc, "cc1"), (cxx, "cc1plus")):

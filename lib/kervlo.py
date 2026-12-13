@@ -18,7 +18,8 @@ from pathlib import Path
 from audit import Audit, output
 from build_test import run_build_test
 from gcc_tools import gcc_development
-from host_tools import SYSTEM_PATH, capture_runtime, host_file, perl_version, probe, python_library, verify_external
+from host_tools import (SYSTEM_PATH, capture_runtime, host_directory, host_file, perl_version, probe, python_library,
+                        runtime_context, verify_external)
 from removal import PRIVATE_NOTICE, clean, exact_build, release_history, remove_installations
 from resources import DEFAULT_LINK_JOBS, MAX_JOBS, Parallelism, detect_resources, parallelism, print_parallelism
 from rust_tools import RUST_TOOLS, check_cargo_config, rust_toolchain
@@ -49,6 +50,7 @@ RECIPE_LISTS = {"build", "runtime", "external", "optional_interpreters", "host",
 def system_tool(name):
     path = shutil.which(name, path=SYSTEM_PATH)
     require(path is not None, f"missing host tool {name}; provision it on the system PATH")
+    host_file(Path(path), executable=True)
     return path
 
 
@@ -86,8 +88,8 @@ def toolchain(host):
         sdk, sdk_version = "", ""
         require(Path("/usr/include/stdio.h").is_file(), "missing Linux libc development headers")
     for path in tools.values():
-        require(Path(path).is_absolute() and os.access(path, os.X_OK)
-                and re.fullmatch(r"/[A-Za-z0-9_./+-]+", path), f"unsupported host tool path: {path}")
+        require(re.fullmatch(r"/[A-Za-z0-9_./+-]+", path), f"unsupported host tool path: {path}")
+        host_file(Path(path), executable=True)
     triple = output(tools["cc"], "-dumpmachine").strip()
     target = triple.split("-", 1)[0]
     require({"aarch64": "arm64"}.get(target, target) == host["arch"], f"non-native compiler: {triple}")
@@ -268,9 +270,9 @@ def python_embedding(host):
         require(re.fullmatch(r"/[A-Za-z0-9_./+-]+", str(path))
                 and not any(part.startswith(("work-", "stage-", "bootstrap-")) for part in path.parts),
                 f"unsupported Python development path: {path}")
-    info = library.stat()
-    require(stat.S_ISREG(info.st_mode) and info.st_uid in (0, os.getuid()) and not info.st_mode & 0o022,
-            f"unsafe host Python library: {library}")
+    host_file(config_dir / "Makefile")
+    host_directory(prefix)
+    include, platform_include = host_file(include), host_file(platform_include)
     inspector = Audit(host, prefix, prefix, [], package_root=prefix)
     if host["os"] == "Linux":
         inspector.elf_arch(library)
@@ -280,6 +282,14 @@ def python_embedding(host):
     return {"library": str(library), "checksum": digest(library), "header": digest(include),
             "platform_header": digest(platform_include),
             "config": str(config_dir), "prefix": str(prefix)}
+
+
+def external_inputs(name, package, host):
+    embed = None
+    if "python-embed" in package["external"]:
+        with runtime_context("python-embed", platform.python_version()):
+            embed = python_embedding(host)
+    return embed, capture_runtime(name, package, host, embed)
 
 
 def spawn(command, environment, work):
@@ -345,7 +355,11 @@ class Builder:
 
     def visit(self, name):
         for package_name, package in dependency_order([name], self.recipes.get).items():
-            self.plan_build(package_name, package)
+            try:
+                self.plan_build(package_name, package)
+            except ValueError as error:
+                label = name if package_name == name else f"{name} dependency {package_name}"
+                raise ValueError(f"{label} build planning: {error}") from error
         return self.plan[name][0]
 
     def plan_build(self, name, package):
@@ -362,10 +376,10 @@ class Builder:
             build_host = self.native_host
         if name == "llvm" and self.host["os"] == "Linux":
             build_host = {**build_host, "gcc_installation": gcc_development(build_host, system_tool("readelf"))}
-        embed = python_embedding(self.host) if "python-embed" in package["external"] else None
+        embed, captured = external_inputs(name, package, self.host)
         if embed:
             build_host = {**build_host, "python_embed": embed}
-        external = external_requirements(capture_runtime(name, package, self.host, embed))
+        external = external_requirements(captured)
         build_options = {"extra_target": self.extra_target} if name == "llvm" else {}
         identity = {"schema": 4, "external": external, "optional_interpreters": package["optional_interpreters"],
                     "name": name, "version": package["version"], "source": sources,
@@ -688,9 +702,6 @@ def requirements(name, package, host):
         inspection_tool = paths["lipo" if host["os"] == "Darwin" else "readelf"]
         rust = rust_toolchain(host, inspection_tool)
         paths.update({tool: info["path"] for tool, info in rust.tools.items()})
-    for tool in ("perl", "pod2man", "sleep"):
-        if tool in paths:
-            host_file(Path(paths[tool]), executable=True)
     if "make" in paths:
         require(output(paths["make"], "--version").startswith("GNU Make"), f"{name} requires GNU Make")
     if "bison" in paths:
@@ -791,14 +802,14 @@ def doctor(host, name, overrides):
             status = 1
         if item["external"]:
             try:
-                embed = python_embedding(host) if "python-embed" in item["external"] else None
-                external = capture_runtime(item_name, item, host, embed)
+                _, external = external_inputs(item_name, item, host)
                 verify_external(external, host)
                 print(f"External runtime prerequisites ({item_name}): " +
                       ", ".join(f"{kind} {spec['version']} at {spec['file']['path']}"
                                 for kind, spec in external.items()))
             except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
-                print(f"External runtime prerequisite ({item_name}): {error}", file=sys.stderr)
+                label = f"{name} dependency {item_name}" if name and name != item_name else item_name
+                print(f"External runtime prerequisite ({label}): {error}", file=sys.stderr)
                 status = 1
     return status
 
