@@ -6,12 +6,13 @@ import re
 import shlex
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 from pathlib import Path
 
 from host_tools import SYSTEM_PATH, host_file, optional_host_absent
-from store import BUILD_DIR, NAME, SYSTEM_TOOL_DIRS, confined, inside, require, walk
+from store import BUILD_DIR, NAME, SYSTEM_TOOL_DIRS, UID, confined, inside, require, walk
 
 
 LINUX_ABI = re.compile(
@@ -22,9 +23,18 @@ MACHO_MAGIC = {b"\xfe\xed\xfa\xce", b"\xfe\xed\xfa\xcf", b"\xce\xfa\xed\xfe", b"
                b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca", b"\xca\xfe\xba\xbf", b"\xbf\xba\xfe\xca"}
 MACHO_SYSTEM = ("/usr/lib/", "/System/Library/Frameworks/")
 ELF_LOADERS = {"x86_64": "/lib64/ld-linux-x86-64.so.2", "arm64": "/lib/ld-linux-aarch64.so.1"}
-LLVM_I386_CRT = frozenset(Path("lib/clang/23/lib/linux") / name for name in (
+LLVM_I386_ROOT = Path("lib/clang/23/lib/linux")
+LLVM_I386_CRT = frozenset(LLVM_I386_ROOT / name for name in (
     "clang_rt.crtbegin-i386.o", "clang_rt.crtend-i386.o",
 ))
+I386_C_ABI = frozenset(("libc.so.6", "libgcc_s.so.1", "ld-linux.so.2"))
+I386_SANITIZER_ABI = I386_C_ABI | {"libdl.so.2", "librt.so.1", "libpthread.so.0", "libstdc++.so.6"}
+LLVM_I386_SHARED = {
+    LLVM_I386_ROOT / "libclang_rt.asan-i386.so": I386_SANITIZER_ABI | {"libm.so.6"},
+    LLVM_I386_ROOT / "libclang_rt.ubsan_standalone-i386.so": I386_SANITIZER_ABI | {"libm.so.6"},
+    LLVM_I386_ROOT / "libclang_rt.ubsan_minimal-i386.so": I386_C_ABI,
+    LLVM_I386_ROOT / "libclang_rt.scudo_standalone-i386.so": I386_C_ABI | {"libpthread.so.0", "libdl.so.2"},
+}
 
 
 def output(*command):
@@ -114,6 +124,161 @@ def parse_elf_versions(info, file):
                     versions[name] = "WEAK" in bits
                 requirements[group[1]] = versions
     return requirements, definitions
+
+
+def i386_dynamic(stream, size, logical):
+    """Read the loader's dynamic table and tie it to the sections GNU readelf examines."""
+    malformed = f"malformed ELF32 structures in LLVM target runtime: {logical}"
+
+    def block(offset, length):
+        require(0 <= offset <= size and 0 <= length <= size - offset, malformed)
+        stream.seek(offset)
+        payload = stream.read(length)
+        require(len(payload) == length, malformed)
+        return payload
+
+    def table(offset, count, fmt):
+        entry = struct.Struct(fmt)
+        return list(entry.iter_unpack(block(offset, count * entry.size)))
+
+    ident, kind, machine, version, entry, phoff, shoff, flags, ehsize, phsize, phnum, shsize, shnum, names = (
+        struct.unpack("<16sHHIIIIIHHHHHH", block(0, 52)))
+    require(ident[:7] == b"\x7fELF\x01\x01\x01" and ident[7] in (0, 3) and ident[8:] == b"\0" * 8
+            and (kind, machine, version, entry, flags) == (3, 3, 1, 0, 0),
+            f"expected a little-endian ELF32 i386 shared library with no entry point: {logical}")
+    require((ehsize, phsize, shsize) == (52, 32, 40) and phoff >= ehsize and phnum > 0
+            and shoff >= phoff + phnum * phsize and 0 < names < shnum < 0xff00, malformed)
+    programs = table(phoff, phnum, "<8I")
+    loads = [segment for segment in programs if segment[0] == 1]  # PT_LOAD
+    dynamic = [segment for segment in programs if segment[0] == 2]  # PT_DYNAMIC
+    require(loads and len(dynamic) == 1 and all(p[0] != 3 for p in programs),
+            f"missing load/dynamic segments or unexpected ELF interpreter: {logical}")
+    for kind, offset, address, _, length, memory, permissions, align in programs:
+        require(offset + length <= size and address + memory <= 2**32
+                and (align <= 1 or (align & (align - 1)) == 0), malformed)
+        if kind == 1:
+            require(length <= memory and (align <= 1 or address % align == offset % align)
+                    and permissions & 3 != 3, malformed)
+        # PT_GNU_STACK must not request an executable stack.
+        require(kind != 0x6474e551 or not permissions & 1, malformed)
+
+    def mapped(address, offset, length):
+        return any(address - p[2] == offset - p[1] and p[1] <= offset <= offset + length <= p[1] + p[4]
+                   for p in loads)
+
+    sections = table(shoff, shnum, "<10I")
+    require(sections[0] == (0,) * 10 and sections[names][1] == 3, malformed)  # SHT_STRTAB
+    strings = block(*sections[names][4:6])
+    require(strings.startswith(b"\0") and strings.endswith(b"\0"), malformed)
+    for name, kind, bits, address, offset, length, link, _, align, entsize in sections:
+        require(name < len(strings) and link < shnum and (align <= 1 or (align & (align - 1)) == 0)
+                and address + length <= 2**32 and (not entsize or length % entsize == 0), malformed)
+        if kind != 8:  # SHT_NOBITS occupies memory only.
+            require(offset + length <= size and (not bits & 2 or mapped(address, offset, length)), malformed)
+
+    def section(kind):
+        found = [item for item in sections if item[1] == kind]
+        require(len(found) == 1, malformed)
+        return found[0]
+
+    dyn = section(6)  # SHT_DYNAMIC
+    sym = section(11)  # SHT_DYNSYM
+    strtab = sections[dyn[6]]
+    require(dyn[3:6] == (dynamic[0][2], dynamic[0][1], dynamic[0][4]) and dynamic[0][4] == dynamic[0][5]
+            and 0 < dyn[5] <= 64 * 1024 and dyn[9] == 8 and sym[6] == dyn[6] and strtab[1] == 3
+            and 0 < strtab[5] <= 4 * 1024 * 1024 and 0 < sym[5] <= 16 * 65536
+            and sym[9] == 16 and all(item[2] & 2 for item in (dyn, sym, strtab)), malformed)
+    tags = {}
+    terminated = False
+    for tag, value in table(dyn[4], dyn[5] // 8, "<II"):
+        require((not terminated or tag == 0) and (tag != 0 or value == 0), malformed)
+        if tag == 0:
+            terminated = True
+        else:
+            tags.setdefault(tag, []).append(value)
+    require(terminated and all(tag == 1 or len(values) == 1 for tag, values in tags.items())
+            and tags.get(5) == [strtab[3]] and tags.get(10) == [strtab[5]]
+            and tags.get(6) == [sym[3]] and tags.get(11) == [16], malformed)
+    # Every table used by the loader must refer to file-backed load data.
+    for pointer, length in ((3, None), (4, None), (7, 8), (12, None), (13, None), (17, 18), (23, 2),
+                            (25, 27), (26, 28), (36, 35), (0x6ffffef5, None)):
+        if pointer in tags or length in tags:
+            address = tags.get(pointer, [-1])[0]
+            count = tags.get(length, [1 if length is None else -1])[0]
+            require(count >= 0 and any(p[2] <= address < p[2] + p[4] and address + count <= p[2] + p[4]
+                                       and (pointer not in (12, 13) or p[6] & 1)
+                                       for p in loads), malformed)
+    for pointer, length, entsize, width in ((7, 8, 9, 12), (17, 18, 19, 8), (36, 35, 37, 4)):
+        if entsize in tags:
+            require(tags[entsize] == [width], malformed)
+        if pointer in tags:
+            require(entsize in tags and tags[length][0] % width == 0, malformed)
+    if 23 in tags:
+        require(tags.get(20) in ([7], [17]) and tags[2][0] % (12 if tags[20] == [7] else 8) == 0, malformed)
+    for tag, kind in ((0x6ffffff0, 0x6fffffff), (0x6ffffffc, 0x6ffffffd), (0x6ffffffe, 0x6ffffffe)):
+        if tag in tags or any(item[1] == kind for item in sections):
+            version_section = section(kind)
+            link = sections.index(sym) if tag == 0x6ffffff0 else dyn[6]
+            require(tags.get(tag) == [version_section[3]] and version_section[2] & 2
+                    and version_section[6] == link and version_section[5] > 0, malformed)
+            if tag == 0x6ffffff0:
+                require(version_section[9] == 2 and version_section[5] * 8 == sym[5], malformed)
+    return tags, block(*strtab[4:6])
+
+
+def check_i386_shared_runtime(file, logical, expected, allowed, image, prefix):
+    def same_file(found):
+        return (stat.S_ISREG(found.st_mode) and os.path.samestat(found, expected) and found.st_uid == UID
+                and found.st_nlink == 1 and found.st_mode == expected.st_mode and not found.st_mode & 0o7222
+                and (found.st_size, found.st_mtime_ns) == (expected.st_size, expected.st_mtime_ns))
+
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    with os.fdopen(os.open(file, flags), "rb") as stream:
+        fd = stream.fileno()
+        require(same_file(os.fstat(fd)), f"unsafe or replaced LLVM target runtime: {logical}")
+        tags, strings = i386_dynamic(stream, expected.st_size, logical)
+        result = subprocess.run(["readelf", "-W", "-h", "-l", "-S", "-d", "-V", "-L", "--dyn-syms",
+                                 f"/proc/self/fd/{fd}"], capture_output=True, pass_fds=(fd,),
+                                text=True, encoding="utf-8", errors="replace", env={**os.environ, "LC_ALL": "C"})
+        require(same_file(os.fstat(fd)) and same_file(file.lstat()) and confined(file, image) == file,
+                f"LLVM target runtime changed during inspection: {logical}")
+    # Standard linker tags only. DT_DEBUG, audit/filter hooks and unrecognized loader features fail closed.
+    standard = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 23, 24, 25,
+                26, 27, 28, 29, 30, 35, 36, 37, 0x6ffffef5, 0x6ffffff0, *range(0x6ffffff9, 0x70000000)}
+    require(tags.keys() <= standard and not tags.get(30, [0])[0] & ~0x1b
+            and not tags.get(0x6ffffffb, [0])[0] & ~0x9,
+            f"unsupported loader hook or flags in LLVM target runtime: {logical}")
+    require(strings.startswith(b"\0") and strings.endswith(b"\0"), f"invalid dynamic string table: {logical}")
+
+    def names(tag):
+        values = []
+        for offset in tags.get(tag, []):
+            require(0 < offset < len(strings) and strings[offset] != 0, f"invalid dynamic string: {logical}")
+            values.append(strings[offset:strings.index(b"\0", offset)].decode("ascii"))
+        return values
+
+    needed = names(1)
+    require(len(needed) == len(set(needed)) and set(needed) <= allowed,
+            f"unapproved i386 target ABI dependency in {logical}: {needed}")
+    require(names(14) in ([], [file.name]), f"LLVM target runtime SONAME mismatch: {logical}")
+    # The pinned recipe passes this single install RPATH to nested stage-3 CMake builds.
+    search = names(15) + names(29)
+    if search:
+        own = Path("lib/kervlo-cxx")
+        require(search == [str(prefix / own)], f"unsupported LLVM target runtime search path: {logical}: {search}")
+        directory = image / own
+        require(confined(directory, image) == directory and directory.is_dir()
+                and not any(os.path.lexists(directory / name) for name in needed),
+                f"LLVM target runtime search path could select a managed provider: {logical}")
+    require(result.returncode == 0 and not result.stderr,
+            f"cannot inspect LLVM target runtime {logical}: {result.stderr.strip() or result.returncode}")
+    require(all(label in result.stdout for label in ("ELF Header:", "Program Headers:", "Section Headers:",
+                "Dynamic section at offset", "Symbol table")) and "<corrupt>" not in result.stdout
+            and "<no-strings>" not in result.stdout, f"incomplete GNU readelf metadata: {logical}")
+    requirements, _ = parse_elf_versions(result.stdout, logical)
+    require(requirements.keys() <= set(needed)
+            and (0x6ffffff0 in tags) == ("Version symbols section" in result.stdout)
+            and (0x6ffffffe in tags) == bool(requirements), f"invalid i386 symbol version metadata: {logical}")
 
 
 class Audit:
@@ -421,13 +586,14 @@ class Audit:
                     f"installed Python launcher differs from its recorded interpreter: {launcher}")
         pending = set(self.optional)
         build = BUILD_DIR.fullmatch(self.prefix.name)
-        crt_paths = ()
+        crt_paths, shared_paths = (), {}
         if (self.os, self.arch, self.package) == ("Linux", "x86_64", "llvm") and build and build[1] == "23.1.7":
-            crt_paths = LLVM_I386_CRT
+            crt_paths, shared_paths = LLVM_I386_CRT, LLVM_I386_SHARED
         public = set()
-        if pending or crt_paths:
+        if pending or crt_paths or shared_paths:
             targets = ([image / "bin" / name for name in exports["bin"]]
-                       + [image / "share/kervlo" / name for name in exports["helpers"]])
+                       + [image / "share/kervlo" / name for name in exports["helpers"]]
+                       + [image / name for name in exports["man"] if shared_paths])
             for target in targets:
                 info = confined(target, image).stat()
                 public.add((info.st_dev, info.st_ino))
@@ -435,20 +601,26 @@ class Audit:
             relative = file.relative_to(image)
             logical = self.prefix / relative
             target_crt = relative in crt_paths
-            if target_crt:
+            target_shared = shared_paths.get(relative)
+            if target_crt or target_shared:
+                label = "LLVM CRT" if target_crt else "LLVM target runtime"
                 require(stat.S_ISREG(info.st_mode) and confined(file, image) == file,
-                        f"LLVM CRT must be a confined regular file: {logical}")
+                        f"{label} must be a confined regular file: {logical}")
                 require((info.st_dev, info.st_ino) not in public,
-                        f"LLVM CRT cannot be a public export target: {logical}")
+                        f"{label} cannot be a public export target: {logical}")
             if not stat.S_ISREG(info.st_mode):
                 continue
-            with file.open("rb") as stream:
-                magic = stream.read(4)
+            if target_shared:
+                check_i386_shared_runtime(file, logical, info, target_shared, image, self.prefix)
+                magic = b"\x7fELF"
+            else:
+                with file.open("rb") as stream:
+                    magic = stream.read(4)
             native = magic == b"\x7fELF" or magic in MACHO_MAGIC
             if target_crt:
                 require(magic == b"\x7fELF", f"LLVM CRT is not an ELF object: {logical}")
                 check_i386_crt(file, logical, info.st_size)
-            elif magic == b"\x7fELF":
+            elif magic == b"\x7fELF" and not target_shared:
                 self.elf(file, logical)
             elif magic in MACHO_MAGIC:
                 self.macho(file, logical)
