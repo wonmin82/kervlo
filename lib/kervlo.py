@@ -16,11 +16,12 @@ import tarfile
 from pathlib import Path
 
 from audit import Audit, output
+from build_test import run_build_test
 from host_tools import SYSTEM_PATH, capture_runtime, host_file, perl_version, probe, python_library, verify_external
 from removal import PRIVATE_NOTICE, clean, exact_build, release_history, remove_installations
 from resources import DEFAULT_LINK_JOBS, MAX_JOBS, Parallelism, detect_resources, parallelism, print_parallelism
 from rust_tools import RUST_TOOLS, check_cargo_config, rust_toolchain
-from source import archive, digest, extract, https, metadata
+from source import archive, digest, engine_digests, extract, https, metadata, patch_path
 from store import (
     ID, NAME, RECORD, VERSION, Store, checked, confined, directory, exists,
     exports, external_requirements, identity_hash, inventory, matches, mode_safe_home, optional_interpreters, ref,
@@ -279,21 +280,45 @@ def python_embedding(host):
 
 
 def spawn(command, environment, work):
-    child = subprocess.Popen(command, env=environment, cwd=work, start_new_session=True)
-    try:
-        status = child.wait()
-    except BaseException:
-        with contextlib.suppress(ProcessLookupError):
-            os.killpg(child.pid, signal.SIGTERM)
+    child = None
+    deferred = False
+
+    def defer_interruption(_signum, _frame):
+        nonlocal deferred
+        deferred = True
+
+    # Keep the worker handle if a signal arrives while the isolated session starts.
+    with contextlib.ExitStack() as handlers:
+        previous = {}
+        for signum in (signal.SIGINT, signal.SIGTERM):
+            previous[signum] = signal.signal(signum, defer_interruption)
+            handlers.callback(signal.signal, signum, previous[signum])
         try:
-            child.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            with contextlib.suppress(ProcessLookupError):
-                os.killpg(child.pid, signal.SIGKILL)
-            child.wait()
-        with contextlib.suppress(ProcessLookupError):
-            os.killpg(child.pid, signal.SIGKILL)
-        raise
+            child = subprocess.Popen(command, env=environment, cwd=work, start_new_session=True)
+            for signum, handler in previous.items():
+                signal.signal(signum, handler)
+            if deferred:
+                raise KeyboardInterrupt
+            status = child.wait()
+        except BaseException:
+            for signum in previous:
+                signal.signal(signum, defer_interruption)
+            if child is not None:
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(child.pid, signal.SIGTERM)
+                try:
+                    child.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    with contextlib.suppress(ProcessLookupError):
+                        os.killpg(child.pid, signal.SIGKILL)
+                    try:
+                        child.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        print("kervlo: worker did not exit after escalation; cleanup may be incomplete",
+                              file=sys.stderr)
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(child.pid, signal.SIGKILL)
+            raise
     if status:
         with contextlib.suppress(ProcessLookupError):
             os.killpg(child.pid, signal.SIGTERM)
@@ -301,7 +326,7 @@ def spawn(command, environment, work):
 
 
 class Builder:
-    def __init__(self, store, host, recipes, overrides):
+    def __init__(self, store, host, recipes, overrides, *, diagnostics=False):
         require(re.fullmatch(r"/[A-Za-z0-9_./+-]+", sys.executable),
                 "build Python interpreter path must use portable path characters")
         self.store = store
@@ -309,9 +334,9 @@ class Builder:
         self.native_host = None
         self.recipes = recipes
         self.overrides = overrides
+        self.diagnostics = diagnostics
         self.extra_target = llvm_extra_target(host)
-        self.engine = {file.relative_to(ROOT).as_posix(): digest(file) for file in
-                       sorted([ROOT / "bin/kervlo", *ROOT.glob("lib/*.py"), ROOT / "lib/build.sh"])}
+        self.engine = engine_digests(ROOT)
         self.plan = {}
         self.verified = set()
 
@@ -325,9 +350,7 @@ class Builder:
                         for kind in ("build", "runtime")}
         patches = {}
         for patch in package["patch"]:
-            path = ROOT / "patches" / name / package["version"] / patch
-            require(path.is_file() and not path.is_symlink() and inside_repo(path), f"missing patch: {path}")
-            patches[patch] = digest(path)
+            patches[patch] = digest(patch_path(ROOT, name, package["version"], patch))
         sources = [(package["url"], package["sha256"]), *(item.rsplit(" ", 1) for item in package["extra"])]
         build_host = {**self.host, "python": [sys.executable, platform.python_version()]}
         if needs_native(package):
@@ -359,7 +382,7 @@ class Builder:
                 return
             needed.add(build)
             if exists(self.store.prefix(build)):
-                verify_builds(self.store, [build], self.host, self.verified)
+                verify_builds(self.store, [build], self.host, self.verified, diagnostics=self.diagnostics)
                 print(f"reuse {build[0]} {build[1]} {build[2]}", file=sys.stderr)
                 return
             identity = self.plan[build[0]][1]
@@ -388,7 +411,7 @@ class Builder:
             verify_external(identity["external"], self.host)
             direct = [ref(list(item)) for item in identity["runtime"]]
             used = direct + [ref(list(item)) for item in identity["build_only"]]
-            verify_builds(self.store, used, self.host, self.verified)
+            verify_builds(self.store, used, self.host, self.verified, diagnostics=self.diagnostics)
             runtime = [self.store.prefix(item) for item in self.store.dependencies(direct)]
             prefix = self.store.prefix(build)
             directory(prefix.parent, True, private=True)
@@ -423,10 +446,9 @@ class Builder:
             target.mkdir()
             env[f"KERVLO_EXTRA_{index}"] = str(extract(extra, target, single_root=False))
         for patch, expected in identity["patches"].items():
-            patch_path = ROOT / "patches" / build[0] / build[1] / patch
-            require(inside_repo(patch_path) and not patch_path.is_symlink()
-                    and digest(patch_path) == expected, f"patch changed during planning: {patch_path}")
-            with patch_path.open("rb") as stream:
+            path = patch_path(ROOT, build[0], build[1], patch)
+            require(digest(path) == expected, f"patch changed during planning: {path}")
+            with path.open("rb") as stream:
                 subprocess.run([tools["patch"], "-p1", "-f"], stdin=stream, cwd=source, env=env, check=True)
         recipe_path = ROOT / "packages" / f"{build[0]}.sh"
         require(not recipe_path.is_symlink() and digest(recipe_path) == identity["recipe"],
@@ -457,7 +479,8 @@ class Builder:
         files = inventory(image, seal=True)
         self.store.export_targets(image, declared, package=build[0])
         Audit(self.host, image, prefix, runtime, package_root=self.store.packages, external=identity["external"],
-              package=build[0], optional=identity["optional_interpreters"]).inspect(image, [work, stage], declared)
+              package=build[0], optional=identity["optional_interpreters"]).inspect(
+                  image, [work, stage], declared, diagnostics=self.diagnostics)
         write_data(image / RECORD, {"schema": 2, "build": build, "identity": identity,
                                     "exports": declared, "files": files, "provenance": provenance})
         (image / RECORD).chmod(0o400)
@@ -553,11 +576,7 @@ class Builder:
         return env
 
 
-def inside_repo(path):
-    return ROOT in path.resolve(strict=True).parents
-
-
-def verify_builds(store, builds, host, verified=None):
+def verify_builds(store, builds, host, verified=None, *, diagnostics=False):
     if verified is None:
         verified = set()
     dependencies = store.dependencies(build for build in builds if build not in verified)
@@ -599,7 +618,7 @@ def verify_builds(store, builds, host, verified=None):
         forgotten = [store.root / "state/staging", store.root.parent.parent / ".cache/kervlo/work"]
         Audit(host, prefix, prefix, runtime, package_root=store.packages, external=identity.get("external"),
               package=build[0], optional=identity.get("optional_interpreters")).inspect(
-                  prefix, forgotten, record["exports"])
+                  prefix, forgotten, record["exports"], diagnostics=diagnostics)
         verified.add(build)
 
 
@@ -760,6 +779,7 @@ def arguments():
     commands = parser.add_subparsers(dest="command", required=True)
     for command, help_text in {
         "list": "list recipe, installed and active versions",
+        "build-test": "run sequential installs in a fresh test HOME and retain results",
         "doctor": "inspect build and runtime prerequisites for the catalog or one package",
         "check": "read upstream release metadata without changing Kervlo state",
         "install": "install the reviewed pin and activate its exports",
@@ -779,13 +799,16 @@ def arguments():
             child.add_argument("name", metavar="NAME", nargs="?")
         if command in ("install", "upgrade", "activate", "rollback", "verify"):
             child.add_argument("name", metavar="NAME")
-        if command == "deactivate":
-            child.add_argument("names", metavar="NAME", nargs="+")
+        if command in ("deactivate", "build-test"):
+            child.add_argument("names", metavar="NAME", nargs="+" if command == "deactivate" else "*")
+        if command in ("install", "upgrade", "verify", "activate", "rollback", "deactivate", "build-test"):
+            child.add_argument("--diagnostics", action="store_true",
+                               help="scan native binaries for advisory path references")
         if command == "activate":
             child.add_argument("build_id", metavar="BUILD-ID")
         if command == "verify":
             child.add_argument("build_id", metavar="BUILD-ID", nargs="?")
-        if command in ("install", "upgrade", "doctor"):
+        if command in ("install", "upgrade", "doctor", "build-test"):
             child.add_argument("-j", "--jobs", metavar="N", type=job_count,
                                help="override general compile jobs or LLVM's total stage job limit")
             child.add_argument("--link-jobs", metavar="N", type=job_count,
@@ -810,7 +833,7 @@ def arguments():
                 parser.error("remove --all does not accept a build ID")
         elif args.name is None or args.build_id is None or args.dry_run or args.yes:
             parser.error("use remove NAME BUILD-ID or remove [NAME] --all with optional --dry-run or --yes")
-    names = args.names if args.command == "deactivate" else [getattr(args, "name", None)]
+    names = args.names if args.command in ("deactivate", "build-test") else [getattr(args, "name", None)]
     seen = set()
     for name in names:
         if name is None:
@@ -833,12 +856,19 @@ def main():
     args = arguments()
     command = args.command
     host = host_platform()
-    overrides = job_overrides(args) if command in ("install", "upgrade", "doctor") else None
+    overrides = job_overrides(args) if command in ("install", "upgrade", "doctor", "build-test") else None
     if command == "doctor":
         return doctor(host, args.name, overrides)
     if command == "check":
         return check_updates(catalog())
     home = mode_safe_home()
+    if command == "build-test":
+        recipes = catalog()
+        excluded = {name: item for name, item in recipes.items() if "disabled" in item} if not args.names else {}
+        targets = args.names or [name for name in recipes if name not in excluded]
+        plan = dependency_order(targets, recipes.get)
+        require(plan, "build-test has no executable targets")
+        return run_build_test(ROOT, home, host, args, overrides, recipes, plan, excluded)
     if command == "install-cli":
         install_cli(home)
         return 0
@@ -860,11 +890,11 @@ def main():
             if args.build_id is None:
                 builds = [build for build, _ in store.builds(args.name)]
                 require(builds, f"no installed builds of {args.name}")
-                verify_builds(store, builds, host)
+                verify_builds(store, builds, host, diagnostics=args.diagnostics)
                 print(f"verified {len(builds)} installation(s) of {args.name}")
             else:
                 build = exact_build(store, args.name, args.build_id)
-                verify_builds(store, [build], host)
+                verify_builds(store, [build], host, diagnostics=args.diagnostics)
                 print(f"verified {args.name} build {args.build_id}")
             return 0
         if command == "list":
@@ -892,7 +922,7 @@ def main():
         if building:
             if command == "upgrade":
                 require(args.name in selected, f"{args.name} is not active; use install first")
-            builder = Builder(store, host, recipes, overrides)
+            builder = Builder(store, host, recipes, overrides, diagnostics=args.diagnostics)
             build = builder.visit(args.name)
             builder.install(build)
             declared = store.record(build)["exports"]
@@ -927,11 +957,13 @@ def main():
         else:
             require(any(store.record(build)["exports"].values()), f"{args.name} has no public exports")
             if selected.get(args.name) == build:
-                verify_builds(store, [build], host, builder.verified if building else None)
+                verify_builds(store, [build], host, builder.verified if building else None,
+                              diagnostics=args.diagnostics)
                 print(f"{args.name} already active at {build[2]}")
                 return 0
             selected[args.name] = build
-        verify_builds(store, selected.values(), host, builder.verified if building else None)
+        verify_builds(store, selected.values(), host, builder.verified if building else None,
+                      diagnostics=args.diagnostics)
         print(f"active profile {store.activate(selected.values(), active)}")
         return 0
 

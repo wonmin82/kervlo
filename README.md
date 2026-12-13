@@ -18,6 +18,8 @@ Use `doctor` for catalog-wide diagnostics or pass a package name to check the pr
 
 Kervlo chooses build jobs from visible CPU limits. Preview the detected limits and an override with `kervlo doctor llvm -j 8 --link-jobs 2`. See the [parallel build policy](docs/usage.md#parallel-builds) for container limits and override precedence.
 
+Run `kervlo build-test git repo` for a focused native install test, or `kervlo build-test` for the available catalog. Each run keeps its own HOME, installations, cache and reports. See the [build-test guide](docs/usage.md#native-build-tests).
+
 Use `kervlo verify NAME` to inspect all installed builds of a package or `kervlo verify NAME BUILD-ID` to inspect one build and its recorded runtime dependencies. Get the full build ID from `kervlo list`.
 
 Preview `kervlo remove NAME --all --dry-run`, `kervlo autoremove --dry-run`, `kervlo remove --all --dry-run` or `kervlo purge --dry-run` before removing installations. See the [removal scopes and confirmation rules](docs/usage.md#remove-installations-and-reset-the-store).

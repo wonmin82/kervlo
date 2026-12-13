@@ -304,3 +304,18 @@ The later logs also report an informational path in `libcurl.so.4.8.0`. Curl's v
 | R103–R105 | Check Git HTTPS, manuals, Perl helpers and `git p4` in Python 3-only and mixed-Python environments. Test Perforce use separately. Confirm Git's normal operations without Perforce. | Pending |
 | R106 and R72 | Capture the actual libcurl and OpenSSL string and binary section, distinguish build diagnostics from CA or loader inputs, and test certificate/resource lookup and HTTPS after the scratch trees are removed. | Pending |
 | Downstream and prior checks | Install Repo, initialize and verify the client, and record the maintainer's signature evidence for Repo 2.65. Retain the earlier R01–R96 native cases. | Pending |
+
+### Integrated Git and build-test retest
+
+The latest user log reached Git's Cargo archive and then failed to link the HTTP helpers. Git's Makefile derives library search paths from `CURLDIR` but still queries `curl-config --libs` for `CURL_LDFLAGS` and `--vernum` for the IMAP branch. With the tool absent from the worker PATH, the HTTP helper links lacked the curl flags and reported undefined symbols. The recipe verifies the exact managed curl-config artifact and its version and shared linker output before Make. Both Make phases get the managed `CURL_CONFIG`, `CURLDIR` and verified `CURL_LDFLAGS`. The pinned include path still comes from `CURLDIR`. The user's log also reported fuzz on the Cargo patch; the updated hunk uses balanced context from the pinned Makefile. No subsequent native linkage, install, activation or no-fuzz result has been observed. [Git Makefile](https://github.com/git/git/blob/v2.56.1/Makefile#L1800-L1835), [curl-config template](https://github.com/curl/curl/blob/curl-8_24_0/curl-config.in#L134-L162).
+
+On a disposable non-root host, use `kervlo doctor git`, `kervlo build-test git repo` and then `kervlo build-test` as applicable. Use the actual run HOME and `verify ... --diagnostics` for retained OpenSSL and libcurl builds. Document the checkout, platform, run ID and outputs.
+
+| Scope | Pending native verification |
+| --- | --- |
+| Git and Repo | Check actual Rust selection, managed curl-config output and HTTP helper link, Cargo patch with no fuzz, activation, Git HTTPS, manuals, helpers and optional Python 3 git-p4. Install Repo and verify its client separately. Keep maintainer signature evidence for Repo 2.65 pending. |
+| Rust discovery | Cover system, Homebrew, activated rustup and mise and explicit real binary paths. Check unsafe group-writable ancestors, PATH shadowing, mismatched pairs and unresolved shims. Verify exact reuse without Rust. |
+| Optional diagnostics | Compare default and requested scanning with the same build inputs. Check chunk boundaries, escaping and the report limit. Identify the actual OpenSSL/libcurl strings and check CA, provider, TLS and resource lookup after scratch cleanup. |
+| Test execution and recovery | Cover catalog selection, dependencies and disabled recipes, independent run stores, a failed attempt followed by a successful dependency retry inside another install, activation failures, raw logs, write failures, source changes, Ctrl+C, SIGTERM and workers retaining output pipes. Confirm partial events and summaries reflect actual results. |
+
+The implementation and static checks do not establish native build completion, runtime acceptance or merge readiness. Keep applicable earlier retests on Linux and macOS ARM64 and x86-64.

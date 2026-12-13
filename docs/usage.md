@@ -31,6 +31,7 @@ The optional `install-cli` command creates a symlink from `~/.local/bin/kervlo` 
 | `list` | Print recipe pins, unavailable recipes, installed build IDs and active builds | No |
 | `doctor [NAME] [-j N] [--link-jobs N]` | Inspect prerequisites and preview CPU-based job limits for the catalog or a dependency graph | No |
 | `check` | Read upstream release metadata and report newer candidates or failed lookups | No |
+| `build-test [NAME ...] [-j N] [--link-jobs N] [--diagnostics]` | Test ordinary installing in a new private HOME and retain results | Test run only |
 | `install NAME [-j N] [--link-jobs N]` | Build or reuse the reviewed pin, then activate its declared exports | Yes |
 | `upgrade NAME [-j N] [--link-jobs N]` | Require an active package, build or reuse the reviewed pin and switch exports after verification | Yes |
 | `activate NAME BUILD-ID` | Publish a profile using a verified installed build and its declared exports | Yes |
@@ -57,7 +58,7 @@ Exit status 0 indicates success. Status 1 indicates an unsupported environment, 
 
 ## Parallel builds
 
-`doctor` shows visible CPU limits, shared automatic build jobs, the default LLVM link pool, and effective settings for the selected recipes. `install`, `upgrade`, and `doctor` support `-j N` or `--jobs N` and `--link-jobs N`. Each value resolves independently in this order.
+`doctor` shows visible CPU limits, shared automatic build jobs, the default LLVM link pool, and effective settings for the selected recipes. `install`, `upgrade`, `doctor` and `build-test` support `-j N` or `--jobs N` and `--link-jobs N`. Each value resolves independently in this order.
 
 1. Command-line option.
 2. Nonempty `KERVLO_JOBS` or `KERVLO_LINK_JOBS`, respectively.
@@ -86,12 +87,50 @@ General packages and LLVM use the same CPU default. LLVM's `-j` limits the total
 
 Each new native build rereads CPU limits just before the worker starts. The console shows the effective settings and their sources. Results can differ from an earlier `doctor` preview. To preview default jobs with both overrides unset, run `(unset KERVLO_JOBS KERVLO_LINK_JOBS; kervlo doctor llvm)`. A reused installation reports reuse and keeps its original provenance.
 
+## Native build tests
+
+Run these commands yourself in a suitable non-root native environment.
+
+```bash
+kervlo build-test git repo
+kervlo build-test
+kervlo build-test --diagnostics
+kervlo build-test llvm -j 8 --link-jobs 2
+```
+
+The runner plans the selected packages and all their build and runtime dependencies in deterministic dependency-first order. With no names it selects the available catalog and records independent disabled recipes as `SKIPPED`. Unknown or explicitly disabled names, missing or disabled dependencies, cycles and an empty executable plan fail before run creation. Invalid or duplicate names are CLI errors.
+
+Each run creates a private timestamped directory under `~/kervlo-test-runs/`. Ordinary `install` commands use that run's `home/.local/kervlo/` and `home/.cache/kervlo/`, so they can share dependencies within the run. Previous runs, the real store and cache, the user's active profile and shell configuration stay separate. The same selected Python executes the CLI engine from the invoking directory with system PATH, the original Rust discovery selectors and existing job/LLVM overrides. A missing Rust toolchain affects only recipes that need it. Path and environment isolation still lets trusted upstream code run with the user's permissions.
+
+Each planned package gets one top-level install attempt. An install can build, reuse, verify, publish and activate. `PASS` means the command exited successfully. `FAIL` may be caused by activation after successful publication. A later install can rebuild a dependency through the ordinary engine while the dependency's earlier result stays on record. The runner continues after ordinary install failures and stops after a source change, unsafe run path, logging or runner failure, or user interruption.
+
+| File | Contents |
+| --- | --- |
+| `run.json` | Report schema, run ID, host and selected Python, source fingerprint, requested settings, plan and exclusions |
+| `logs/NAME.log` | Command, start and finish data, merged stdout/stderr and result. Child bytes are preserved in the log. |
+| `results.jsonl` | Flushed start and terminal events. A start without a terminal event remains `RUNNING`. |
+| `summary.json`, `summary.txt` | Per-package outcomes, elapsed time, counts and failed log paths from the same result model |
+
+Requested job limits are separate from observed provenance. A successful attempt reports the build ID, recorded job counts and available Rust tool data when a unique matching installed record establishes them. Reused builds keep historic provenance. The source fingerprint compares launcher, engine, recipe and planned patch bytes before and after attempts. It also records the job and LLVM selections in the run fingerprint. It provides no atomic snapshot and can miss a change reverted between comparisons. The reports can identify the sources by fingerprint even when the Git revision is unknown.
+
+Exit codes are 0 for a normal run with every executable target passing, 1 for plan, install or runner failure, 2 for CLI misuse, and 130 for a handled Ctrl+C or SIGTERM. On interruption the runner signals the child CLI so it can clean up its worker session, drains output for a bounded interval and records `INTERRUPTED` and `NOT_RUN` as appropriate. It reports an incomplete shutdown or report error when detected. A forced kill, hung filesystem or host shutdown can leave only partial logs or events.
+
+Runs retain installations, profiles, downloads and reports. Disk usage can accumulate across runs. Reported free space is informational. Existing scratch cleanup still applies, and reports are published atomically per file where possible. Flush and publication do not guarantee power-loss durability.
+
+To inspect a retained test installation, use the actual run path and the same selected Python as needed.
+
+```bash
+run="$HOME/kervlo-test-runs/<actual-run-id>"
+HOME="$run/home" kervlo verify openssl --diagnostics
+HOME="$run/home" kervlo verify libcurl --diagnostics
+```
+
 ## Host Rust for Git
 
 A new build of Git 2.56.1 needs both Cargo and rustc from one installed native toolchain. The same prerequisite applies when building Git for Android Repo. Use `kervlo doctor git` or `kervlo doctor repo` to see the selected executables, versions, native target and sysroot. Doctor checks what a new build would require.
 
 1. Set `KERVLO_RUST_TOOLCHAIN` to an absolute bin directory containing the real binaries when you need an explicit selection. An empty, invalid or unsafe selection fails.
-2. With the override unset, Kervlo uses the active pair in your PATH. System and Homebrew executables and active mise or rustup environments can be found here. The Rust search skips empty and relative PATH entries. Both executables must resolve to a consistent native toolchain in safe directories.
+2. With the override unset, Kervlo uses the active pair in your PATH. System and Homebrew executables and active mise or rustup environments can be found here. The Rust search skips empty and relative PATH entries, directories named like a tool, and regular files with no execute permission. Both executables must resolve to a consistent native toolchain in safe directories.
 3. With no active candidate, Kervlo looks in `/usr/bin`, `/bin`, `/usr/sbin` and `/sbin`. An incomplete or unsafe active pair produces a prerequisite error.
 
 For recognized rustup proxies, Kervlo reads the installed pair selected by `RUSTUP_TOOLCHAIN` and `RUSTUP_HOME`, or by the ordinary installed rustup default when neither a project toolchain file nor a directory override can alter it. Active mise works when it exposes the real bin directory or rustup proxies with their active selectors. For a shim-only setup, an unresolved project or directory override, a custom named toolchain, or an unsupported settings layout, supply the actual bin directory.
@@ -102,6 +141,8 @@ KERVLO_RUST_TOOLCHAIN=/path/to/installed/rust/bin kervlo install git
 ```
 
 Kervlo reads the installed Rust files without invoking rustup or mise and leaves toolchain provisioning and updates to you. The worker exposes only the verified pair and gives Cargo a fresh private home and offline mode. An existing `/.cargo/config` or `/.cargo/config.toml` prevents an isolated build. Offline mode controls Cargo's fetching and provides no OS-level network sandbox.
+
+The real executables and their ancestors must meet the existing ownership and mode checks. A group-writable Homebrew directory can be rejected, and an explicit override is subject to the same rules. Use a safely installed real toolchain if a package-manager wrapper, shim-only PATH, or rustup project selector cannot be resolved. Recognized rustup proxies are matched against the installed dispatcher, with no universal native shim classifier. The release check compares major/minor and rejects conflicting explicit stable, beta or nightly designations. A missing or unrecognized channel suffix leaves the channel unspecified.
 
 The record describes the Cargo and rustc actually used. A Rust-only upgrade or removal leaves the exact build ID unchanged at a fixed Kervlo revision. Exact reuse keeps the original provenance, and verifying, activating, rolling back or removing an existing Git build requires no Rust. The engine-wide hash can still change build IDs after a Kervlo update.
 
@@ -144,11 +185,17 @@ Kervlo checks ELF64, native machine, the glibc interpreter and `DT_NEEDED` using
 
 On macOS the auditor uses `lipo` and `otool` for the native slice and Mach-O load commands. System loads may refer to libraries and frameworks in the dyld shared cache. Managed loads use a confined absolute install name, `@loader_path`, or `@rpath` resolved from the loading object's own LC_RPATH. `@executable_path` is supported in the main executable's own load commands. A library that needs a parent's context is rejected. LC_ID_DYLIB identifies a name and the audit resolves the corresponding load for each consumer.
 
-Installed script interpreters and code, pkg-config, CMake, libtool and configuration fields are checked for effective temporary or undeclared managed paths. A path found only in an opaque native binary is reported for review. Debug paths, diagnostics and other embedded strings can be informational. The installed branch of `llvm-config` calculates its directories from the final prefix even though its binary retains build-tree strings. A full OS loader simulation, static archive provenance, user loader overrides, dynamic plugins and arbitrary script or resource lookup remain outside static inspection. The controlled build environment runs trusted upstream code with your user permissions.
+Installed script interpreters and code, pkg-config, CMake, libtool and configuration fields are checked for effective temporary or undeclared managed paths. With `--diagnostics`, a path prefix found only in an opaque native binary is reported for review. Debug paths, diagnostics and other embedded strings can be informational. The installed branch of `llvm-config` calculates its directories from the final prefix even though its binary retains build-tree strings. A full OS loader simulation, static archive provenance, user loader overrides, dynamic plugins and arbitrary script or resource lookup remain outside static inspection. The controlled build environment runs trusted upstream code with your user permissions.
 
 Declared external tools are checked during installation, activation, build-tool reuse and explicit verification. Kervlo records the selected interpreter's absolute and resolved paths, version and executable fingerprint. It rechecks ownership, permissions, executable access and exact file fingerprints without executing installed launchers or tools named by installed records. For Python it also pins a standard-library marker and the shared library when present. Vim requires its shared library and recorded Python ABI. For Git, Kervlo checks and pins the core Perl modules listed in the selected Git release's installation requirements. An OS update, Python patch release, Perl security update, Perl module change, Python shared library change or retargeted symlink can change a fingerprint even when the ABI is compatible. Rebuild against the reviewed inputs to obtain a new build ID if a pinned file or target changes. The old record retains its original fingerprints. Matching fingerprints cover the recorded files. Other standard-library modules and dependencies of the host interpreter can still change.
 
 Kervlo checks the interpreter in the Meson and Android Repo launchers and the declared Perl path in Git Perl shebangs. It checks `/bin/sh` for generated profile helpers and wrappers. A plain `/usr/bin/env` shebang can resolve differently in the user's PATH. The audit checks any matching system executable and reports lookups where the interpreter depends on PATH or env options. Arbitrary upstream helper calls remain outside this inspection.
+
+### Optional binary path diagnostics
+
+Add `--diagnostics` to `install`, `upgrade`, `verify`, `activate`, `rollback`, `deactivate` or `build-test`. The default skips the advisory native byte scan. Required inventory, native loader, runtime fingerprint, and script/configuration checks run in both modes.
+
+The scan reads bounded blocks across chunk boundaries and reports up to ten distinct escaped temporary or undeclared managed prefixes per artifact. It recognizes managed build prefixes with the supported package, version and build-ID lengths. The reported bytes identify the matched prefix, without inferring an unobserved suffix or runtime use. Matches are advisory, and a requested scan I/O failure fails the operation. The switch is outside installation identity and provenance. Engine source changes still affect the engine-wide identity hash.
 
 ### Optional host interpreters
 

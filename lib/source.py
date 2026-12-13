@@ -20,6 +20,18 @@ def digest(path):
     return sha.hexdigest()
 
 
+def engine_digests(root):
+    paths = sorted([root / "bin/kervlo", *root.glob("lib/*.py"), root / "lib/build.sh"])
+    return {path.relative_to(root).as_posix(): digest(path) for path in paths}
+
+
+def patch_path(root, name, version, patch):
+    path = root / "patches" / name / version / patch
+    if not path.is_file() or path.is_symlink() or root not in path.resolve(strict=True).parents:
+        raise ValueError(f"missing or unsafe patch: {path}")
+    return path
+
+
 def https(url):
     parts = urlsplit(url)
     if (parts.scheme != "https" or not parts.hostname or parts.username or parts.password

@@ -58,6 +58,7 @@ Default layout:
 | `kervlo list` | Supported, installed, and active package information |
 | `kervlo doctor [NAME] [-j N] [--link-jobs N]` | Inspect prerequisites and preview CPU-based job limits without installation |
 | `kervlo check` | Read-only upstream release metadata check |
+| `kervlo build-test [NAME ...] [-j N] [--link-jobs N] [--diagnostics]` | Sequential ordinary installs in an isolated, retained test run |
 | `kervlo install NAME [-j N] [--link-jobs N]` | Pinned source build and install, activate declared exports on success |
 | `kervlo upgrade NAME [-j N] [--link-jobs N]` | Reviewed pinned new build; preserve old build on failure |
 | `kervlo activate NAME BUILD-ID` | Switch to an eligible installed build |
@@ -73,6 +74,8 @@ Default layout:
 | `kervlo --help` | Document arguments, defaults, errors and exit codes |
 
 Provide a user-authorized CLI installation method (e.g. a checked link to a stable checkout), preserving existing `~/.local/bin/kervlo` if unmanaged. No automatic deployment or shell edits.
+
+Approved R110–R155 extend the existing engine with a user-invoked sequential build test. Plan from the catalog before creating a run. Reuse the existing install entry point with the selected Python and Rust discovery context, a private HOME and an allowlisted environment. Continue ordinary install failures, stop on runner errors and interruption, and compare source fingerprints around attempts. Retain the test store, cache, logs, event journal and derived summaries. See the [operator contract](usage.md#native-build-tests).
 
 ### P2-12 to P2-14: Recipes and LLVM
 
@@ -94,7 +97,7 @@ LLVM: official stable monorepo release; Stage 1 host compiler -> Stage 2 Stage 1
 
 - Validate tar member identities and all link targets before extraction. Create regular files and directories before links, and copy hard-linked regular payloads into independent files.
 - Use symlinks for ordinary exports. When upstream needs its own invocation path, allow an explicit exec wrapper bound to the selected build ID.
-- Audit each installed object's own supported native loader context and reject effective temporary paths. Report unclassified embedded paths separately for runtime follow-up.
+- Audit each installed object's own supported native loader context and reject effective temporary paths. Scan for unclassified native binary path prefixes only when the command requests `--diagnostics`. Keep required audits and build identity independent of that option.
 - Verify reused build tools and their runtime closures before building consumers. Distinguish host requirements for core commands and selected adapters and recipes. Keep persistent tool references on verified stable paths.
 - Keep exact build dependencies and output-affecting options in identity. Worker parallelism controls execution. Ordinary cache cleaning preserves rollback history. Releasing inactive history requires an explicit option.
 - Track declared external runtime tools separately from host build prerequisites. Verify their stable paths and compatibility before relying on installed records. Record relevant host build provenance separately from identity and preserve the meaning of previous record schemas.

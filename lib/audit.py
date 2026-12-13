@@ -11,7 +11,7 @@ import sys
 from pathlib import Path
 
 from host_tools import SYSTEM_PATH, host_file, optional_host_absent
-from store import SYSTEM_TOOL_DIRS, confined, inside, require, walk
+from store import BUILD_DIR, NAME, SYSTEM_TOOL_DIRS, confined, inside, require, walk
 
 
 LINUX_ABI = re.compile(
@@ -367,8 +367,10 @@ class Audit:
             if reference := self.effective_path(line, forbidden):
                 raise ValueError(f"{reference} in installed integration {self.package}:{relative}:{number}")
 
-    def inspect(self, image, forbidden, exports):
+    def inspect(self, image, forbidden, exports, *, diagnostics=False):
         forbidden = [os.fsencode(path) for path in forbidden]
+        if diagnostics:
+            binary_paths = BinaryPaths(forbidden, self.package_root, self.locations)
         if exports["helpers"] or exports.get("wrappers"):
             host_file(Path("/bin/sh"), executable=True)
         if python := self.external.get("python"):
@@ -408,10 +410,8 @@ class Audit:
                 pending.remove(relative.as_posix())
             if script or file.suffix in (".pc", ".la", ".cmake", ".cfg"):
                 self.inspect_text(file, relative, forbidden, script=script, optional=optional)
-            elif native and contains_paths(file, lambda data: self.effective_path(data, forbidden),
-                                           max(map(len, [*forbidden, self.package_root])) + 180):
-                print(f"kervlo: informational or unclassified build path in {file}; "
-                      "check resource and helper lookup during native verification", file=sys.stderr)
+            if native and diagnostics:
+                binary_paths.report(file, self.package, relative)
         require(not pending, f"missing regular executable optional scripts for {self.package}: {', '.join(sorted(pending))}")
         for command in exports["bin"]:
             file = confined(image / "bin" / command, image)
@@ -421,12 +421,53 @@ class Audit:
                     f"export is neither a native program nor a script: {file}")
 
 
-def contains_paths(file, matches_path, overlap):
-    with file.open("rb") as stream:
-        tail = b""
-        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-            data = tail + chunk
-            if matches_path(data):
-                return True
-            tail = data[-overlap:]
-    return False
+class BinaryPaths:
+    """Report bounded distinct prefixes without treating binary strings as loader inputs."""
+
+    LIMIT = 10
+
+    def __init__(self, forbidden, package_root, locations):
+        temporary = b"|".join(map(re.escape, sorted(set(forbidden), key=len, reverse=True)))
+        managed = (re.escape(package_root) + NAME.pattern[:-2].encode("ascii") + b"/"
+                   + BUILD_DIR.pattern[:-2].encode("ascii"))
+        self.patterns = []
+        boundary = rb"(?![a-zA-Z0-9._-])"
+        if temporary:
+            self.patterns.append(("temporary build path", re.compile(b"(?:" + temporary + b")" + boundary)))
+        self.patterns.append(("undeclared managed path", re.compile(managed + boundary)))
+        self.locations = {os.fsencode(prefix) for prefix in locations}
+        # A name and version may each use 48 bytes. Keep one extra byte for the boundary.
+        self.overlap = 1 + max([len(package_root) + 48 + 1 + 48 + 1 + 64, *map(len, forbidden)])
+
+    def report(self, file, package, relative):
+        seen = {}
+        additional = False
+        with file.open("rb") as stream:
+            tail = b""
+            while True:
+                chunk = stream.read(1024 * 1024)
+                if not additional:
+                    data = tail + chunk
+                    for category, pattern in self.patterns:
+                        for match in pattern.finditer(data):
+                            prefix = match[0]
+                            if ((chunk and match.end() == len(data)) or prefix in seen
+                                    or (category == "undeclared managed path" and prefix in self.locations)):
+                                continue
+                            if len(seen) == self.LIMIT:
+                                additional = True
+                                break
+                            seen[prefix] = category
+                        if additional:
+                            break
+                    tail = data[-self.overlap:]
+                if not chunk:
+                    break
+        if seen:
+            print("kervlo: unclassified native binary path", file=sys.stderr)
+            print(f"  Package: {ascii(package)}\n  Artifact: {ascii(relative.as_posix())}", file=sys.stderr)
+            for prefix, category in seen.items():
+                print(f"  Category: {category}\n  Matched prefix: {ascii(os.fsdecode(prefix))}", file=sys.stderr)
+            if additional:
+                print("  Additional distinct prefixes detected", file=sys.stderr)
+            print("  Action: check resource and helper lookup during native verification", file=sys.stderr)
