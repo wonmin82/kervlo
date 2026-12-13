@@ -215,6 +215,8 @@ The default is host libstdc++ on Linux. The separate `kervlo-clang-libc++` helpe
 
 Ordinary verification, activation and removal of existing installations use their stored records. If the pinned GCC development installation moves or is removed, compiler development use may need the original environment restored, an explicit GCC override, or a rebuild against the selected valid GCC. New Linux LLVM builds record that selection and a bounded set of development file paths and digests in host identity, and record the tools, paths and configuration policy in provenance. Existing installation and identity schema numbers remain unchanged.
 
+On Linux x86-64, LLVM 23.1.7 may install its two approved private i386 CRT objects as target link inputs. Native executable and shared-library checks still apply. Full multilib support, including verification of i386 shared runtimes and 32-bit executable linking and execution, is deferred. See the [artifact policy](packages.md#llvm-i386-crt-target-objects) and [native retest](packages.md#llvm-target-object-audit-retest-r180r187).
+
 ## Compile with LLVM OpenMP
 
 For the currently selected LLVM build, pass the following options when compiling and linking a CPU OpenMP program.

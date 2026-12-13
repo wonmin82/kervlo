@@ -101,7 +101,7 @@ The review found libproxy and c-ares opt-in, libidn2 gated by disabled IRI, and 
 
 The CMake option arrays for Stages 2 and 3 share project, runtime, target and parallelism settings. All three stages use the same stage-wide build limit and compile and link pools. LLVM's runtime and compiler-rt builtins use nested CMake builds, which inherit a serial default from the LLVM worker while each outer stage uses an explicit `--parallel` limit. The default stage limit comes from visible CPUs and the link pool defaults to one. See the [parallel build policy](usage.md#parallel-builds). Compilers, build directories, intended prefixes and runtime search entries vary by stage. LLVM targets the host X86 or AArch64 backend. You can add the other backend with `KERVLO_LLVM_EXTRA_TARGET=X86` or `KERVLO_LLVM_EXTRA_TARGET=AArch64`. This adds code generation, while cross SDKs and cross runtimes remain a separate setup.
 
-On the reported Linux x86-64 build, Stage 1 produced a Clang that reached the Stage 2 configure check. That Clang selected GCC 12 while the host had GCC 11 libstdc++ development files. Linking the C++ probe failed with `cannot find -lstdc++`. The corrected build has not been run.
+In the earlier Linux x86-64 run, Stage 1 Clang selected GCC 12 during Stage 2 configure while the host had GCC 11 libstdc++ development files. Linking the C++ probe failed with `cannot find -lstdc++`. A subsequent user report records all three stages completing before the final CRT object audit failed. The full GCC retest matrix and publication remain pending.
 
 Linux LLVM planning and `doctor llvm` query the existing native GCC/G++ pair for the target and release, selected libgcc archive and development inputs. They validate the installation directory before following individual library symlinks, check frontends, libstdc++ linker input and native executable and shared-link startup objects. A preprocessor-only dependency query validates the C++ headers and their layout. A failed check identifies the selected compilers and asks for matching development files. These checks provide no compile, link or execution evidence. [Explicit GCC selection and header layouts](https://github.com/llvm/llvm-project/blob/llvmorg-23.1.7/clang/lib/Driver/ToolChains/Gnu.cpp).
 
@@ -110,6 +110,17 @@ Stage 1 uses host GCC/G++ for its top-level build. On Linux all three build tree
 macOS Clang defaults to the selected Apple SDK, Apple system linker and SDK C++ headers and runtime. Linux Clang defaults to the selected native GCC development environment, host glibc, libstdc++ and system linker. The custom libc++ headers and libraries live outside default compiler lookup directories. Use the exported `kervlo-clang-libc++` driver when you want the private libc++ configuration and runtime paths. Generic `cc`, `c++`, `ld`, `ar`, `nm` and `strip` are excluded from the activation profile.
 
 The expanded development exports are `llvm-config`, `llvm-cov`, `llvm-profdata`, `llvm-as`, `llvm-dis`, `llvm-dwarfdump`, `llvm-size`, `llvm-objcopy`, `opt` and `llc`. Polly uses bundled ISL and links into LLVM tools. Stages 2 and 3 build shared CPU OpenMP under `lib` and stage 3 checks that its runtime and Clang resource header are present. The runtime subbuilds receive the host linker path in all three stages. Stages 2 and 3 pass Clang's linker selection flags explicitly. See the [OpenMP usage example](usage.md#compile-with-llvm-openmp) for the explicit user program link flags. GPU offload, libclc, optional Z3, PGO/LTO and Sphinx-generated man pages remain deferred. Linux LLDB includes the native debugger and lldb-server, with Python/Lua scripting and SWIG disabled. macOS LLDB is deferred until debugserver signing and platform debugging permissions have been verified. The old LLVM 10–13 `raw_string_ostream` workaround and the old Vim 8 manual rendering patch are outside the selected versions. Legacy Go/Python tool installers and rustup remain separate from Kervlo.
+
+### LLVM i386 CRT target objects
+
+The user reported that LLVM 23.1.7 completed all three build stages. Final installation exited with status 1 and reported `unexpected ELF architecture: ../clang_rt.crtbegin-i386.0`. The exact filename and ELF header from that run remain unconfirmed. The pinned compiler-rt can probe x86-64 and i386 separately and install CRT objects for supported architectures. With the recipe's flat runtime directory, upstream's `OBJECT` installation names and Linux `.o` suffix give these exact install paths. [Architecture probes](https://github.com/llvm/llvm-project/blob/llvmorg-23.1.7/compiler-rt/cmake/base-config-ix.cmake), [CRT targets](https://github.com/llvm/llvm-project/blob/llvmorg-23.1.7/compiler-rt/lib/builtins/CMakeLists.txt), [output naming and install rules](https://github.com/llvm/llvm-project/blob/llvmorg-23.1.7/compiler-rt/cmake/Modules/AddCompilerRT.cmake), [Clang resource layout](https://github.com/llvm/llvm-project/blob/llvmorg-23.1.7/cmake/Modules/GetClangResourceDir.cmake).
+
+- `lib/clang/23/lib/linux/clang_rt.crtbegin-i386.o`
+- `lib/clang/23/lib/linux/clang_rt.crtend-i386.o`
+
+On Linux x86-64, the LLVM 23.1.7 audit accepts either path as a private, confined regular target link input. GNU `readelf` must report a little-endian ELF32 Intel 80386 relocatable object with no program headers, dynamic section or dynamic symbol/version metadata. Inspection errors, malformed headers, truncated section data and public command aliases fail. These files remain in the sealed inventory and qualify for the opt-in byte scan during installed verification. The same mandatory rule applies during staging, verify, exact reuse, runtime dependency verification, activation and rollback. Host executables and shared-library providers still require native architecture and receive the usual loader checks. The recipe retains its compiler-rt architecture discovery, GCC selection and three-stage configuration. [GNU readelf options](https://sourceware.org/binutils/docs/binutils/readelf.html).
+
+General `.a` member architecture inspection and verified i386 shared runtimes remain outside the current audit. An i386 shared runtime still fails mandatory inspection. See the [deferred multilib specification](implementation-plan.md#deferred-multilib-support-r186) and [native retest](#llvm-target-object-audit-retest-r180r187).
 
 The pinned OpenMP build and driver sources define the runtime and header directories and the link search behavior. [OpenMP CMake options](https://github.com/llvm/llvm-project/blob/llvmorg-23.1.7/openmp/CMakeLists.txt), [Clang linker arguments](https://github.com/llvm/llvm-project/blob/llvmorg-23.1.7/clang/lib/Driver/ToolChains/CommonArgs.cpp), [Clang configuration file reference](https://clang.llvm.org/docs/UsersManual.html#configuration-files).
 
@@ -363,3 +374,30 @@ Cover failed child creation, normal nonzero exit, provenance or source failure a
 On a non-root disposable host with libuuid development files, run `kervlo build-test wget`. Check configure output, actual ELF `NEEDED` entries, HTTPS validation, FTP and ordinary download behaviors, manuals, and compressed and uncompressed WARC archives with valid record identifiers. On macOS inspect the actual SDK linkage and available UUID implementation. These runs remain pending.
 
 On Linux, run `kervlo doctor llvm` and `kervlo build-test llvm`. Capture the selected GCC/G++ and check Stage 1, Stage 2/3 compiler identification and linking, and nested builtins, compiler-rt, libc++, libc++abi, libunwind and OpenMP. Use the actual published `clang++` to observe GCC selection and includes, then build and run a small host-libstdc++ program and repeat with the private libc++ helper. Check activation links, explicit GCC overrides, target-qualified and separate cross targets, and resource lookup. Include x86-64 with older complete and newer incomplete GCC, an incomplete selected pair, mismatched compilers and native ARM64. Follow the existing Apple SDK checks on macOS ARM64 and x86-64. Preserve the earlier LLVM, Wget and Repo acceptance and Repo signature evidence as pending.
+
+### LLVM target-object audit retest (R180–R187)
+
+The reported three-stage build adds evidence for the previous GCC fix on one host. Publication and the full GCC, LLVM and platform acceptance matrix remain pending. In a disposable non-root environment, use `kervlo doctor llvm` and `kervlo build-test llvm` from the reviewed checkout. Record the revision, host, compiler selection, and each stage's outcome. Confirm Stage 3 publication, installed verification and activation, then require an overall `PASS` report. In the retained test HOME, verify the reported exact build with `kervlo verify llvm BUILD-ID` and check activation and reuse. Repeat with `--diagnostics` where applicable to confirm it affects advisory output only.
+
+From a successful Linux x86-64 run with i386 CRT generation, set `clang_bin` to the actual installed executable and inspect the two private objects.
+
+```bash
+resource_dir=$("$clang_bin" -print-resource-dir")
+find "$resource_dir" -type f \
+    \( -name 'clang_rt.crtbegin-i386.o' -o -name 'clang_rt.crtend-i386.o' \) \
+    -exec readelf -W -h -l -d -S {} \;
+```
+
+Expect ELF32, Intel 80386, little-endian `REL`, zero program headers and no dynamic section. An absent object leaves its acceptance unverified. In a disposable working directory, `-m32 -c` can separately verify 32-bit object generation. Linking and running a complete i386 program requires a separate supported multilib environment.
+
+| Case | Expected result |
+| --- | --- |
+| Native x86-64 commands, shared libraries and CRT objects | Existing native audit, including actual loader, ABI and dependency inputs where applicable. |
+| Both exact i386 CRT paths with valid objects | Same acceptance during mandatory staging and installed audits, with inventory checks and no public export. |
+| i386 executable, PIE or shared library at an approved path | Reject even with the approved basename. |
+| Wrong class, machine, byte order, malformed header or section, program headers or a dynamic section | Reject. |
+| Wrong package, Linux ARM64, wrong resource path or unapproved basename | Preserve native-only architecture verification. |
+| Symlink at an approved path, exported alias, native dependency using the object as a shared provider, or modified installed inventory | Reject. |
+| Existing static archive, native ARM64 and macOS | Preserve current archive policy and platform-specific ELF and Mach-O verification. |
+
+Keep the native C/C++ and host libstdc++ checks, private libc++, compiler-rt builtins and CRT, ASan and UBSan, CPU OpenMP, resource discovery, LLVM tools, LLD, Polly, Linux LLDB and activation-link verification. If another artifact fails, record its exact path, class, type, machine and dependency information. All retest cases for this change remain pending.
