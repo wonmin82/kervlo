@@ -8,6 +8,7 @@ upstream=https://api.github.com/repos/vim/vim/tags
 tag_pattern='(?m)^v([0-9]+\.[0-9]+\.[0-9]+)$'
 adapter=autotools
 external=(python-embed)
+optional_interpreters=('share/vim/vim92/tools/vim132:/bin/csh')
 host=(perl)
 build=(pkgconf)
 runtime=(ncurses lua)

@@ -7,6 +7,7 @@ provenance=https://www.mail-archive.com/info-gnu%40gnu.org/msg03333.html
 upstream=https://ftp.gnu.org/gnu/wget/
 tag_pattern='wget-([0-9]+\.[0-9]+(?:\.[0-9]+)?)\.tar\.gz"'
 adapter=autotools
+host=(perl pod2man)
 build=(pkgconf)
 runtime=(openssl zlib pcre2)
 bin=(wget)

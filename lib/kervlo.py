@@ -22,7 +22,7 @@ from resources import DEFAULT_LINK_JOBS, MAX_JOBS, Parallelism, detect_resources
 from source import archive, digest, extract, https, metadata
 from store import (
     ID, NAME, RECORD, VERSION, Store, checked, confined, directory, exists,
-    exports, external_requirements, identity_hash, inventory, matches, mode_safe_home, ref,
+    exports, external_requirements, identity_hash, inventory, matches, mode_safe_home, optional_interpreters, ref,
     require, token, write_data, managed_root,
 )
 
@@ -39,7 +39,8 @@ MAKE_ADAPTERS = {"make", "autotools", "cmake"}
 EXPORT_FIELDS = ("bin", "man", "helpers", "wrappers")
 RECIPE_FIELDS = {"version", "url", "sha256", "adapter", "upstream", "tag_pattern",
                  "disabled", "python_min", "perl_min", "native", "provenance"}
-RECIPE_LISTS = {"build", "runtime", "external", "host", "bin", "man", "helpers", "wrappers", "patch", "extra"}
+RECIPE_LISTS = {"build", "runtime", "external", "optional_interpreters", "host",
+                "bin", "man", "helpers", "wrappers", "patch", "extra"}
 
 
 def system_tool(name):
@@ -132,7 +133,13 @@ def recipe(name):
             f"external Perl requires a valid minimum version: {name}")
     require(result["adapter"] in ("make", "autotools", "cmake", "bootstrap", "custom", "script"),
             f"unrecognized build adapter: {name}")
-    exports({key: result[key] for key in EXPORT_FIELDS})
+    declared = exports({key: result[key] for key in EXPORT_FIELDS})
+    optional = {}
+    for item in result["optional_interpreters"]:
+        script, _, interpreter = item.partition(":")
+        require(script not in optional, f"duplicate optional script path for {name}: {script}")
+        optional[script] = interpreter
+    result["optional_interpreters"] = optional_interpreters(optional, declared)
     for dependency in result["build"] + result["runtime"]:
         token(NAME, dependency, "dependency name")
     require(not set(result["build"]) & set(result["runtime"]), f"duplicate build/runtime dependency: {name}")
@@ -331,7 +338,8 @@ class Builder:
             build_host = {**build_host, "python_embed": embed}
         external = external_requirements(capture_runtime(name, package, self.host, embed))
         build_options = {"extra_target": self.extra_target} if name == "llvm" else {}
-        identity = {"schema": 3, "external": external, "name": name, "version": package["version"], "source": sources,
+        identity = {"schema": 4, "external": external, "optional_interpreters": package["optional_interpreters"],
+                    "name": name, "version": package["version"], "source": sources,
                     "recipe": package["digest"], "patches": patches,
                     "engine": self.engine, "host": build_host, "options": build_options,
                     "runtime": dependencies["runtime"], "build_only": dependencies["build"],
@@ -443,9 +451,9 @@ class Builder:
         require(not exists(image / RECORD), f"upstream wrote reserved metadata: {image}")
         declared = identity["exports"]
         files = inventory(image, seal=True)
-        self.store.export_targets(image, declared)
-        Audit(self.host, image, prefix, runtime, package_root=self.store.packages,
-              external=identity["external"]).inspect(image, [work, stage], declared)
+        self.store.export_targets(image, declared, package=build[0])
+        Audit(self.host, image, prefix, runtime, package_root=self.store.packages, external=identity["external"],
+              package=build[0], optional=identity["optional_interpreters"]).inspect(image, [work, stage], declared)
         write_data(image / RECORD, {"schema": 2, "build": build, "identity": identity,
                                     "exports": declared, "files": files, "provenance": provenance})
         (image / RECORD).chmod(0o400)
@@ -562,7 +570,7 @@ def verify_builds(store, builds, host, verified=None):
             old, new = re.fullmatch(pattern, recorded), re.fullmatch(pattern, current)
             require(old and new and old[1] == new[1] and int(old[2]) <= int(new[2]),
                     f"installed build requires {recorded}, current host reports {current}: {prefix}")
-        if identity["schema"] == 3:
+        if identity["schema"] in (3, 4):
             try:
                 verify_external(identity["external"], host)
             except (OSError, ValueError, RuntimeError) as error:
@@ -583,8 +591,9 @@ def verify_builds(store, builds, host, verified=None):
         direct = [ref(item) for item in identity["runtime"]]
         runtime = [store.prefix(item) for item in store.dependencies(direct)]
         forgotten = [store.root / "state/staging", store.root.parent.parent / ".cache/kervlo/work"]
-        Audit(host, prefix, prefix, runtime, package_root=store.packages,
-              external=identity.get("external")).inspect(prefix, forgotten, record["exports"])
+        Audit(host, prefix, prefix, runtime, package_root=store.packages, external=identity.get("external"),
+              package=build[0], optional=identity.get("optional_interpreters")).inspect(
+                  prefix, forgotten, record["exports"])
         verified.add(build)
 
 
@@ -628,7 +637,7 @@ def requirements(name, package, host):
         else:
             tools.add("readelf")
     paths = {tool: system_tool(tool) for tool in sorted(tools)}
-    for tool in ("perl", "sleep"):
+    for tool in ("perl", "pod2man", "sleep"):
         if tool in paths:
             host_file(Path(paths[tool]), executable=True)
     if "make" in paths:

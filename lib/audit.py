@@ -10,8 +10,8 @@ import subprocess
 import sys
 from pathlib import Path
 
-from host_tools import SYSTEM_PATH, host_file
-from store import confined, inside, require, walk
+from host_tools import SYSTEM_PATH, host_file, optional_host_absent
+from store import SYSTEM_TOOL_DIRS, confined, inside, require, walk
 
 
 LINUX_ABI = re.compile(
@@ -71,7 +71,7 @@ def parse_elf_versions(info, file):
 
 
 class Audit:
-    def __init__(self, host, image, prefix, runtime, *, package_root, external=None):
+    def __init__(self, host, image, prefix, runtime, *, package_root, external=None, package=None, optional=None):
         self.os = host["os"]
         self.arch = host["arch"]
         self.prefix = prefix
@@ -82,6 +82,8 @@ class Audit:
         self.macho_headers = set()
         self.locations = {prefix: image, **{path: path for path in runtime}}
         self.external = external or {}
+        self.package = package
+        self.optional = optional or {}
         self.script_tools = set()
 
     def location(self, path, *, directory=False):
@@ -280,22 +282,32 @@ class Audit:
         return Path(value)
 
     def effective_path(self, line, forbidden):
-        if any(prefix in line for prefix in forbidden):
-            return True
+        for prefix in forbidden:
+            if prefix in line:
+                return f"temporary build path {os.fsdecode(prefix)!r}"
         # Installed helpers/configuration may reference the owning or runtime prefixes.
         for match in re.finditer(re.escape(self.package_root) + rb"[a-z][a-z0-9-]*/[A-Za-z0-9._-]+-[0-9a-f]{64}(?=/|[^a-zA-Z0-9]|$)", line):
             if not any(match[0] == os.fsencode(prefix) for prefix in self.locations):
-                return True
-        return False
+                return f"undeclared managed path {os.fsdecode(match[0])!r}"
+        return None
 
-    def check_host_interpreter(self, interpreter, file):
+    def check_host_interpreter(self, interpreter, file, *, optional=False):
         try:
-            host_file(interpreter, executable=True)
+            if optional and optional_host_absent(interpreter):
+                self.script_tools.discard(interpreter)
+                relative = file.relative_to(self.prefix)
+                print(f"kervlo: optional host interpreter {interpreter} is unavailable for "
+                      f"{self.package}:{relative}; this helper requires it to run", file=sys.stderr)
+                return
+            resolved = host_file(interpreter, executable=True)
+            require(not optional or (str(resolved.parent) in SYSTEM_TOOL_DIRS and resolved.name != "env"
+                                     and not inside(resolved, Path(os.fsdecode(self.package_root)))),
+                    f"optional interpreter resolves outside the supported system tools: {resolved}")
         except (OSError, ValueError, RuntimeError) as error:
             raise ValueError(f"host interpreter {interpreter} required by installed script {file}: {error}") from error
         self.script_tools.add(interpreter)
 
-    def shebang(self, line, file):
+    def shebang(self, line, file, *, optional=None):
         fields = line[2:].strip().split(maxsplit=1)
         require(fields and fields[0].startswith(b"/"), f"script has no absolute interpreter: {file}")
         interpreter = Path(os.fsdecode(fields[0]))
@@ -305,14 +317,21 @@ class Audit:
             if interpreter.name == "perl" or (via_env and command == "perl"):
                 require(interpreter == Path(perl["file"]["path"]),
                         f"script does not use the recorded Perl interpreter: {file}")
+        declared = {Path(item["file"]["path"]) for item in self.external.values()}
+        if optional is not None:
+            require(os.fsdecode(fields[0]) == optional,
+                    f"optional interpreter mismatch for {file}: declared {optional}, found {os.fsdecode(fields[0])}")
+            require(not via_env and interpreter not in declared
+                    and not any(inside(interpreter, prefix) for prefix in self.locations),
+                    f"invalid optional interpreter for {file}: {interpreter}")
+            self.check_host_interpreter(interpreter, file, optional=True)
+            return
         if interpreter not in self.script_tools and any(inside(interpreter, prefix) for prefix in self.locations):
             tool = self.location(interpreter)
             require(tool and os.access(tool, os.X_OK), f"missing executable managed interpreter: {file}")
             self.script_tools.add(interpreter)
         elif interpreter not in self.script_tools:
-            declared = {Path(item["file"]["path"]) for item in self.external.values()}
-            require(interpreter in declared or any(interpreter.parent == Path(directory)
-                    for directory in SYSTEM_PATH.split(os.pathsep)),
+            require(interpreter in declared or str(interpreter.parent) in SYSTEM_TOOL_DIRS,
                     f"undeclared external interpreter {interpreter}: {file}")
             self.check_host_interpreter(interpreter, file)
         if via_env:
@@ -324,12 +343,13 @@ class Audit:
                 print(f"kervlo: /usr/bin/env interpreter depends on the user's PATH or options: {file}",
                       file=sys.stderr)
 
-    def inspect_text(self, file, forbidden, *, script):
+    def inspect_text(self, file, relative, forbidden, *, script, optional):
         for number, raw in enumerate(file.read_bytes().splitlines(), 1):
             line = raw.strip()
             if script and number == 1:
-                require(not self.effective_path(line, forbidden), f"temporary or undeclared interpreter: {file}")
-                self.shebang(line, self.prefix / file.relative_to(self.locations[self.prefix]))
+                if reference := self.effective_path(line, forbidden):
+                    raise ValueError(f"{reference} in {self.package}:{relative}:{number} (interpreter)")
+                self.shebang(line, self.prefix / relative, optional=optional)
                 continue
             elif not line or line.startswith(b"#"):
                 continue
@@ -340,8 +360,8 @@ class Audit:
                 continue
             elif file.suffix == ".cmake" and re.fullmatch(rb"message\([^)]*\)", line, re.I):
                 continue
-            require(not self.effective_path(line, forbidden),
-                    f"temporary or undeclared managed path in installed integration: {file}:{number}")
+            if reference := self.effective_path(line, forbidden):
+                raise ValueError(f"{reference} in installed integration {self.package}:{relative}:{number}")
 
     def inspect(self, image, forbidden, exports):
         forbidden = [os.fsencode(path) for path in forbidden]
@@ -354,24 +374,41 @@ class Audit:
                         if line.startswith("exec ")]
             require(len(commands) == 1 and commands[0][1:2] == [python["file"]["path"]],
                     f"installed Python launcher differs from its recorded interpreter: {launcher}")
+        pending = set(self.optional)
+        public = set()
+        if pending:
+            targets = ([image / "bin" / name for name in exports["bin"]]
+                       + [image / "share/kervlo" / name for name in exports["helpers"]])
+            for target in targets:
+                info = confined(target, image).stat()
+                public.add((info.st_dev, info.st_ino))
         for file, info in walk(image):
             if not stat.S_ISREG(info.st_mode):
                 continue
             with file.open("rb") as stream:
                 magic = stream.read(4)
-            logical = self.prefix / file.relative_to(image)
+            relative = file.relative_to(image)
+            logical = self.prefix / relative
             native = magic == b"\x7fELF" or magic in MACHO_MAGIC
             if magic == b"\x7fELF":
                 self.elf(file, logical)
             elif magic in MACHO_MAGIC:
                 self.macho(file, logical)
             script = bool(info.st_mode & 0o111 and magic.startswith(b"#!"))
+            optional = self.optional.get(relative.as_posix())
+            if optional is not None:
+                require(script and info.st_mode & 0o100,
+                        f"optional interpreter requires a regular executable script: {logical}")
+                require((info.st_dev, info.st_ino) not in public,
+                        f"public export target cannot have an optional interpreter: {logical}")
+                pending.remove(relative.as_posix())
             if script or file.suffix in (".pc", ".la", ".cmake", ".cfg"):
-                self.inspect_text(file, forbidden, script=script)
+                self.inspect_text(file, relative, forbidden, script=script, optional=optional)
             elif native and contains_paths(file, lambda data: self.effective_path(data, forbidden),
                                            max(map(len, [*forbidden, self.package_root])) + 180):
                 print(f"kervlo: informational or unclassified build path in {file}; "
                       "check resource and helper lookup during native verification", file=sys.stderr)
+        require(not pending, f"missing regular executable optional scripts for {self.package}: {', '.join(sorted(pending))}")
         for command in exports["bin"]:
             file = confined(image / "bin" / command, image)
             with file.open("rb") as stream:

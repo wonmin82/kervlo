@@ -17,6 +17,7 @@ sha256=
 build=()
 runtime=()
 external=()
+optional_interpreters=()
 host=()
 bin=()
 man=()
@@ -56,6 +57,7 @@ if [[ $command == describe ]]; then
     emit build "${build[@]}"
     emit runtime "${runtime[@]}"
     emit external "${external[@]}"
+    emit optional_interpreters "${optional_interpreters[@]}"
     emit host "${host[@]}"
     emit bin "${bin[@]}"
     emit man "${man[@]}"

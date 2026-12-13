@@ -7,26 +7,68 @@ import stat
 import subprocess
 import sys
 import sysconfig
+from collections import deque
 from pathlib import Path
 
 from source import digest
-from store import require
+from store import SYSTEM_TOOL_DIRS, require
 
 
-SYSTEM_PATH = "/usr/bin:/bin:/usr/sbin:/sbin"
+SYSTEM_PATH = os.pathsep.join(SYSTEM_TOOL_DIRS)
 PROBE_ENV = {"PATH": SYSTEM_PATH, "LC_ALL": "C"}
 # The pinned Git release's INSTALL file calls out these modules on minimal Perl installations.
 GIT_PERL_MODULES = ("Digest::MD5", "File::Spec", "File::Temp", "Net::Domain", "Net::SMTP", "Time::HiRes")
+
+
+def check_host_directory(path, info):
+    require(stat.S_ISDIR(info.st_mode) and info.st_uid in (0, os.getuid()) and not info.st_mode & 0o022,
+            f"unsafe host tool directory {path}: expected a directory owned by root or your user "
+            "without group or other write permission")
+
+
+def optional_host_absent(path):
+    """Check each directory and alias before accepting an absent interpreter leaf."""
+    check_host_directory(path.parent, path.parent.stat())
+    parent = Path("/")
+    check_host_directory(parent, parent.lstat())
+    remaining = deque(path.parts[1:])
+    aliases = 0
+    allow_missing_leaf = True
+    while remaining:
+        part = remaining.popleft()
+        if part == "..":
+            parent = parent.parent
+            continue
+        entry = parent / part
+        try:
+            info = entry.lstat()
+        except FileNotFoundError:
+            if not remaining and allow_missing_leaf:
+                require(str(parent) in SYSTEM_TOOL_DIRS, f"absent interpreter resolves outside system tools: {entry}")
+                return True
+            raise
+        if stat.S_ISLNK(info.st_mode):
+            aliases += 1
+            require(aliases <= 40 and info.st_uid in (0, os.getuid()),
+                    f"unsafe or unresolvable host interpreter link: {entry}")
+            # Once the interpreter itself is a link, a missing target is an error.
+            if not remaining:
+                allow_missing_leaf = False
+            target = Path(os.readlink(entry))
+            if target.is_absolute():
+                parent = Path("/")
+            remaining.extendleft(reversed(target.parts[1:] if target.is_absolute() else target.parts))
+        elif remaining:
+            check_host_directory(entry, info)
+            parent = entry
+    return False
 
 
 def host_file(path, *, executable=False):
     require(path.is_absolute() and ".." not in path.parts, f"expected stable absolute host path: {path}")
     resolved = path.resolve(strict=True)
     for parent in {*path.parents, *resolved.parents}:
-        info = parent.stat()
-        require(stat.S_ISDIR(info.st_mode) and info.st_uid in (0, os.getuid()) and not info.st_mode & 0o022,
-                f"unsafe host tool directory {parent}: expected a directory owned by root or your user "
-                "without group or other write permission")
+        check_host_directory(parent, parent.stat())
     info = resolved.stat()
     require(stat.S_ISREG(info.st_mode) and info.st_uid in (0, os.getuid()) and not info.st_mode & 0o7022,
             f"unsafe host runtime file {resolved}: expected a regular file owned by root or your user "

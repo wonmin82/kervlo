@@ -28,6 +28,7 @@ RECORD = ".kervlo.json"
 UID = os.getuid()
 SEALED_ROOT = 0o500
 MOVABLE_ROOT = 0o700
+SYSTEM_TOOL_DIRS = ("/usr/bin", "/bin", "/usr/sbin", "/sbin")
 
 
 def require(condition, message):
@@ -173,6 +174,26 @@ def exports(value):
         require(isinstance(entries, list) and all(matches(pattern, entry) for entry in entries)
                 and len(set(entries)) == len(entries), f"invalid {key} exports")
     require(set(value.get("wrappers", [])) <= set(value["bin"]), "wrapper must name an exported executable")
+    return value
+
+
+def optional_interpreters(value, declared):
+    require(isinstance(value, dict), "invalid optional interpreter mapping")
+    public = ({f"bin/{name}".casefold() for name in declared["bin"]}
+              | {f"share/kervlo/{name}".casefold() for name in declared["helpers"]})
+    seen = set()
+    for script, interpreter in value.items():
+        require(isinstance(script, str) and all(matches(EXPORT, part) for part in script.split("/")),
+                f"invalid optional script path: {script!r}")
+        require(isinstance(interpreter, str) and interpreter.startswith("/")
+                and str(Path(interpreter)) == interpreter
+                and str(Path(interpreter).parent) in SYSTEM_TOOL_DIRS
+                and matches(EXPORT, Path(interpreter).name) and Path(interpreter).name != "env",
+                f"invalid optional host interpreter for {script}: {interpreter!r}")
+        folded = script.casefold()
+        require(folded not in seen, f"duplicate optional script path: {script}")
+        require(folded not in public, f"public export cannot have an optional interpreter: {script}")
+        seen.add(folded)
     return value
 
 
@@ -467,18 +488,23 @@ class Store:
             "schema", "name", "version", "source", "recipe", "patches", "engine", "host",
             "options", "runtime", "build_only", "prefix_root", "exports", "signature",
         }
+        require(isinstance(identity, dict) and type(identity.get("schema")) is int
+                and identity["schema"] in ((3, 4) if entry["schema"] == 2 else (1, 2)),
+                f"unknown build identity schema: {prefix}")
+        schema = identity["schema"]
         if entry["schema"] == 2:
             identity_keys.add("external")
             build_provenance(entry["provenance"])
-        require(isinstance(identity, dict) and set(identity) == identity_keys and type(identity["schema"]) is int
-                and identity["schema"] in ((3,) if entry["schema"] == 2 else (1, 2))
+        if schema == 4:
+            identity_keys.add("optional_interpreters")
+        require(set(identity) == identity_keys
                 and isinstance(identity["host"], dict)
                 and identity["name"] == build[0]
                 and identity["version"] == build[1] and identity["prefix_root"] == str(self.root)
                 and identity_hash(identity) == build[2], f"invalid installation identity: {prefix}")
-        if identity["schema"] == 3:
+        if schema in (3, 4):
             external_requirements(identity["external"])
-        if identity["schema"] in (2, 3):
+        if schema in (2, 3, 4):
             options = identity["options"]
             require(isinstance(options, dict) and (options == {} if build[0] != "llvm"
                     else set(options) == {"extra_target"} and options["extra_target"] in ("", "X86", "AArch64")),
@@ -489,9 +515,11 @@ class Store:
             require(len({item[0] for item in dependencies}) == len(dependencies),
                     f"ambiguous recorded dependency: {prefix}")
         require(exports(entry["exports"]) == identity["exports"], f"exports differ from build identity: {prefix}")
+        if schema == 4:
+            optional_interpreters(identity["optional_interpreters"], entry["exports"])
         if verify:
+            self.export_targets(prefix, entry["exports"], package=build[0])
             require(inventory(prefix) == entry["files"], f"installation inventory has changed: {prefix}")
-            self.export_targets(prefix, entry["exports"])
         return entry
 
     def publish(self, image, build):
@@ -620,25 +648,32 @@ class Store:
         require(found == dirs | links.keys() | helpers.keys() | {RECORD}, f"incomplete profile: {path}")
         return entry, builds
 
-    def export_targets(self, prefix, declared):
+    def export_targets(self, prefix, declared, *, package):
+        def checked_target(relative, kind, *, executable=False):
+            path = prefix / relative
+            try:
+                info = checked(confined(path, prefix), stat.S_ISREG)
+                require(not executable or info.st_mode & 0o100, "target is not executable")
+            except FileNotFoundError as error:
+                raise ValueError(f"missing declared {kind} for {package}: {relative}") from error
+            except (OSError, ValueError, RuntimeError) as error:
+                raise ValueError(f"invalid declared {kind} for {package}: {relative}: {error}") from error
+            return path
+
         programs = {}
         generated = {}
+        wrappers = declared.get("wrappers", [])
         for executable in declared["bin"]:
-            path = prefix / "bin" / executable
-            target = confined(path, prefix)
-            info = checked(target, stat.S_ISREG)
-            require(info.st_mode & 0o100, f"export not executable: {path}")
-            if executable in declared.get("wrappers", []):
+            kind = "wrapper target" if executable in wrappers else "executable"
+            path = checked_target(f"bin/{executable}", kind, executable=True)
+            if executable in wrappers:
                 generated[f"bin/{executable}"] = f'#!/bin/sh\nexec {shlex.quote(str(path))} "$@"\n'.encode()
             else:
                 programs[f"bin/{executable}"] = path
         for manual in declared["man"]:
-            path = prefix / manual
-            checked(confined(path, prefix), stat.S_ISREG)
-            programs[manual] = path
+            programs[manual] = checked_target(manual, "manual")
         for helper in declared["helpers"]:
-            path = prefix / "share" / "kervlo" / helper
-            checked(confined(path, prefix), stat.S_ISREG)
+            path = checked_target(f"share/kervlo/{helper}", "helper")
             target = shlex.quote(str(path))
             relative = f"bin/{helper}"
             require(relative not in generated, f"export name conflict: {relative}")
@@ -652,7 +687,8 @@ class Store:
         destinations = set()
         for build in builds:
             entry = self.record(build)
-            package_links, package_helpers = self.export_targets(self.prefix(build), entry["exports"])
+            package_links, package_helpers = self.export_targets(
+                self.prefix(build), entry["exports"], package=build[0])
             for relative in [*package_links, *package_helpers]:
                 require(relative.casefold() not in destinations, f"export name conflict: {relative}")
                 destinations.add(relative.casefold())
