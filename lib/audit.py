@@ -22,6 +22,9 @@ MACHO_MAGIC = {b"\xfe\xed\xfa\xce", b"\xfe\xed\xfa\xcf", b"\xce\xfa\xed\xfe", b"
                b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca", b"\xca\xfe\xba\xbf", b"\xbf\xba\xfe\xca"}
 MACHO_SYSTEM = ("/usr/lib/", "/System/Library/Frameworks/")
 ELF_LOADERS = {"x86_64": "/lib64/ld-linux-x86-64.so.2", "arm64": "/lib/ld-linux-aarch64.so.1"}
+LLVM_I386_CRT = frozenset(Path("lib/clang/23/lib/linux") / name for name in (
+    "clang_rt.crtbegin-i386.o", "clang_rt.crtend-i386.o",
+))
 
 
 def output(*command):
@@ -33,6 +36,42 @@ def check_elf_arch(file, arch, info):
     require(re.search(r"^\s*Machine:\s+" + re.escape(expected) + r"\s*$", info, re.M)
             and re.search(r"^\s*Class:\s+ELF64\s*$", info, re.M)
             and "little endian" in info, f"unexpected ELF architecture: {file}")
+
+
+def check_i386_crt(file, logical, size):
+    result = subprocess.run(["readelf", "-W", "-h", "-l", "-d", "-t", str(file)],
+                            capture_output=True, text=True, encoding="utf-8", errors="replace")
+    require(result.returncode == 0 and not result.stderr,
+            f"cannot inspect LLVM CRT object {logical}: {result.stderr.strip() or result.returncode}")
+    info = result.stdout
+    header, _, section_info = info.partition("\nSection Headers:\n")
+    expected = {
+        "Class": "ELF32", "Data": "2's complement, little endian", "Machine": "Intel 80386",
+        "Type": "REL (Relocatable file)", "Entry point address": "0x0",
+        "Start of program headers": "0 (bytes into file)", "Number of program headers": "0",
+        "Size of this header": "52 (bytes)", "Size of section headers": "40 (bytes)",
+    }
+    fields = dict(re.findall(r"^  ([A-Za-z ]+):[ \t]+([^\n]+)$", header, re.M))
+    require(all(fields.get(key) == value for key, value in expected.items())
+            and re.findall(r"^  Version:[ \t]+(.+)$", header, re.M) == ["1 (current)", "0x1"],
+            f"expected a little-endian ELF32 i386 relocatable CRT with no program headers: {logical}")
+    require("There are no program headers in this file." in info.splitlines()
+            and "There is no dynamic section in this file." in info.splitlines(),
+            f"unexpected program headers or dynamic section in LLVM CRT object: {logical}")
+
+    # The wide section-details display puts type, address, file offset and size on the next line.
+    sections = re.findall(r"^  \[[ \t]*(\d+)\] [^\n]*\n {6}[ \t]*(\S+)[ \t]+[0-9a-f]+"
+                          r"[ \t]+([0-9a-f]+)[ \t]+([0-9a-f]+)[ \t]", section_info, re.M)
+    start = re.fullmatch(r"([0-9]+) \(bytes into file\)", fields.get("Start of section headers", ""))
+    require(start and len(sections) > 1 and sections[0][1] == "NULL"
+            and "<corrupt>" not in section_info and "<no-strings>" not in section_info
+            and fields.get("Number of section headers") == str(len(sections))
+            and 52 <= int(start[1]) <= size - 40 * len(sections),
+            f"malformed section table in LLVM CRT object: {logical}")
+    for index, (number, kind, offset, length) in enumerate(sections):
+        require(int(number) == index and kind not in {"DYNAMIC", "DYNSYM", "VERDEF", "VERNEED", "VERSYM"}
+                and (kind == "NOBITS" or int(offset, 16) + int(length, 16) <= size),
+                f"invalid section {number} ({kind}) in LLVM CRT object: {logical}")
 
 
 def parse_elf_versions(info, file):
@@ -381,22 +420,35 @@ class Audit:
             require(len(commands) == 1 and commands[0][1:2] == [python["file"]["path"]],
                     f"installed Python launcher differs from its recorded interpreter: {launcher}")
         pending = set(self.optional)
+        build = BUILD_DIR.fullmatch(self.prefix.name)
+        crt_paths = ()
+        if (self.os, self.arch, self.package) == ("Linux", "x86_64", "llvm") and build and build[1] == "23.1.7":
+            crt_paths = LLVM_I386_CRT
         public = set()
-        if pending:
+        if pending or crt_paths:
             targets = ([image / "bin" / name for name in exports["bin"]]
                        + [image / "share/kervlo" / name for name in exports["helpers"]])
             for target in targets:
                 info = confined(target, image).stat()
                 public.add((info.st_dev, info.st_ino))
         for file, info in walk(image):
+            relative = file.relative_to(image)
+            logical = self.prefix / relative
+            target_crt = relative in crt_paths
+            if target_crt:
+                require(stat.S_ISREG(info.st_mode) and confined(file, image) == file,
+                        f"LLVM CRT must be a confined regular file: {logical}")
+                require((info.st_dev, info.st_ino) not in public,
+                        f"LLVM CRT cannot be a public export target: {logical}")
             if not stat.S_ISREG(info.st_mode):
                 continue
             with file.open("rb") as stream:
                 magic = stream.read(4)
-            relative = file.relative_to(image)
-            logical = self.prefix / relative
             native = magic == b"\x7fELF" or magic in MACHO_MAGIC
-            if magic == b"\x7fELF":
+            if target_crt:
+                require(magic == b"\x7fELF", f"LLVM CRT is not an ELF object: {logical}")
+                check_i386_crt(file, logical, info.st_size)
+            elif magic == b"\x7fELF":
                 self.elf(file, logical)
             elif magic in MACHO_MAGIC:
                 self.macho(file, logical)
