@@ -421,12 +421,13 @@ class Builder:
                 with self.store.scratch(work_root, "work") as work:
                     with self.store.scratch(self.store.state / "staging", "stage") as stage:
                         self.build(build, identity, package, prefix, runtime, inputs, work, stage, tools, rust)
+                # Staging checks cannot establish the integrity of a published build.
+                verify_builds(self.store, [build], self.host, self.verified, diagnostics=self.diagnostics)
             except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, tarfile.TarError, KeyboardInterrupt):
                 with contextlib.suppress(OSError, ValueError, RuntimeError):
                     self.store.record(build)
                     print(f"installation already published at {prefix}", file=sys.stderr)
                 raise
-            self.verified.add(build)
 
     def build(self, build, identity, package, prefix, runtime, inputs, work, stage, tools, rust):
         dest = stage / "dest"
@@ -480,7 +481,7 @@ class Builder:
         self.store.export_targets(image, declared, package=build[0])
         Audit(self.host, image, prefix, runtime, package_root=self.store.packages, external=identity["external"],
               package=build[0], optional=identity["optional_interpreters"]).inspect(
-                  image, [work, stage], declared, diagnostics=self.diagnostics)
+                  image, forbidden_build_roots(self.store), declared)
         write_data(image / RECORD, {"schema": 2, "build": build, "identity": identity,
                                     "exports": declared, "files": files, "provenance": provenance})
         (image / RECORD).chmod(0o400)
@@ -576,6 +577,10 @@ class Builder:
         return env
 
 
+def forbidden_build_roots(store):
+    return [store.state / "staging", store.root.parent.parent / ".cache/kervlo/work"]
+
+
 def verify_builds(store, builds, host, verified=None, *, diagnostics=False):
     if verified is None:
         verified = set()
@@ -615,10 +620,9 @@ def verify_builds(store, builds, host, verified=None, *, diagnostics=False):
         store.record(build, verify=True)
         direct = [ref(item) for item in identity["runtime"]]
         runtime = [store.prefix(item) for item in store.dependencies(direct)]
-        forgotten = [store.root / "state/staging", store.root.parent.parent / ".cache/kervlo/work"]
         Audit(host, prefix, prefix, runtime, package_root=store.packages, external=identity.get("external"),
               package=build[0], optional=identity.get("optional_interpreters")).inspect(
-                  prefix, forgotten, record["exports"], diagnostics=diagnostics)
+                  prefix, forbidden_build_roots(store), record["exports"], diagnostics=diagnostics)
         verified.add(build)
 
 
