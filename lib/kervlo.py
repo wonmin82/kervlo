@@ -47,23 +47,28 @@ RECIPE_FIELDS = {"version", "url", "sha256", "adapter", "upstream", "tag_pattern
 RECIPE_LISTS = {"build", "runtime", "external", "optional_interpreters", "host",
                 "bin", "man", "helpers", "wrappers", "patch", "extra"}
 SHELLS = ("sh", "bash", "zsh")
-# Evaluated by the caller's shell. It tests exact components and prepends only absent public paths.
+# Evaluated by the caller's shell. It prepends each public path only when no component equals it exactly.
+# `test` string equality and prefix/suffix removal stay case-sensitive under Bash nocasematch, unlike `case`.
+# Pattern operands hold the path unquoted so the leading `*` remains a wildcard; shellenv() rejects any
+# path character that is special in POSIX, Bash or Zsh patterns.
 SHELLENV = """\
-case ":${{PATH-}}:" in
-    *{path_component}*)
-        ;;
-    *)
-        PATH={path}${{PATH:+":$PATH"}}
-        ;;
-esac
+if [ -z "${{PATH-}}" ] || {{
+    [ "$PATH" != {path} ] &&
+    [ "$PATH" = "${{PATH#{path_pattern}:}}" ] &&
+    [ "$PATH" = "${{PATH%:{path_pattern}}}" ] &&
+    [ "$PATH" = "${{PATH#*:{path_pattern}:}}" ]
+}}; then
+    PATH={path}${{PATH:+":$PATH"}}
+fi
 
-case ":${{MANPATH-}}:" in
-    *{manual_component}*)
-        ;;
-    *)
-        MANPATH={manual}"${{MANPATH-}}"
-        ;;
-esac
+if [ -z "${{MANPATH-}}" ] || {{
+    [ "$MANPATH" != {manual} ] &&
+    [ "$MANPATH" = "${{MANPATH#{manual_pattern}:}}" ] &&
+    [ "$MANPATH" = "${{MANPATH%:{manual_pattern}}}" ] &&
+    [ "$MANPATH" = "${{MANPATH#*:{manual_pattern}:}}" ]
+}}; then
+    MANPATH={manual_prefix}"${{MANPATH-}}"
+fi
 
 export PATH MANPATH
 """
@@ -801,8 +806,12 @@ def write_stdout(data):
 def shellenv(home):
     """Return the same POSIX code for every supported shell after the read-only public path check."""
     executable, manual = (str(path) for path in public_paths(home))
-    return SHELLENV.format(path_component=shell_literal(f":{executable}:"), path=shell_literal(executable),
-                           manual_component=shell_literal(f":{manual}:"), manual=shell_literal(f"{manual}:"))
+    for path in (executable, manual):
+        # The validated HOME characters are literal in every supported shell's patterns.
+        require(re.fullmatch(r"/[A-Za-z0-9_./+-]+", path), f"unsupported characters for shell pattern matching: {path}")
+    return SHELLENV.format(path=shell_literal(executable), path_pattern=executable,
+                           manual=shell_literal(manual), manual_pattern=manual,
+                           manual_prefix=shell_literal(f"{manual}:"))
 
 
 def needs_native(package):

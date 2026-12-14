@@ -134,28 +134,30 @@ Generation and evaluation fail separately. A successful generator does not guara
 On success, standard output contains only shell code that ends with a newline. Kervlo completes validation and builds the whole text before it writes anything. It then writes the text directly to the standard output descriptor without Python buffering, continuing after short writes. An output error, such as a closed descriptor, a broken pipe or a full device, is reported once on standard error with status 1 and is not retried when Python exits. Kervlo does not claim to prevent partial output when a write fails. Diagnostics go to standard error in English. Status 0 means the code was generated, 1 means validation failed or the output could not be written, 2 means invalid usage, and 130 means interruption. Kervlo cannot guarantee a status after an external kill or a failure of standard error itself. The contract covers the effect of the code, the accepted arguments, the two paths and the exit statuses. Whitespace, line count and syntax can change between revisions, so evaluate the code instead of parsing it. For a validated HOME of `/home/example`, the current output is:
 
 ```sh
-case ":${PATH-}:" in
-    *':/home/example/.local/kervlo/active/bin:'*)
-        ;;
-    *)
-        PATH='/home/example/.local/kervlo/active/bin'${PATH:+":$PATH"}
-        ;;
-esac
+if [ -z "${PATH-}" ] || {
+    [ "$PATH" != '/home/example/.local/kervlo/active/bin' ] &&
+    [ "$PATH" = "${PATH#/home/example/.local/kervlo/active/bin:}" ] &&
+    [ "$PATH" = "${PATH%:/home/example/.local/kervlo/active/bin}" ] &&
+    [ "$PATH" = "${PATH#*:/home/example/.local/kervlo/active/bin:}" ]
+}; then
+    PATH='/home/example/.local/kervlo/active/bin'${PATH:+":$PATH"}
+fi
 
-case ":${MANPATH-}:" in
-    *':/home/example/.local/kervlo/active/share/man:'*)
-        ;;
-    *)
-        MANPATH='/home/example/.local/kervlo/active/share/man:'"${MANPATH-}"
-        ;;
-esac
+if [ -z "${MANPATH-}" ] || {
+    [ "$MANPATH" != '/home/example/.local/kervlo/active/share/man' ] &&
+    [ "$MANPATH" = "${MANPATH#/home/example/.local/kervlo/active/share/man:}" ] &&
+    [ "$MANPATH" = "${MANPATH%:/home/example/.local/kervlo/active/share/man}" ] &&
+    [ "$MANPATH" = "${MANPATH#*:/home/example/.local/kervlo/active/share/man:}" ]
+}; then
+    MANPATH='/home/example/.local/kervlo/active/share/man:'"${MANPATH-}"
+fi
 
 export PATH MANPATH
 ```
 
 ### PATH and MANPATH
 
-Your shell reads `PATH` and `MANPATH` when it evaluates the code, including values that are not exported, and the code exports both. The launcher starts the engine with its isolated system `PATH` and does not pass `MANPATH`. It passes the caller's `PATH` value only as `KERVLO_RUST_PATH`, for Rust toolchain discovery during builds. `shellenv` reads neither `KERVLO_RUST_PATH` nor the engine's `PATH`, and it never reconstructs your `PATH` or `MANPATH`. The code compares each colon-separated component with the stable path as an exact string. When that exact component is absent, it prepends the path. When it is present anywhere, the variable keeps its value. Repeated evaluation therefore adds no new duplicates and never moves an existing Kervlo entry, including one that you placed yourself.
+Your shell reads `PATH` and `MANPATH` when it evaluates the code, including values that are not exported, and the code exports both. The launcher starts the engine with its isolated system `PATH` and does not pass `MANPATH`. It passes the caller's `PATH` value only as `KERVLO_RUST_PATH`, for Rust toolchain discovery during builds. `shellenv` reads neither `KERVLO_RUST_PATH` nor the engine's `PATH`, and it never reconstructs your `PATH` or `MANPATH`. The code checks for the stable path as an exact, case-sensitive colon-separated component: the whole value, a leading `K:`, a trailing `:K` or an embedded `:K:`. When no component equals it, the code prepends the path. When it is present anywhere, the variable keeps its value. Repeated evaluation therefore adds no new duplicates and never moves an existing Kervlo entry, including one that you placed yourself.
 
 Other entries keep their text and order, including relative entries, nonexistent directories, existing duplicates and empty components. Kervlo does not resolve symlinks or real paths, normalize trailing slashes or other spellings, filter missing directories or recognize Homebrew, mise, Cargo or project tool paths.
 
@@ -193,13 +195,14 @@ The trailing colon for an unset or empty `MANPATH` keeps the system default manu
 
 ### Shell compatibility
 
-- The code uses only `case`, assignments and `export`. It runs no external commands and creates no functions, aliases or variables other than `PATH` and `MANPATH`. It leaves `IFS`, traps, umask, shell options and the working directory unchanged.
-- Literal paths are single-quoted, including the component inside each `case` pattern, so they match literally. The caller's `PATH` and `MANPATH` values are only expanded inside quoted strings, assignments and `case` words, so spaces, glob characters and newlines in them are not split or expanded.
-- Known limitation, pending a decision (SPR04): Bash's non-default `nocasematch` option makes `case` matching ignore letter case. With it set, an existing component that differs from the stable path only in case, such as `$HOME/.local/KERVLO/active/bin`, counts as present and the exact path is not prepended. This departs from the exact, case-sensitive matching that the design requires. The Zsh manual states that patterns other than filename generation are always case-sensitive, and dash has no such option. The generated code does not change shell options, so if you enable `nocasematch`, disable it while you evaluate the code.
-- The expansions `${PATH-}`, `${PATH:+...}` and `${MANPATH-}` work with `set -u`, and none of the commands fail under `set -e` when the variables are writable.
+- The code uses only `if`, the `[` (test) builtin, parameter expansion, assignments and `export`. It runs no external commands and creates no functions, aliases or variables other than `PATH` and `MANPATH`. It leaves `IFS`, traps, umask, shell options and the working directory unchanged.
+- Exact matching uses `test` string equality and the `${VAR#...}` and `${VAR%...}` prefix and suffix removals, so it remains case-sensitive. Bash's non-default `nocasematch` option applies to `case`, `[[`, `${VAR/.../...}` pattern substitution, `GLOBIGNORE` and completion. According to the Bash manual and release notes, it does not apply to `test` or prefix and suffix removal. The Zsh manual states that patterns outside filename generation are always case-sensitive, and dash has no such option.
+- The stable path is single-quoted in equality tests and assignments. Inside the removal patterns it is written without quotes, so the leading `*` in `${VAR#*:K:}` stays the only wildcard. Kervlo accepts only the HOME characters `A-Z`, `a-z`, `0-9`, `_`, `.`, `/`, `+` and `-`. None of them is special in POSIX, Bash or Zsh patterns, including Bash `extglob` and Zsh `EXTENDED_GLOB` and `KSH_GLOB` forms, which need characters such as `(`, `#`, `^` or `~`. Kervlo refuses to generate code for any other character. Quotes inside a double-quoted pattern operand are avoided because the Zsh manual does not define how they are treated there.
+- The caller's `PATH` and `MANPATH` values are only expanded inside double quotes, assignments and the `[` operands, and never form a pattern. Spaces, glob characters and newlines in them are not split, expanded or matched as patterns.
+- Under `set -u`, an unset variable takes the `-z "${VAR-}"` branch, so the code never expands it without a default. Failed `[` tests are part of an `if` condition, so they do not trigger `set -e` when the variables are writable.
 - Zsh ties `PATH` to `path` and `MANPATH` to `manpath`. An existing unique attribute, such as `typeset -U path`, can remove duplicates when the code assigns the variable. The code does not change tied parameters, attributes or options.
 - Run `shellenv` before activating project tools such as mise so their paths stay first. `shellenv` does not manage precedence among other tools.
-- Native acceptance for these shells and options is pending.
+- These properties come from the shell manuals and static review. Native acceptance is pending for dash, Bash 3.2, current Bash with `nocasematch`, Zsh pattern removal, and `nounset` and `errexit` (ST01–ST05 and ST09).
 
 ### Validation and trust boundary
 

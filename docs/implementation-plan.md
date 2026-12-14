@@ -158,7 +158,7 @@ The user reported successful builds of all 26 existing packages, including LLVM,
 | SE01 C | Python generates evaluation-time shell code | The generated code reads `PATH` and `MANPATH` when the caller's shell evaluates it. The engine runs with the launcher's isolated system `PATH` and receives no `MANPATH`. The caller's `PATH` value reaches it only as `KERVLO_RUST_PATH` for Rust discovery, which `shellenv` does not read. |
 | SE02 A | `sh`, `bash` and `zsh`, with `sh` as the default | Exact argparse choices. Every choice receives the same POSIX code. Other shells, extra arguments and unknown options are usage errors. |
 | SE03 A | `PATH` and `MANPATH` only | The code assigns and exports only these two variables. |
-| SE04 B | Prepend when absent and keep an existing position | An exact colon-delimited `case` test guards each prepend. Bash `nocasematch` makes that test case-insensitive; the decision is pending (SPR04). |
+| SE04 B | Prepend when absent and keep an existing position | `test` string equality with prefix and suffix removal detects an exact, case-sensitive colon-delimited component before each prepend. This implements the approved SPR04 option B in place of the earlier `case` test. |
 | SE05 A | Prevent only new duplicates | Existing duplicates and unrelated components are left alone. |
 | SE06 A | Preserve existing path components | Relative, nonexistent and empty components keep their text and order. An unset or empty `PATH` becomes the Kervlo path alone. |
 | SE07 A | Preserve `MANPATH` colon and default-lookup markers | An unset or empty `MANPATH` becomes `K:`. Otherwise `K:` precedes the original string. |
@@ -185,7 +185,7 @@ The user reported successful builds of all 26 existing packages, including LLVM,
 | SER07 | An unset or empty `PATH` becomes the Kervlo path alone, with the documented effect on command search. |
 | SER08 | The optional CLI link and manual public path configuration remain compatible. |
 | SER09 | Generation and evaluation failures are distinguished, including partial application. |
-| SER10 | POSIX syntax without option, `IFS` or attribute changes. Zsh tied and unique parameters are documented. The Bash `nocasematch` limitation awaits a decision (SPR04). |
+| SER10 | POSIX syntax without option, `IFS` or attribute changes. Zsh tied and unique parameters are documented. Exact matching avoids `case`, so Bash `nocasematch` does not apply (SPR04 option B). |
 | SER11 | Python startup cost remains. Invocation-count goals are structural, and timing awaits approved measurement. |
 | SER12 | Existing exact builds and records are preserved. The engine fingerprint impact is documented. |
 | SER13 | Early dispatch before host detection. Code emission is not a claim of native build support. |
