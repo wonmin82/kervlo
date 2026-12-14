@@ -70,6 +70,7 @@ The optional `install-cli` command creates a symlink from `~/.local/bin/kervlo` 
 | `clean` | Clear managed downloads and interrupted work or staging data | Yes |
 | `clean --release-rollback` | Release inactive profile history | Yes |
 | `install-cli` | Create the optional CLI link described above | Yes |
+| `shellenv [sh\|bash\|zsh]` | Check the existing public path structure and print shell code that adds the active executable and manual paths when absent. See [Shell environment](#shell-environment) | No |
 | `--help` | Display the command list. Use `COMMAND --help` for arguments | No |
 
 Use the full lowercase 64-character build ID from `list`. Private build and library recipes install without activating any commands. Installing or upgrading to the build already active is an idempotent request. `install` and `upgrade` resolve the current reviewed build identity, including native compiler, linker and SDK where selected, even when the result is reusable. `activate` by exact build ID and `verify` use installed records and the tools required to inspect them. Those commands work without a build SDK or compiler.
@@ -79,6 +80,130 @@ Use the full lowercase 64-character build ID from `list`. Private build and libr
 `check` reads one configured response per recipe and reports candidates for review. It uses a recipe-specific stable release filter and selects among versions visible in that response. Upstream ordering, extra API pages and unconventional version formats can affect the result. Failed lookups return 1. The Android lookup reports upstream Repo tags, which can advance independently of the signed standalone launcher. `upgrade` uses the committed pin and checksum, including when the recipe changes at the same upstream version.
 
 Exit status 0 indicates success. Status 1 indicates an unsupported environment, a failed operation, a conflicting or invalid path, or a busy store. Status 2 indicates CLI usage errors. Status 130 indicates an interrupt. Errors include the relevant name, path or failed prerequisite where available.
+
+## Shell environment
+
+`kervlo shellenv [sh|bash|zsh]` prints shell code that adds Kervlo's two stable public paths to `PATH` and `MANPATH`. The default is `sh`. All three choices currently receive the same POSIX code, written for POSIX sh, Bash 3.2 or later and Zsh in native mode. Another shell name, an extra argument or an unknown option is a usage error with status 2. Csh, Tcsh, Fish and PowerShell are not supported, and the command does not detect your shell. `kervlo shellenv --help` prints help and exits 0.
+
+Kervlo never edits shell startup files. Add one of these forms to your own configuration:
+
+```sh
+eval "$(kervlo shellenv)"
+```
+
+```sh
+if kervlo_env="$(command kervlo shellenv sh)"; then
+    eval "$kervlo_env"
+fi
+unset kervlo_env
+```
+
+The simple form evaluates whatever the command printed. Because `eval` succeeds on empty input, a generator failure is easy to miss. The status-aware form evaluates the code only after the generator exits 0. Do not evaluate output from a failed generator, including partial output after an output error.
+
+Generation and evaluation fail separately. A successful generator does not guarantee a successful evaluation. The code assumes that `PATH` and `MANPATH` are ordinary writable shell variables. A readonly variable or another special shell state can leave one variable updated and the other unchanged, or can make a non-interactive POSIX shell exit. Kervlo does not provide a transactional update or roll back the caller's environment.
+
+On success, standard output contains only shell code that ends with a newline. Kervlo completes validation and builds the whole text before it writes anything. It does not claim to prevent partial output when writing fails. Diagnostics go to standard error in English. Status 0 means the code was generated, 1 means validation failed or the output could not be written, 2 means invalid usage, and 130 means interruption. The contract covers the effect of the code, the accepted arguments, the two paths and the exit statuses. Whitespace, line count and syntax can change between revisions, so evaluate the code instead of parsing it. For a validated HOME of `/home/example`, the current output is:
+
+```sh
+case ":${PATH-}:" in
+    *':/home/example/.local/kervlo/active/bin:'*)
+        ;;
+    *)
+        PATH='/home/example/.local/kervlo/active/bin'${PATH:+":$PATH"}
+        ;;
+esac
+
+case ":${MANPATH-}:" in
+    *':/home/example/.local/kervlo/active/share/man:'*)
+        ;;
+    *)
+        MANPATH='/home/example/.local/kervlo/active/share/man:'"${MANPATH-}"
+        ;;
+esac
+
+export PATH MANPATH
+```
+
+### PATH and MANPATH
+
+Your shell reads `PATH` and `MANPATH` when it evaluates the code, including values that are not exported, and the code exports both. The launcher does not pass your `PATH` or `MANPATH` to the engine, and the engine never reconstructs them. The code compares each colon-separated component with the stable path as an exact string. When that exact component is absent, it prepends the path. When it is present anywhere, the variable keeps its value. Repeated evaluation therefore adds no new duplicates and never moves an existing Kervlo entry, including one that you placed yourself.
+
+Other entries keep their text and order, including relative entries, nonexistent directories, existing duplicates and empty components. Kervlo does not resolve symlinks or real paths, normalize trailing slashes or other spellings, filter missing directories or recognize Homebrew, mise, Cargo or project tool paths.
+
+In this table, `K` is `$HOME/.local/kervlo/active/bin`.
+
+| `PATH` before | `PATH` after |
+| --- | --- |
+| unset or empty | `K` |
+| `/usr/bin:/bin` | `K:/usr/bin:/bin` |
+| `K:/usr/bin` | unchanged |
+| `/usr/bin:K` | unchanged |
+| `K:K:/usr/bin` | unchanged |
+| `/usr/bin::/bin` | `K:/usr/bin::/bin` |
+| `:/usr/bin` | `K::/usr/bin` |
+| `/usr/bin:` | `K:/usr/bin:` |
+| `./bin:/usr/bin` | `K:./bin:/usr/bin` |
+
+An unset or empty `PATH` becomes the Kervlo path alone. The code does not invent a system default path, so system commands can stop being found until you set `PATH` yourself. If your shell already cached a command location, refresh it with `hash -r` in Bash or `rehash` in Zsh after the first installation.
+
+In this table, `K` is `$HOME/.local/kervlo/active/share/man`.
+
+| `MANPATH` before | `MANPATH` after |
+| --- | --- |
+| unset or empty | `K:` |
+| `/usr/share/man` | `K:/usr/share/man` |
+| `/custom/man:` | `K:/custom/man:` |
+| `:/custom/man` | `K::/custom/man` |
+| `/a::/b` | `K:/a::/b` |
+| `:/a:` | `K::/a:` |
+| `:` | `K::` |
+| `K:/usr/share/man` | unchanged |
+| `/custom/man:K:` | unchanged |
+
+The trailing colon for an unset or empty `MANPATH` keeps the system default manual search in man implementations that support this marker. An existing explicit `MANPATH` keeps its text, and Kervlo does not add default-search markers to it. Kervlo does not run `manpath`, hardcode system manual directories or filter entries by existence. Leading, trailing and doubled colons keep their text, but their meaning differs between the Linux and macOS man implementations, especially in combination. The preserved string does not guarantee an identical lookup order in every combination. Native acceptance will confirm actual `man -w` behavior on both platforms.
+
+### Shell compatibility
+
+- The code uses only `case`, assignments and `export`. It runs no external commands and creates no functions, aliases or variables other than `PATH` and `MANPATH`. It leaves `IFS`, traps, umask, shell options and the working directory unchanged.
+- Literal paths are single-quoted, including the component inside each `case` pattern, so they match literally. The caller's `PATH` and `MANPATH` values are only expanded inside quoted strings, assignments and `case` words, so spaces, glob characters and newlines in them are not split or expanded.
+- The expansions `${PATH-}`, `${PATH:+...}` and `${MANPATH-}` work with `set -u`, and none of the commands fail under `set -e` when the variables are writable.
+- Zsh ties `PATH` to `path` and `MANPATH` to `manpath`. An existing unique attribute, such as `typeset -U path`, can remove duplicates when the code assigns the variable. The code does not change tied parameters, attributes or options.
+- Run `shellenv` before activating project tools such as mise so their paths stay first. `shellenv` does not manage precedence among other tools.
+- Native acceptance for these shells and options is pending.
+
+### Validation and trust boundary
+
+Before it generates code, `shellenv` applies the existing HOME rules: an absolute, canonical path with portable characters that names an owned directory without group or other write permission. The code uses that HOME, not a resolved profile or build prefix:
+
+```text
+$HOME/.local/kervlo/active/bin
+$HOME/.local/kervlo/active/share/man
+```
+
+If `~/.local` exists, it must pass the existing ownership and mode checks. If `~/.local/kervlo` exists, it must be a private owned directory with the store marker. A missing store, or a store without an `active` link, is a valid initial or inactive state. In that case `shellenv` prints code for the same stable paths and creates nothing. An empty profile and the state after `remove --all` or `purge` also remain valid.
+
+When `active` exists, including as a dangling link, it must be an owned symlink whose literal target is `profiles/` followed by a 32-character lowercase hexadecimal profile ID. `shellenv` then opens `profiles`, the selected profile and its `bin`, `share` and `share/man` directories without following symlinks, and applies the existing ownership, type and mode checks. `profiles` must be private. A missing or unsafe directory, a symlinked directory component, an absolute, external or malformed target, or a dangling link fails with status 1 and prints no shell code. The check does not inspect the exported file symlinks inside `bin` and `share/man`.
+
+`shellenv` takes no lock and reads no profile record, installation record or individual export. It does not replace the full profile verification of `list`, activation and removal commands, which still applies. If a concurrent profile switch replaces `active` during the check, `shellenv` retries a bounded number of times and fails when it cannot observe a consistent state. The result is a point-in-time structural check. It is not race-free, does not monitor later changes and does not verify file contents or export integrity. The generated paths follow the `active` link when commands run. A `PATH` that a shell inherits from its parent was not revalidated by that shell. With the status-aware form, a failed check leaves your environment unchanged. To repair a damaged link or profile, follow [Recover a damaged activation profile](#recover-a-damaged-activation-profile).
+
+### Read-only operation and scope
+
+`shellenv` uses the existing launcher and its isolated environment, keeps the rootless and Python 3.9 checks, and returns before host detection. It creates no store, cache, state, lock or scratch path and writes no file. It does not install, activate or remove packages, scan the catalog or installations, detect CPUs or cgroups, probe compilers, SDKs, linkers or Rust, access the network, run package managers or edit startup files. It keeps no cache or validation marker. Python startup cost remains, and startup timing awaits approved measurement. A host where `shellenv` can produce code is not thereby supported for native package builds.
+
+Build identity covers the whole engine. Adding `shellenv` can give a later `install` or `upgrade` a new build ID even when recipes are unchanged, including a full LLVM rebuild. `shellenv` itself computes no build ID, rebuilds nothing and leaves installation records, metadata and profiles unchanged. Existing builds keep their exact IDs and schemas, and verify, activation, rollback and removal behave as before. Use `activate NAME BUILD-ID` to keep using a verified existing build.
+
+### Dotfiles integration contract
+
+[Dotfiles #47](https://github.com/wonmin82/dotfiles/issues/47) owns startup sequencing, overall command precedence, Homebrew and mise integration, user overrides and legacy migration. Kervlo and Dotfiles remain independently usable. A later Dotfiles implementation should follow these rules:
+
+- Use the official optional CLI link `~/.local/bin/kervlo` for automatic integration instead of an arbitrary `kervlo` found on `PATH`. A standalone checkout CLI and manual path configuration remain supported without `install-cli`.
+- Check both public path components with shell builtins. If both are already inherited, skip the generator. Skipping inherits the environment and does not revalidate the store.
+- If the CLI is missing, broken or too old, cannot start Python or fails validation, skip new integration and preserve the existing environment. Do not insert the fixed paths directly to bypass a failed check. Distinguish generator failure from evaluation failure and continue startup where the shell permits.
+- Do not remove existing Kervlo entries. Do not drop nonexistent stable Kervlo paths through generic path filtering. Handle `MANPATH` separately from directory filtering, preserve caller values and default-search markers, and review `typeset -U` behavior.
+- Keep explicitly selected project tools and mise first, then Kervlo, then existing user tools and Homebrew in their relative order, then system commands, subject to explicit user overrides. Reorder only the paths and steps that Dotfiles controls, and do not infer project paths from `PATH`. Protect inherited mise and project selections and user overrides. Account for macOS `path_helper` and the current Homebrew prepend. A repeated `shellenv` call does not move an existing Kervlo entry.
+- Do not source `~/.zshenv.path` twice or prepend Kervlo after every mise hook. Do not force changes to `MISE_ACTIVATE_AGGRESSIVE` or `MISE_ACTIVATE_SHIMS`.
+- Invoke `shellenv` at most once in an independent shell that lacks the environment, not at all when the CLI is absent or the environment is fully inherited, and not again when startup files are sourced repeatedly.
+- Keep the legacy buildpkg installation and the D01–D16 requirements until an authorized migration.
 
 ## Parallel builds
 
@@ -287,10 +412,10 @@ Use the same options with `kervlo-clang-libc++` if you also want the private C++
 - `clean` retains all profiles. Old profiles and their exact runtime closures remain protected while they occupy store space. `clean --release-rollback` releases all inactive profiles under the store lock. It keeps the active profile and installed builds. A history reference to a released profile ends rollback traversal. You can still activate an installed build by ID. After an interrupted release, rerun the release command to finish or run `clean` to clear marked staging data.
 - Activation builds a complete profile under a store lock and revalidates before switching. A failure before the switch leaves the prior active link in place. A cleanup failure after the switch can leave the new profile active. An interrupted build can leave a verified reusable prefix or an owned scratch directory. Retry after the lock is released and you have checked the reported state. Use `clean` to clear abandoned work and redownload a corrupted managed cache entry.
 - The kernel releases the advisory lock when the holder exits. Keep the lock file in place. Unexpected ownership, symlinks, inventories, paths or unmarked state need manual inspection. Kervlo stops on these conflicts to protect the data. Root and cache marker creation can be interrupted before the marker is written. An empty directory at that point requires manual confirmation before it may be removed and reinitialized.
-- For migration, keep the legacy installation, record the old executable resolution, and add `~/.local/kervlo/active/bin` ahead of legacy user and system paths, behind explicitly selected project tools. Add `~/.local/kervlo/active/share/man` while preserving the platform's default manual paths. Refresh cached resolution with `hash -r` in Bash or `rehash` in Zsh. Inspect the selected paths and preserve the original environment for rollback. Remove Kervlo's path entries from the shell configuration to return to legacy resolution.
+- For migration, keep the legacy installation, record the old executable resolution, and add `~/.local/kervlo/active/bin` ahead of legacy user and system paths, behind explicitly selected project tools. Add `~/.local/kervlo/active/share/man` while preserving the platform's default manual paths. `kervlo shellenv` prepends each path only when it is absent and keeps default-search markers. Refresh cached resolution with `hash -r` in Bash or `rehash` in Zsh. Inspect the selected paths and preserve the original environment for rollback. Remove Kervlo's path entries from the shell configuration to return to legacy resolution.
 - The supported Midnight Commander helper is `~/.local/kervlo/active/bin/kervlo-mc-wrapper-path`. It prints an absolute path to the wrapper installed with that profile's `mc`. Consume this result when initializing the wrapper and retain that profile while using it. Both entry points follow the active profile. Avoid resolving them on opposite sides of a profile switch.
 
-The public Dotfiles contract is the active bin directory, active manual directory, optional CLI link and the Midnight Commander path helper. Kervlo never edits shell startup files or existing legacy installs. It never creates active library, header or pkg-config directories. A build, its activation and its cleanup are separate operations. User processes or filesystem changes outside Kervlo's lock can race with Kervlo. Keep managed paths on local filesystems and free of manually added files.
+The public Dotfiles contract is the active bin directory, active manual directory, optional CLI link, the Midnight Commander path helper and the [`shellenv` integration rules](#dotfiles-integration-contract). Kervlo never edits shell startup files or existing legacy installs. It never creates active library, header or pkg-config directories. A build, its activation and its cleanup are separate operations. User processes or filesystem changes outside Kervlo's lock can race with Kervlo. Keep managed paths on local filesystems and free of manually added files.
 
 ### Remove installations and reset the store
 

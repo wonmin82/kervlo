@@ -27,8 +27,8 @@ from rust_tools import RUST_TOOLS, check_cargo_config, rust_toolchain
 from source import archive, digest, engine_digests, extract, https, metadata, patch_path
 from store import (
     ID, NAME, RECORD, VERSION, Store, checked, confined, directory, exists,
-    exports, external_requirements, identity_hash, inventory, matches, mode_safe_home, optional_interpreters, ref,
-    require, token, write_data, managed_root,
+    exports, external_requirements, identity_hash, inventory, matches, mode_safe_home, optional_interpreters,
+    public_paths, ref, require, token, write_data, managed_root,
 )
 
 
@@ -46,6 +46,27 @@ RECIPE_FIELDS = {"version", "url", "sha256", "adapter", "upstream", "tag_pattern
                  "disabled", "python_min", "perl_min", "native", "provenance"}
 RECIPE_LISTS = {"build", "runtime", "external", "optional_interpreters", "host",
                 "bin", "man", "helpers", "wrappers", "patch", "extra"}
+SHELLS = ("sh", "bash", "zsh")
+# Evaluated by the caller's shell. It tests exact components and prepends only absent public paths.
+SHELLENV = """\
+case ":${{PATH-}}:" in
+    *{path_component}*)
+        ;;
+    *)
+        PATH={path}${{PATH:+":$PATH"}}
+        ;;
+esac
+
+case ":${{MANPATH-}}:" in
+    *{manual_component}*)
+        ;;
+    *)
+        MANPATH={manual}"${{MANPATH-}}"
+        ;;
+esac
+
+export PATH MANPATH
+"""
 
 
 def system_tool(name):
@@ -762,6 +783,17 @@ def install_cli(home):
     print(destination)
 
 
+def shell_literal(value):
+    return "'" + value.replace("'", "'\\''") + "'"
+
+
+def shellenv(home):
+    """Return the same POSIX code for every supported shell after the read-only public path check."""
+    executable, manual = (str(path) for path in public_paths(home))
+    return SHELLENV.format(path_component=shell_literal(f":{executable}:"), path=shell_literal(executable),
+                           manual_component=shell_literal(f":{manual}:"), manual=shell_literal(f"{manual}:"))
+
+
 def needs_native(package):
     return package["adapter"] != "script" and package.get("native") != "no"
 
@@ -926,8 +958,15 @@ def arguments():
         "verify": "check one exact build or all builds of a package and their runtime dependencies",
         "clean": "clear managed cache and interrupted scratch data",
         "install-cli": "link this checkout at ~/.local/bin/kervlo",
+        "shellenv": "print shell code that adds the active public paths to PATH and MANPATH",
     }.items():
         child = commands.add_parser(command, help=help_text, description=help_text)
+        if command == "shellenv":
+            child.add_argument("shell", metavar="SHELL", nargs="?", default="sh", choices=SHELLS,
+                               help="target shell: sh (default), bash or zsh; each receives the same POSIX code")
+            child.epilog = ('Evaluate only successful output, for example: eval "$(kervlo shellenv)". '
+                            "An existing exact entry keeps its position. The command creates no files "
+                            "and changes no Kervlo state.")
         if command == "doctor":
             child.add_argument("name", metavar="NAME", nargs="?")
         if command in ("install", "upgrade", "activate", "rollback", "verify"):
@@ -988,6 +1027,13 @@ def main():
             "Python 3.9 or a newer Python 3 release is required")
     args = arguments()
     command = args.command
+    if command == "shellenv":
+        # Validate and build the complete code before writing it, without host, Store or toolchain probes.
+        code = shellenv(mode_safe_home())
+        require(sys.stdout is not None, "standard output is unavailable")
+        sys.stdout.write(code)
+        sys.stdout.flush()
+        return 0
     host = host_platform()
     overrides = job_overrides(args) if command in ("install", "upgrade", "doctor", "build-test") else None
     if command == "doctor":

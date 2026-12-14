@@ -26,9 +26,15 @@ Use `kervlo verify NAME` to inspect all installed builds of a package or `kervlo
 
 Preview `kervlo remove NAME --all --dry-run`, `kervlo autoremove --dry-run`, `kervlo remove --all --dry-run` or `kervlo purge --dry-run` before removing installations. See the [removal scopes and confirmation rules](docs/usage.md#remove-installations-and-reset-the-store).
 
-Add `~/.local/kervlo/active/bin` and `~/.local/kervlo/active/share/man` to your shell configuration when you are ready to use the selected builds. The optional CLI link is `~/.local/bin/kervlo`. The [operator guide](docs/usage.md) covers host prerequisites, commands, recovery, and the Midnight Commander helper.
+When you are ready to use the selected builds, add `~/.local/kervlo/active/bin` and `~/.local/kervlo/active/share/man` to your shell configuration, or evaluate the output of `kervlo shellenv` there. The command checks the existing managed path structure without changing it. It prints POSIX code for sh, Bash and Zsh that prepends each path to `PATH` or `MANPATH` only when it is absent. Kervlo never edits startup files. See the [shell environment guide](docs/usage.md#shell-environment) for status-aware evaluation, failure handling and limits. `shellenv` has static verification only, and its native shell, lifecycle and cross-platform acceptance is pending.
 
-Kervlo works independently of [Dotfiles](https://github.com/wonmin82/dotfiles). The [implementation plan](docs/implementation-plan.md) specifies the phase requirements. [Issue #1](https://github.com/wonmin82/kervlo/issues/1) tracks Kervlo and [Dotfiles #47](https://github.com/wonmin82/dotfiles/issues/47) tracks shell integration.
+```sh
+eval "$(kervlo shellenv)"
+```
+
+The optional CLI link is `~/.local/bin/kervlo`. The [operator guide](docs/usage.md) covers host prerequisites, commands, recovery, and the Midnight Commander helper.
+
+Kervlo works independently of [Dotfiles](https://github.com/wonmin82/dotfiles). The [implementation plan](docs/implementation-plan.md) specifies the phase requirements. [Issue #1](https://github.com/wonmin82/kervlo/issues/1) tracks Kervlo, [Issue #3](https://github.com/wonmin82/kervlo/issues/3) tracks the `shellenv` interface and [Dotfiles #47](https://github.com/wonmin82/dotfiles/issues/47) tracks shell integration.
 
 ## License
 

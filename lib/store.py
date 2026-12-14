@@ -49,8 +49,8 @@ def exists(path):
     return os.path.lexists(path)
 
 
-def checked(path, kind, *, private=False):
-    info = path.lstat()
+def checked(path, kind, *, private=False, fd=None):
+    info = path.lstat() if fd is None else os.stat(path.name, dir_fd=fd, follow_symlinks=False)
     require(kind(info.st_mode) and info.st_uid == UID and not info.st_mode & 0o7022,
             f"unexpected type, ownership or mode: {path}")
     require(not private or not info.st_mode & 0o077, f"expected a private path: {path}")
@@ -422,6 +422,65 @@ def purge(path, role, expected):
         raise ValueError(f"scratch cleanup failed at {path}: {error}; see usage.md for recovery") from error
 
 
+def active_target(link):
+    """Read an owned active link whose literal target is profiles/PROFILE-ID."""
+    info = link.lstat()
+    require(stat.S_ISLNK(info.st_mode) and info.st_uid == UID, f"unexpected active entry: {link}")
+    value = os.readlink(link)
+    require(value.startswith("profiles/"), f"unexpected active target: {value}")
+    return token(PROFILE, value[len("profiles/"):], "active profile ID"), info
+
+
+def unchanged_active(link, profile, expected):
+    try:
+        current, info = active_target(link)
+    except FileNotFoundError:
+        return False
+    return current == profile and os.path.samestat(info, expected)
+
+
+def public_directories(root, profile):
+    """Open the selected profile's public directories without following directory symlinks."""
+    with contextlib.ExitStack() as stack:
+        opened = {(): stack.enter_context(opened_directory(root))}
+        for parts in (("profiles",), ("profiles", profile), ("profiles", profile, "bin"),
+                      ("profiles", profile, "share"), ("profiles", profile, "share", "man")):
+            path = root.joinpath(*parts)
+            parent = opened[parts[:-1]]
+            try:
+                info = checked(path, stat.S_ISDIR, private=parts == ("profiles",), fd=parent)
+            except FileNotFoundError as error:
+                raise ValueError(f"missing active profile directory: {path}") from error
+            opened[parts] = stack.enter_context(opened_directory(path, parent_fd=parent, expected=info))
+
+
+def public_paths(home):
+    """Return the stable public paths after a lock-free, point-in-time check of existing managed state."""
+    root = managed_root(home / ".local", False, "store")
+    link = root / "active"
+    paths = (link / "bin", link / "share" / "man")
+    if not exists(root):
+        return paths
+    try:
+        # Retry a bounded number of times when a concurrent profile switch replaces the link.
+        for _ in range(3):
+            if not exists(link):
+                return paths
+            profile, info = active_target(link)
+            try:
+                public_directories(root, profile)
+            except (OSError, ValueError):
+                if unchanged_active(link, profile, info):
+                    raise
+                continue
+            if unchanged_active(link, profile, info):
+                return paths
+    except (OSError, ValueError) as error:
+        raise ValueError(f"invalid active profile structure at {link}: {error}; "
+                         "see usage.md for profile recovery") from error
+    raise ValueError(f"active profile changed during validation: {link}; retry after the profile switch")
+
+
 class Store:
     def __init__(self, home, *, write=False, cache=False):
         self.root = managed_root(home / ".local", write, "store")
@@ -605,10 +664,7 @@ class Store:
         if not exists(link):
             return None
         try:
-            require(link.is_symlink() and link.lstat().st_uid == UID, f"unexpected active entry: {link}")
-            value = os.readlink(link)
-            require(value.startswith("profiles/"), f"unexpected active target: {value}")
-            profile = token(PROFILE, value[len("profiles/"):], "active profile ID")
+            profile, _ = active_target(link)
             self.profile(profile)
         except (OSError, ValueError, RuntimeError) as error:
             raise ValueError(f"damaged activation at {link}: {error}; see usage.md for profile recovery") from error
