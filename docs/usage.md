@@ -85,24 +85,53 @@ Exit status 0 indicates success. Status 1 indicates an unsupported environment, 
 
 `kervlo shellenv [sh|bash|zsh]` prints shell code that adds Kervlo's two stable public paths to `PATH` and `MANPATH`. The default is `sh`. All three choices currently receive the same POSIX code, written for POSIX sh, Bash 3.2 or later and Zsh in native mode. Another shell name, an extra argument or an unknown option is a usage error with status 2. Csh, Tcsh, Fish and PowerShell are not supported, and the command does not detect your shell. `kervlo shellenv --help` prints help and exits 0.
 
-Kervlo never edits shell startup files. Add one of these forms to your own configuration:
+Kervlo never edits shell startup files. Choose the form that matches where the code runs. Each of the following forms evaluates the code only after the generator exits 0.
+
+In a POSIX sh script, stop with the failing status. A generator failure exits with the generator's status, and an evaluation failure exits with the status of `eval`:
 
 ```sh
-eval "$(kervlo shellenv)"
+_kervlo_env=$(command kervlo shellenv sh) || exit
+eval "$_kervlo_env" || exit
+unset _kervlo_env
 ```
 
+In a POSIX sh startup file such as `~/.profile`, report each failure and continue:
+
 ```sh
-if kervlo_env="$(command kervlo shellenv sh)"; then
-    eval "$kervlo_env"
+if _kervlo_env=$(command kervlo shellenv sh); then
+    eval "$_kervlo_env" || printf '%s\n' 'kervlo shellenv: evaluation failed; PATH or MANPATH may be partly updated' >&2
+else
+    printf '%s\n' 'kervlo shellenv: generation failed; PATH and MANPATH are unchanged' >&2
 fi
-unset kervlo_env
+unset _kervlo_env
 ```
 
-The simple form evaluates whatever the command printed. Because `eval` succeeds on empty input, a generator failure is easy to miss. The status-aware form evaluates the code only after the generator exits 0. Do not evaluate output from a failed generator, including partial output after an output error.
+This form deliberately continues startup. It reports failures on standard error, and its own final status is that of `unset`. POSIX sh has no local variables, so both POSIX forms overwrite and then unset any existing variable named `_kervlo_env`.
+
+In Bash or Zsh startup files, a function keeps the code in a local variable and returns 1 for a generator failure or 2 for an evaluation failure. The function stays defined, so you can run it again to retry explicitly:
+
+```sh
+kervlo_shellenv() {
+    local code
+    code="$(command kervlo shellenv "${1:-sh}")" || {
+        printf '%s\n' 'kervlo shellenv: generation failed; PATH and MANPATH are unchanged' >&2
+        return 1
+    }
+    eval "$code" || {
+        printf '%s\n' 'kervlo shellenv: evaluation failed; PATH or MANPATH may be partly updated' >&2
+        return 2
+    }
+}
+kervlo_shellenv bash    # In Zsh: kervlo_shellenv zsh
+```
+
+The declaration and assignment of `code` are separate because `local code="$(...)"` would replace the generator's status with that of `local`. The generated assignments and `export` still change the global `PATH` and `MANPATH`.
+
+The shorter `eval "$(kervlo shellenv)"` also works when everything succeeds, but it cannot report a generator failure. When the command fails and prints nothing, `eval` of the empty string still succeeds. Do not evaluate output from a failed generator, including partial output after an output error.
 
 Generation and evaluation fail separately. A successful generator does not guarantee a successful evaluation. The code assumes that `PATH` and `MANPATH` are ordinary writable shell variables. A readonly variable or another special shell state can leave one variable updated and the other unchanged, or can make a non-interactive POSIX shell exit. Kervlo does not provide a transactional update or roll back the caller's environment.
 
-On success, standard output contains only shell code that ends with a newline. Kervlo completes validation and builds the whole text before it writes anything. It does not claim to prevent partial output when writing fails. Diagnostics go to standard error in English. Status 0 means the code was generated, 1 means validation failed or the output could not be written, 2 means invalid usage, and 130 means interruption. The contract covers the effect of the code, the accepted arguments, the two paths and the exit statuses. Whitespace, line count and syntax can change between revisions, so evaluate the code instead of parsing it. For a validated HOME of `/home/example`, the current output is:
+On success, standard output contains only shell code that ends with a newline. Kervlo completes validation and builds the whole text before it writes anything. It then writes the text directly to the standard output descriptor without Python buffering, continuing after short writes. An output error, such as a closed descriptor, a broken pipe or a full device, is reported once on standard error with status 1 and is not retried when Python exits. Kervlo does not claim to prevent partial output when a write fails. Diagnostics go to standard error in English. Status 0 means the code was generated, 1 means validation failed or the output could not be written, 2 means invalid usage, and 130 means interruption. Kervlo cannot guarantee a status after an external kill or a failure of standard error itself. The contract covers the effect of the code, the accepted arguments, the two paths and the exit statuses. Whitespace, line count and syntax can change between revisions, so evaluate the code instead of parsing it. For a validated HOME of `/home/example`, the current output is:
 
 ```sh
 case ":${PATH-}:" in
@@ -126,7 +155,7 @@ export PATH MANPATH
 
 ### PATH and MANPATH
 
-Your shell reads `PATH` and `MANPATH` when it evaluates the code, including values that are not exported, and the code exports both. The launcher does not pass your `PATH` or `MANPATH` to the engine, and the engine never reconstructs them. The code compares each colon-separated component with the stable path as an exact string. When that exact component is absent, it prepends the path. When it is present anywhere, the variable keeps its value. Repeated evaluation therefore adds no new duplicates and never moves an existing Kervlo entry, including one that you placed yourself.
+Your shell reads `PATH` and `MANPATH` when it evaluates the code, including values that are not exported, and the code exports both. The launcher starts the engine with its isolated system `PATH` and does not pass `MANPATH`. It passes the caller's `PATH` value only as `KERVLO_RUST_PATH`, for Rust toolchain discovery during builds. `shellenv` reads neither `KERVLO_RUST_PATH` nor the engine's `PATH`, and it never reconstructs your `PATH` or `MANPATH`. The code compares each colon-separated component with the stable path as an exact string. When that exact component is absent, it prepends the path. When it is present anywhere, the variable keeps its value. Repeated evaluation therefore adds no new duplicates and never moves an existing Kervlo entry, including one that you placed yourself.
 
 Other entries keep their text and order, including relative entries, nonexistent directories, existing duplicates and empty components. Kervlo does not resolve symlinks or real paths, normalize trailing slashes or other spellings, filter missing directories or recognize Homebrew, mise, Cargo or project tool paths.
 
@@ -166,6 +195,7 @@ The trailing colon for an unset or empty `MANPATH` keeps the system default manu
 
 - The code uses only `case`, assignments and `export`. It runs no external commands and creates no functions, aliases or variables other than `PATH` and `MANPATH`. It leaves `IFS`, traps, umask, shell options and the working directory unchanged.
 - Literal paths are single-quoted, including the component inside each `case` pattern, so they match literally. The caller's `PATH` and `MANPATH` values are only expanded inside quoted strings, assignments and `case` words, so spaces, glob characters and newlines in them are not split or expanded.
+- Known limitation, pending a decision (SPR04): Bash's non-default `nocasematch` option makes `case` matching ignore letter case. With it set, an existing component that differs from the stable path only in case, such as `$HOME/.local/KERVLO/active/bin`, counts as present and the exact path is not prepended. This departs from the exact, case-sensitive matching that the design requires. The Zsh manual states that patterns other than filename generation are always case-sensitive, and dash has no such option. The generated code does not change shell options, so if you enable `nocasematch`, disable it while you evaluate the code.
 - The expansions `${PATH-}`, `${PATH:+...}` and `${MANPATH-}` work with `set -u`, and none of the commands fail under `set -e` when the variables are writable.
 - Zsh ties `PATH` to `path` and `MANPATH` to `manpath`. An existing unique attribute, such as `typeset -U path`, can remove duplicates when the code assigns the variable. The code does not change tied parameters, attributes or options.
 - Run `shellenv` before activating project tools such as mise so their paths stay first. `shellenv` does not manage precedence among other tools.
@@ -180,11 +210,11 @@ $HOME/.local/kervlo/active/bin
 $HOME/.local/kervlo/active/share/man
 ```
 
-If `~/.local` exists, it must pass the existing ownership and mode checks. If `~/.local/kervlo` exists, it must be a private owned directory with the store marker. A missing store, or a store without an `active` link, is a valid initial or inactive state. In that case `shellenv` prints code for the same stable paths and creates nothing. An empty profile and the state after `remove --all` or `purge` also remain valid.
+If `~/.local` exists, it must pass the existing ownership and mode checks. If `~/.local/kervlo` exists, it must be a private owned directory with the store marker. Only a missing entry counts as absent. A permission error, an entry that is not a directory, a dangling or unexpected symlink, or another filesystem lookup error fails with status 1 instead of being treated as a missing path. A missing store, or a store without an `active` link, is a valid initial or inactive state. In that case `shellenv` prints code for the same stable paths and creates nothing. An empty profile and the state after `remove --all` or `purge` also remain valid. All commands now apply the same rule when they look for `~/.local/kervlo` and `~/.cache/kervlo`, so an inaccessible managed root is reported rather than treated as absent.
 
-When `active` exists, including as a dangling link, it must be an owned symlink whose literal target is `profiles/` followed by a 32-character lowercase hexadecimal profile ID. `shellenv` then opens `profiles`, the selected profile and its `bin`, `share` and `share/man` directories without following symlinks, and applies the existing ownership, type and mode checks. `profiles` must be private. A missing or unsafe directory, a symlinked directory component, an absolute, external or malformed target, or a dangling link fails with status 1 and prints no shell code. The check does not inspect the exported file symlinks inside `bin` and `share/man`.
+When `active` exists, including as a dangling link, it must be an owned symlink whose literal target is `profiles/` followed by a 32-character lowercase hexadecimal profile ID. `shellenv` opens the store root, rechecks its marker through that descriptor and reads `active` relative to it, confirming that the link did not change while its target was read. It then opens `profiles`, the selected profile and its `bin`, `share` and `share/man` directories without following symlinks, and applies the existing ownership, type and mode checks. `profiles` must be private. The directories stay open until the end of the check. Before it generates code, `shellenv` confirms that each name still refers to the opened directory with the same device, inode, type, owner and mode, that the store root is unchanged and private, and that `active` is the same link. A missing or unsafe directory, a symlinked directory component, an absolute, external or malformed target, or a dangling link fails with status 1 and prints no shell code. The check does not inspect the exported file symlinks inside `bin` and `share/man`.
 
-`shellenv` takes no lock and reads no profile record, installation record or individual export. It does not replace the full profile verification of `list`, activation and removal commands, which still applies. If a concurrent profile switch replaces `active` during the check, `shellenv` retries a bounded number of times and fails when it cannot observe a consistent state. The result is a point-in-time structural check. It is not race-free, does not monitor later changes and does not verify file contents or export integrity. The generated paths follow the `active` link when commands run. A `PATH` that a shell inherits from its parent was not revalidated by that shell. With the status-aware form, a failed check leaves your environment unchanged. To repair a damaged link or profile, follow [Recover a damaged activation profile](#recover-a-damaged-activation-profile).
+`shellenv` takes no lock and reads no profile record, installation record or individual export. It does not replace the full profile verification of `list`, activation and removal commands, which still applies. If a concurrent profile switch replaces or removes `active`, or a checked directory is replaced, `shellenv` starts again from the store root check. It makes at most three attempts without waiting, then fails if it could not observe a consistent state. A stable malformed link, a missing or unsafe directory, and a permission or lookup error fail immediately without a retry. Every descriptor is closed after each attempt, including after failures and interruptions. The result is a point-in-time structural check. It is not race-free, does not monitor later changes and does not verify file contents or export integrity. The generated paths follow the `active` link when commands run. A `PATH` that a shell inherits from its parent was not revalidated by that shell. With the status-aware form, a failed check leaves your environment unchanged. To repair a damaged link or profile, follow [Recover a damaged activation profile](#recover-a-damaged-activation-profile).
 
 ### Read-only operation and scope
 
@@ -202,8 +232,21 @@ Build identity covers the whole engine. Adding `shellenv` can give a later `inst
 - Do not remove existing Kervlo entries. Do not drop nonexistent stable Kervlo paths through generic path filtering. Handle `MANPATH` separately from directory filtering, preserve caller values and default-search markers, and review `typeset -U` behavior.
 - Keep explicitly selected project tools and mise first, then Kervlo, then existing user tools and Homebrew in their relative order, then system commands, subject to explicit user overrides. Reorder only the paths and steps that Dotfiles controls, and do not infer project paths from `PATH`. Protect inherited mise and project selections and user overrides. Account for macOS `path_helper` and the current Homebrew prepend. A repeated `shellenv` call does not move an existing Kervlo entry.
 - Do not source `~/.zshenv.path` twice or prepend Kervlo after every mise hook. Do not force changes to `MISE_ACTIVATE_AGGRESSIVE` or `MISE_ACTIVATE_SHIMS`.
-- Invoke `shellenv` at most once in an independent shell that lacks the environment, not at all when the CLI is absent or the environment is fully inherited, and not again when startup files are sourced repeatedly.
 - Keep the legacy buildpkg installation and the D01–D16 requirements until an authorized migration.
+
+Invocation and retry policy:
+
+| Condition | Policy |
+| --- | --- |
+| Both public path components are already inherited | Do not invoke `shellenv` |
+| The official CLI link is unavailable | Skip integration |
+| An independent shell initializes without the paths | Invoke `shellenv` at most once |
+| The automatic invocation failed | Do not retry it during the same initialization, including when startup files are sourced again |
+| The user retries explicitly | Allowed |
+| A new independent shell starts | Retry when the paths are still missing |
+| Startup files are sourced again after a successful initialization | Do not invoke `shellenv` again |
+
+A failure leaves the existing environment as it was. Dotfiles must not edit or remove existing entries to recover, or add the fixed paths to bypass the failure. Any state needed to avoid a retry within the same initialization must be transient and belong to that shell. Phase 3 decides its form. Persistent validation markers, filesystem caches and exported failure markers that would affect other shells are not allowed.
 
 ## Parallel builds
 

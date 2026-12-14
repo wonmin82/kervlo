@@ -975,9 +975,11 @@ def arguments():
         if command == "shellenv":
             child.add_argument("shell", metavar="SHELL", nargs="?", default="sh", choices=SHELLS,
                                help="target shell: sh (default), bash or zsh; each receives the same POSIX code")
-            child.epilog = ('Evaluate only successful output, for example: eval "$(kervlo shellenv)". '
-                            "An existing exact entry keeps its position. The command creates no files "
-                            "and changes no Kervlo state.")
+            child.epilog = ('Evaluate the output only when the command succeeds, for example: '
+                            'if _kervlo_env="$(kervlo shellenv)"; then eval "$_kervlo_env"; fi. '
+                            'The shorter eval "$(kervlo shellenv)" cannot detect a failed command because eval '
+                            "accepts empty input. An existing exact entry keeps its position. The command creates "
+                            "no files and changes no Kervlo state.")
         if command == "doctor":
             child.add_argument("name", metavar="NAME", nargs="?")
         if command in ("install", "upgrade", "activate", "rollback", "verify"):
