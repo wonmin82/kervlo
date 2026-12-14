@@ -787,6 +787,17 @@ def shell_literal(value):
     return "'" + value.replace("'", "'\\''") + "'"
 
 
+def write_stdout(data):
+    """Write directly to the descriptor so a failed write is not retried by buffered flushing at exit."""
+    require(sys.stdout is not None, "standard output is unavailable")
+    fd = sys.stdout.fileno()
+    view = memoryview(data)
+    while view:
+        written = os.write(fd, view)
+        require(written > 0, "standard output accepted no data")
+        view = view[written:]
+
+
 def shellenv(home):
     """Return the same POSIX code for every supported shell after the read-only public path check."""
     executable, manual = (str(path) for path in public_paths(home))
@@ -1029,10 +1040,7 @@ def main():
     command = args.command
     if command == "shellenv":
         # Validate and build the complete code before writing it, without host, Store or toolchain probes.
-        code = shellenv(mode_safe_home())
-        require(sys.stdout is not None, "standard output is unavailable")
-        sys.stdout.write(code)
-        sys.stdout.flush()
+        write_stdout(shellenv(mode_safe_home()).encode("ascii"))
         return 0
     host = host_platform()
     overrides = job_overrides(args) if command in ("install", "upgrade", "doctor", "build-test") else None
