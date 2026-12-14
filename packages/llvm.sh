@@ -125,6 +125,7 @@ recipe_build() {
     CC="$second/bin/clang" CXX="$second/bin/clang++" \
         LDFLAGS="$LDFLAGS -fuse-ld=$LD" \
         cmake_configure "$KERVLO_SOURCE/llvm" "$out3" "$KERVLO_PREFIX" "${baseline[@]}" "${full[@]}" \
+        -DLLVM_INSTALL_UTILS=ON \
         "-DRUNTIMES_CMAKE_ARGS=$runtime_linker;$openmp;-DCMAKE_INSTALL_RPATH=$KERVLO_PREFIX/lib/kervlo-cxx"
     cmake_build "$out3"
     cmake_install "$out3"
