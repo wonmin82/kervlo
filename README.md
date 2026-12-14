@@ -2,6 +2,8 @@
 
 Kervlo builds reviewed source releases as an ordinary user, installs them into independent prefixes, and exposes selected commands through a local activation profile. It uses the host compiler, SDK, linker and system ABI. A single recipe catalog supplies dependency versions, and each installed build records its exact dependency build IDs.
 
+The name **Kervlo** combines *carve* and *loom*: carving represents shaping software from source, while a loom represents weaving individual components into a cohesive environment. Together, they express the project's guiding idea: craft your own software environment.
+
 The Phase 2 implementation targets native macOS and glibc Linux on ARM64 and x86-64. Installation, activation, ABI compatibility, and runtime behavior still require native verification. The [package guide](docs/packages.md) records version-specific checksum provenance, restored legacy features and remaining platform limits.
 
 Every source is checked against its pinned SHA-256 at install time. Maintainers verify the Android Repo launcher signature when reviewing its pin. The existing Repo 2.65 pin has checksum provenance, and its maintainer signature evidence is pending. See the [verification procedure](docs/packages.md#verify-the-android-repo-release-pin).
