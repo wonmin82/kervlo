@@ -49,6 +49,18 @@ def exists(path):
     return os.path.lexists(path)
 
 
+def lookup(path, fd=None):
+    """Return lstat data, or None only when the entry is absent; other lookup errors propagate."""
+    try:
+        return path.lstat() if fd is None else os.stat(path.name, dir_fd=fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+
+
+def same_entry(first, second):
+    return os.path.samestat(first, second) and (first.st_mode, first.st_uid) == (second.st_mode, second.st_uid)
+
+
 def checked(path, kind, *, private=False, fd=None):
     info = path.lstat() if fd is None else os.stat(path.name, dir_fd=fd, follow_symlinks=False)
     require(kind(info.st_mode) and info.st_uid == UID and not info.st_mode & 0o7022,
@@ -108,10 +120,16 @@ def mode_safe_home():
     return path
 
 
-def marker(path, role):
+def marker(path, role, *, fd=None):
     flag = path / MARKER
-    checked(flag, stat.S_ISREG)
-    require(flag.read_bytes() == f"kervlo 1 {role}\n".encode(),
+    info = checked(flag, stat.S_ISREG, fd=fd)
+    if fd is None:
+        content = flag.read_bytes()
+    else:
+        with os.fdopen(os.open(MARKER, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd), "rb") as stream:
+            require(os.path.samestat(info, os.fstat(stream.fileno())), f"directory marker changed: {flag}")
+            content = stream.read(64)
+    require(content == f"kervlo 1 {role}\n".encode(),
             f"unrecognized directory marker: {path}")
 
 
@@ -121,18 +139,19 @@ def mark(path, role):
 
 
 def managed_root(parent, create, role):
+    # Only a missing entry counts as absent. Permission and other lookup errors propagate.
     root = parent / "kervlo"
-    if not exists(parent) and not create:
+    if lookup(parent) is None and not create:
         return root
     directory(parent, create)
-    if create and not exists(root):
+    if create and lookup(root) is None:
         try:
             root.mkdir(mode=0o700)
         except FileExistsError:
             pass
         else:
             mark(root, role)
-    if exists(root):
+    if lookup(root) is not None:
         directory(root, private=True)
         marker(root, role)
     return root
@@ -422,62 +441,83 @@ def purge(path, role, expected):
         raise ValueError(f"scratch cleanup failed at {path}: {error}; see usage.md for recovery") from error
 
 
-def active_target(link):
-    """Read an owned active link whose literal target is profiles/PROFILE-ID."""
-    info = link.lstat()
+class ActiveChanged(ValueError):
+    """A concurrent change prevented a consistent observation of the active link."""
+
+
+def same_link(first, second):
+    return same_entry(first, second) and first.st_ctime_ns == second.st_ctime_ns
+
+
+def active_target(link, fd=None):
+    """Read an owned active link whose literal target is profiles/PROFILE-ID from one link inode."""
+    name = link if fd is None else link.name
+    info = os.stat(name, dir_fd=fd, follow_symlinks=False)
     require(stat.S_ISLNK(info.st_mode) and info.st_uid == UID, f"unexpected active entry: {link}")
-    value = os.readlink(link)
+    value = os.readlink(name, dir_fd=fd)
+    if not same_link(info, os.stat(name, dir_fd=fd, follow_symlinks=False)):
+        raise ActiveChanged(f"active link changed while reading: {link}")
     require(value.startswith("profiles/"), f"unexpected active target: {value}")
     return token(PROFILE, value[len("profiles/"):], "active profile ID"), info
 
 
-def unchanged_active(link, profile, expected):
-    try:
-        current, info = active_target(link)
-    except FileNotFoundError:
-        return False
-    return current == profile and os.path.samestat(info, expected)
+def public_snapshot(root):
+    """Check the active link and public directories once, holding their descriptors until the final check.
 
-
-def public_directories(root, profile):
-    """Open the selected profile's public directories without following directory symlinks."""
+    Return True for a consistent observation and False after an observed concurrent change.
+    Stable structural, permission and lookup errors raise.
+    """
+    link = root / "active"
     with contextlib.ExitStack() as stack:
-        opened = {(): stack.enter_context(opened_directory(root))}
-        for parts in (("profiles",), ("profiles", profile), ("profiles", profile, "bin"),
-                      ("profiles", profile, "share"), ("profiles", profile, "share", "man")):
-            path = root.joinpath(*parts)
-            parent = opened[parts[:-1]]
-            try:
-                info = checked(path, stat.S_ISDIR, private=parts == ("profiles",), fd=parent)
-            except FileNotFoundError as error:
-                raise ValueError(f"missing active profile directory: {path}") from error
-            opened[parts] = stack.enter_context(opened_directory(path, parent_fd=parent, expected=info))
+        root_fd = stack.enter_context(opened_directory(root))
+        marker(root, "store", fd=root_fd)
+        if lookup(link, root_fd) is None:
+            # The opened root must still be the store root for this to be a stable inactive state.
+            return same_directory(root, root_fd)
+        try:
+            profile, first = active_target(link, root_fd)
+        except (FileNotFoundError, ActiveChanged):
+            return False
+        except (OSError, ValueError) as error:
+            raise ValueError(f"invalid active link {link}: {error}; see usage.md for profile recovery") from error
+
+        def unchanged():
+            current = lookup(link, root_fd)
+            return current is not None and same_link(current, first) and same_directory(root, root_fd)
+
+        try:
+            opened = {(): root_fd}
+            held = []
+            for parts in (("profiles",), ("profiles", profile), ("profiles", profile, "bin"),
+                          ("profiles", profile, "share"), ("profiles", profile, "share", "man")):
+                path, parent, private = root.joinpath(*parts), opened[parts[:-1]], parts == ("profiles",)
+                try:
+                    info = checked(path, stat.S_ISDIR, private=private, fd=parent)
+                except FileNotFoundError as error:
+                    raise ValueError(f"missing active profile directory: {path}") from error
+                opened[parts] = stack.enter_context(opened_directory(path, parent_fd=parent, expected=info))
+                held.append((path, parent, private, opened[parts]))
+            # Each name must still refer to its held directory with the same type, owner and mode.
+            for path, parent, private, fd in held:
+                if not same_entry(checked(path, stat.S_ISDIR, private=private, fd=parent), os.fstat(fd)):
+                    return False
+            return same_entry(directory(root, private=True), os.fstat(root_fd)) and unchanged()
+        except (OSError, ValueError) as error:
+            if not unchanged():
+                return False
+            raise ValueError(f"invalid active profile structure at {link}: {error}; "
+                             "see usage.md for profile recovery") from error
 
 
 def public_paths(home):
     """Return the stable public paths after a lock-free, point-in-time check of existing managed state."""
-    root = managed_root(home / ".local", False, "store")
-    link = root / "active"
+    link = home / ".local" / "kervlo" / "active"
     paths = (link / "bin", link / "share" / "man")
-    if not exists(root):
-        return paths
-    try:
-        # Retry a bounded number of times when a concurrent profile switch replaces the link.
-        for _ in range(3):
-            if not exists(link):
-                return paths
-            profile, info = active_target(link)
-            try:
-                public_directories(root, profile)
-            except (OSError, ValueError):
-                if unchanged_active(link, profile, info):
-                    raise
-                continue
-            if unchanged_active(link, profile, info):
-                return paths
-    except (OSError, ValueError) as error:
-        raise ValueError(f"invalid active profile structure at {link}: {error}; "
-                         "see usage.md for profile recovery") from error
+    # Each attempt starts again from the managed root and repeats only after an observed concurrent change.
+    for _ in range(3):
+        root = managed_root(home / ".local", False, "store")
+        if lookup(root) is None or public_snapshot(root):
+            return paths
     raise ValueError(f"active profile changed during validation: {link}; retry after the profile switch")
 
 
