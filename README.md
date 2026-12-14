@@ -37,7 +37,7 @@ fi
 unset _kervlo_env
 ```
 
-The shorter `eval "$(kervlo shellenv)"` cannot detect a failed command, because `eval` succeeds on empty input. See the [shell environment guide](docs/usage.md#shell-environment) for script and Bash or Zsh function forms, failure handling and limits. `shellenv` has static verification only, and its native shell, lifecycle and cross-platform acceptance is pending.
+A generator failure leaves `PATH` and `MANPATH` unchanged because its output is not evaluated. An evaluation failure, such as a readonly variable, can leave them partly updated, and Kervlo does not roll them back. The shorter `eval "$(kervlo shellenv)"` cannot detect a failed command, because `eval` succeeds on empty input. See the [shell environment guide](docs/usage.md#shell-environment) for script and Bash or Zsh function forms, failure handling and limits. `shellenv` has static verification only, and its native shell, lifecycle and cross-platform acceptance is pending.
 
 The optional CLI link is `~/.local/bin/kervlo`. The [operator guide](docs/usage.md) covers host prerequisites, commands, recovery, and the Midnight Commander helper.
 

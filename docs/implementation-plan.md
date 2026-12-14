@@ -164,11 +164,11 @@ The user reported successful builds of all 26 existing packages, including LLVM,
 | SE07 A | Preserve `MANPATH` colon and default-lookup markers | An unset or empty `MANPATH` becomes `K:`. Otherwise `K:` precedes the original string. |
 | SE08 A | Stable paths when the Store is absent | No directory or file is created. |
 | SE09 A | Stable paths without an active profile | An absent `active` link yields the same paths. |
-| SE10 revised A | Validate HOME, the managed root and the lightweight active structure | `mode_safe_home()` and `managed_root()` without creation, where only a missing entry counts as absent. The active link is read relative to the opened store root, and descriptor-based directory checks are held until a final identity, mode and link recheck, with at most three attempts. |
+| SE10 revised A | Validate HOME, the managed root and the lightweight active structure | `mode_safe_home()` and `managed_root()` without creation, where only a missing entry counts as absent. Each attempt then opens HOME, `~/.local` and the private store root through parent-relative descriptors and reads the marker and active link through them. It holds every directory with its first validated stat until a final check of identity, type, owner and mode. At most three attempts run. |
 | SE11 B | Dotfiles invokes shellenv only when needed | Documented downstream contract. |
 | SE12 revised A | Respect startup order, inherited project tools and user overrides | Documented downstream contract. Shellenv keeps existing positions. |
 | SE13 A | Use the official CLI link for automatic Dotfiles integration | Documented downstream contract. |
-| SE14 revised A | Preserve the environment on generator failure and distinguish evaluation failure | Failed validation prints no code. Output is written unbuffered so a write error keeps status 1. The documentation gives status-aware script, startup and function forms and the limits of partial evaluation. |
+| SE14 revised A | Preserve the environment on generator failure and distinguish evaluation failure | Failed validation prints no code, so a generator failure leaves `PATH` and `MANPATH` unchanged when its output is not evaluated. An evaluation failure can leave them partly updated, with no rollback. Output is written unbuffered so a write error keeps status 1. The documentation gives status-aware script, startup and function forms. |
 | SE15 A | Preserve the engine-wide fingerprint | Engine digest coverage is unchanged. Later installs and upgrades can receive new build IDs. |
 | SE16 B | Independent stacked PR | Branch `codex/3-add-shellenv` targets `codex/1-implement-kervlo` while #2 is open. |
 | SE17 A | Existing static-only policy | Static checks only. Native acceptance remains pending. |
@@ -207,63 +207,73 @@ Static verification follows AGENTS.md. The shellenv PR records the exact command
 
 The static workflow runs for pull requests that target `main`. While the stacked PR targets `codex/1-implement-kervlo`, hosted CI remains pending. After #2 merges with authorization, retarget the shellenv PR to `main`, re-review the complete target-relative diff and run the required checks before any merge decision.
 
+A standalone Python model of the POSIX `test` and prefix and suffix removal rules checks the generated matching condition against the colon-delimited containment rule. It models the documented semantics and does not evaluate shell code.
+
 Static shell checks must not run startup files. Before running a checker, confirm from its documentation that the invocation reads none, and remove inherited startup variables. A non-interactive `dash -n` under `env -i` reads neither `ENV` nor a profile. A non-interactive `bash --norc --noprofile -n` under `env -i` has no `BASH_ENV` and reads no startup file. ShellCheck parses without running a shell. Zsh always sources `/etc/zsh/zshenv`, even with `-f`, so `zsh -n` is not run and its syntax check stays pending for native acceptance. An earlier `zsh -n` check on the PR branch sourced the reviewer's `~/.zshenv`, and the following `zsh -f -n` checks sourced the system `/etc/zsh/zshenv`. The PR records those runs.
 
-#### Shellenv PR review (SPR01–SPR09)
+#### Shellenv PR review (SPR01–SPR15)
+
+The second review added SPR10–SPR15 and approved option B for SPR04. SPR10–SPR12 complete SPR02, SPR13 completes SPR03, and SPR14 and SPR15 complete SPR06. Option B changes how exact matching is implemented, not the public CLI or its usage.
 
 | Review | Priority | Finding | Disposition |
 | --- | --- | --- | --- |
 | SPR01 | High | Absence and lookup failures were indistinguishable | Resolved in code. `lookup()` treats only a missing entry as absent, and `managed_root()` and the shellenv checks use it. Native verification is pending under ST18 and ST19. |
-| SPR02 | Medium | Directory identities were not rechecked against the active link | Resolved in code. Descriptors stay open until a final identity, type, owner, mode and link recheck. Native verification is pending under ST20 and ST22. |
-| SPR03 | Medium | Initial active reads were outside the retry | Resolved in code. Each of at most three attempts starts from the managed root and reads the link with lstat, readlink and lstat. Native verification is pending under ST21. |
-| SPR04 | Medium | Bash `nocasematch` makes the `case` test case-insensitive | Pending approval. The `case` code is unchanged, and the limitation is documented. A candidate replacement using `test` string equality with prefix and suffix removal needs a contract decision and native verification. |
+| SPR02 | Medium | Directory identities were not rechecked against the active link | Resolved in code, then completed by SPR10–SPR12. Descriptors from HOME to `share/man` stay open with their first validated stat until a final check against the current entry and the held descriptor. Native verification is pending under ST18–ST22. |
+| SPR03 | Medium | Initial active reads were outside the retry | Resolved in code, then completed by SPR13. Each attempt starts again from HOME and reads the link with lstat, `readlink` and lstat. Native verification is pending under ST21. |
+| SPR04 | Medium | Bash `nocasematch` made the earlier `case` test case-insensitive | Resolved in code with the approved option B. `test` string equality and prefix and suffix removal replace `case`. The public CLI and its usage did not change. Native verification is pending under ST02–ST05, ST09, ST10, ST12 and ST13. |
 | SPR05 | Medium | A buffered stdout failure could change status 1 to 120 at exit | Resolved in code. Output is written unbuffered to the descriptor, looping over short writes. Native verification is pending under ST28. |
-| SPR06 | Medium | Usage examples could hide generator or evaluation failure | Resolved in documentation and CLI help with script, startup and Bash or Zsh function forms. |
+| SPR06 | Medium | Usage examples could hide generator or evaluation failure | Resolved in documentation and CLI help, then completed by SPR14 and SPR15. |
 | SPR07 | Low | Static checks ran shell startup files | Resolved in procedure. dash and bash checks run under `env -i` without startup files. The zsh syntax check is not run. |
 | SPR08 | Low | Launcher isolation was described inaccurately | Resolved in documentation. The caller's `PATH` reaches the engine only as `KERVLO_RUST_PATH`, which `shellenv` does not read. |
 | SPR09 | Low | Downstream retry after a failed invocation was undefined | Resolved in the documented Dotfiles contract. Phase 3 verifies it under ST35 and ST36. |
+| SPR10 | Medium | An inactive store succeeded without rechecking the private root | Resolved in code. The final check also runs for an absent `~/.local`, an absent store and an inactive store, so the private root is revalidated in every state. Native verification is pending under ST16 and ST18. |
+| SPR11 | Medium | The final check did not compare with the first validated stat | Resolved in code. Each held directory compares its first stat, the current entry and the descriptor for device, inode, type, owner and mode. A valid change is retried and an unsafe one fails. Native verification is pending under ST20. |
+| SPR12 | Medium | Parent paths and the descriptor marker check were incomplete | Resolved in code. HOME, `~/.local` and the store root are opened through parent-relative descriptors. The marker policy is applied to the opened file, and the entry is rechecked after reading. Native verification is pending under ST18 and ST19. |
+| SPR13 | Low | The retry scope did not match the documented contract | Resolved in code and documentation. Only an observed change in the recorded state retries, with fresh descriptors from HOME and at most three attempts. Unsafe permissions, invalid markers, malformed links and access or I/O errors fail. Native verification is pending under ST21 and ST22. |
+| SPR14 | Low | The help example neither propagated failure nor cleaned up | Resolved in CLI help and documentation. The help states the evaluation rule and points to the status-aware forms in the operator guide. Native verification is pending under ST28. |
+| SPR15 | Low | Environment-preservation wording contradicted partial evaluation | Resolved in documentation. A generator failure leaves the variables unchanged when its output is not evaluated, and an evaluation failure may leave them partly updated, with no rollback. Phase 3 verifies it under ST35. |
 
 #### Shell environment acceptance (ST01–ST36)
 
-These cases need user-run or separately authorized native verification in approved disposable environments, which destructive and negative fixtures require. Keep implementation, static verification, shell, lifecycle and cross-platform acceptance, downstream integration, merge readiness and actual merge separate.
+These cases need user-run or separately authorized native verification in approved disposable environments, which destructive and negative fixtures require. Static review covers the logic, syntax and control flow behind ST01–ST05, ST08–ST13, ST15–ST22 and ST28, but every case below still needs native execution. ST31–ST36 also need the Phase 3 Dotfiles implementation. Keep implementation, static verification, shell, lifecycle and cross-platform acceptance, downstream integration, merge readiness and actual merge separate.
 
 | ID | Acceptance case | Status |
 | --- | --- | --- |
 | ST01 | POSIX sh and dash | Pending |
-| ST02 | Bash 3.2 | Pending |
-| ST03 | Current Bash | Pending |
-| ST04 | Zsh native mode, including the zsh syntax check not run statically (SPR07) | Pending |
-| ST05 | `nounset` and `errexit` | Pending |
+| ST02 | Bash 3.2. Sub-case: prefix and suffix removal and exact matching (SPR04) | Pending |
+| ST03 | Current Bash. Sub-case: exact matching with `nocasematch` enabled (SPR04) | Pending |
+| ST04 | Zsh native mode, including the zsh syntax check not run statically (SPR07). Sub-case: native pattern removal with the unquoted literal and the `*` wildcard inside double quotes (SPR04) | Pending |
+| ST05 | `nounset` and `errexit`. Sub-case: unset `PATH` and `MANPATH` take the `-z` branch (SPR04) | Pending |
 | ST06 | Zsh tied and unique variables | Pending |
 | ST07 | Readonly variable error contract | Pending |
 | ST08 | Unset and empty `PATH` | Pending |
-| ST09 | Duplicates and existing position. Sub-case: Bash `nocasematch` with a differently cased Kervlo path entry (SPR04) | Pending |
-| ST10 | Spaces, glob characters, newlines and relative components | Pending |
+| ST09 | Duplicates and existing position. Sub-cases: the exact Kervlo component at every position, and differently cased, prefixed and suffixed entries, including under Bash `nocasematch` (SPR04) | Pending |
+| ST10 | Spaces, glob characters, newlines and relative components in existing entries with the revised generator (SPR04) | Pending |
 | ST11 | Unset and empty `MANPATH` | Pending |
-| ST12 | Leading, trailing and double colons | Pending |
-| ST13 | Combined colon markers | Pending |
+| ST12 | Leading, trailing and double colons with the revised generator (SPR04) | Pending |
+| ST13 | Combined colon markers with the revised generator (SPR04) | Pending |
 | ST14 | System and Kervlo manual lookup with `man -w` | Pending |
 | ST15 | Missing Store | Pending |
-| ST16 | Inactive and empty profile | Pending |
+| ST16 | Inactive and empty profile. Sub-case: an inactive store with unchanged valid private permissions (SPR10) | Pending |
 | ST17 | Invalid HOME | Pending |
-| ST18 | Invalid Store permissions and marker. Sub-cases: inaccessible `~/.local` and store directories, and filesystem lookup failures distinguished from absence (SPR01) | Pending |
-| ST19 | External and dangling active link. Sub-case: invalid intermediate symlinks (SPR01) | Pending |
-| ST20 | Invalid profile ID and public directory structure. Sub-cases: public directory replacement and mode change during validation (SPR02) | Pending |
-| ST21 | Concurrent profile switch. Sub-cases: active link removal between the first lookup and `readlink`, replacement during validation and retry exhaustion (SPR03) | Pending |
-| ST22 | Read-only filesystem behavior. Sub-case: descriptor cleanup after success, failure and retry (SPR02) | Pending |
+| ST18 | Invalid Store permissions and marker. Sub-cases: inaccessible `~/.local` and store directories, lookup failures distinguished from absence (SPR01), store permission changes before inactive success (SPR10), parent directory and store root permission failures, and marker mode, ownership and hard-link violations (SPR12) | Pending |
+| ST19 | External and dangling active link. Sub-cases: invalid intermediate symlinks (SPR01) and parent directory symlink substitution (SPR12) | Pending |
+| ST20 | Invalid profile ID and public directory structure. Sub-cases: directory replacement and mode change during validation (SPR02), and initial and final mode and ownership changes (SPR11) | Pending |
+| ST21 | Concurrent profile switch. Sub-cases: active link removal before `readlink` and replacement during validation (SPR03), and root, marker and active link changes during validation, retry exhaustion and a stable permanent failure (SPR13) | Pending |
+| ST22 | Read-only filesystem behavior. Sub-case: descriptor cleanup across every attempt after success, failure, retry and interruption (SPR02, SPR13) | Pending |
 | ST23 | Command discovery after the first install, with a hash refresh if needed | Pending |
 | ST24 | Activate, deactivate and rollback | Pending |
 | ST25 | Verify and activate an exact existing build | Pending |
 | ST26 | Remove, purge and missing active link | Pending |
 | ST27 | Preservation of existing metadata and build IDs | Pending |
-| ST28 | Unsupported shell, extra arguments and failure status. Sub-cases: broken pipe and stdout write failure with status 1, no evaluation of partial output, and separate generator and evaluation statuses in the documented forms (SPR05, SPR06) | Pending |
+| ST28 | Unsupported shell, extra arguments and failure status. Sub-cases: broken pipe and stdout write failure with status 1, no evaluation of partial output, and separate generator and evaluation statuses in the documented forms and help (SPR05, SPR06, SPR14) | Pending |
 | ST29 | macOS ARM64 and x86-64 | Pending |
 | ST30 | Linux ARM64 and x86-64 | Pending |
 | ST31 | Dotfiles Homebrew precedence | Pending (Phase 3) |
 | ST32 | Dotfiles mise activation and hooks | Pending (Phase 3) |
 | ST33 | Dotfiles overrides and inherited environment | Pending (Phase 3) |
 | ST34 | Login and non-login shells, SSH and tmux | Pending (Phase 3) |
-| ST35 | Missing or failing CLI. Sub-case: repeated sourcing after a failed automatic invocation (SPR09) | Pending (Phase 3) |
+| ST35 | Missing or failing CLI. Sub-cases: repeated sourcing after a failed automatic invocation (SPR09) and a downstream evaluation failure (SPR15) | Pending (Phase 3) |
 | ST36 | Startup invocation count and approved timing. Sub-case: no redundant invocation in the same initialization (SPR09) | Pending (Phase 3) |
 
 ## Phase 3: Dotfiles integration
