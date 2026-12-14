@@ -237,7 +237,7 @@ def check_i386_shared_runtime(file, logical, expected, allowed, image, prefix):
         fd = stream.fileno()
         require(same_file(os.fstat(fd)), f"unsafe or replaced LLVM target runtime: {logical}")
         tags, strings = i386_dynamic(stream, expected.st_size, logical)
-        result = subprocess.run(["readelf", "-W", "-h", "-l", "-S", "-d", "-V", "-L", "--dyn-syms",
+        result = subprocess.run(["readelf", "-W", "-h", "-l", "-S", "-d", "-V", "-L", "-wN", "--dyn-syms",
                                  f"/proc/self/fd/{fd}"], capture_output=True, pass_fds=(fd,),
                                 text=True, encoding="utf-8", errors="replace", env={**os.environ, "LC_ALL": "C"})
         require(same_file(os.fstat(fd)) and same_file(file.lstat()) and confined(file, image) == file,

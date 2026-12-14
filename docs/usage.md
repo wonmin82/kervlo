@@ -267,6 +267,8 @@ Ordinary verification, activation and removal of existing installations use thei
 
 On Linux x86-64, the LLVM 23.1.7 audit permits two exact private i386 CRT objects and four exact private i386 shared target runtimes. Native executable and shared-library checks still apply. Full multilib support, including i386 runtime dependency compatibility and 32-bit linking and execution, is deferred. See the [artifact policy](packages.md#llvm-i386-crt-target-objects) and [native retest](packages.md#llvm-target-object-audit-retest-r180r187).
 
+The four shared-runtime checks require system-PATH GNU `readelf` with `-wN` support, introduced in Binutils 2.37. Inspection requires exit 0 and empty stderr with lint still enabled. Check the actual host tool and retained LLVM artifacts using the [install-tree and shared-runtime retest](packages.md#llvm-install-tree-and-shared-runtime-retest).
+
 ## Compile with LLVM OpenMP
 
 For the currently selected LLVM build, pass the following options when compiling and linking a CPU OpenMP program.
