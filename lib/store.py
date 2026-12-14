@@ -61,14 +61,18 @@ def same_entry(first, second):
     return os.path.samestat(first, second) and (first.st_mode, first.st_uid) == (second.st_mode, second.st_uid)
 
 
-def checked(path, kind, *, private=False, fd=None):
-    info = path.lstat() if fd is None else os.stat(path.name, dir_fd=fd, follow_symlinks=False)
+def entry_policy(path, info, kind, *, private=False):
     require(kind(info.st_mode) and info.st_uid == UID and not info.st_mode & 0o7022,
             f"unexpected type, ownership or mode: {path}")
     require(not private or not info.st_mode & 0o077, f"expected a private path: {path}")
     if kind is stat.S_ISREG:
         require(info.st_nlink == 1, f"unexpected hard link: {path}")
     return info
+
+
+def checked(path, kind, *, private=False, fd=None):
+    info = path.lstat() if fd is None else os.stat(path.name, dir_fd=fd, follow_symlinks=False)
+    return entry_policy(path, info, kind, private=private)
 
 
 def directory(path, create=False, *, private=False):
@@ -89,7 +93,8 @@ def writable_directory(path, device=None):
 
 @contextlib.contextmanager
 def opened_directory(path, *, parent_fd=None, expected=None):
-    info = directory(path) if parent_fd is None else expected
+    # Callers that already validated the entry pass its stat result, with or without a parent descriptor.
+    info = expected if expected is not None else directory(path)
     fd = os.open(path if parent_fd is None else path.name,
                  os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
     try:
@@ -127,8 +132,11 @@ def marker(path, role, *, fd=None):
         content = flag.read_bytes()
     else:
         with os.fdopen(os.open(MARKER, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd), "rb") as stream:
-            require(os.path.samestat(info, os.fstat(stream.fileno())), f"directory marker changed: {flag}")
+            # Apply the marker policy to the opened file and confirm the entry still names it after reading.
+            opened = entry_policy(flag, os.fstat(stream.fileno()), stat.S_ISREG)
+            require(same_entry(info, opened), f"directory marker changed: {flag}")
             content = stream.read(64)
+            require(same_entry(opened, checked(flag, stat.S_ISREG, fd=fd)), f"directory marker changed: {flag}")
     require(content == f"kervlo 1 {role}\n".encode(),
             f"unrecognized directory marker: {path}")
 
@@ -461,64 +469,107 @@ def active_target(link, fd=None):
     return token(PROFILE, value[len("profiles/"):], "active profile ID"), info
 
 
-def public_snapshot(root):
-    """Check the active link and public directories once, holding their descriptors until the final check.
+def public_snapshot(home):
+    """Run one read-only check from HOME through the public profile directories.
 
+    Each directory is opened relative to its validated parent and held with its first validated stat.
     Return True for a consistent observation and False after an observed concurrent change.
-    Stable structural, permission and lookup errors raise.
+    Stable structural, permission, marker and lookup errors raise.
     """
-    link = root / "active"
     with contextlib.ExitStack() as stack:
-        root_fd = stack.enter_context(opened_directory(root))
-        marker(root, "store", fd=root_fd)
-        if lookup(link, root_fd) is None:
-            # The opened root must still be the store root for this to be a stable inactive state.
-            return same_directory(root, root_fd)
-        try:
-            profile, first = active_target(link, root_fd)
-        except (FileNotFoundError, ActiveChanged):
-            return False
-        except (OSError, ValueError) as error:
-            raise ValueError(f"invalid active link {link}: {error}; see usage.md for profile recovery") from error
+        held = []
+        expected = {}
+        current = home
 
-        def unchanged():
-            current = lookup(link, root_fd)
-            return current is not None and same_link(current, first) and same_directory(root, root_fd)
+        def hold(path, parent, *, private=False):
+            nonlocal current
+            current = path
+            try:
+                initial = checked(path, stat.S_ISDIR, private=private, fd=parent)
+            except FileNotFoundError as error:
+                raise ValueError(f"missing managed directory: {path}") from error
+            fd = stack.enter_context(opened_directory(path, parent_fd=parent, expected=initial))
+            held.append((path, parent, private, fd, initial))
+            return fd
 
-        try:
-            opened = {(): root_fd}
-            held = []
-            for parts in (("profiles",), ("profiles", profile), ("profiles", profile, "bin"),
-                          ("profiles", profile, "share"), ("profiles", profile, "share", "man")):
-                path, parent, private = root.joinpath(*parts), opened[parts[:-1]], parts == ("profiles",)
-                try:
-                    info = checked(path, stat.S_ISDIR, private=private, fd=parent)
-                except FileNotFoundError as error:
-                    raise ValueError(f"missing active profile directory: {path}") from error
-                opened[parts] = stack.enter_context(opened_directory(path, parent_fd=parent, expected=info))
-                held.append((path, parent, private, opened[parts]))
-            # Each name must still refer to its held directory with the same type, owner and mode.
-            for path, parent, private, fd in held:
-                if not same_entry(checked(path, stat.S_ISDIR, private=private, fd=parent), os.fstat(fd)):
-                    return False
-            return same_entry(directory(root, private=True), os.fstat(root_fd)) and unchanged()
-        except (OSError, ValueError) as error:
-            if not unchanged():
+        def absent(path, parent):
+            nonlocal current
+            current = path
+            if lookup(path, parent) is not None:
                 return False
-            raise ValueError(f"invalid active profile structure at {link}: {error}; "
-                             "see usage.md for profile recovery") from error
+            expected["absent"] = (path, parent)
+            return True
+
+        def consistent():
+            """Compare the first validated state with each current entry and held descriptor."""
+            if "link" in expected:
+                link, parent, first = expected["link"]
+                now = lookup(link, parent)
+                if now is None or not same_link(now, first):
+                    return False
+            if "absent" in expected and lookup(*expected["absent"]) is not None:
+                return False
+            for path, parent, private, fd, initial in held:
+                try:
+                    now = checked(path, stat.S_ISDIR, private=private, fd=parent)
+                except FileNotFoundError:
+                    return False
+                # A valid but different identity, type, owner or mode is a concurrent change.
+                if not (same_entry(initial, now) and same_entry(now, os.fstat(fd))):
+                    return False
+            return True
+
+        try:
+            home_fd = hold(home, None)
+            local = home / ".local"
+            if absent(local, home_fd):
+                return consistent()
+            local_fd = hold(local, home_fd)
+            root = local / "kervlo"
+            if absent(root, local_fd):
+                return consistent()
+            root_fd = hold(root, local_fd, private=True)
+            current = root / MARKER
+            marker(root, "store", fd=root_fd)
+            link = root / "active"
+            if absent(link, root_fd):
+                return consistent()
+            current = link
+            try:
+                profile, first = active_target(link, root_fd)
+            except (FileNotFoundError, ActiveChanged):
+                return False
+            expected["link"] = (link, root_fd, first)
+            profiles_fd = hold(root / "profiles", root_fd, private=True)
+            selected = root / "profiles" / profile
+            profile_fd = hold(selected, profiles_fd)
+            hold(selected / "bin", profile_fd)
+            share_fd = hold(selected / "share", profile_fd)
+            hold(selected / "share" / "man", share_fd)
+            return consistent()
+        except (OSError, ValueError) as error:
+            # Retry only when the recorded state has visibly changed. Otherwise the error is stable.
+            failure = error
+            try:
+                if not consistent():
+                    return False
+            except (OSError, ValueError) as recheck:
+                failure = recheck
+            raise ValueError(f"shellenv validation failed at {current}: {failure}; "
+                             "see usage.md for recovery") from failure
 
 
 def public_paths(home):
     """Return the stable public paths after a lock-free, point-in-time check of existing managed state."""
     link = home / ".local" / "kervlo" / "active"
     paths = (link / "bin", link / "share" / "man")
-    # Each attempt starts again from the managed root and repeats only after an observed concurrent change.
+    # Every attempt applies the shared managed_root policy, then repeats it through descriptors from HOME.
     for _ in range(3):
-        root = managed_root(home / ".local", False, "store")
-        if lookup(root) is None or public_snapshot(root):
+        managed_root(home / ".local", False, "store")
+        if public_snapshot(home):
             return paths
-    raise ValueError(f"active profile changed during validation: {link}; retry after the profile switch")
+    raise ValueError(f"managed paths changed during each validation attempt: {home / '.local'}; "
+                     "retry after the profile switch")
 
 
 class Store:
