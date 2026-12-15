@@ -6,7 +6,7 @@ The name **Kervlo** combines *carve* and *loom*: carving represents shaping soft
 
 The Phase 2 implementation targets native macOS and glibc Linux on ARM64 and x86-64. Installation, activation, ABI compatibility, and runtime behavior still require native verification. The [package guide](docs/packages.md) records version-specific checksum provenance, restored legacy features and remaining platform limits.
 
-Every source is checked against its pinned SHA-256 at install time. Maintainers verify the Android Repo launcher signature when reviewing its pin. The existing Repo 2.65 pin has checksum provenance, and its maintainer signature evidence is pending. See the [verification procedure](docs/packages.md#verify-the-android-repo-release-pin).
+Every source is checked against its pinned SHA-256 at install time. Maintainers verify the Android Repo launcher signature when reviewing its pin. The Repo 2.65 pin has checksum provenance, and maintainer OpenPGP verification of its exact launcher bytes passed on 2026-12-15. See the [verification procedure and record](docs/packages.md#verify-the-android-repo-release-pin).
 
 Run the CLI from a stable checkout or explicitly link it into your local command directory.
 
