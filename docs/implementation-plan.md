@@ -152,6 +152,64 @@ See [dotfiles #47](https://github.com/wonmin82/dotfiles/issues/47). Public contr
 
 Cross-check interfaces, legacy feature coverage, risks, static results, documented migration/rollback, and future native verification. Retain legacy source/functionality until equivalence is established or removal authorized. Merge Kervlo before Dotfiles only after explicit approval and actual required gates are met. No atomic cross-repository merge guarantee; no automatic issue closure or branch deletion. Completion status: implementation and static verification complete only if evidence supports it; runtime verification pending. No deployment.
 
+### Phase 4 completion policy (C01–C12)
+
+Phase 4 Design v1.0 approved these completion decisions. They refine the Phase 4 text above. The approved security and safety rules, user-data protections, verification scope, local software-installation limits, and Git and pull request permissions are unchanged.
+
+| ID | Decision | Applied policy |
+| --- | --- | --- |
+| C01 | A | Accept the maintainer verification of the Android Repo 2.65 launcher signature as complete. See the [verification record](packages.md#repo-265-maintainer-verification-record). |
+| C02 | B | Accept the user-reported build of all 26 packages as a development milestone. See the [milestone record](packages.md#full-catalog-build-milestone). |
+| C03 | B | Perform a final integrated review of the core implementation. |
+| C04 | B | Give core safety acceptance priority. It remains a completion condition. |
+| C05 | B | Verify platforms in the environments the user actually uses. All four native targets are not required. |
+| C06 | C | Verify `shellenv` statically only. |
+| C07 | C | Verify Dotfiles through its hosted CI only. |
+| C08 | A | Apply no optional improvements and keep the current implementation. |
+| C09 | A | Keep the existing verification authorization and limits. |
+| C10 | C | Merge once the mandatory conditions are met, without waiting for the remaining verification. Each merge still requires explicit authorization. |
+| C11 | C | At authorized closeout, close the existing implementation issues and open no follow-up verification issues. |
+| C12 | B | Inspect existing legacy installations and clean them up manually as a separate step. |
+
+### Phase 4 status
+
+| Item | Status |
+| --- | --- |
+| Final static review of the core (FCR01–FCR20) | Complete at `916c307`. No required production code change was found. |
+| Exact-build and worker termination review | Complete. No contract violation was found; see below. |
+| Required production code changes | None |
+| Repo 2.65 maintainer signature evidence (R70) | Satisfied by user-provided maintainer evidence |
+| Full-catalog build milestone | Accepted as user-reported (26/26). Revision and environment not recorded. |
+| Documentation consolidation (FCD01–FCD06) | Recorded on the implementation branch. Not merged. |
+| Core acceptance harness (FT01–FT05) | Written and statically checked outside the repository. Not tracked in Git. |
+| Harness execution and FCA01–FCA12 results | Not run. Awaiting user execution. |
+| Native acceptance | Awaiting user execution in the environments the user uses |
+| Merge readiness | Not met |
+| Merge authorization | Not granted |
+
+P2-19 stays open until core safety acceptance has actual results and the remaining mandatory conditions are met.
+
+| Harness group | Requirements | Scope | Result |
+| --- | --- | --- | --- |
+| FT01 | FCA01, FCA02 | Source integrity and archive safety | Not run |
+| FT02 | FCA03–FCA05 | Store integrity and exact-build verification | Not run |
+| FT03 | FCA06–FCA09 | Profile lifecycle and removal protection | Not run |
+| FT04 | FCA10, FCA11 | Failure handling and diagnostic preservation | Not run |
+| FT05 | FCA12 | Host permission policy | Not run |
+
+The harness reports each case as native execution on disposable fixtures, a synthetic fixture such as a test double or synthetic stat result, or a static observation. A synthetic fixture result is not native acceptance. Results on synthetic Store records do not establish acceptance of real package builds or of platforms where the harness was not run.
+
+### Final review of exact-build verification and worker termination
+
+- **Exact-build verification.** `verify NAME BUILD-ID` checks the selected build's record, inventory, external runtimes, loader audit and exact runtime closure without reading the active profile. Other builds receive no inventory or runtime inspection. The lookup in `exact_build()` (`lib/removal.py`) reads every installation record of the same package through `Store.builds()` (`lib/store.py`). A structurally invalid record, an unprotected root or an unrecognized entry for another build of the same package therefore makes the lookup fail closed. The [operator guide](usage.md#cli) states that unsafe store paths and invalid installation records can block the lookup, so this is a documented limit, not a contract violation. No change under C08.
+- **Worker failure and interruption.** `spawn()` (`lib/kervlo.py`) starts each worker in a new session. On interruption it sends SIGTERM to the worker process group, waits up to 10 seconds, escalates to SIGKILL and then kills the remaining group members. On an ordinary nonzero exit it keeps the exit status and sends SIGTERM to the group once, without escalation. A descendant that ignores SIGTERM or leaves the session can therefore survive. The install collects failure diagnostics before scratch cleanup and reports a cleanup failure without replacing the original failure. build-test (`lib/build_test.py`) reports a descendant that keeps the output pipe open as a runner error, keeps the observed package outcome, and cannot signal a worker in its own session (R141). These are known limits. No change under C08.
+
+### Superseded Phase 3 and Phase 4 assumptions
+
+- The Phase 3 and Phase 4 text above preserves the original plan to keep legacy compatibility and legacy source until equivalence is established or removal is authorized. The approved Dotfiles Phase 3 Design v1.4 in [Dotfiles #47](https://github.com/wonmin82/dotfiles/issues/47) authorized removal. Draft [Dotfiles PR #48](https://github.com/wonmin82/dotfiles/pull/48) removes the legacy buildpkg implementation without a compatibility mode and leaves installed files untouched. It is not merged. Under C12 the user inspects existing legacy installations and removes them manually as a separate step. Neither repository deletes them automatically.
+- Earlier status reports described `kervlo shellenv` as a proposed follow-up. It is now implemented in stacked draft [PR #4](https://github.com/wonmin82/kervlo/pull/4) for [Issue #3](https://github.com/wonmin82/kervlo/issues/3) on top of this branch. It is not part of this branch and is not merged. Under C06 it receives static verification only.
+- Integration order: merge PR #2, retarget PR #4 to `main` and verify it, merge PR #4, then verify and merge Dotfiles PR #48. Keep the PR #2 branch until PR #4 is retargeted and verified. Each merge requires explicit authorization.
+
 ## Exclusions
 
 General version solver, central database, binary package distribution, remote recipe service, automatic updates, host package installation, glibc/libSystem replacement, sandbox framework, DSM native builds, PGO/LTO, guaranteed reproducibility, automatic user-data migration/removal, and runtime verification in this development phase.

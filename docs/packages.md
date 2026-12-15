@@ -214,7 +214,26 @@ The field is empty by default. Use canonical, portable file paths and one colon 
 | P2-16 | [README](../README.md), [usage](usage.md), and this guide |
 | P2-17 | Local static verification results are recorded on the implementation PR at its checked revision. |
 | P2-18 | Git whitespace, Bash syntax, ShellCheck and Python syntax-only CI in [static-checks.yml](../.github/workflows/static-checks.yml). |
-| P2-19 | Single implementation PR for [Kervlo #1](https://github.com/wonmin82/kervlo/issues/1), with [Dotfiles #47](https://github.com/wonmin82/dotfiles/issues/47) referenced. |
+| P2-19 | Single implementation PR for [Kervlo #1](https://github.com/wonmin82/kervlo/issues/1), with [Dotfiles #47](https://github.com/wonmin82/dotfiles/issues/47) referenced. Final review, evidence consolidation and the remaining completion conditions follow the [Phase 4 completion policy](implementation-plan.md#phase-4-completion-policy-c01c12). |
+
+## Full-catalog build milestone
+
+Under approved decision C02, the user-reported build of the full catalog is accepted as a development milestone.
+
+| Field | Recorded value |
+| --- | --- |
+| Result | PASS (user-reported) |
+| Packages | 26/26, including LLVM |
+| Reported package build failures | 0 |
+| Report date | 2026-12-14 |
+| Git revision | Not recorded |
+| Operating system and architecture | Not recorded |
+| Python version | Not recorded |
+| Command | Not recorded |
+| Clean build or cache reuse | Not recorded |
+| Logs and result report | Not supplied |
+
+The milestone is not attributed to a specific revision, including the current branch head. It shows that the ordinary build paths succeeded in the reported environment. It does not establish every package feature, lifecycle operation, negative case or supported platform, and it does not replace the targeted native acceptance cases below. The failure reports in the following sections are historical. The milestone supersedes them only as build blockers.
 
 ## Native verification pending
 
