@@ -182,12 +182,12 @@ Phase 4 Design v1.0 approved these completion decisions. They refine the Phase 4
 | Full-catalog build milestone | Accepted as user-reported (26/26). Revision and environment not recorded. |
 | Documentation consolidation (FCD01–FCD06) | Recorded on the implementation branch. Not merged. |
 | Core acceptance harness (FT01–FT05) | Written and statically checked outside the repository. Not tracked in Git. |
-| Harness execution and FCA01–FCA12 results | Not run. Awaiting user execution. |
-| Native acceptance | Awaiting user execution in the environments the user uses |
-| Merge readiness | Not met |
-| Merge authorization | Not granted |
+| Harness execution and FCA01–FCA12 results | Not run. The user chose to skip harness execution for this merge. |
+| Native acceptance | Not performed for this merge |
+| Merge readiness | Required static CI passed. Core safety acceptance was not run and was waived for this merge by explicit user decision. |
+| Merge authorization | Granted by the user for PR #2 on 2026-12-16 |
 
-P2-19 stays open until core safety acceptance has actual results and the remaining mandatory conditions are met.
+The user authorized merging PR #2 without core safety acceptance results. FCA01–FCA12 remain unverified, so P2-19 is not marked complete on that basis. Issue closure and the PR #4 and Dotfiles PR #48 merges require separate authorization.
 
 | Harness group | Requirements | Scope | Result |
 | --- | --- | --- | --- |
