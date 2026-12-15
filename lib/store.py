@@ -1,0 +1,762 @@
+"""Owned paths, installation records, locks, and activation profiles."""
+
+import contextlib
+import fcntl
+import json
+import os
+import re
+import shlex
+import shutil
+import stat
+import sys
+import tempfile
+import uuid
+from pathlib import Path
+
+from source import digest
+
+
+NAME = re.compile(r"[a-z][a-z0-9-]{0,47}\Z")
+VERSION = re.compile(r"[0-9][a-zA-Z0-9._-]{0,47}\Z")
+ID = re.compile(r"[0-9a-f]{64}\Z")
+PROFILE = re.compile(r"[0-9a-f]{32}\Z")
+EXPORT = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.+-]*\Z")
+MAN = re.compile(r"share/man/man([1-9][a-z]?)/[A-Za-z0-9][A-Za-z0-9_.+-]*\.\1(?:\.gz)?\Z")
+BUILD_DIR = re.compile(rf"({VERSION.pattern[:-2]})-({ID.pattern[:-2]})\Z")
+MARKER = ".kervlo-owner"
+RECORD = ".kervlo.json"
+UID = os.getuid()
+SEALED_ROOT = 0o500
+MOVABLE_ROOT = 0o700
+SYSTEM_TOOL_DIRS = ("/usr/bin", "/bin", "/usr/sbin", "/sbin")
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def matches(pattern, value):
+    return isinstance(value, str) and pattern.fullmatch(value) is not None
+
+
+def token(pattern, value, label):
+    require(matches(pattern, value), f"invalid {label}: {value!r}")
+    return value
+
+
+def exists(path):
+    return os.path.lexists(path)
+
+
+def checked(path, kind, *, private=False):
+    info = path.lstat()
+    require(kind(info.st_mode) and info.st_uid == UID and not info.st_mode & 0o7022,
+            f"unexpected type, ownership or mode: {path}")
+    require(not private or not info.st_mode & 0o077, f"expected a private path: {path}")
+    if kind is stat.S_ISREG:
+        require(info.st_nlink == 1, f"unexpected hard link: {path}")
+    return info
+
+
+def directory(path, create=False, *, private=False):
+    if create and not exists(path):
+        try:
+            path.mkdir(mode=0o700)
+        except FileExistsError:
+            pass
+    return checked(path, stat.S_ISDIR, private=private)
+
+
+def writable_directory(path, device=None):
+    info = directory(path, private=True)
+    require(device is None or info.st_dev == device, f"staging move crosses filesystems: {path}")
+    require(os.access(path, os.W_OK | os.X_OK), f"managed directory is not writable: {path}")
+    return info
+
+
+@contextlib.contextmanager
+def opened_directory(path, *, parent_fd=None, expected=None):
+    info = directory(path) if parent_fd is None else expected
+    fd = os.open(path if parent_fd is None else path.name,
+                 os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
+    try:
+        opened = os.fstat(fd)
+        require(os.path.samestat(info, opened) and opened.st_uid == UID and opened.st_mode == info.st_mode,
+                f"directory changed during operation: {path}")
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def same_directory(path, fd):
+    try:
+        return os.path.samestat(path.lstat(), os.fstat(fd))
+    except FileNotFoundError:
+        return False
+
+
+def mode_safe_home():
+    value = os.environ.get("HOME", "")
+    path = Path(value)
+    # These prefixes are also transported in compiler arguments and CMake lists.
+    require(path.is_absolute() and path != Path("/") and re.fullmatch(r"/[A-Za-z0-9_./+-]+", value),
+            "HOME must be an absolute path with portable build-path characters")
+    canonical = path.resolve(strict=True)
+    require(path == canonical and value == str(path), "HOME must be a canonical directory")
+    directory(path)
+    return path
+
+
+def marker(path, role):
+    flag = path / MARKER
+    checked(flag, stat.S_ISREG)
+    require(flag.read_bytes() == f"kervlo 1 {role}\n".encode(),
+            f"unrecognized directory marker: {path}")
+
+
+def mark(path, role):
+    with (path / MARKER).open("x") as stream:
+        stream.write(f"kervlo 1 {role}\n")
+
+
+def managed_root(parent, create, role):
+    root = parent / "kervlo"
+    if not exists(parent) and not create:
+        return root
+    directory(parent, create)
+    if create and not exists(root):
+        try:
+            root.mkdir(mode=0o700)
+        except FileExistsError:
+            pass
+        else:
+            mark(root, role)
+    if exists(root):
+        directory(root, private=True)
+        marker(root, role)
+    return root
+
+
+def unique_pairs(pairs):
+    result = {}
+    for key, value in pairs:
+        require(key not in result, f"duplicate metadata key: {key!r}")
+        result[key] = value
+    return result
+
+
+def data(path):
+    checked(path, stat.S_ISREG)
+    require(path.stat().st_size <= 64 * 1024 * 1024, f"metadata too large: {path}")
+    with path.open(encoding="utf-8") as stream:
+        return json.load(stream, object_pairs_hook=unique_pairs)
+
+
+def write_data(path, value):
+    with path.open("x", encoding="utf-8") as stream:
+        json.dump(value, stream, sort_keys=True, separators=(",", ":"))
+        stream.write("\n")
+        stream.flush()
+        os.fsync(stream.fileno())
+
+
+def ref(value):
+    require(isinstance(value, list) and len(value) == 3, f"invalid build reference: {value!r}")
+    return token(NAME, value[0], "name"), token(VERSION, value[1], "version"), token(ID, value[2], "build ID")
+
+
+def exports(value):
+    require(isinstance(value, dict) and set(value) in ({"bin", "man", "helpers"},
+                                                       {"bin", "man", "helpers", "wrappers"}), "invalid exports")
+    for key, pattern in (("bin", EXPORT), ("man", MAN), ("helpers", EXPORT), ("wrappers", EXPORT)):
+        entries = value.get(key, [])
+        require(isinstance(entries, list) and all(matches(pattern, entry) for entry in entries)
+                and len(set(entries)) == len(entries), f"invalid {key} exports")
+    require(set(value.get("wrappers", [])) <= set(value["bin"]), "wrapper must name an exported executable")
+    return value
+
+
+def optional_interpreters(value, declared):
+    require(isinstance(value, dict), "invalid optional interpreter mapping")
+    public = ({f"bin/{name}".casefold() for name in declared["bin"]}
+              | {f"share/kervlo/{name}".casefold() for name in declared["helpers"]})
+    seen = set()
+    for script, interpreter in value.items():
+        require(isinstance(script, str) and all(matches(EXPORT, part) for part in script.split("/")),
+                f"invalid optional script path: {script!r}")
+        require(isinstance(interpreter, str) and interpreter.startswith("/")
+                and str(Path(interpreter)) == interpreter
+                and str(Path(interpreter).parent) in SYSTEM_TOOL_DIRS
+                and matches(EXPORT, Path(interpreter).name) and Path(interpreter).name != "env",
+                f"invalid optional host interpreter for {script}: {interpreter!r}")
+        folded = script.casefold()
+        require(folded not in seen, f"duplicate optional script path: {script}")
+        require(folded not in public, f"public export cannot have an optional interpreter: {script}")
+        seen.add(folded)
+    return value
+
+
+def external_requirements(value):
+    require(isinstance(value, dict) and set(value) <= {"python", "python-embed", "perl"},
+            "invalid external runtime requirements")
+
+    def stable_path(path):
+        return (isinstance(path, str) and Path(path).is_absolute()
+                and str(Path(path)) == path and ".." not in Path(path).parts
+                and not re.search(r"[\x00-\x1f\x7f]", path))
+
+    def valid_file(entry):
+        return (isinstance(entry, dict) and set(entry) == {"path", "resolved", "sha256"}
+                and stable_path(entry["path"]) and stable_path(entry["resolved"]) and matches(ID, entry["sha256"]))
+
+    for kind, entry in value.items():
+        expected = {"file", "version", "minimum"}
+        if kind == "perl":
+            expected.add("modules")
+        else:
+            expected |= {"arch", "stdlib", "library"}
+            expected |= {"abi", "prefix"} if kind == "python-embed" else {"launcher"}
+        require(isinstance(entry, dict) and set(entry) == expected and valid_file(entry["file"])
+                and all(isinstance(entry[key], str) and re.fullmatch(r"[0-9]+\.[0-9]+(?:\.[0-9]+)?", entry[key])
+                        for key in ("version", "minimum")), f"invalid external runtime record: {kind}")
+        if kind == "perl":
+            require(isinstance(entry["modules"], list) and entry["modules"]
+                    and all(valid_file(item) for item in entry["modules"]), "invalid Perl module records")
+        else:
+            require(entry["arch"] in ("arm64", "x86_64") and valid_file(entry["stdlib"])
+                    and (entry["library"] is None or valid_file(entry["library"])),
+                    f"invalid external Python files: {kind}")
+        if kind == "python":
+            launcher = entry["launcher"]
+            require(isinstance(launcher, str) and launcher.startswith("bin/") and matches(EXPORT, launcher[4:]),
+                    "invalid pinned Python launcher path")
+        if kind == "python-embed":
+            require(entry["library"] is not None and stable_path(entry["prefix"])
+                    and isinstance(entry["abi"], str) and bool(entry["abi"]), "invalid embedded Python ABI record")
+    return value
+
+
+def build_provenance(value):
+    require(isinstance(value, dict) and set(value) == {"tools", "sdk", "jobs", "link_jobs"},
+            "invalid build provenance")
+    require(isinstance(value["tools"], dict) and all(
+        isinstance(entry, dict) and set(entry) == {"path", "version"} and isinstance(entry["path"], str)
+        and Path(entry["path"]).is_absolute() and isinstance(entry["version"], str)
+        for entry in value["tools"].values()), "invalid provenance tools")
+    require(all(type(value[key]) is int and 1 <= value[key] <= 1024 for key in ("jobs", "link_jobs")),
+            "invalid provenance job counts")
+    sdk = value["sdk"]
+    require(sdk is None or (isinstance(sdk, dict) and set(sdk) == {"path", "version"}
+            and all(isinstance(item, str) for item in sdk.values())), "invalid SDK provenance")
+
+
+def inside(path, base):
+    return path == base or base in path.parents
+
+
+def confined(path, base):
+    resolved = path.resolve(strict=True)
+    require(inside(resolved, base), f"link escapes installation: {path}")
+    return resolved
+
+
+def walk(path):
+    def raise_error(error):
+        raise error
+
+    device = path.lstat().st_dev
+    for parent, dirs, files in os.walk(path, followlinks=False, onerror=raise_error):
+        for name in sorted(dirs + files):
+            child = Path(parent) / name
+            info = child.lstat()
+            require(info.st_dev == device and info.st_uid == UID, f"external or unowned entry: {child}")
+            yield child, info
+
+
+def inventory(root, *, seal=False):
+    directory(root)
+    result = {}
+    directories = []
+    seen = set()
+    for path, info in walk(root):
+        relative = path.relative_to(root).as_posix()
+        require(not re.search(r"[\x00-\x1f\x7f]", relative), f"unsafe installed name: {path}")
+        require(relative.casefold() not in seen, f"ambiguous installed path: {path}")
+        seen.add(relative.casefold())
+        if relative == RECORD:
+            checked(path, stat.S_ISREG)
+            continue
+        if stat.S_ISLNK(info.st_mode):
+            target = os.readlink(path)
+            require(not Path(target).is_absolute() and inside(Path(os.path.normpath(path.parent / target)), root),
+                    f"non-local installed symlink: {path}")
+            confined(path, root)
+            result[relative] = ["link", target]
+            continue
+        kind = stat.S_ISDIR if stat.S_ISDIR(info.st_mode) else stat.S_ISREG
+        checked(path, kind)
+        mode = stat.S_IMODE(info.st_mode) & ~0o222
+        require(seal or not info.st_mode & 0o222, f"writable published entry: {path}")
+        if kind is stat.S_ISDIR:
+            directories.append((path, mode))
+            result[relative] = ["dir", mode]
+        else:
+            result[relative] = ["file", mode, digest(path)]
+            if seal:
+                path.chmod(mode)
+    if seal:
+        for path, mode in reversed(directories):
+            path.chmod(mode)
+    return result
+
+
+def require_cleaner():
+    require(shutil.rmtree.avoids_symlink_attacks, "Python lacks descriptor-based tree removal")
+
+
+def scratch_entry(parent_fd, path, device, expected=None):
+    info = os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False)
+    require(info.st_uid == UID and info.st_dev == device, f"external or unowned scratch entry: {path}")
+    if expected is not None:
+        require(os.path.samestat(info, expected) and info.st_mode == expected.st_mode,
+                f"scratch entry changed during cleanup: {path}")
+    return info
+
+
+def scratch_marker(fd, path, role, device):
+    try:
+        info = scratch_entry(fd, path / MARKER, device)
+    except FileNotFoundError as error:
+        contents = "nonempty" if os.listdir(fd) else "empty"
+        raise ValueError(f"markerless {contents} scratch directory preserved: {path}; "
+                         "see usage.md for locked manual recovery") from error
+    require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and not info.st_mode & 0o7022,
+            f"unsafe scratch marker: {path / MARKER}")
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    with os.fdopen(os.open(MARKER, flags, dir_fd=fd), "rb") as stream:
+        opened = os.fstat(stream.fileno())
+        require(os.path.samestat(info, opened) and opened.st_mode == info.st_mode
+                and opened.st_uid == UID and opened.st_nlink == 1,
+                f"scratch marker changed: {path / MARKER}")
+        content = f"kervlo 1 {role}\n".encode()
+        require(stream.read(len(content) + 1) == content, f"unrecognized scratch marker: {path / MARKER}")
+    return info
+
+
+@contextlib.contextmanager
+def opened_scratch(path, role, expected=None):
+    require_cleaner()
+    require(role in ("stage", "work") and re.fullmatch(rf"{role}-[a-z0-9_]{{8}}", path.name)
+            and path.parent.name == ("staging" if role == "stage" else "work")
+            and path.parent.resolve(strict=True) == path.parent,
+            f"unexpected scratch location: {path}")
+    parent_info = writable_directory(path.parent)
+    with opened_directory(path.parent) as parent_fd:
+        parent = os.fstat(parent_fd)
+        require(os.path.samestat(parent_info, parent) and parent_info.st_mode == parent.st_mode,
+                f"scratch parent changed during cleanup: {path.parent}")
+        require(not parent.st_mode & 0o077, f"expected a private scratch parent: {path.parent}")
+        info = scratch_entry(parent_fd, path, parent.st_dev, expected)
+        require(stat.S_ISDIR(info.st_mode) and not info.st_mode & 0o7077,
+                f"expected a private scratch directory: {path}")
+        with opened_directory(path, parent_fd=parent_fd, expected=info) as fd:
+            yield parent_fd, fd, info, scratch_marker(fd, path, role, info.st_dev)
+
+
+def scratch_contents(fd, path, device, *, planned=None, root=False):
+    """Inspect or remove the same entries through verified directory descriptors."""
+    names = set(os.listdir(fd))
+    if root:
+        names.discard(MARKER)
+    if planned is not None:
+        require(names == planned.keys(), f"scratch contents changed during cleanup: {path}")
+        if stat.S_IMODE(os.fstat(fd).st_mode) != MOVABLE_ROOT:
+            os.fchmod(fd, MOVABLE_ROOT)
+    entries = {}
+    for name in sorted(names):
+        child = path / name
+        expected, subtree = planned[name] if planned is not None else (None, None)
+        info = scratch_entry(fd, child, device, expected)
+        if stat.S_ISDIR(info.st_mode):
+            with opened_directory(child, parent_fd=fd, expected=info) as child_fd:
+                children = scratch_contents(child_fd, child, device, planned=subtree)
+                if planned is not None:
+                    scratch_entry(fd, child, device, os.fstat(child_fd))
+                    os.rmdir(name, dir_fd=fd)
+        else:
+            require(any(kind(info.st_mode) for kind in (stat.S_ISREG, stat.S_ISLNK, stat.S_ISFIFO, stat.S_ISSOCK)),
+                    f"unsupported scratch entry type: {child}")
+            children = None
+            if planned is not None:
+                os.unlink(name, dir_fd=fd)
+        if planned is None:
+            entries[name] = (info, children)
+    return entries
+
+
+def inspect_scratch(path, role):
+    """Validate reachable contents without changing modes."""
+    with opened_scratch(path, role) as (_, fd, info, _):
+        scratch_contents(fd, path, info.st_dev, root=True)
+        return info
+
+
+def purge(path, role, expected):
+    """Remove an inspected scratch tree without following its links."""
+    try:
+        with opened_scratch(path, role, expected) as (parent_fd, fd, info, flag):
+            entries = scratch_contents(fd, path, info.st_dev, root=True)
+            scratch_entry(parent_fd, path, info.st_dev, info)
+            scratch_contents(fd, path, info.st_dev, planned=entries, root=True)
+            scratch_entry(parent_fd, path, info.st_dev, os.fstat(fd))
+            scratch_entry(fd, path / MARKER, info.st_dev, flag)
+            # The marker remains until all payload has been removed.
+            require(set(os.listdir(fd)) == {MARKER}, f"scratch payload remains: {path}")
+            os.unlink(MARKER, dir_fd=fd)
+            os.rmdir(path.name, dir_fd=parent_fd)
+    except KeyboardInterrupt:
+        print(f"scratch cleanup interrupted at {path}; see usage.md for recovery", file=sys.stderr)
+        raise
+    except (OSError, ValueError, RuntimeError) as error:
+        raise ValueError(f"scratch cleanup failed at {path}: {error}; see usage.md for recovery") from error
+
+
+class Store:
+    def __init__(self, home, *, write=False, cache=False):
+        self.root = managed_root(home / ".local", write, "store")
+        self.cache = managed_root(home / ".cache", False, "cache") if cache else None
+        self.state = self.root / "state"
+        self.packages = self.root / "packages"
+        self.profiles = self.root / "profiles"
+
+    @contextlib.contextmanager
+    def locked(self, write, *, create=None):
+        if create is None:
+            create = write
+        if not exists(self.root):
+            require(not write, "install store missing")
+            yield
+            return
+        directory(self.state, create, private=True)
+        flags = os.O_NOFOLLOW | os.O_NONBLOCK | (os.O_RDWR if write else os.O_RDONLY)
+        if create:
+            flags |= os.O_CREAT
+        try:
+            fd = os.open(self.state / "lock", flags, 0o600)
+        except FileNotFoundError as error:
+            raise ValueError("store initialization incomplete; inspect state before recovery") from error
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            require(stat.S_ISREG(info.st_mode) and info.st_uid == UID and info.st_nlink == 1
+                    and stat.S_IMODE(info.st_mode) == 0o600, "unsafe store lock")
+            try:
+                fcntl.flock(stream, (fcntl.LOCK_EX if write else fcntl.LOCK_SH) | fcntl.LOCK_NB)
+            except BlockingIOError as error:
+                raise ValueError("store is busy; retry after the other command exits") from error
+            for path in (self.packages, self.profiles, self.state / "staging"):
+                directory(path, create, private=True)
+            yield
+
+    def prefix(self, build):
+        name, version, build_id = ref(list(build))
+        return self.packages / name / f"{version}-{build_id}"
+
+    def record(self, build, *, verify=False):
+        prefix = self.prefix(build)
+        directory(prefix.parent, private=True)
+        info = directory(prefix)
+        require(stat.S_IMODE(info.st_mode) == SEALED_ROOT,
+                f"incomplete or unprotected installation root: {prefix}; expected 0500, "
+                "see usage.md for interrupted installation or removal recovery")
+        return self._read_installation(prefix, build, verify=verify)
+
+    def _read_installation(self, prefix, build, *, verify):
+        require(stat.S_IMODE(checked(prefix / RECORD, stat.S_ISREG).st_mode) == 0o400,
+                f"unexpected installation record mode: {prefix}")
+        entry = data(prefix / RECORD)
+        require(isinstance(entry, dict) and type(entry.get("schema")) is int
+                and entry["schema"] in (1, 2), f"unknown installation schema: {prefix}")
+        keys = {"schema", "build", "identity", "exports", "files"}
+        if entry["schema"] == 2:
+            keys.add("provenance")
+        require(set(entry) == keys and ref(entry["build"]) == build
+                and isinstance(entry["files"], dict), f"invalid installation record: {prefix}")
+        identity = entry["identity"]
+        # Keep the historical signature field in the exact identity hash.
+        identity_keys = {
+            "schema", "name", "version", "source", "recipe", "patches", "engine", "host",
+            "options", "runtime", "build_only", "prefix_root", "exports", "signature",
+        }
+        require(isinstance(identity, dict) and type(identity.get("schema")) is int
+                and identity["schema"] in ((3, 4) if entry["schema"] == 2 else (1, 2)),
+                f"unknown build identity schema: {prefix}")
+        schema = identity["schema"]
+        if entry["schema"] == 2:
+            identity_keys.add("external")
+            build_provenance(entry["provenance"])
+        if schema == 4:
+            identity_keys.add("optional_interpreters")
+        require(set(identity) == identity_keys
+                and isinstance(identity["host"], dict)
+                and identity["name"] == build[0]
+                and identity["version"] == build[1] and identity["prefix_root"] == str(self.root)
+                and identity_hash(identity) == build[2], f"invalid installation identity: {prefix}")
+        if schema in (3, 4):
+            external_requirements(identity["external"])
+        if schema in (2, 3, 4):
+            options = identity["options"]
+            require(isinstance(options, dict) and (options == {} if build[0] != "llvm"
+                    else set(options) == {"extra_target"} and options["extra_target"] in ("", "X86", "AArch64")),
+                    f"invalid build options: {prefix}")
+        for key in ("runtime", "build_only"):
+            require(isinstance(identity[key], list), f"invalid dependency records: {prefix}")
+            dependencies = [ref(item) for item in identity[key]]
+            require(len({item[0] for item in dependencies}) == len(dependencies),
+                    f"ambiguous recorded dependency: {prefix}")
+        require(exports(entry["exports"]) == identity["exports"], f"exports differ from build identity: {prefix}")
+        if schema == 4:
+            optional_interpreters(identity["optional_interpreters"], entry["exports"])
+        if verify:
+            self.export_targets(prefix, entry["exports"], package=build[0])
+            require(inventory(prefix) == entry["files"], f"installation inventory has changed: {prefix}")
+        return entry
+
+    def publish(self, image, build):
+        prefix = self.prefix(build)
+        directory(prefix.parent, private=True)
+        with opened_directory(image) as fd:
+            os.fchmod(fd, MOVABLE_ROOT)
+            self._read_installation(image, build, verify=False)
+            try:
+                require(not exists(prefix), f"installation prefix appeared while building: {prefix}")
+                require(same_directory(image, fd), f"staged installation directory changed: {image}")
+                image.rename(prefix)
+                require(same_directory(prefix, fd), f"installation directory changed during publication: {prefix}")
+                self._read_installation(prefix, build, verify=True)
+                os.fchmod(fd, SEALED_ROOT)
+                require(same_directory(prefix, fd), f"installation directory changed before verification: {prefix}")
+                self.record(build)
+            except BaseException:
+                # A signal can arrive immediately after rename, before control returns to Python.
+                if same_directory(prefix, fd):
+                    try:
+                        os.fchmod(fd, MOVABLE_ROOT)
+                        require(not exists(image), f"staging path reappeared: {image}")
+                        prefix.rename(image)
+                    except (OSError, ValueError) as error:
+                        raise ValueError(f"could not return installation to staging: {prefix}: {error}; "
+                                         "see usage.md for interrupted installation recovery") from error
+                raise
+
+    def stage_removal(self, build, scratch, expected):
+        prefix = self.prefix(build)
+        with opened_directory(prefix) as fd:
+            info = os.fstat(fd)
+            require(stat.S_IMODE(info.st_mode) == SEALED_ROOT and os.path.samestat(info, expected),
+                    f"installation root changed after removal planning: {prefix}")
+            try:
+                os.fchmod(fd, MOVABLE_ROOT)
+                require(same_directory(prefix, fd), f"installation directory changed before removal: {prefix}")
+                prefix.rename(scratch / "removed")
+            finally:
+                if same_directory(prefix, fd) and stat.S_IMODE(os.fstat(fd).st_mode) != SEALED_ROOT:
+                    try:
+                        os.fchmod(fd, SEALED_ROOT)
+                    except OSError as error:
+                        raise ValueError(f"could not restore installation protection: {prefix}: {error}; "
+                                         "see usage.md for interrupted removal recovery") from error
+
+    def builds(self, name=None):
+        if not exists(self.root):
+            return
+        for package in sorted(self.packages.iterdir()):
+            if name and package.name != name:
+                continue
+            token(NAME, package.name, "stored package name")
+            directory(package, private=True)
+            for path in sorted(package.iterdir()):
+                match = BUILD_DIR.fullmatch(path.name)
+                require(match, f"unrecognized package entry: {path}")
+                build = (package.name, *match.groups())
+                yield build, self.record(build)
+
+    def dependencies(self, builds, *, verify=False):
+        result = {}
+        visiting = set()
+
+        def visit(build):
+            require(build not in visiting, f"runtime dependency cycle: {build[0]}")
+            if build in result:
+                return
+            visiting.add(build)
+            entry = self.record(build, verify=verify)
+            for item in entry["identity"]["runtime"]:
+                visit(ref(item))
+            visiting.remove(build)
+            result[build] = entry
+
+        for build in builds:
+            visit(build)
+        return result
+
+    def active(self):
+        link = self.root / "active"
+        if not exists(link):
+            return None
+        try:
+            require(link.is_symlink() and link.lstat().st_uid == UID, f"unexpected active entry: {link}")
+            value = os.readlink(link)
+            require(value.startswith("profiles/"), f"unexpected active target: {value}")
+            profile = token(PROFILE, value[len("profiles/"):], "active profile ID")
+            self.profile(profile)
+        except (OSError, ValueError, RuntimeError) as error:
+            raise ValueError(f"damaged activation at {link}: {error}; see usage.md for profile recovery") from error
+        return profile
+
+    def profile(self, profile_id):
+        path = self.profiles / token(PROFILE, profile_id, "profile ID")
+        return self._read_profile(path, profile_id)
+
+    def _read_profile(self, path, profile_id):
+        directory(path)
+        entry = data(path / RECORD)
+        require(isinstance(entry, dict) and set(entry) == {"schema", "id", "previous", "builds"}
+                and type(entry["schema"]) is int and entry["schema"] == 1 and entry["id"] == profile_id
+                and isinstance(entry["builds"], list), f"invalid profile record: {path}")
+        if entry["previous"] is not None:
+            token(PROFILE, entry["previous"], "previous profile")
+            require(entry["previous"] != profile_id, f"profile refers to itself: {path}")
+        builds = [ref(item) for item in entry["builds"]]
+        require(len({item[0] for item in builds}) == len(builds), f"ambiguous profile: {path}")
+        links, helpers, dirs = self.profile_entries(builds)
+        found = {RECORD}
+        for child, info in walk(path):
+            relative = child.relative_to(path).as_posix()
+            if relative in dirs:
+                directory(child)
+            elif relative in links:
+                require(stat.S_ISLNK(info.st_mode) and os.readlink(child) == str(links[relative]),
+                        f"unexpected profile link: {child}")
+            elif relative in helpers:
+                checked(child, stat.S_ISREG)
+                require(child.read_bytes() == helpers[relative] and info.st_mode & 0o100,
+                        f"unexpected profile helper: {child}")
+            else:
+                require(relative == RECORD, f"unmanaged profile entry: {child}")
+            found.add(relative)
+        require(found == dirs | links.keys() | helpers.keys() | {RECORD}, f"incomplete profile: {path}")
+        return entry, builds
+
+    def export_targets(self, prefix, declared, *, package):
+        def checked_target(relative, kind, *, executable=False):
+            path = prefix / relative
+            try:
+                info = checked(confined(path, prefix), stat.S_ISREG)
+                require(not executable or info.st_mode & 0o100, "target is not executable")
+            except FileNotFoundError as error:
+                raise ValueError(f"missing declared {kind} for {package}: {relative}") from error
+            except (OSError, ValueError, RuntimeError) as error:
+                raise ValueError(f"invalid declared {kind} for {package}: {relative}: {error}") from error
+            return path
+
+        programs = {}
+        generated = {}
+        wrappers = declared.get("wrappers", [])
+        for executable in declared["bin"]:
+            kind = "wrapper target" if executable in wrappers else "executable"
+            path = checked_target(f"bin/{executable}", kind, executable=True)
+            if executable in wrappers:
+                generated[f"bin/{executable}"] = f'#!/bin/sh\nexec {shlex.quote(str(path))} "$@"\n'.encode()
+            else:
+                programs[f"bin/{executable}"] = path
+        for manual in declared["man"]:
+            programs[manual] = checked_target(manual, "manual")
+        for helper in declared["helpers"]:
+            path = checked_target(f"share/kervlo/{helper}", "helper")
+            target = shlex.quote(str(path))
+            relative = f"bin/{helper}"
+            require(relative not in generated, f"export name conflict: {relative}")
+            generated[relative] = f"#!/bin/sh\nprintf '%s\\n' {target}\n".encode()
+        return programs, generated
+
+    def profile_entries(self, builds):
+        dirs = {"bin", "share", "share/man"}
+        links = {}
+        helpers = {}
+        destinations = set()
+        for build in builds:
+            entry = self.record(build)
+            package_links, package_helpers = self.export_targets(
+                self.prefix(build), entry["exports"], package=build[0])
+            for relative in [*package_links, *package_helpers]:
+                require(relative.casefold() not in destinations, f"export name conflict: {relative}")
+                destinations.add(relative.casefold())
+                if relative.startswith("share/man/"):
+                    dirs.add(str(Path(relative).parent))
+            links.update(package_links)
+            helpers.update(package_helpers)
+        return links, helpers, dirs
+
+    @contextlib.contextmanager
+    def scratch(self, parent, role):
+        require((role == "stage" and parent == self.state / "staging")
+                or (role == "work" and self.cache is not None and parent == self.cache / "work"),
+                f"unexpected scratch parent: {parent}")
+        writable_directory(parent)
+        path = Path(tempfile.mkdtemp(prefix=f"{role}-", dir=parent))
+        expected = directory(path, private=True)
+        mark(path, role)
+        original = None
+        try:
+            yield path
+        except BaseException as error:
+            original = error
+            raise
+        finally:
+            try:
+                purge(path, role, expected)
+            except KeyboardInterrupt:
+                if original is not None and not isinstance(original, KeyboardInterrupt):
+                    print(f"operation failed before cleanup was interrupted: {original}", file=sys.stderr)
+                raise
+            except ValueError as error:
+                if original is None:
+                    raise
+                print(f"{error}; preserving the original operation failure", file=sys.stderr)
+
+    def activate(self, builds, previous):
+        links, helpers, dirs = self.profile_entries(builds)
+        profile_id = uuid.uuid4().hex
+        try:
+            with self.scratch(self.state / "staging", "stage") as scratch:
+                path = scratch / "profile"
+                path.mkdir()
+                for relative in sorted(dirs):
+                    (path / relative).mkdir()
+                for relative, target in links.items():
+                    (path / relative).symlink_to(target)
+                for relative, contents in helpers.items():
+                    helper = path / relative
+                    helper.write_bytes(contents)
+                    helper.chmod(0o500)
+                write_data(path / RECORD, {"schema": 1, "id": profile_id, "previous": previous,
+                                           "builds": sorted(builds)})
+                self._read_profile(path, profile_id)
+                require(not exists(self.profiles / profile_id), "profile ID collision")
+                (scratch / "next").symlink_to(f"profiles/{profile_id}")
+                require(self.active() == previous, "active profile changed while building")
+                path.rename(self.profiles / profile_id)
+                os.replace(scratch / "next", self.root / "active")
+        except (OSError, ValueError, RuntimeError, KeyboardInterrupt):
+            with contextlib.suppress(OSError, ValueError, RuntimeError):
+                if self.active() == profile_id:
+                    print(f"active profile already switched to {profile_id}", file=sys.stderr)
+            raise
+        return profile_id
+
+
+def identity_hash(identity):
+    import hashlib
+
+    return hashlib.sha256(json.dumps(identity, sort_keys=True, separators=(",", ":")).encode()).hexdigest()

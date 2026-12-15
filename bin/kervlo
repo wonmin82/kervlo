@@ -1,0 +1,41 @@
+#!/bin/bash -p
+# Resolve an optional CLI symlink without depending on GNU readlink -f.
+caller_path=${PATH-}
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin LC_ALL=C
+if (( BASH_VERSINFO[0] < 3 || (BASH_VERSINFO[0] == 3 && BASH_VERSINFO[1] < 2) || EUID == 0 )); then
+    printf '%s\n' 'kervlo: Bash 3.2 or later and an ordinary user are required' >&2
+    exit 1
+fi
+entry=${BASH_SOURCE[0]}
+for ((hop = 0; hop < 40; hop++)); do
+    if [[ $entry == */* ]]; then
+        directory=${entry%/*}
+        directory=${directory:-/}
+    else
+        directory=.
+    fi
+    directory=$(CDPATH='' cd -P -- "$directory" && pwd -P) || exit 1
+    entry="$directory/${entry##*/}"
+    [[ -L $entry ]] || break
+    target=$(readlink "$entry") || exit 1
+    case $target in
+        /*) entry=$target ;;
+        *) entry=$directory/$target ;;
+    esac
+done
+[[ -f $entry && ! -L $entry && ${directory##*/} == bin ]] || exit 1
+python=${KERVLO_PYTHON:-$(command -v python3)}
+if [[ $python != /* || ! -x $python ]]; then
+    printf '%s\n' 'kervlo: provision Python 3.9+ on the system PATH first' >&2
+    exit 1
+fi
+rust_environment=("KERVLO_RUST_PATH=$caller_path")
+for key in KERVLO_RUST_TOOLCHAIN RUSTUP_HOME RUSTUP_TOOLCHAIN; do
+    if [[ -n ${!key+x} ]]; then
+        rust_environment+=("$key=${!key}")
+    fi
+done
+exec /usr/bin/env -i "${rust_environment[@]}" PATH="$PATH" LC_ALL=C HOME="${HOME-}" \
+    KERVLO_JOBS="${KERVLO_JOBS-}" KERVLO_LINK_JOBS="${KERVLO_LINK_JOBS-}" \
+    KERVLO_LLVM_EXTRA_TARGET="${KERVLO_LLVM_EXTRA_TARGET-}" \
+    "$python" -E -s -S -B "$directory/../lib/kervlo.py" "$@"

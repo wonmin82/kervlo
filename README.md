@@ -1,27 +1,35 @@
 # Kervlo
 
-Craft your own software environment.
+Kervlo builds reviewed source releases as an ordinary user, installs them into independent prefixes, and exposes selected commands through a local activation profile. It uses the host compiler, SDK, linker and system ABI. A single recipe catalog supplies dependency versions, and each installed build records its exact dependency build IDs.
 
-**Build from source. Install in isolation. Run natively.**
+The name **Kervlo** combines *carve* and *loom*: carving represents shaping software from source, while a loom represents weaving individual components into a cohesive environment. Together, they express the project's guiding idea: craft your own software environment.
 
-Kervlo is a planned lightweight, rootless, source-based package manager for Linux and macOS. It will build pinned upstream sources into independent prefixes, manage explicit dependencies, and expose selected executables without replacing operating-system files or globally injecting compiler and library search paths.
+The Phase 2 implementation targets native macOS and glibc Linux on ARM64 and x86-64. Installation, activation, ABI compatibility, and runtime behavior still require native verification. The [package guide](docs/packages.md) records version-specific checksum provenance, restored legacy features and remaining platform limits.
 
-## Status
+Every source is checked against its pinned SHA-256 at install time. Maintainers verify the Android Repo launcher signature when reviewing its pin. The Repo 2.65 pin has checksum provenance, and maintainer OpenPGP verification of its exact launcher bytes passed on 2026-12-15. See the [verification procedure and record](docs/packages.md#verify-the-android-repo-release-pin).
 
-Repository initialization (Phase 1). The CLI and package recipes are not implemented yet. Initial implementation will undergo static verification only; native build, installation, activation, ABI compatibility, and runtime verification remain pending.
+Run the CLI from a stable checkout or explicitly link it into your local command directory.
 
-## Design
+```sh
+/path/to/kervlo/bin/kervlo --help
+/path/to/kervlo/bin/kervlo doctor git
+/path/to/kervlo/bin/kervlo install-cli
+```
 
-- Bash 3.2 or later; native macOS and Linux on ARM64 and x86-64 are target platforms, not verified compatibility claims.
-- No invocation of external package managers, implicit privilege escalation, or system-library replacement. The host supplies a documented bootstrap compiler, SDK/system ABI, and base utilities.
-- Pinned official sources, independently installed package/build prefixes, exact dependency references, controlled build environments, and selective command activation.
-- LLVM uses a three-stage self-hosted build, preserving the host ABI by default.
-- Independent of [Dotfiles](https://github.com/wonmin82/dotfiles). Shell integration is optional.
+Use `doctor` for catalog-wide diagnostics or pass a package name to check the prerequisites of that package and its dependencies before planning a build.
 
-The planned stable interface is `~/.local/kervlo/active/bin` and `~/.local/kervlo/active/share/man`. The optional CLI entry point is `~/.local/bin/kervlo`. Kervlo does not edit shell startup files automatically.
+Kervlo chooses build jobs from visible CPU limits. Preview the detected limits and an override with `kervlo doctor llvm -j 8 --link-jobs 2`. See the [parallel build policy](docs/usage.md#parallel-builds) for container limits and override precedence.
 
-See [implementation plan](docs/implementation-plan.md) for the planned CLI, architecture, package scope, migration, and verification policy. See [AGENTS.md](AGENTS.md) for development instructions. Dotfiles integration is tracked in [dotfiles #47](https://github.com/wonmin82/dotfiles/issues/47).
+Run `kervlo build-test git repo` for a focused native install test, or `kervlo build-test` for the available catalog. Each run keeps its own HOME, installations, cache and reports. See the [build-test guide](docs/usage.md#native-build-tests).
+
+Use `kervlo verify NAME` to inspect all installed builds of a package or `kervlo verify NAME BUILD-ID` to inspect one build and its recorded runtime dependencies. Get the full build ID from `kervlo list`.
+
+Preview `kervlo remove NAME --all --dry-run`, `kervlo autoremove --dry-run`, `kervlo remove --all --dry-run` or `kervlo purge --dry-run` before removing installations. See the [removal scopes and confirmation rules](docs/usage.md#remove-installations-and-reset-the-store).
+
+Add `~/.local/kervlo/active/bin` and `~/.local/kervlo/active/share/man` to your shell configuration when you are ready to use the selected builds. The optional CLI link is `~/.local/bin/kervlo`. The [operator guide](docs/usage.md) covers host prerequisites, commands, recovery, and the Midnight Commander helper.
+
+Kervlo works independently of [Dotfiles](https://github.com/wonmin82/dotfiles). The [implementation plan](docs/implementation-plan.md) records the Phase 4 completion policy and verification limits. [Issue #1](https://github.com/wonmin82/kervlo/issues/1) tracks Kervlo and [Dotfiles #47](https://github.com/wonmin82/dotfiles/issues/47) tracks shell integration.
 
 ## License
 
-MIT. See [LICENSE](LICENSE). Third-party source packages retain their own licenses; this license covers original Kervlo code and documentation.
+[MIT](LICENSE). Upstream packages retain their own licenses.

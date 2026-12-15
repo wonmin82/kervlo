@@ -1,0 +1,10 @@
+# shellcheck shell=bash
+# shellcheck disable=SC2034
+version=3.0.11
+url=https://github.com/pkgconf/pkgconf/releases/download/pkgconf-3.0.11/pkgconf-3.0.11.tar.xz
+sha256=d0cd841bc8e55b9da888106c00dc256d05b7d1d8e5a46f4be4eb4c5125bd2dc4
+provenance=https://api.github.com/repos/pkgconf/pkgconf/releases/assets/749124097
+upstream=https://api.github.com/repos/pkgconf/pkgconf/releases/latest
+tag_pattern='^pkgconf-([0-9]+\.[0-9]+\.[0-9]+)$'
+adapter=autotools
+configure_args=(--disable-shared --enable-static)

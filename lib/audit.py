@@ -1,0 +1,709 @@
+"""Inspect native loader metadata without running installed programs."""
+
+import os
+import platform
+import re
+import shlex
+import shutil
+import stat
+import struct
+import subprocess
+import sys
+from pathlib import Path
+
+from host_tools import SYSTEM_PATH, host_file, optional_host_absent
+from store import BUILD_DIR, NAME, SYSTEM_TOOL_DIRS, UID, confined, inside, require, walk
+
+
+LINUX_ABI = re.compile(
+    r"(?:lib(?:c|m|dl|pthread|rt|resolv|util|anl|gcc_s|stdc\+\+|atomic)"
+    r"\.so(?:\.[0-9]+)+|ld-linux-(?:aarch64|x86-64)\.so\.[12])\Z"
+)
+MACHO_MAGIC = {b"\xfe\xed\xfa\xce", b"\xfe\xed\xfa\xcf", b"\xce\xfa\xed\xfe", b"\xcf\xfa\xed\xfe",
+               b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca", b"\xca\xfe\xba\xbf", b"\xbf\xba\xfe\xca"}
+MACHO_SYSTEM = ("/usr/lib/", "/System/Library/Frameworks/")
+ELF_LOADERS = {"x86_64": "/lib64/ld-linux-x86-64.so.2", "arm64": "/lib/ld-linux-aarch64.so.1"}
+LLVM_I386_ROOT = Path("lib/clang/23/lib/linux")
+LLVM_I386_CRT = frozenset(LLVM_I386_ROOT / name for name in (
+    "clang_rt.crtbegin-i386.o", "clang_rt.crtend-i386.o",
+))
+I386_C_ABI = frozenset(("libc.so.6", "libgcc_s.so.1", "ld-linux.so.2"))
+I386_SANITIZER_ABI = I386_C_ABI | {"libdl.so.2", "librt.so.1", "libpthread.so.0", "libstdc++.so.6"}
+LLVM_I386_SHARED = {
+    LLVM_I386_ROOT / "libclang_rt.asan-i386.so": I386_SANITIZER_ABI | {"libm.so.6"},
+    LLVM_I386_ROOT / "libclang_rt.ubsan_standalone-i386.so": I386_SANITIZER_ABI | {"libm.so.6"},
+    LLVM_I386_ROOT / "libclang_rt.ubsan_minimal-i386.so": I386_C_ABI,
+    LLVM_I386_ROOT / "libclang_rt.scudo_standalone-i386.so": I386_C_ABI | {"libpthread.so.0", "libdl.so.2"},
+}
+
+
+def output(*command):
+    return subprocess.check_output(command, text=True, encoding="utf-8", errors="replace")
+
+
+def check_elf_arch(file, arch, info):
+    expected = {"x86_64": "Advanced Micro Devices X86-64", "arm64": "AArch64"}[arch]
+    require(re.search(r"^\s*Machine:\s+" + re.escape(expected) + r"\s*$", info, re.M)
+            and re.search(r"^\s*Class:\s+ELF64\s*$", info, re.M)
+            and "little endian" in info, f"unexpected ELF architecture: {file}")
+
+
+def check_i386_crt(file, logical, size):
+    result = subprocess.run(["readelf", "-W", "-h", "-l", "-d", "-t", str(file)],
+                            capture_output=True, text=True, encoding="utf-8", errors="replace")
+    require(result.returncode == 0 and not result.stderr,
+            f"cannot inspect LLVM CRT object {logical}: {result.stderr.strip() or result.returncode}")
+    info = result.stdout
+    header, _, section_info = info.partition("\nSection Headers:\n")
+    expected = {
+        "Class": "ELF32", "Data": "2's complement, little endian", "Machine": "Intel 80386",
+        "Type": "REL (Relocatable file)", "Entry point address": "0x0",
+        "Start of program headers": "0 (bytes into file)", "Number of program headers": "0",
+        "Size of this header": "52 (bytes)", "Size of section headers": "40 (bytes)",
+    }
+    fields = dict(re.findall(r"^  ([A-Za-z ]+):[ \t]+([^\n]+)$", header, re.M))
+    require(all(fields.get(key) == value for key, value in expected.items())
+            and re.findall(r"^  Version:[ \t]+(.+)$", header, re.M) == ["1 (current)", "0x1"],
+            f"expected a little-endian ELF32 i386 relocatable CRT with no program headers: {logical}")
+    require("There are no program headers in this file." in info.splitlines()
+            and "There is no dynamic section in this file." in info.splitlines(),
+            f"unexpected program headers or dynamic section in LLVM CRT object: {logical}")
+
+    # The wide section-details display puts type, address, file offset and size on the next line.
+    sections = re.findall(r"^  \[[ \t]*(\d+)\] [^\n]*\n {6}[ \t]*(\S+)[ \t]+[0-9a-f]+"
+                          r"[ \t]+([0-9a-f]+)[ \t]+([0-9a-f]+)[ \t]", section_info, re.M)
+    start = re.fullmatch(r"([0-9]+) \(bytes into file\)", fields.get("Start of section headers", ""))
+    require(start and len(sections) > 1 and sections[0][1] == "NULL"
+            and "<corrupt>" not in section_info and "<no-strings>" not in section_info
+            and fields.get("Number of section headers") == str(len(sections))
+            and 52 <= int(start[1]) <= size - 40 * len(sections),
+            f"malformed section table in LLVM CRT object: {logical}")
+    for index, (number, kind, offset, length) in enumerate(sections):
+        require(int(number) == index and kind not in {"DYNAMIC", "DYNSYM", "VERDEF", "VERNEED", "VERSYM"}
+                and (kind == "NOBITS" or int(offset, 16) + int(length, 16) <= size),
+                f"invalid section {number} ({kind}) in LLVM CRT object: {logical}")
+
+
+def parse_elf_versions(info, file):
+    """Parse GNU readelf's separate VERNEED and VERDEF tables."""
+    headers = list(re.finditer(r"^Version (symbols|definition|needs) section '[^'\n]+' "
+                               r"contains ([0-9]+) entr(?:y|ies):\s*$", info, re.M))
+    diagnostic = f"invalid or unsupported GNU readelf version information: {file}"
+    require(headers or "No version information found in this file." in info, diagnostic)
+    tables = {}
+    for index, header in enumerate(headers):
+        kind, count = header[1], int(header[2])
+        require(kind not in tables, diagnostic)
+        end = headers[index + 1].start() if index + 1 < len(headers) else len(info)
+        tables[kind] = (count, info[header.end():end])
+    requirements, definitions = {}, set()
+    for kind, tag in (("needs", "VERNEED"), ("definition", "VERDEF")):
+        dynamic = re.findall(rf"\({tag}NUM\)\s+([0-9]+)\s*$", info, re.M)
+        count, section = tables.get(kind, (0, ""))
+        if re.search(rf"\({tag}(?:NUM)?\)", info):
+            require(dynamic == [str(count)] and count > 0, diagnostic)
+        if kind == "definition":
+            names = re.findall(r"^\s*(?:0x)?[0-9a-f]+:\s+Rev:\s+\d+\s+Flags:.*?\s+Index:\s+\d+"
+                               r"\s+Cnt:\s+\d+\s+Name:\s+(\S+)\s*$", section, re.M)
+            require(len(names) == count and len(set(names)) == count, diagnostic)
+            definitions.update(names)
+        else:
+            groups = list(re.finditer(r"^\s*(?:0x)?[0-9a-f]+:\s+Version:\s+\d+\s+File:\s+(\S+)"
+                                      r"\s+Cnt:\s+(\d+)\s*$", section, re.M))
+            require(len(groups) == count, diagnostic)
+            for index, group in enumerate(groups):
+                end = groups[index + 1].start() if index + 1 < len(groups) else len(section)
+                entries = re.findall(r"^\s*(?:0x)?[0-9a-f]+:\s+Name:\s+(\S+)\s+Flags:\s+([^\n]+?)"
+                                     r"\s+Version:\s+\d+\s*$", section[group.end():end], re.M)
+                require(group[1] not in requirements and len(entries) == int(group[2]), diagnostic)
+                versions = {}
+                for name, flags in entries:
+                    bits = {flag.strip().upper() for flag in flags.split("|")}
+                    require(bits == {"NONE"} or bits == {"WEAK"}, diagnostic)
+                    require(name not in versions, diagnostic)
+                    versions[name] = "WEAK" in bits
+                requirements[group[1]] = versions
+    return requirements, definitions
+
+
+def i386_dynamic(stream, size, logical):
+    """Read the loader's dynamic table and tie it to the sections GNU readelf examines."""
+    malformed = f"malformed ELF32 structures in LLVM target runtime: {logical}"
+
+    def block(offset, length):
+        require(0 <= offset <= size and 0 <= length <= size - offset, malformed)
+        stream.seek(offset)
+        payload = stream.read(length)
+        require(len(payload) == length, malformed)
+        return payload
+
+    def table(offset, count, fmt):
+        entry = struct.Struct(fmt)
+        return list(entry.iter_unpack(block(offset, count * entry.size)))
+
+    ident, kind, machine, version, entry, phoff, shoff, flags, ehsize, phsize, phnum, shsize, shnum, names = (
+        struct.unpack("<16sHHIIIIIHHHHHH", block(0, 52)))
+    require(ident[:7] == b"\x7fELF\x01\x01\x01" and ident[7] in (0, 3) and ident[8:] == b"\0" * 8
+            and (kind, machine, version, entry, flags) == (3, 3, 1, 0, 0),
+            f"expected a little-endian ELF32 i386 shared library with no entry point: {logical}")
+    require((ehsize, phsize, shsize) == (52, 32, 40) and phoff >= ehsize and phnum > 0
+            and shoff >= phoff + phnum * phsize and 0 < names < shnum < 0xff00, malformed)
+    programs = table(phoff, phnum, "<8I")
+    loads = [segment for segment in programs if segment[0] == 1]  # PT_LOAD
+    dynamic = [segment for segment in programs if segment[0] == 2]  # PT_DYNAMIC
+    require(loads and len(dynamic) == 1 and all(p[0] != 3 for p in programs),
+            f"missing load/dynamic segments or unexpected ELF interpreter: {logical}")
+    for kind, offset, address, _, length, memory, permissions, align in programs:
+        require(offset + length <= size and address + memory <= 2**32
+                and (align <= 1 or (align & (align - 1)) == 0), malformed)
+        if kind == 1:
+            require(length <= memory and (align <= 1 or address % align == offset % align)
+                    and permissions & 3 != 3, malformed)
+        # PT_GNU_STACK must not request an executable stack.
+        require(kind != 0x6474e551 or not permissions & 1, malformed)
+
+    def mapped(address, offset, length):
+        return any(address - p[2] == offset - p[1] and p[1] <= offset <= offset + length <= p[1] + p[4]
+                   for p in loads)
+
+    sections = table(shoff, shnum, "<10I")
+    require(sections[0] == (0,) * 10 and sections[names][1] == 3, malformed)  # SHT_STRTAB
+    strings = block(*sections[names][4:6])
+    require(strings.startswith(b"\0") and strings.endswith(b"\0"), malformed)
+    for name, kind, bits, address, offset, length, link, _, align, entsize in sections:
+        require(name < len(strings) and link < shnum and (align <= 1 or (align & (align - 1)) == 0)
+                and address + length <= 2**32 and (not entsize or length % entsize == 0), malformed)
+        if kind != 8:  # SHT_NOBITS occupies memory only.
+            require(offset + length <= size and (not bits & 2 or mapped(address, offset, length)), malformed)
+
+    def section(kind):
+        found = [item for item in sections if item[1] == kind]
+        require(len(found) == 1, malformed)
+        return found[0]
+
+    dyn = section(6)  # SHT_DYNAMIC
+    sym = section(11)  # SHT_DYNSYM
+    strtab = sections[dyn[6]]
+    require(dyn[3:6] == (dynamic[0][2], dynamic[0][1], dynamic[0][4]) and dynamic[0][4] == dynamic[0][5]
+            and 0 < dyn[5] <= 64 * 1024 and dyn[9] == 8 and sym[6] == dyn[6] and strtab[1] == 3
+            and 0 < strtab[5] <= 4 * 1024 * 1024 and 0 < sym[5] <= 16 * 65536
+            and sym[9] == 16 and all(item[2] & 2 for item in (dyn, sym, strtab)), malformed)
+    tags = {}
+    terminated = False
+    for tag, value in table(dyn[4], dyn[5] // 8, "<II"):
+        require((not terminated or tag == 0) and (tag != 0 or value == 0), malformed)
+        if tag == 0:
+            terminated = True
+        else:
+            tags.setdefault(tag, []).append(value)
+    require(terminated and all(tag == 1 or len(values) == 1 for tag, values in tags.items())
+            and tags.get(5) == [strtab[3]] and tags.get(10) == [strtab[5]]
+            and tags.get(6) == [sym[3]] and tags.get(11) == [16], malformed)
+    # Every table used by the loader must refer to file-backed load data.
+    for pointer, length in ((3, None), (4, None), (7, 8), (12, None), (13, None), (17, 18), (23, 2),
+                            (25, 27), (26, 28), (36, 35), (0x6ffffef5, None)):
+        if pointer in tags or length in tags:
+            address = tags.get(pointer, [-1])[0]
+            count = tags.get(length, [1 if length is None else -1])[0]
+            require(count >= 0 and any(p[2] <= address < p[2] + p[4] and address + count <= p[2] + p[4]
+                                       and (pointer not in (12, 13) or p[6] & 1)
+                                       for p in loads), malformed)
+    for pointer, length, entsize, width in ((7, 8, 9, 12), (17, 18, 19, 8), (36, 35, 37, 4)):
+        if entsize in tags:
+            require(tags[entsize] == [width], malformed)
+        if pointer in tags:
+            require(entsize in tags and tags[length][0] % width == 0, malformed)
+    if 23 in tags:
+        require(tags.get(20) in ([7], [17]) and tags[2][0] % (12 if tags[20] == [7] else 8) == 0, malformed)
+    for tag, kind in ((0x6ffffff0, 0x6fffffff), (0x6ffffffc, 0x6ffffffd), (0x6ffffffe, 0x6ffffffe)):
+        if tag in tags or any(item[1] == kind for item in sections):
+            version_section = section(kind)
+            link = sections.index(sym) if tag == 0x6ffffff0 else dyn[6]
+            require(tags.get(tag) == [version_section[3]] and version_section[2] & 2
+                    and version_section[6] == link and version_section[5] > 0, malformed)
+            if tag == 0x6ffffff0:
+                require(version_section[9] == 2 and version_section[5] * 8 == sym[5], malformed)
+    return tags, block(*strtab[4:6])
+
+
+def check_i386_shared_runtime(file, logical, expected, allowed, image, prefix):
+    def same_file(found):
+        return (stat.S_ISREG(found.st_mode) and os.path.samestat(found, expected) and found.st_uid == UID
+                and found.st_nlink == 1 and found.st_mode == expected.st_mode and not found.st_mode & 0o7222
+                and (found.st_size, found.st_mtime_ns) == (expected.st_size, expected.st_mtime_ns))
+
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    with os.fdopen(os.open(file, flags), "rb") as stream:
+        fd = stream.fileno()
+        require(same_file(os.fstat(fd)), f"unsafe or replaced LLVM target runtime: {logical}")
+        tags, strings = i386_dynamic(stream, expected.st_size, logical)
+        result = subprocess.run(["readelf", "-W", "-h", "-l", "-S", "-d", "-V", "-L", "-wN", "--dyn-syms",
+                                 f"/proc/self/fd/{fd}"], capture_output=True, pass_fds=(fd,),
+                                text=True, encoding="utf-8", errors="replace", env={**os.environ, "LC_ALL": "C"})
+        require(same_file(os.fstat(fd)) and same_file(file.lstat()) and confined(file, image) == file,
+                f"LLVM target runtime changed during inspection: {logical}")
+    # Standard linker tags only. DT_DEBUG, audit/filter hooks and unrecognized loader features fail closed.
+    standard = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 23, 24, 25,
+                26, 27, 28, 29, 30, 35, 36, 37, 0x6ffffef5, 0x6ffffff0, *range(0x6ffffff9, 0x70000000)}
+    require(tags.keys() <= standard and not tags.get(30, [0])[0] & ~0x1b
+            and not tags.get(0x6ffffffb, [0])[0] & ~0x9,
+            f"unsupported loader hook or flags in LLVM target runtime: {logical}")
+    require(strings.startswith(b"\0") and strings.endswith(b"\0"), f"invalid dynamic string table: {logical}")
+
+    def names(tag):
+        values = []
+        for offset in tags.get(tag, []):
+            require(0 < offset < len(strings) and strings[offset] != 0, f"invalid dynamic string: {logical}")
+            values.append(strings[offset:strings.index(b"\0", offset)].decode("ascii"))
+        return values
+
+    needed = names(1)
+    require(len(needed) == len(set(needed)) and set(needed) <= allowed,
+            f"unapproved i386 target ABI dependency in {logical}: {needed}")
+    require(names(14) in ([], [file.name]), f"LLVM target runtime SONAME mismatch: {logical}")
+    # The pinned recipe passes this single install RPATH to nested stage-3 CMake builds.
+    search = names(15) + names(29)
+    if search:
+        own = Path("lib/kervlo-cxx")
+        require(search == [str(prefix / own)], f"unsupported LLVM target runtime search path: {logical}: {search}")
+        directory = image / own
+        require(confined(directory, image) == directory and directory.is_dir()
+                and not any(os.path.lexists(directory / name) for name in needed),
+                f"LLVM target runtime search path could select a managed provider: {logical}")
+    require(result.returncode == 0 and not result.stderr,
+            f"cannot inspect LLVM target runtime {logical}: {result.stderr.strip() or result.returncode}")
+    require(all(label in result.stdout for label in ("ELF Header:", "Program Headers:", "Section Headers:",
+                "Dynamic section at offset", "Symbol table")) and "<corrupt>" not in result.stdout
+            and "<no-strings>" not in result.stdout, f"incomplete GNU readelf metadata: {logical}")
+    requirements, _ = parse_elf_versions(result.stdout, logical)
+    require(requirements.keys() <= set(needed)
+            and (0x6ffffff0 in tags) == ("Version symbols section" in result.stdout)
+            and (0x6ffffffe in tags) == bool(requirements), f"invalid i386 symbol version metadata: {logical}")
+
+
+class Audit:
+    def __init__(self, host, image, prefix, runtime, *, package_root, external=None, package=None, optional=None):
+        self.os = host["os"]
+        self.arch = host["arch"]
+        self.prefix = prefix
+        self.package_root = os.fsencode(package_root) + b"/"
+        self.elf_headers = set()
+        self.elf_sonames = {}
+        self.elf_versions = {}
+        self.macho_headers = set()
+        self.locations = {prefix: image, **{path: path for path in runtime}}
+        self.external = external or {}
+        self.package = package
+        self.optional = optional or {}
+        self.script_tools = set()
+        self.subject = (None, "package_inspection")
+
+    def location(self, path, *, directory=False):
+        require(path.is_absolute(), f"loader path must be absolute: {path}")
+        normalized = Path(os.path.normpath(path))
+        for prefix, image in self.locations.items():
+            if inside(normalized, prefix) and inside(path, prefix):
+                result = image / path.relative_to(prefix)
+                if not result.exists():
+                    return None
+                result = confined(result, image)
+                valid = result.is_dir() if directory else result.is_file()
+                require(valid, f"unexpected loader target type: {result}")
+                return result
+        if self.os == "Darwin" and not directory and path == normalized and str(path).startswith(MACHO_SYSTEM):
+            # Dyld's shared cache need not expose these files in the filesystem.
+            if os.path.lexists(path):
+                resolved = path.resolve(strict=True)
+                require(str(resolved).startswith(MACHO_SYSTEM) and resolved.is_file(),
+                        f"system library escapes approved paths: {path}")
+            return path
+        raise ValueError(f"undeclared loader path: {path}")
+
+    def elf_arch(self, file, info=None):
+        if file in self.elf_headers:
+            return
+        if info is None:
+            info = output("readelf", "-W", "-h", str(file))
+        check_elf_arch(file, self.arch, info)
+        self.elf_headers.add(file)
+
+    def elf_library(self, file, needed):
+        if file not in self.elf_sonames:
+            info = output("readelf", "-W", "-h", "-d", str(file))
+            self.elf_arch(file, info)
+            require(re.search(r"^\s*Type:\s+DYN\b", info, re.M),
+                    f"ELF dependency is not a shared object: {file}")
+            self.elf_sonames[file] = re.findall(r"\(SONAME\)[^\n]*\[([^\]]*)\]", info)
+        require(self.elf_sonames[file] in ([], [needed]), f"ELF SONAME mismatch for {needed}: {file}")
+
+    def system_elf(self, soname, file):
+        require(LINUX_ABI.fullmatch(soname), f"undeclared ELF dependency in {file}: {soname}")
+        multiarch = "aarch64-linux-gnu" if self.arch == "arm64" else "x86_64-linux-gnu"
+        roots = [Path(path) for path in ("/lib", "/lib64", "/usr/lib", "/usr/lib64")]
+        roots += [Path("/lib") / multiarch, Path("/usr/lib") / multiarch]
+        roots = {path.resolve(strict=True) for path in roots if path.is_dir()} & set(roots)
+        candidates = set()
+        for directory in roots:
+            path = directory / soname
+            if path.is_file():
+                resolved = path.resolve(strict=True)
+                info = resolved.stat()
+                require(resolved.parent in roots and stat.S_ISREG(info.st_mode) and info.st_uid == 0
+                        and not info.st_mode & 0o022, f"untrusted host ABI library: {path}")
+                candidates.add(resolved)
+        require(len(candidates) == 1, f"missing or ambiguous host ABI library in {file}: {soname}")
+        provider = next(iter(candidates))
+        self.elf_library(provider, soname)
+        return provider
+
+    def versions(self, file):
+        if file not in self.elf_versions:
+            info = output("readelf", "-W", "--dynamic", "--version-info", str(file))
+            self.elf_versions[file] = parse_elf_versions(info, file)
+        return self.elf_versions[file]
+
+    def elf(self, file, logical):
+        require(self.os == "Linux", f"ELF on a non-Linux host: {file}")
+        info = output("readelf", "-W", "-h", "-l", "-d", str(file))
+        self.elf_arch(file, info)
+        interpreters = re.findall(r"Requesting program interpreter: ([^\]]+)\]", info)
+        require(not interpreters or interpreters == [ELF_LOADERS[self.arch]], f"unexpected ELF interpreter: {file}")
+        if interpreters:
+            interpreter = Path(interpreters[0])
+            require(interpreter.resolve(strict=True) == self.system_elf(interpreter.name, file),
+                    f"ELF interpreter resolves to a different host library: {file}")
+        require(not re.search(r"\((?:AUDIT|DEPAUDIT|FILTER|AUXILIARY)\)", info), f"unsupported ELF loader hook: {file}")
+        tags = dict(re.findall(r"\((RUNPATH|RPATH)\)[^\n]*\[([^\]]*)\]", info))
+        search = []
+        for tag, paths in tags.items():
+            for entry in paths.split(":"):
+                entry = re.sub(r"^\$(?:ORIGIN|\{ORIGIN\})(?=/|$)", str(logical.parent), entry)
+                require("$" not in entry, f"unsupported ELF token in {file}: {entry}")
+                path = Path(entry)
+                # Some builds put every dependency's lib and lib64 on the link line.
+                # An absent directory cannot satisfy a dependency.
+                if self.location(path, directory=True) is not None and tag == ("RUNPATH" if "RUNPATH" in tags else "RPATH"):
+                    search.append(path)
+        dependencies = re.findall(r"\(NEEDED\)[^\n]*\[([^\]]*)\]", info)
+        versions, _ = self.versions(file)
+        require(versions.keys() <= set(dependencies), f"ELF version requirements lack a DT_NEEDED entry: {file}")
+        for needed in dependencies:
+            require("/" not in needed and "$" not in needed and needed not in ("", ".", ".."),
+                    f"unsupported ELF dependency name in {file}: {needed}")
+            candidates = {target for path in search if (target := self.location(path / needed)) is not None}
+            require(len(candidates) <= 1, f"ambiguous ELF dependency in {file}: {needed}")
+            # Each object resolves its own dependencies, independently of inherited loader state.
+            if candidates:
+                provider = next(iter(candidates))
+                self.elf_library(provider, needed)
+            else:
+                provider = self.system_elf(needed, file)
+            if needed in versions:
+                _, definitions = self.versions(provider)
+                for name, weak in versions[needed].items():
+                    if name in definitions:
+                        continue
+                    problem = f"{file} needs ELF version {name} from {needed}; {provider} does not define it"
+                    if weak:
+                        print(f"kervlo: weak requirement: {problem}", file=sys.stderr)
+                    else:
+                        raise ValueError(problem)
+
+    def macho(self, file, logical):
+        require(self.os == "Darwin", f"Mach-O on a non-macOS host: {file}")
+        self.macho_arch(file)
+        executable = bool(re.search(r"\b(?:MH_)?EXECUTE\b",
+                                    output("otool", "-arch", self.arch, "-hv", str(file))))
+        commands = output("otool", "-arch", self.arch, "-l", str(file))
+        search = []
+        loads = []
+        for block in re.split(r"^Load command \d+\s*$", commands, flags=re.M)[1:]:
+            command = re.search(r"^\s*cmd (LC_\w+)\s*$", block, re.M)
+            require(command, f"unrecognized Mach-O load command: {file}")
+            command = command[1]
+            if command in ("LC_BUILD_VERSION", "LC_VERSION_MIN_MACOSX"):
+                if command == "LC_BUILD_VERSION":
+                    require(re.search(r"^\s*platform (?:macos|1)\s*$", block, re.M | re.I),
+                            f"unexpected Mach-O target platform: {file}")
+                minimum = re.search(r"^\s*(?:minos|version) ([0-9.]+)\s*$", block, re.M)
+                require(minimum and self.macos_compatible(minimum[1]),
+                        f"Mach-O deployment target exceeds current macOS: {file}")
+            elif command == "LC_RPATH":
+                value = re.search(r"^\s*path (.+) \(offset \d+\)$", block, re.M)
+                require(value, f"missing Mach-O rpath: {file}")
+                path = self.macho_path(value[1], logical, executable)
+                # lib paths recorded by the recipe may be absent in some prefixes.
+                self.location(path, directory=True)
+                search.append(path)
+            elif command in {"LC_LOAD_DYLIB", "LC_LOAD_WEAK_DYLIB", "LC_REEXPORT_DYLIB",
+                             "LC_LOAD_UPWARD_DYLIB", "LC_LAZY_LOAD_DYLIB", "LC_ID_DYLIB",
+                             "LC_LOAD_DYLINKER"}:
+                value = re.search(r"^\s*name (.+) \(offset \d+\)$", block, re.M)
+                require(value, f"missing Mach-O install name: {file}")
+                if command == "LC_LOAD_DYLINKER":
+                    require(value[1] == "/usr/lib/dyld", f"unexpected dynamic linker: {file}")
+                else:
+                    loads.append((command, value[1]))
+            elif command == "LC_DYLD_ENVIRONMENT":
+                raise ValueError(f"unexpected Mach-O loader environment: {file}")
+        for command, value in loads:
+            if value.startswith("@rpath/"):
+                suffix = Path(value[len("@rpath/"):])
+                require(suffix.parts and not suffix.is_absolute() and ".." not in suffix.parts,
+                        f"unsafe Mach-O install name in {file}: {value}")
+                # An ID is a label. It has no consumer or runpath stack of its own.
+                if command == "LC_ID_DYLIB":
+                    continue
+                candidates = [base / suffix for base in search]
+            else:
+                candidates = [self.macho_path(value, logical, executable)]
+            resolved = {target for path in candidates if (target := self.location(path)) is not None}
+            require(len(resolved) == 1, f"unresolved or ambiguous Mach-O dependency in {file}: {value}")
+            if command == "LC_ID_DYLIB":
+                require(resolved == {file}, f"Mach-O install name does not identify its library: {file}")
+            else:
+                target = next(iter(resolved))
+                if not str(target).startswith(MACHO_SYSTEM):
+                    self.macho_arch(target)
+
+    def macho_arch(self, file):
+        if file not in self.macho_headers:
+            require(self.arch in output("lipo", "-archs", str(file)).split(),
+                    f"missing native Mach-O slice: {file}")
+            self.macho_headers.add(file)
+
+    @staticmethod
+    def macos_compatible(minimum):
+        def version(value):
+            parts = tuple(map(int, value.split(".")))
+            return parts + (0,) * (3 - len(parts))
+
+        host = platform.mac_ver()[0]
+        return bool(host) and version(minimum) <= version(host)
+
+    @staticmethod
+    def macho_path(value, logical, executable):
+        anchor, _, suffix = value.partition("/")
+        if anchor == "@loader_path" or (anchor == "@executable_path" and executable):
+            require(suffix and not suffix.startswith("/"), f"invalid Mach-O path in {logical}: {value}")
+            return logical.parent / suffix
+        require(value.startswith("/"), f"unsupported Mach-O loader path in {logical}: {value}")
+        return Path(value)
+
+    def effective_path(self, line, forbidden):
+        for prefix in forbidden:
+            if prefix in line:
+                return f"temporary build path {os.fsdecode(prefix)!r}"
+        # Installed helpers/configuration may reference the owning or runtime prefixes.
+        for match in re.finditer(re.escape(self.package_root) + rb"[a-z][a-z0-9-]*/[A-Za-z0-9._-]+-[0-9a-f]{64}(?=/|[^a-zA-Z0-9]|$)", line):
+            if not any(match[0] == os.fsencode(prefix) for prefix in self.locations):
+                return f"undeclared managed path {os.fsdecode(match[0])!r}"
+        return None
+
+    def check_host_interpreter(self, interpreter, file, *, optional=False):
+        try:
+            if optional and optional_host_absent(interpreter):
+                self.script_tools.discard(interpreter)
+                relative = file.relative_to(self.prefix)
+                print(f"kervlo: optional host interpreter {interpreter} is unavailable for "
+                      f"{self.package}:{relative}; this helper requires it to run", file=sys.stderr)
+                return
+            resolved = host_file(interpreter, executable=True)
+            require(not optional or (str(resolved.parent) in SYSTEM_TOOL_DIRS and resolved.name != "env"
+                                     and not inside(resolved, Path(os.fsdecode(self.package_root)))),
+                    f"optional interpreter resolves outside the supported system tools: {resolved}")
+        except (OSError, ValueError, RuntimeError) as error:
+            raise ValueError(f"host interpreter {interpreter} required by installed script {file}: {error}") from error
+        self.script_tools.add(interpreter)
+
+    def shebang(self, line, file, *, optional=None):
+        fields = line[2:].strip().split(maxsplit=1)
+        require(fields and fields[0].startswith(b"/"), f"script has no absolute interpreter: {file}")
+        interpreter = Path(os.fsdecode(fields[0]))
+        via_env = interpreter == Path("/usr/bin/env")
+        command = os.fsdecode(fields[1]) if via_env and len(fields) == 2 else ""
+        if perl := self.external.get("perl"):
+            if interpreter.name == "perl" or (via_env and command == "perl"):
+                require(interpreter == Path(perl["file"]["path"]),
+                        f"script does not use the recorded Perl interpreter: {file}")
+        declared = {Path(item["file"]["path"]) for item in self.external.values()}
+        if optional is not None:
+            require(os.fsdecode(fields[0]) == optional,
+                    f"optional interpreter mismatch for {file}: declared {optional}, found {os.fsdecode(fields[0])}")
+            require(not via_env and interpreter not in declared
+                    and not any(inside(interpreter, prefix) for prefix in self.locations),
+                    f"invalid optional interpreter for {file}: {interpreter}")
+            self.check_host_interpreter(interpreter, file, optional=True)
+            return
+        if interpreter not in self.script_tools and any(inside(interpreter, prefix) for prefix in self.locations):
+            tool = self.location(interpreter)
+            require(tool and os.access(tool, os.X_OK), f"missing executable managed interpreter: {file}")
+            self.script_tools.add(interpreter)
+        elif interpreter not in self.script_tools:
+            require(interpreter in declared or str(interpreter.parent) in SYSTEM_TOOL_DIRS,
+                    f"undeclared external interpreter {interpreter}: {file}")
+            self.check_host_interpreter(interpreter, file)
+        if via_env:
+            if re.fullmatch(r"[A-Za-z0-9_.+-]+", command) and (path := shutil.which(command, path=SYSTEM_PATH)):
+                path = Path(path)
+                if path not in self.script_tools:
+                    self.check_host_interpreter(path, file)
+            else:
+                print(f"kervlo: /usr/bin/env interpreter depends on the user's PATH or options: {file}",
+                      file=sys.stderr)
+
+    def inspect_text(self, file, relative, forbidden, *, script, optional):
+        for number, raw in enumerate(file.read_bytes().splitlines(), 1):
+            line = raw.strip()
+            if script and number == 1:
+                if reference := self.effective_path(line, forbidden):
+                    raise ValueError(f"{reference} in {self.package}:{relative}:{number} (interpreter)")
+                self.shebang(line, self.prefix / relative, optional=optional)
+                continue
+            elif not line or line.startswith(b"#"):
+                continue
+            elif file.suffix == ".pc" and line.startswith((b"Name:", b"Description:", b"URL:", b"Version:")):
+                continue
+            elif file.suffix == ".la" and not line.startswith((b"dependency_libs=", b"libdir=", b"dlname=",
+                                                               b"library_names=", b"old_library=")):
+                continue
+            elif file.suffix == ".cmake" and re.fullmatch(rb"message\([^)]*\)", line, re.I):
+                continue
+            if reference := self.effective_path(line, forbidden):
+                raise ValueError(f"{reference} in installed integration {self.package}:{relative}:{number}")
+
+    def inspect(self, image, forbidden, exports, *, diagnostics=False):
+        self.subject = (None, "package_inspection")
+        forbidden = [os.fsencode(path) for path in forbidden]
+        if diagnostics:
+            binary_paths = BinaryPaths(forbidden, self.package_root, self.locations)
+        if exports["helpers"] or exports.get("wrappers"):
+            host_file(Path("/bin/sh"), executable=True)
+        if python := self.external.get("python"):
+            launcher = confined(image / python["launcher"], image)
+            require(launcher.is_file() and os.access(launcher, os.X_OK), f"invalid installed launcher: {launcher}")
+            commands = [shlex.split(line) for line in launcher.read_text().splitlines()
+                        if line.startswith("exec ")]
+            require(len(commands) == 1 and commands[0][1:2] == [python["file"]["path"]],
+                    f"installed Python launcher differs from its recorded interpreter: {launcher}")
+        pending = set(self.optional)
+        build = BUILD_DIR.fullmatch(self.prefix.name)
+        crt_paths, shared_paths = (), {}
+        if (self.os, self.arch, self.package) == ("Linux", "x86_64", "llvm") and build and build[1] == "23.1.7":
+            crt_paths, shared_paths = LLVM_I386_CRT, LLVM_I386_SHARED
+        public = set()
+        if pending or crt_paths or shared_paths:
+            targets = ([image / "bin" / name for name in exports["bin"]]
+                       + [image / "share/kervlo" / name for name in exports["helpers"]]
+                       + [image / name for name in exports["man"] if shared_paths])
+            for target in targets:
+                info = confined(target, image).stat()
+                public.add((info.st_dev, info.st_ino))
+        for file, info in walk(image):
+            relative = file.relative_to(image)
+            logical = self.prefix / relative
+            target_crt = relative in crt_paths
+            target_shared = shared_paths.get(relative)
+            rule = "llvm_i386_crt" if target_crt else "llvm_i386_shared" if target_shared else "file_inspection"
+            self.subject = (relative, rule)
+            if target_crt or target_shared:
+                label = "LLVM CRT" if target_crt else "LLVM target runtime"
+                require(stat.S_ISREG(info.st_mode) and confined(file, image) == file,
+                        f"{label} must be a confined regular file: {logical}")
+                require((info.st_dev, info.st_ino) not in public,
+                        f"{label} cannot be a public export target: {logical}")
+            if not stat.S_ISREG(info.st_mode):
+                self.subject = (None, "package_inspection")
+                continue
+            if target_shared:
+                check_i386_shared_runtime(file, logical, info, target_shared, image, self.prefix)
+                magic = b"\x7fELF"
+            else:
+                with file.open("rb") as stream:
+                    magic = stream.read(4)
+            native = magic == b"\x7fELF" or magic in MACHO_MAGIC
+            if target_crt:
+                require(magic == b"\x7fELF", f"LLVM CRT is not an ELF object: {logical}")
+                check_i386_crt(file, logical, info.st_size)
+            elif magic == b"\x7fELF" and not target_shared:
+                self.subject = (relative, "elf")
+                self.elf(file, logical)
+            elif magic in MACHO_MAGIC:
+                self.subject = (relative, "mach_o")
+                self.macho(file, logical)
+            script = bool(info.st_mode & 0o111 and magic.startswith(b"#!"))
+            optional = self.optional.get(relative.as_posix())
+            if optional is not None:
+                self.subject = (relative, "optional_interpreter")
+                require(script and info.st_mode & 0o100,
+                        f"optional interpreter requires a regular executable script: {logical}")
+                require((info.st_dev, info.st_ino) not in public,
+                        f"public export target cannot have an optional interpreter: {logical}")
+                pending.remove(relative.as_posix())
+            if script or file.suffix in (".pc", ".la", ".cmake", ".cfg"):
+                self.subject = (relative, "installed_text")
+                self.inspect_text(file, relative, forbidden, script=script, optional=optional)
+            if native and diagnostics:
+                self.subject = (relative, "optional_binary_paths")
+                binary_paths.report(file, self.package, relative)
+            self.subject = (None, "package_inspection")
+        require(not pending, f"missing regular executable optional scripts for {self.package}: {', '.join(sorted(pending))}")
+        for command in exports["bin"]:
+            self.subject = (Path("bin") / command, "public_export")
+            file = confined(image / "bin" / command, image)
+            with file.open("rb") as stream:
+                magic = stream.read(4)
+            require(magic == b"\x7fELF" or magic in MACHO_MAGIC or magic.startswith(b"#!"),
+                    f"export is neither a native program nor a script: {file}")
+
+
+class BinaryPaths:
+    """Report bounded distinct prefixes without treating binary strings as loader inputs."""
+
+    LIMIT = 10
+
+    def __init__(self, forbidden, package_root, locations):
+        temporary = b"|".join(map(re.escape, sorted(set(forbidden), key=len, reverse=True)))
+        managed = (re.escape(package_root) + NAME.pattern[:-2].encode("ascii") + b"/"
+                   + BUILD_DIR.pattern[:-2].encode("ascii"))
+        self.patterns = []
+        boundary = rb"(?![a-zA-Z0-9._-])"
+        if temporary:
+            self.patterns.append(("temporary build path", re.compile(b"(?:" + temporary + b")" + boundary)))
+        self.patterns.append(("undeclared managed path", re.compile(managed + boundary)))
+        self.locations = {os.fsencode(prefix) for prefix in locations}
+        # A name and version may each use 48 bytes. Keep one extra byte for the boundary.
+        self.overlap = 1 + max([len(package_root) + 48 + 1 + 48 + 1 + 64, *map(len, forbidden)])
+
+    def report(self, file, package, relative):
+        seen = {}
+        additional = False
+        with file.open("rb") as stream:
+            tail = b""
+            while True:
+                chunk = stream.read(1024 * 1024)
+                if not additional:
+                    data = tail + chunk
+                    for category, pattern in self.patterns:
+                        for match in pattern.finditer(data):
+                            prefix = match[0]
+                            if ((chunk and match.end() == len(data)) or prefix in seen
+                                    or (category == "undeclared managed path" and prefix in self.locations)):
+                                continue
+                            if len(seen) == self.LIMIT:
+                                additional = True
+                                break
+                            seen[prefix] = category
+                        if additional:
+                            break
+                    tail = data[-self.overlap:]
+                if not chunk:
+                    break
+        if seen:
+            print("kervlo: unclassified native binary path", file=sys.stderr)
+            print(f"  Package: {ascii(package)}\n  Artifact: {ascii(relative.as_posix())}", file=sys.stderr)
+            for prefix, category in seen.items():
+                print(f"  Category: {category}\n  Matched prefix: {ascii(os.fsdecode(prefix))}", file=sys.stderr)
+            if additional:
+                print("  Additional distinct prefixes detected", file=sys.stderr)
+            print("  Action: check resource and helper lookup during native verification", file=sys.stderr)

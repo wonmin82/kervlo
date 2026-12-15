@@ -1,6 +1,6 @@
 # Kervlo implementation plan
 
-Status: Phase 1 design baseline; implementation and runtime verification pending. The initial implementation is a new project, not a Git-history migration. Existing Dotfiles buildpkg scripts are reference material only. Respect their licensing; write new implementation rather than blindly copying code.
+This document preserves the Phase 1 design specification. See the [operator guide](usage.md) and [package and verification guide](packages.md) for delivered behavior and open items. The initial implementation is a new project, not a Git-history migration. Existing Dotfiles buildpkg scripts are reference material only. Respect their licensing; write new implementation rather than blindly copying code.
 
 ## Phases
 
@@ -11,7 +11,7 @@ Status: Phase 1 design baseline; implementation and runtime verification pending
 | 3 | Dotfiles | Optional shell integration, legacy migration preparation, static verification, one implementation PR |
 | 4 | Both | Cross-repository review, fixes, migration plan, authorized merge and closeout; runtime verification remains pending |
 
-Track Dotfiles integration in [wonmin82/dotfiles#47](https://github.com/wonmin82/dotfiles/issues/47). Link the Kervlo implementation issue and PR once created. Do not merge or delete branches or close issues without explicit authorization. Integrate Kervlo first; do not bypass Dotfiles required CI. Each repository uses its own AGENTS.md and Git history.
+Track implementation in [wonmin82/kervlo#1](https://github.com/wonmin82/kervlo/issues/1) and Dotfiles integration in [wonmin82/dotfiles#47](https://github.com/wonmin82/dotfiles/issues/47). Do not merge or delete branches or close issues without explicit authorization. Integrate Kervlo first; do not bypass Dotfiles required CI. Each repository uses its own AGENTS.md and Git history.
 
 ## Phase 2 requirements and acceptance criteria
 
@@ -19,13 +19,15 @@ Track Dotfiles integration in [wonmin82/dotfiles#47](https://github.com/wonmin82
 
 - Small Bash 3.2 CLI (`bin/kervlo`), focused libraries under `lib/`, trusted Bash recipes under `packages/`, version-specific patches under `patches/`. Introduce files only as needed; avoid a custom DSL or speculative frameworks.
 - Detect native OS and architecture (including Rosetta) and inspect host prerequisites. Reject unsupported host combinations with actionable errors. macOS may use Apple Clang, SDK, Apple linker, system ABI and compatible Python; Linux may use host compiler, development headers, system libc and C++ runtime. Never implicitly invoke or depend on a third-party package manager; do not automatically install missing prerequisites. Define explicit allowlists and distinguish pre-provisioned host prerequisites from managed source dependencies.
-- Pin latest suitable stable upstream versions at implementation time, official HTTPS URLs and authoritative SHA-256 checksums; use official signatures when supported and trusted keys are available. No invented version/hash values; an unverified recipe must fail closed or remain explicitly unsupported. `check` reports available updates; only pinned, reviewed recipes may be installed/upgraded. Verify cache contents on reuse; stage downloads safely; reject archive path traversal, absolute paths, unsafe links/special entries before extraction. Review legacy patches and drop obsolete ones with rationale.
+- Pin latest suitable stable upstream versions at implementation time, official HTTPS URLs and authoritative SHA-256 checksums; use official signatures when supported and trusted keys are available. For Android Repo, verify the release signature during recipe registration or update and record its provenance. Installation verifies the exact pinned SHA-256, including cached and supplemental sources. No invented version/hash values; an unverified recipe must fail closed or remain explicitly unsupported. `check` reports available updates; only pinned, reviewed recipes may be installed/upgraded. Verify cache contents on reuse; stage downloads safely; reject archive path traversal, absolute paths, unsafe links/special entries before extraction. Review legacy patches and drop obsolete ones with rationale.
 
 ### P2-04 to P2-06: Dependencies and build environment
 
-- Declare exact package/version identities, build/runtime/host dependencies and optional features. Resolve deterministic DAG order; reject cycles, missing recipes and ambiguous build IDs. Reuse compatible exact installs. Record actual dependency build IDs, including those required transitively at runtime. No version-range solver or central database.
+- Declare build and runtime dependency names, host prerequisites and selected features. Resolve exact versions from the single package catalog and record the resolved version and build ID in each installation. Resolve deterministic DAG order; reject cycles, missing recipes and ambiguous build IDs. Reuse compatible exact installs. Record actual dependency build IDs, including those required transitively at runtime. No version-range solver or central database.
 - Use a controlled environment, explicit host and managed tools, temporary HOME/TMPDIR, scoped flags, SDK and compiler selection. Preserve proxy/certificate support only as explicitly allowed; never silently inherit arbitrary toolchain variables. Bound pkg-config and CMake search paths/registries; account for implicit compiler/system defaults. No global LD_LIBRARY_PATH, DYLD_LIBRARY_PATH, LD_RUN_PATH, LIBRARY_PATH, CPATH, PKG_CONFIG_PATH, CMAKE_PREFIX_PATH, CC/CXX or SDKROOT changes. Detect unexpected external dependencies; no absolute isolation claims.
 - Support necessary Make, Autotools, CMake, bootstrap and custom recipes. Add adapters (e.g. Meson for GLib) only if required by selected features and document their dependencies. Separate jobs and link parallelism where applicable. Use upstream supported options and host ABI; no automatic host package installation.
+
+Approved Git Rust integration (R97–R109) uses an installed native Cargo and rustc pair only for new Git builds, including builds needed by Repo. Limit discovery to an explicit bin directory, then active installed Rust from the invoking environment, then system directories when no active candidate exists. Validate the actual tools before probing and keep the caller's PATH out of the worker. Resolve recognized rustup proxies by reading installed toolchain data. Cargo uses a private home and offline resolution with pinned sources. Its version and path are provenance in installation record schema 2. Identity schema 4, stored hashes, and required runtime fingerprints retain their existing contracts. See the [operator guide](usage.md#host-rust-for-git) for discovery limits and the [package guide](packages.md#git-rust-and-python-native-retest) for release evidence.
 
 ### P2-07 to P2-10: Store, runtime, activation and lifecycle
 
@@ -54,42 +56,162 @@ Default layout:
 | Command | Contract |
 | --- | --- |
 | `kervlo list` | Supported, installed, and active package information |
-| `kervlo doctor` | Host prerequisite diagnostics, no installation |
+| `kervlo doctor [NAME] [-j N] [--link-jobs N]` | Inspect prerequisites and preview CPU-based job limits without installation |
 | `kervlo check` | Read-only upstream release metadata check |
-| `kervlo install NAME` | Pinned source build and install, activate declared exports on success |
-| `kervlo upgrade NAME` | Reviewed pinned new build; preserve old build on failure |
+| `kervlo build-test [NAME ...] [-j N] [--link-jobs N] [--diagnostics]` | Sequential ordinary installs in an isolated, retained test run |
+| `kervlo install NAME [-j N] [--link-jobs N]` | Pinned source build and install, activate declared exports on success |
+| `kervlo upgrade NAME [-j N] [--link-jobs N]` | Reviewed pinned new build; preserve old build on failure |
 | `kervlo activate NAME BUILD-ID` | Switch to an eligible installed build |
-| `kervlo deactivate NAME` | Remove exports without uninstalling |
+| `kervlo deactivate NAME [NAME ...]` | Remove the named packages' exports in one verified profile switch |
 | `kervlo rollback NAME` | Restore previous eligible activation |
 | `kervlo remove NAME BUILD-ID` | Remove only unreferenced managed installation |
-| `kervlo verify NAME` | Inspect installed state and dependencies; documented verification scope |
-| `kervlo clean` | Explicitly clean safe managed work/cache/eligible profile artifacts |
+| `kervlo remove NAME --all` | Plan and remove all builds of one package when every build is unprotected |
+| `kervlo autoremove` | Remove private builds outside the runtime closure of retained profiles and public installations |
+| `kervlo remove --all` | Empty activation, release rollback history and remove installed builds while keeping caches |
+| `kervlo purge` | Remove all installations and inactive history and clear managed caches while preserving roots, markers, the lock inode and the CLI |
+| `kervlo verify NAME [BUILD-ID]` | Inspect all installed builds of a package or one exact build and its runtime dependencies |
+| `kervlo clean`, `kervlo clean --release-rollback` | Clean managed download/work/staging data or explicitly release inactive rollback profiles |
 | `kervlo --help` | Document arguments, defaults, errors and exit codes |
 
 Provide a user-authorized CLI installation method (e.g. a checked link to a stable checkout), preserving existing `~/.local/bin/kervlo` if unmanaged. No automatic deployment or shell edits.
+
+Approved R110–R155 extend the existing engine with a user-invoked sequential build test. Plan from the catalog before creating a run. Reuse the existing install entry point with the selected Python and Rust discovery context, a private HOME and an allowlisted environment. Continue ordinary install failures, stop on runner errors and interruption, and compare source fingerprints around attempts. Retain the test store, cache, logs, event journal and derived summaries. See the [operator contract](usage.md#native-build-tests).
+
+The build-test install child also collects bounded failure evidence before scratch cleanup. The runner records available host observations and adds evidence paths and collection status to the attempt reports. The `--diagnostics` flag still selects the existing advisory binary path scan. Native acceptance of failure retention is pending. See the [failure diagnostics retest](packages.md#failure-diagnostics-retest).
+
+R156–R167 separate observed package outcomes from runner errors and count attempts at successful process creation. Check isolated Store/cache roots without initializing them. Track separate source and execution fingerprints and preserve established outcomes through report publication. A signal observed before the final publication check is reflected in the run outcome. After that boundary the retained reports determine the exit status.
 
 ### P2-12 to P2-14: Recipes and LLVM
 
 Major packages: CMake (bootstrap, functional HTTPS/TLS for general use), Ninja, LLVM, Git, Vim, tmux, Wget, Cppcheck, Midnight Commander, Android repo (verified upstream script, not native compilation). Preserve legacy major functionality or document platform-specific limitations and deferred features explicitly. No automatic replacement of existing Python/Go/Rust ecosystem tools; keep legacy behavior separately until reviewed.
 
+CMake keeps bundled libraries where upstream selects them, the macOS system curl default and managed OpenSSL settings. Disable the optional bundled-curl Libidn2 lookup through bootstrap. Keep its existing dependency graph. See the [provider review](packages.md#cmake-host-dependencies-and-idn).
+
+R168–R179 disable Wget's optional host libuuid discovery and retain upstream WARC UUID generation. Linux LLVM planning and doctor validate the selected GCC/G++ development inputs. A native target configuration in the three Clang build trees, both bootstrap prefixes and final LLVM prefix carries the same explicit GCC selection across compile, link, runtime and builtins commands. Bind the selection to Linux LLVM host identity and build provenance. Keep Apple SDK behavior, the private libc++ driver, existing metadata schemas and mandatory audits.
+
+R180–R185 and R187 retain compiler-rt's existing architecture discovery and add a mandatory, path- and type-specific audit for two i386 CRT link inputs in LLVM 23.1.7 on Linux x86-64. Staged and installed audits share the rule and preserve strict native executable and shared-library verification. The [current policy and reported failure](packages.md#llvm-i386-crt-target-objects) and [native retest](packages.md#llvm-target-object-audit-retest-r180r187) document the scope. The native-only compiler-rt alternative was considered. The approved option D preserves the existing CRT and builtins configuration.
+
+The follow-up permits four exact private i386 compiler-rt shared runtime paths under the same platform, package and version gate. The `ET_DYN` rule checks ELF structures, loader metadata and target ABI dependency names without resolving them through the native provider checks. The `ET_REL` CRT rule remains in force. Publication, i386 dependency compatibility and i386 execution await native verification. See the [LLVM target audit policy](packages.md#llvm-i386-crt-target-objects).
+
+The shared-runtime inspection requires GNU `readelf` with `-wN` support to disable separate debug-file discovery. It still requires clean mandatory ELF inspection, including lint and symbol versions. The [native retest](packages.md#llvm-install-tree-and-shared-runtime-retest) covers the host capability and the reported DWARF warning.
+
 Dependency candidates (verify actual requirements and platform support against target releases): pkgconf, zstd, zlib, OpenSSL, libcurl, libevent, ncurses, Expat, PCRE2, GLib, libssh2, Z3, SWIG, compatible Python and any necessary transitive build tools/libraries. Prefer explicitly allowed host SDK/system libraries when suitable. Do not treat this candidate list as an exhaustive dependency closure or promise every optional feature. Resolve bootstrap order without cycles (e.g. CMake bootstrap before Ninja; if CMake needs TLS, bootstrap OpenSSL with host tools or use a verified supported host TLS configuration). Do not disable TLS in the exported general-purpose CMake merely to simplify bootstrapping.
 
 LLVM: official stable monorepo release; Stage 1 host compiler -> Stage 2 Stage 1 Clang -> Stage 3 Stage 2 Clang. Separate build directories and intermediate tools; use upstream bootstrap facilities where suitable. Only final Stage 3 is published. Prefer native target(s), allow explicitly supported additional targets. Provide LLVM Core, Clang, clang-tools-extra, LLD and compiler-rt; build libc++, libc++abi, libunwind where supported and make custom C++ runtime opt-in using documented Clang configuration. Default macOS Apple SDK/libc++/system linker and Linux host ABI. Review LLDB, OpenMP, Polly and other historical features, including SWIG/Python, debugserver and platform availability. Do not claim unsupported combinations. Export explicitly selected clang/clang++, clangd, clang-format, clang-tidy, llvm-* tools and supported lld variants; do not expose generic cc/c++, ld/ar/nm/strip by default. No PGO/LTO in initial scope. Keep stages 2 and 3 comparable where appropriate; no reproducibility claim.
 
+Stage 3 enables private LLVM utility installation so the installed CMake package uses its installation prefix for the default lit path. The utility inventory, launcher availability and mandatory path audit await the [native retest](packages.md#llvm-install-tree-and-shared-runtime-retest).
+
 ### P2-15 to P2-19: Safety, docs, verification, CI and PR
 
 - Reject root installation; no sudo. Validate identifiers and owned paths, archive extraction, symlinks/hardlinks, file types, permissions, lock handling, cleanup, failure recovery, interrupted installs, references and profile replacement. Avoid unsafe globbing/recursive deletes. Explicitly document same-user races and trusted-source execution boundary; no security sandbox claim.
+- Keep published installation permissions strict. For marked work and staging data, inspect ownership, file types and filesystem boundaries in read-only plans. During confirmed cleanup, only verified directory descriptors may be used to normalize scratch permissions. Remove the marker after the payload. Preserve markerless scratch for locked manual recovery.
 - Document actual architecture, packaging contract, CLI usage, host prerequisites, platform support matrix, migration, cleanup, rollback, security limitations, and runtime verification follow-ups. Include legacy feature correspondence and source/checksum provenance. Keep README status honest.
-- Static verification only as defined in AGENTS.md. No package sources/dependencies download, configure, compile, install, runtime tests/fixtures, CLI execution for validation, host tools install, performance measurement, or actual deployment. Read official docs and release metadata only. Report exact commands and checked source revision, missing tools and failures. CI runs static checks without installing tools; no claim of full pass when checks were skipped. Inspect workflow coverage as implementation evolves.
+- Static verification only as defined in AGENTS.md. Use existing tools locally. Only GitHub-hosted runners may install missing static verification tools from their package repositories. Use existing tools on self-hosted runners. No Kervlo package source or dependency downloads, configuration, builds, installation, runtime tests or fixtures, CLI execution for validation, performance measurement or deployment. Read official docs and release metadata only. Report exact commands, the checked source revision, actual tool versions, skipped checks, missing tools and failures. Inspect workflow coverage as implementation evolves.
 - Submit one dedicated implementation PR against `main`, branch `codex/<issue-number>-implement-kervlo`, reference Dotfiles #47, no auto-close or auto-merge. Respect approval/CI requirements. Report runtime verification pending and all remaining scope/defects. No merge without explicit authorization.
+
+### Phase 2 review decisions
+
+- Validate tar member identities and all link targets before extraction. Create regular files and directories before links, and copy hard-linked regular payloads into independent files.
+- Use symlinks for ordinary exports. When upstream needs its own invocation path, allow an explicit exec wrapper bound to the selected build ID.
+- Audit each installed object's own supported native loader context and reject effective temporary paths. Scan for unclassified native binary path prefixes only when the command requests `--diagnostics`. Stage with the full managed work and staging restrictions and verify every newly published build. Run the optional byte scan only during installed verification, once per build per command. Keep required audits and build identity independent of that option.
+- Verify reused build tools and their runtime closures before building consumers. Distinguish host requirements for core commands and selected adapters and recipes. Keep persistent tool references on verified stable paths.
+- Keep exact build dependencies and output-affecting options in identity. Worker parallelism controls execution. Ordinary cache cleaning preserves rollback history. Releasing inactive history requires an explicit option.
+- Track declared external runtime tools separately from host build prerequisites. Verify their stable paths and compatibility before relying on installed records. Record relevant host build provenance separately from identity and preserve the meaning of previous record schemas.
+- R200–R208 apply primary-group trust to selected host files and their ancestors on Linux and macOS. Group write requires ordinary-user ownership and the process's primary GID, with matching real and effective credentials. The decision treats the primary group as trusted, including shared groups. Preserve path diagnostics, external runtime fingerprints, historical record hashes and schemas, and the strict host ABI and managed-storage policies. See the [operator contract](usage.md#host-tool-and-runtime-permissions) and [native retest](packages.md#primary-group-host-permission-retest-r200r208).
+- R193–R194 are superseded by R200–R202. The earlier decision B required Linux private-group exclusivity, files-only NSS, local filesystem eligibility and POSIX access ACL proof. Decision D removes those checks. Retain R188–R190 diagnostics, R192 integrity protections, R197 lifecycle checks and R199 tracking. Update R191 and R196 documentation and platform scope, refine R195 host path validation under R204, and use the revised R198 cases under R208. [Earlier implementation and evidence](https://github.com/wonmin82/kervlo/issues/1#issuecomment-7671025698).
+- Identity schema 4 records exact optional host interpreters for private executable scripts. Keep installation record schema 2 and support its identity schemas 3 and 4, plus legacy record schema 1 with identity schemas 1 and 2. Retain the original hashes. Reuse and profile operations audit the policy stored with each exact build. Only an absent interpreter leaf on a verified host path can warn, without weakening checks on required tools, public exports, managed paths or artifact contents.
+- Compare ELF version requirements with definitions in the exact provider selected by the supported loader policy. Keep the engine-wide identity hash and lightweight read-only version lookups. Provide a fail-closed recovery procedure for damaged activation state.
+- Keep the installation root owner-writable only during a managed move and pre-seal validation. Require an exactly protected root before treating a prefix as installed. Restore protection if a removal fails before the move.
+- Plan bulk removal from exact installed runtime references and remove consumers before providers. Support a read-only `--dry-run` and confirmation or explicit `--yes` for bulk changes. Hold the existing exclusive lock across confirmation and execution. Preserve unmanaged data and report partial progress.
+- Choose automatic build jobs from visible CPU limits, including Linux affinity and cgroups. General packages and LLVM use the same default. LLVM's link pool defaults to one and its nested builds run one job at a time. Resolve explicit overrides from CLI first and the environment second. Record actual job counts in provenance and exclude CPU measurements and parallelism from identity.
+
+### Deferred multilib support (R186)
+
+All twelve requirements below are deferred. They describe a future compiler package and audit contract. The scoped CRT and shared target-runtime rules cover the listed LLVM artifacts through mandatory structural and metadata inspection. A general 32-bit development toolchain, linking, dependency compatibility, execution, arbitrary foreign ELF, SDKs and sysroots are outside Phase 2 acceptance.
+
+| ID | Future requirement |
+| --- | --- |
+| ML01 | Model host and compiler execution architectures separately from the code-generation and runtime targets, target triples, ABIs and object formats. Start by evaluating Linux x86-64 with a native runtime and optional i386. Consider ARM64 with AArch32 only after checking the host ABI and upstream support. |
+| ML02 | Keep LLVM code-generation backends separate from installed runtime targets. `KERVLO_LLVM_EXTRA_TARGET` continues to add a backend only. Review separate runtime selection and its interface before implementation. |
+| ML03 | Declare target artifacts in package metadata by exact install scope, role, architecture, ELF class, byte order, triple, ABI, type and dependency policy. Replace the scoped LLVM rule when the declarative policy covers its contract. |
+| ML04 | Require native architecture for host executables and shared libraries. Validate target objects against their declared ABI, target shared runtimes against their own dependency closure and target executables against an explicit execution policy. Continue applying integrity and role-appropriate loader checks. |
+| ML05 | Validate static archive structure and member format, class and architecture. Define mixed architecture, confined thin archives, LLVM bitcode, malformed entries and resource limits. Retain whole-file digest checks. |
+| ML06 | Resolve target libraries with ABI and architecture-aware SONAME, loader, search paths, RPATH/RUNPATH and symbol version checks. Keep exact target glibc and compiler runtimes distinct from host providers. Reject ambiguous matches across 32-bit and 64-bit libraries. |
+| ML07 | Preflight target libc and C++ headers, CRT objects, libgcc or compiler-rt, linker support and host multilib prerequisites. Report object generation, executable linking and execution readiness separately. Preserve user control over prerequisite installation. |
+| ML08 | Specify target runtime filenames, resource paths and lookup order. Keep native and target libraries distinct and account for explicit targets and sysroots, existing GCC configuration and private libc++. |
+| ML09 | Model runtime targets, ABI, development inputs, exact runtime dependencies and artifact policy in identity and provenance as applicable. Preserve historical hashes and records. Design reader compatibility and any required schema migration before adopting new metadata. |
+| ML10 | Evaluate native-only, explicit targets and discovery of complete supported environments as future user policies. Report available and installed targets, selected configuration, missing prerequisites and architecture/ABI failures in diagnostics and doctor. |
+| ML11 | Preserve install, reuse, verify, activate, rollback, deactivate, remove, reference protection and build-test behavior. Keep target objects private and preserve native activation regardless of optional runtime availability. |
+| ML12 | Verify native x86-64 and combined i386/x86-64 builds with complete and incomplete prerequisites. Check C/C++ objects, executable links and supported execution, target CRT/builtins, sanitizers, coverage/profiling, archives and shared runtime closure. Cover bad architecture/ABI and regressions in native ELF, ARM64, macOS and lifecycle operations. |
 
 ## Phase 3: Dotfiles integration
 
-See [dotfiles #47](https://github.com/wonmin82/dotfiles/issues/47). Public contract: `~/.local/kervlo/active/bin`, `~/.local/kervlo/active/share/man`, optional CLI `~/.local/bin/kervlo`. Resolve version-matched helper interface if needed (e.g. mc). Explicit project tool selection (mise) takes precedence, followed by Kervlo, other user/Homebrew paths in their existing relative order, and system paths; respect user overrides. Preserve non-interactive shells, login/non-login, path_helper, SSH, tmux, DSM, Go/Python/Rust, and existing configuration. Do not introduce startup network/install actions or unrelated filesystem writes. Prepare removal of Dotfiles-generated global build variables, but keep legacy compatibility by default until documented opt-in or authorized cutover with runtime evidence. No deletion of existing user files. Static verification only; existing mandatory CI is not relaxed or bypassed.
+See [dotfiles #47](https://github.com/wonmin82/dotfiles/issues/47). Public contract: `~/.local/kervlo/active/bin`, `~/.local/kervlo/active/share/man`, optional CLI `~/.local/bin/kervlo`. Resolve version-matched helper interface if needed (e.g. mc). Explicit project tool selection (mise) takes precedence, followed by Kervlo, other user/Homebrew paths in their existing relative order, and system paths; respect user overrides. Preserve non-interactive shells, login/non-login, path_helper, SSH, tmux, DSM, Go/Python/Rust, and existing configuration. Do not introduce startup network/install actions or unrelated filesystem writes. The original plan retained legacy compatibility until authorized removal. The approved Phase 3 design superseded it with complete repository removal of buildpkg and its global build-variable injection. Existing user files remain under user control. Static verification only; existing mandatory CI is not relaxed or bypassed.
 
 ## Phase 4: Integration review and closeout
 
 Cross-check interfaces, legacy feature coverage, risks, static results, documented migration/rollback, and future native verification. Retain legacy source/functionality until equivalence is established or removal authorized. Merge Kervlo before Dotfiles only after explicit approval and actual required gates are met. No atomic cross-repository merge guarantee; no automatic issue closure or branch deletion. Completion status: implementation and static verification complete only if evidence supports it; runtime verification pending. No deployment.
+
+### Phase 4 completion policy (C01–C12)
+
+Phase 4 Design v1.0 approved these completion decisions. The [subsequent Core merge authorization](https://github.com/wonmin82/kervlo/commit/335b8326f3792ce2fb745d0d2c71fd4f769bf4bc) records the C04 exception for PR #2.
+
+| ID | Decision | Applied policy |
+| --- | --- | --- |
+| C01 | A | Accept the maintainer verification of the Android Repo 2.65 launcher signature as complete. See the [verification record](packages.md#repo-265-maintainer-verification-record). |
+| C02 | B | Accept the user-reported build of all 26 packages as a development milestone. See the [milestone record](packages.md#full-catalog-build-milestone). |
+| C03 | B | Perform a final integrated review of the core implementation. |
+| C04 | B, with a later exception | Prioritize Core safety acceptance. The user waived harness execution and Core native acceptance as gates for PR #2 in this closeout. Product safety requirements, runtime verification logic and future release acceptance continue to apply. |
+| C05 | B | Verify platforms in the environments the user actually uses. All four native targets are not required. |
+| C06 | C | Verify `shellenv` through static review and mandatory hosted static checks. |
+| C07 | C | Verify Dotfiles through its hosted CI only. |
+| C08 | A | Apply no optional improvements and keep the current implementation. |
+| C09 | A | Keep the existing verification authorization and limits. |
+| C10 | C | Merge once the mandatory conditions are met, without waiting for the remaining verification. Each merge still requires explicit authorization. |
+| C11 | C | At authorized closeout, close the existing implementation issues and open no follow-up verification issues. |
+| C12 | B | Inspect existing legacy installations and clean them up manually as a separate step. |
+
+### Phase 4 status
+
+| Item | Status |
+| --- | --- |
+| Final static review of the core (FCR01–FCR20) | Complete at `916c307`. No required production code change was found. |
+| Exact-build and worker termination review | Complete. No contract violation was found; see below. |
+| Required production code changes | None |
+| Repo 2.65 maintainer signature evidence (R70) | Satisfied by user-provided maintainer evidence |
+| Full-catalog build milestone | Accepted as user-reported (26/26). Revision and environment not recorded. |
+| Documentation consolidation (FCD01–FCD06) | Complete. The review and verification records are in this plan, the package guide, Issue #1 and PR #2. |
+| Core acceptance harness (FT01–FT05) | Written and statically checked outside the repository. Not tracked in Git. |
+| Core safety acceptance (FCA01–FCA12) | Not run and unverified. Waived for PR #2 under C04. |
+| Full native acceptance | Not performed for this closeout. Formal release acceptance requires separate authorization and verification. |
+| Integration gates | Required hosted CI on the actual merge candidate, current review, conflict-free integration and applicable repository protections. See the PRs for revision-specific results. |
+| Merge authorization | Granted for PR #2 on 2026-12-16 and extended to the ordered Phase 4 closeout, subject to the integration gates. |
+
+P2-19 covers the final static review, evidence consolidation, required hosted checks and authorized Core integration. Record completion after PR #2 is integrated under the approved policy. FCA01–FCA12 remain unverified. [Issue #1](https://github.com/wonmin82/kervlo/issues/1) and [PR #2](https://github.com/wonmin82/kervlo/pull/2) carry the final revisions, CI evidence and closeout record.
+
+| Harness group | Requirements | Scope | Result |
+| --- | --- | --- | --- |
+| FT01 | FCA01, FCA02 | Source integrity and archive safety | Not run |
+| FT02 | FCA03–FCA05 | Store integrity and exact-build verification | Not run |
+| FT03 | FCA06 | Activation | Not run |
+| FT03 | FCA07 | Rollback | Not run |
+| FT03 | FCA08 | Deactivation | Not run |
+| FT03 | FCA09 | Removal protection | Not run |
+| FT04 | FCA10, FCA11 | Failure handling and diagnostic preservation | Not run |
+| FT05 | FCA12 | Host permission policy | Not run |
+
+The harness reports each case as native execution on disposable fixtures, a synthetic fixture such as a test double or synthetic stat result, or a static observation. A synthetic fixture result is not native acceptance. Results on synthetic Store records do not establish acceptance of real package builds or of platforms where the harness was not run.
+
+### Final review of exact-build verification and worker termination
+
+- **Exact-build verification.** `verify NAME BUILD-ID` checks the selected build's record, inventory, external runtimes, loader audit and exact runtime closure without reading the active profile. Other builds receive no inventory or runtime inspection. The lookup in `exact_build()` (`lib/removal.py`) reads every installation record of the same package through `Store.builds()` (`lib/store.py`). A structurally invalid record, an unprotected root or an unrecognized entry for another build of the same package therefore makes the lookup fail closed. The [operator guide](usage.md#cli) states that unsafe store paths and invalid installation records can block the lookup, so this is a documented limit, not a contract violation. No change under C08.
+- **Worker failure and interruption.** `spawn()` (`lib/kervlo.py`) starts each worker in a new session. On interruption it sends SIGTERM to the worker process group, waits up to 10 seconds, escalates to SIGKILL and then kills the remaining group members. On an ordinary nonzero exit it keeps the exit status and sends SIGTERM to the group once, without escalation. A descendant that ignores SIGTERM or leaves the session can therefore survive. The install collects failure diagnostics before scratch cleanup and reports a cleanup failure without replacing the original failure. build-test (`lib/build_test.py`) reports a descendant that keeps the output pipe open as a runner error, keeps the observed package outcome, and cannot signal a worker in its own session (R141). These are known limits. No change under C08.
+
+### Superseded Phase 3 and Phase 4 assumptions
+
+- The approved Dotfiles Phase 3 Design v1.4 in [Dotfiles #47](https://github.com/wonmin82/dotfiles/issues/47) superseded the legacy compatibility plan. [Dotfiles PR #48](https://github.com/wonmin82/dotfiles/pull/48) removes the tracked buildpkg implementation and leaves existing installations in place. User environment cutover and manual retirement of legacy installations are separate user-controlled operations under C12.
+- `kervlo shellenv` is implemented in [PR #4](https://github.com/wonmin82/kervlo/pull/4) for [Issue #3](https://github.com/wonmin82/kervlo/issues/3). It builds on Core and is verified statically under C06.
+- Integrate Core PR #2 first, retarget Shellenv PR #4 to `main` and verify it, then integrate PR #4 before Dotfiles PR #48. Clean up the three source branches after all integrations are confirmed. Record the outcomes and close the existing implementation issues under C11.
 
 ## Exclusions
 

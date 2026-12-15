@@ -1,0 +1,606 @@
+"""Run regular installs sequentially in a private test HOME."""
+
+import codecs
+import contextlib
+import datetime
+import json
+import os
+import secrets
+import selectors
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+from build_diagnostics import FD_KEY, diagnostic_result, exclusive_file, file_info, json_payload, redact, save_file
+from host_tools import SYSTEM_PATH
+from source import digest, engine_digests, patch_path
+from store import Store, directory, identity_hash, marker, opened_directory, require, same_directory
+
+
+RUN_ERRORS = (OSError, ValueError, RuntimeError, subprocess.SubprocessError)
+ATTEMPT_ERRORS = (KeyboardInterrupt, *RUN_ERRORS)
+STATES = ("NOT_RUN", "RUNNING", "PASS", "FAIL", "SKIPPED", "INTERRUPTED")
+OUTPUT_GRACE = 2
+CLEANUP_GRACE = 20
+CHUNK_SIZE = 64 * 1024
+CHILD_KEYS = ("KERVLO_RUST_PATH", "KERVLO_RUST_TOOLCHAIN", "RUSTUP_HOME", "RUSTUP_TOOLCHAIN",
+              "KERVLO_JOBS", "KERVLO_LINK_JOBS", "KERVLO_LLVM_EXTRA_TARGET")
+
+
+def timestamp():
+    return datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="milliseconds")
+
+
+def elapsed(start):
+    return round(time.monotonic() - start, 3)
+
+
+def json_line(value):
+    return (json.dumps(value, sort_keys=True, ensure_ascii=True) + "\n").encode("ascii")
+
+
+def source_inputs(root, plan):
+    recipes = {}
+    for path in sorted((root / "packages").glob("*.sh")):
+        require(path.is_file() and not path.is_symlink(), f"unsafe test recipe: {path}")
+        recipes[path.stem] = digest(path)
+    patches = {path.relative_to(root).as_posix(): digest(path)
+               for name, item in plan.items() for patch in item["patch"]
+               for path in (patch_path(root, name, item["version"], patch),)}
+    return {"engine": engine_digests(root), "recipes": recipes, "patches": patches}
+
+
+@contextlib.contextmanager
+def new_run(home):
+    with contextlib.ExitStack() as stack:
+        home_fd = stack.enter_context(opened_directory(home))
+        root = home / "kervlo-test-runs"
+        try:
+            os.mkdir(root.name, 0o700, dir_fd=home_fd)
+        except FileExistsError:
+            pass
+        root_fd = stack.enter_context(opened_directory(root, parent_fd=home_fd,
+                                                        expected=directory(root, private=True)))
+        run = root / (datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ-")
+                      + secrets.token_hex(6))
+        os.mkdir(run.name, 0o700, dir_fd=root_fd)
+        run_fd = stack.enter_context(opened_directory(run, parent_fd=root_fd,
+                                                       expected=directory(run, private=True)))
+        anchors = [(home, home_fd), (root, root_fd), (run, run_fd)]
+        for name in ("home", "logs"):
+            path = run / name
+            os.mkdir(name, 0o700, dir_fd=run_fd)
+            fd = stack.enter_context(opened_directory(path, parent_fd=run_fd,
+                                                       expected=directory(path, private=True)))
+            anchors.append((path, fd))
+
+        def validate():
+            for path, fd in anchors:
+                directory(path, private=path != home)
+                require(same_directory(path, fd), f"test directory changed: {path}")
+
+        validate()
+        yield run, run_fd, anchors[-1][1], validate
+
+
+def remove_own_file(fd, name, stream):
+    try:
+        info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return
+    require(os.path.samestat(info, os.fstat(stream.fileno())), f"test report path changed: {name}")
+    os.unlink(name, dir_fd=fd)
+
+
+def publish_reports(fd, files, validate, checkpoint):
+    staged = []
+    published = []
+    with contextlib.ExitStack() as stack:
+        try:
+            for name, payload in files.items():
+                checkpoint()
+                validate()
+                temporary = "." + name + "." + secrets.token_hex(6)
+                stream = stack.enter_context(exclusive_file(fd, temporary))
+                staged.append((name, temporary, stream))
+                stream.write(payload)
+                stream.flush()
+            for name, temporary, stream in staged:
+                checkpoint()
+                validate()
+                file_info(fd, temporary, stream)
+                os.link(temporary, name, src_dir_fd=fd, dst_dir_fd=fd, follow_symlinks=False)
+                published.append((name, stream))
+            for name, temporary, stream in staged:
+                remove_own_file(fd, temporary, stream)
+                file_info(fd, name, stream)
+            validate()
+            # This last interruption check is the report completion boundary.
+            checkpoint()
+        except ATTEMPT_ERRORS as error:
+            failures = []
+            for name, stream in [*published, *((tmp, stream) for _, tmp, stream in staged)]:
+                try:
+                    remove_own_file(fd, name, stream)
+                except RUN_ERRORS as failure:
+                    failures.append(str(failure))
+            if failures:
+                detail = str(error) or "user interruption"
+                raise RuntimeError(f"{detail}; report cleanup incomplete: {', '.join(failures)}") from error
+            raise
+
+
+class Interruption:
+    def __init__(self):
+        self.signal = None
+        self.mirroring = False
+
+    def receive(self, signum, _frame):
+        if self.signal is None:
+            self.signal = signum
+            if self.mirroring:
+                raise KeyboardInterrupt
+
+    def check(self):
+        if self.signal is not None:
+            raise KeyboardInterrupt
+
+    def console(self, value):
+        self.mirroring = True
+        try:
+            self.check()
+            encoding = sys.stdout.encoding or "utf-8"
+            print(value.encode(encoding, "backslashreplace").decode(encoding), end="", flush=True)
+        finally:
+            self.mirroring = False
+
+
+def pump(selector, sink, timeout):
+    for key, _ in selector.select(timeout):
+        try:
+            data = os.read(key.fd, CHUNK_SIZE)
+        except BlockingIOError:
+            continue
+        if data:
+            sink(data)
+        else:
+            selector.unregister(key.fd)
+
+
+def stop_child(child, selector, log):
+    if child.poll() is None:
+        with contextlib.suppress(ProcessLookupError):
+            child.terminate()
+    deadline = time.monotonic() + CLEANUP_GRACE
+    exit_deadline = None
+    log_error = None
+
+    def save(data):
+        nonlocal log_error
+        if log_error is None:
+            try:
+                log.write(data)
+                log.flush()
+            except OSError as error:
+                log_error = error
+
+    while time.monotonic() < deadline:
+        if child.poll() is not None:
+            if not selector.get_map():
+                return log_error
+            if exit_deadline is None:
+                exit_deadline = time.monotonic() + OUTPUT_GRACE
+            if time.monotonic() >= exit_deadline:
+                break
+        if selector.get_map():
+            pump(selector, save, 0.2)
+        else:
+            time.sleep(0.2)
+    # The worker can have its own session. Escalation here cannot guarantee its cleanup.
+    with contextlib.suppress(ProcessLookupError):
+        os.killpg(child.pid, signal.SIGKILL)
+    with contextlib.suppress(subprocess.TimeoutExpired):
+        child.wait(timeout=OUTPUT_GRACE)
+    return RuntimeError("child shutdown or output drain timed out; worker cleanup may be incomplete")
+
+
+def add_runner_error(result, error):
+    if not isinstance(error, KeyboardInterrupt):
+        previous = result.get("runner_error")
+        result["runner_error"] = f"{previous}; {error}" if previous else str(error)
+
+
+def install_child(command, env, cwd, log, stop, validate, result, started, diagnostics_fd):
+    with selectors.DefaultSelector() as selector:
+        stop.check()
+        pass_fds = ()
+        if diagnostics_fd is not None:
+            env = {**env, FD_KEY: str(diagnostics_fd)}
+            pass_fds = (diagnostics_fd,)
+        child = subprocess.Popen(command, cwd=cwd, env=env, stdin=subprocess.DEVNULL, pass_fds=pass_fds,
+                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
+        start = time.monotonic()
+        result.update(status="RUNNING", child_started=True, started_at=timestamp())
+        normal_exit = None
+        interrupted = False
+        with child.stdout as output:
+            decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+
+            def mirror(data):
+                log.write(data)
+                log.flush()
+                stop.console(decoder.decode(data))
+
+            try:
+                os.set_blocking(output.fileno(), False)
+                selector.register(output, selectors.EVENT_READ)
+                started()
+                exit_at = None
+                next_validation = 0
+                while True:
+                    normal_exit = child.poll()
+                    now = time.monotonic()
+                    if normal_exit is not None:
+                        if not selector.get_map():
+                            break
+                        if exit_at is None:
+                            exit_at = now
+                        require(now - exit_at < OUTPUT_GRACE, "child exited while a descendant retained its output pipe")
+                    stop.check()
+                    if now >= next_validation:
+                        validate(active=normal_exit is None)
+                        next_validation = now + 1
+                    if selector.get_map():
+                        pump(selector, mirror, 0.2)
+                    else:
+                        time.sleep(0.2)
+                stop.console(decoder.decode(b"", final=True))
+            except ATTEMPT_ERRORS as failure:
+                # Poll before asking the child to stop. Its subsequent status is not an install outcome.
+                normal_exit = child.poll()
+                interrupted = normal_exit is None and isinstance(failure, KeyboardInterrupt)
+                add_runner_error(result, failure)
+                try:
+                    cleanup = stop_child(child, selector, log)
+                    if cleanup:
+                        add_runner_error(result, cleanup)
+                except RUN_ERRORS as error:
+                    add_runner_error(result, f"child cleanup failed: {error}; worker cleanup may be incomplete")
+            finally:
+                result.update(exit_code=child.returncode, finished_at=timestamp(),
+                              duration_seconds=elapsed(start))
+                if normal_exit is not None:
+                    result.update(status="PASS" if normal_exit == 0 else "FAIL", completion="normal_exit")
+                elif interrupted:
+                    result.update(status="INTERRUPTED", completion="user_interruption")
+                else:
+                    result["completion"] = "unresolved"
+
+
+class TestStorePaths:
+    """Check only the isolated HOME's two managed roots and their parents."""
+
+    def __init__(self, home):
+        self.home = home
+        self.directories = {}
+        self.initialized = set()
+
+    def observe(self, path, *, private=False):
+        try:
+            info = directory(path, private=private)
+        except FileNotFoundError:
+            require(path not in self.directories, f"test store or cache directory disappeared: {path}")
+            return False
+        identity = (info.st_dev, info.st_ino)
+        require(self.directories.setdefault(path, identity) == identity,
+                f"test store or cache directory changed: {path}")
+        return True
+
+    def validate(self, *, active=False):
+        for name, role in ((".local", "store"), (".cache", "cache")):
+            parent = self.home / name
+            if not self.observe(parent):
+                continue
+            root = parent / "kervlo"
+            if self.observe(root, private=True):
+                # A child may be between mkdir and writing its first marker.
+                if not active or root in self.initialized:
+                    marker(root, role)
+                    self.initialized.add(root)
+
+
+def test_environment(home, isolated_home):
+    environment = {key: os.environ[key] for key in CHILD_KEYS if key in os.environ}
+    environment.update(HOME=str(isolated_home), PATH=SYSTEM_PATH, LC_ALL="C")
+    environment.setdefault("RUSTUP_HOME", str(home / ".rustup"))
+    return environment
+
+
+def installed_observation(home, name, package):
+    store = Store(home)
+    with store.locked(False, create=False):
+        candidates = [(build, record) for build, record in store.builds(name)
+                      if build[1] == package["version"] and record["identity"]["recipe"] == package["digest"]]
+    if len(candidates) != 1:
+        return None
+    build, record = candidates[0]
+    provenance = record.get("provenance")
+    if not provenance:
+        return None
+    return {"build_id": build[2], "jobs": provenance["jobs"], "link_jobs": provenance["link_jobs"],
+            "rust": {key: provenance["tools"][key] for key in ("cargo", "rustc") if key in provenance["tools"]}}
+
+
+def record_event(events, fd, result, event, **details):
+    file_info(fd, "results.jsonl", events)
+    events.write(json_line({"event": event, "package": result["package"], "version": result["version"], **details}))
+    events.flush()
+
+
+def diagnostics_status(status, warning=None):
+    return {"status": status, "directory": None, "collected_files": [], "failure_phase": None,
+            "warnings": [warning] if warning else []}
+
+
+def validate_diagnostics(run, fd):
+    path = run / "diagnostics"
+    directory(path, private=True)
+    require(same_directory(path, fd), f"test diagnostics directory changed: {path}")
+
+
+def attempt(command, env, cwd, run, run_fd, logs_fd, validate, storage, events, result, package, stop, compare,
+            diagnostics_fd, diagnostic_warning):
+    name = result["package"] + ".log"
+    log_path = "logs/" + name
+    start_recorded = False
+    try:
+        stop.check()
+        validate()
+        storage.validate()
+        compare()
+        with exclusive_file(logs_fd, name) as log:
+            result.update(command=command, log=log_path)
+            print(f"\n==> {result['package']} {result['version']} | {run / log_path}", flush=True)
+            log.write(json_line({"package": result["package"], "version": result["version"], "command": command}))
+            log.flush()
+
+            def check_paths(*, active=False):
+                validate()
+                file_info(run_fd, "results.jsonl", events)
+                file_info(logs_fd, name, log)
+                storage.validate(active=active)
+
+            def started():
+                nonlocal start_recorded
+                fields = {key: result[key] for key in ("status", "child_started", "started_at", "command", "log")}
+                record_event(events, run_fd, result, "start", **fields)
+                start_recorded = True
+                log.write(json_line({"started_at": result["started_at"]}))
+                log.flush()
+
+            try:
+                compare()
+                if diagnostics_fd is not None:
+                    try:
+                        validate_diagnostics(run, diagnostics_fd)
+                    except RUN_ERRORS as error:
+                        diagnostic_warning = redact(str(error))[:1024]
+                        diagnostics_fd = None
+                install_child(command, env, cwd, log, stop, check_paths, result, started, diagnostics_fd)
+            except ATTEMPT_ERRORS as error:
+                add_runner_error(result, error)
+
+            if result["child_started"]:
+                for check in (compare, lambda: check_paths(active=result.get("exit_code") is None)):
+                    try:
+                        check()
+                    except RUN_ERRORS as error:
+                        add_runner_error(result, error)
+            if result["status"] == "PASS" and not result.get("runner_error") and stop.signal is None:
+                try:
+                    result["installed_provenance"] = installed_observation(run / "home", result["package"], package)
+                except RUN_ERRORS as error:
+                    add_runner_error(result, error)
+
+            if result["child_started"] and result["status"] != "PASS":
+                try:
+                    if diagnostics_fd is None:
+                        result["diagnostics"] = diagnostics_status("unavailable", diagnostic_warning)
+                    else:
+                        validate_diagnostics(run, diagnostics_fd)
+                        code = result.get("exit_code")
+                        interrupted = result["completion"] != "normal_exit" or code == 130 or (code is not None and code < 0)
+                        result["diagnostics"] = diagnostic_result(diagnostics_fd, result["package"],
+                                                                  interrupted=interrupted)
+                        validate_diagnostics(run, diagnostics_fd)
+                except RUN_ERRORS as error:
+                    result["diagnostics"] = diagnostics_status("failed", redact(str(error))[:1024])
+
+            validate()
+            file_info(logs_fd, name, log)
+            log.write(b"\n" + json_line(result))
+            log.flush()
+            if start_recorded:
+                details = {key: value for key, value in result.items() if key not in ("package", "version")}
+                record_event(events, run_fd, result, "finish", **details)
+            print(f"<== {result['package']} {result['status']} | {run / log_path}", flush=True)
+    except ATTEMPT_ERRORS as error:
+        add_runner_error(result, error)
+    return result.get("runner_error")
+
+
+def report_model(initial, results, started, runner_error, signum):
+    counts = {status: sum(result["status"] == status for result in results) for status in STATES}
+    interruption = signal.Signals(signum).name if signum is not None else None
+    status = "INTERRUPTED" if signum is not None else "FAIL" if runner_error or (
+        counts["PASS"] + counts["SKIPPED"] != len(results)
+    ) else "PASS"
+    reason = runner_error or (f"received signal {interruption}" if interruption else None)
+    return {**initial, "status": status, "reason": reason, "runner_error": runner_error,
+            "interruption": interruption,
+            "finished_at": timestamp(), "duration_seconds": elapsed(started), "counts": counts,
+            "planned": len(results) - counts["SKIPPED"],
+            "attempted": sum(result["child_started"] for result in results),
+            "failed_logs": [result["log"] for result in results if result["status"] == "FAIL"],
+            "results": results}
+
+
+def describe_report(report):
+    rows = [f"Build test {report['run_id']}: {report['status']}",
+            f"Elapsed {report['duration_seconds']}s | planned {report['planned']} | attempted {report['attempted']}",
+            " | ".join(f"{'UNRESOLVED (RUNNING)' if state == 'RUNNING' else state} {count}"
+                       for state, count in report["counts"].items())]
+    if report["runner_error"]:
+        rows.append(f"Runner error: {report['runner_error']}")
+    if report["interruption"]:
+        rows.append(f"Interruption: {report['interruption']}")
+    for result in report["results"]:
+        path = f" | {result['log']}" if "log" in result else ""
+        detail = result.get("runner_error") or result.get("reason")
+        duration = f"{result['duration_seconds']}s" if "duration_seconds" in result else "-"
+        code = result.get("exit_code")
+        rows.append(f"{result['package']} {result['version']} | {result['status']} | {duration} "
+                    f"| exit {code if code is not None else '-'}{path}")
+        if detail:
+            rows.append(f"  {detail}")
+        evidence = result["diagnostics"]
+        if evidence["status"] != "not_applicable":
+            location = f" | {evidence['directory']}" if evidence["directory"] else ""
+            phase = f" | {evidence['failure_phase']}" if evidence["failure_phase"] else ""
+            rows.append(f"  Diagnostics {evidence['status']}{location}{phase}")
+    return "\n".join(rows) + "\n"
+
+
+def finalize_run(run, run_fd, initial, results, started, runner_error, stop, validate):
+    while True:
+        signum = stop.signal
+        report = report_model(initial, results, started, runner_error, signum)
+        description = describe_report(report)
+        try:
+            files = {"summary.json": json_line(report), "summary.txt": description.encode("utf-8", "backslashreplace")}
+            publish_reports(run_fd, files, validate, stop.check if signum is None else lambda: None)
+        except KeyboardInterrupt:
+            # The attempted publication was rolled back. Publish once with the latched signal.
+            continue
+        except RUN_ERRORS as error:
+            report_error = f"report publication failed or incomplete in {run}: {error}"
+            if runner_error:
+                report_error = f"{runner_error}; {report_error}"
+            failed = report_model(initial, results, started, report_error, stop.signal)
+            with contextlib.suppress(OSError):
+                print(describe_report(failed), end="", file=sys.stderr, flush=True)
+            return 130 if failed["interruption"] else 1
+        break
+    try:
+        stop.mirroring = True
+        print(description, end="", flush=True)
+    except (OSError, KeyboardInterrupt) as error:
+        # The retained reports already define the outcome after the completion boundary.
+        detail = str(error) or "late interruption"
+        with contextlib.suppress(OSError):
+            print(f"kervlo: console summary unavailable: {detail}; see {run / 'summary.txt'}", file=sys.stderr)
+            # Avoid retrying a failed buffered write at interpreter shutdown.
+            with open(os.devnull, "wb") as sink:
+                os.dup2(sink.fileno(), sys.stdout.fileno())
+    finally:
+        stop.mirroring = False
+    if report["interruption"]:
+        return 130
+    return 0 if report["status"] == "PASS" else 1
+
+
+def run_build_test(root, home, host, args, overrides, recipes, plan, excluded, host_details):
+    require(Path(sys.executable).is_absolute(), "build-test requires the selected absolute Python path")
+    options = {"jobs": args.jobs, "link_jobs": args.link_jobs, "diagnostics": args.diagnostics,
+               "requested_limits": dict(zip(("jobs", "link_jobs"), overrides)),
+               "llvm_extra_target": os.environ.get("KERVLO_LLVM_EXTRA_TARGET", "")}
+    inputs = source_inputs(root, plan)
+    require(inputs["recipes"] == {name: item["digest"] for name, item in recipes.items()},
+            "recipe catalog changed while planning the build test")
+    planned_builds = [{"package": name, "version": item["version"]} for name, item in plan.items()]
+    exclusions = [{"package": name, "reason": item["disabled"]} for name, item in excluded.items()]
+    source_fingerprint = identity_hash(inputs)
+    execution_fingerprint = identity_hash({"source": source_fingerprint, "names": args.names,
+                                           "plan": planned_builds, "exclusions": exclusions, "options": options})
+
+    def compare():
+        require(source_inputs(root, plan) == inputs, "test source fingerprint changed during the run")
+
+    flags = []
+    for key, value in (("--jobs", args.jobs), ("--link-jobs", args.link_jobs)):
+        if value is not None:
+            flags.extend((key, str(value)))
+    if args.diagnostics:
+        flags.append("--diagnostics")
+    results = [{**item, "status": "NOT_RUN", "child_started": False,
+                "diagnostics": diagnostics_status("not_applicable")} for item in planned_builds]
+    results.extend({**item, "version": excluded[item["package"]]["version"],
+                    "status": "SKIPPED", "child_started": False,
+                    "diagnostics": diagnostics_status("not_applicable")} for item in exclusions)
+    cwd = Path.cwd()
+    stop = Interruption()
+    started = time.monotonic()
+    runner_error = None
+    with contextlib.ExitStack() as stack:
+        for signum in (signal.SIGINT, signal.SIGTERM):
+            stack.callback(signal.signal, signum, signal.signal(signum, stop.receive))
+        stop.check()
+        compare()
+        with new_run(home) as (run, run_fd, logs_fd, validate), contextlib.ExitStack() as diagnostic_dirs:
+            available = None
+            try:
+                available = shutil.disk_usage(run).free
+            except OSError:
+                pass
+            initial = {"schema": 1, "run_id": run.name, "started_at": timestamp(), "host": host,
+                       "python": sys.executable, "source_fingerprint": source_fingerprint, "source_revision": None,
+                       "execution_fingerprint": execution_fingerprint, "options": options,
+                       "requested_names": args.names, "planned_builds": planned_builds, "policy_exclusions": exclusions,
+                       "available_bytes": available}
+            env = test_environment(home, run / "home")
+            storage = TestStorePaths(run / "home")
+            try:
+                print(f"Build test directory: {run} | available bytes: "
+                      f"{available if available is not None else 'unknown'}", flush=True)
+                with exclusive_file(run_fd, "run.json") as stream:
+                    stream.write(json_line(initial))
+                    stream.flush()
+                diagnostics_fd = None
+                diagnostic_warning = None
+                host_diagnostics = {"status": "unavailable", "path": None, "warnings": []}
+                initial["host_diagnostics"] = host_diagnostics
+                try:
+                    validate()
+                    path = run / "diagnostics"
+                    os.mkdir(path.name, 0o700, dir_fd=run_fd)
+                    diagnostics_fd = diagnostic_dirs.enter_context(opened_directory(
+                        path, parent_fd=run_fd, expected=directory(path, private=True)))
+                    validate_diagnostics(run, diagnostics_fd)
+                    observed = host_details(env, stop.check)
+                    stop.check()
+                    validate()
+                    validate_diagnostics(run, diagnostics_fd)
+                    save_file(diagnostics_fd, "host.json", json_payload(observed))
+                    host_diagnostics.update(status="partial" if observed["warnings"] else "complete",
+                                            path="diagnostics/host.json", warnings=observed["warnings"])
+                except RUN_ERRORS as error:
+                    diagnostic_warning = redact(str(error))[:1024]
+                    host_diagnostics.update(status="failed", warnings=[diagnostic_warning])
+                with exclusive_file(run_fd, "results.jsonl") as events:
+                    for result in results[:len(plan)]:
+                        stop.check()
+                        name = result["package"]
+                        command = [sys.executable, "-E", "-s", "-S", "-B", str(root / "lib/kervlo.py"),
+                                   "install", name, *flags]
+                        runner_error = attempt(command, env, cwd, run, run_fd, logs_fd, validate, storage, events,
+                                               result, plan[name], stop, compare, diagnostics_fd, diagnostic_warning)
+                        if runner_error or stop.signal is not None:
+                            break
+            except KeyboardInterrupt:
+                pass
+            except RUN_ERRORS as error:
+                runner_error = str(error)
+            return finalize_run(run, run_fd, initial, results, started, runner_error, stop, validate)

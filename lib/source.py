@@ -1,0 +1,190 @@
+"""HTTPS, SHA-256, and a restricted tar extraction policy."""
+
+import hashlib
+import os
+import re
+import shutil
+import subprocess
+import tarfile
+import tempfile
+import unicodedata
+from pathlib import Path
+from urllib.parse import urlsplit
+
+
+def digest(path):
+    sha = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            sha.update(chunk)
+    return sha.hexdigest()
+
+
+def engine_digests(root):
+    paths = sorted([root / "bin/kervlo", *root.glob("lib/*.py"), root / "lib/build.sh"])
+    return {path.relative_to(root).as_posix(): digest(path) for path in paths}
+
+
+def patch_path(root, name, version, patch):
+    path = root / "patches" / name / version / patch
+    if not path.is_file() or path.is_symlink() or root not in path.resolve(strict=True).parents:
+        raise ValueError(f"missing or unsafe patch: {path}")
+    return path
+
+
+def https(url):
+    parts = urlsplit(url)
+    if (parts.scheme != "https" or not parts.hostname or parts.username or parts.password
+            or parts.port not in (443, None) or parts.fragment or re.search(r"\s", url)):
+        raise ValueError(f"expected an official HTTPS URL, got {url!r}")
+    return url
+
+
+def curl(url, *args):
+    return ["curl", "-q", "--fail", "--silent", "--show-error", "--location",
+            "--proto", "=https", "--proto-redir", "=https", "--tlsv1.2",
+            "--max-redirs", "5", "--connect-timeout", "20", *args, "--", https(url)]
+
+
+def metadata(url):
+    args = curl(url, "--max-time", "40", "--max-filesize", "1048576")
+    with tempfile.TemporaryFile() as output:
+        subprocess.run(args, stdout=output, check=True)
+        output.seek(0)
+        data = output.read(1048577)
+    if len(data) > 1048576:
+        raise ValueError("upstream metadata exceeds 1 MiB")
+    return data.decode("utf-8")
+
+
+def archive(cache, url, checksum, regular):
+    target = cache / checksum
+    if os.path.lexists(target):
+        regular(target)
+        if digest(target) == checksum:
+            return target
+        raise ValueError(f"cache checksum mismatch: {target}. Run kervlo clean and retry.")
+    fd, temporary = tempfile.mkstemp(prefix=".part-", dir=cache)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            subprocess.run(curl(url, "--max-time", "3600"), stdout=stream, check=True)
+        if digest(Path(temporary)) != checksum:
+            raise ValueError(f"download checksum mismatch: {url}")
+        if os.path.lexists(target):
+            raise ValueError(f"cache entry appeared while downloading: {target}")
+        os.rename(temporary, target)
+    finally:
+        if os.path.lexists(temporary):
+            os.unlink(temporary)
+    return target
+
+
+def components(value):
+    if (re.match(r"^(?:/|[A-Za-z]:)", value) or "\\" in value
+            or any(unicodedata.category(char) in ("Cc", "Cs") for char in value)):
+        raise ValueError(f"unsafe archive path: {value!r}")
+    return [part for part in value.split("/") if part]
+
+
+def archive_links(members, directories, single_root):
+    """Resolve link targets in the validated namespace, without touching the filesystem."""
+    def symbolic(name, chain, budget):
+        budget[0] -= 1
+        if name in chain or budget[0] < 0:
+            raise ValueError(f"cyclic or excessive archive symbolic links: {'/'.join(name)}")
+        member = members[name]
+        parts = components(member.linkname)
+        if not parts:
+            raise ValueError(f"empty archive link: {member.name!r}")
+        if member.linkname.endswith("/"):
+            parts.append(".")
+        target = name[:-1]
+        for part in parts:
+            if target not in directories:
+                raise ValueError(f"archive link traverses a non-directory: {member.name!r}")
+            if part == "..":
+                if len(target) <= int(single_root):
+                    raise ValueError(f"archive link escapes source root: {member.name!r}")
+                target = target[:-1]
+            elif part != ".":
+                target += (part,)
+                entry = members.get(target)
+                if entry is not None and entry.issym():
+                    target = symbolic(target, (*chain, name), budget)
+        if target not in directories and target not in members:
+            raise ValueError(f"unresolved archive symbolic link: {member.name!r}")
+        return target
+
+    hardlinks = {}
+    for name, member in members.items():
+        if member.issym():
+            symbolic(name, (), [40])
+        elif member.islnk():
+            target = name
+            seen = set()
+            while members[target].islnk():
+                if target in seen:
+                    raise ValueError(f"cyclic archive hard link: {member.name!r}")
+                seen.add(target)
+                path = members[target].linkname
+                target = tuple(part for part in components(path) if part != ".")
+                if (target not in members or ".." in target or path.endswith("/")
+                        or (single_root and target[0] != name[0])):
+                    raise ValueError(f"unsafe archive hard link: {member.name!r}")
+            if not members[target].isfile():
+                raise ValueError(f"archive hard link must target a regular file: {member.name!r}")
+            hardlinks[name] = target
+    return hardlinks
+
+
+def extract(source, destination, *, single_root=True):
+    """Validate the complete member namespace before creating any entries."""
+    with tarfile.open(source, mode="r:*", errorlevel=2) as archive_file:
+        members = {}
+        directories = {()}
+        folded = {}
+        for member in archive_file:
+            name = tuple(part for part in components(member.name) if part != ".")
+            if ".." in name or name in members or (not name and not member.isdir()):
+                raise ValueError(f"unsafe or duplicate archive entry: {member.name!r}")
+            if member.type not in (tarfile.REGTYPE, tarfile.AREGTYPE, tarfile.DIRTYPE,
+                                   tarfile.SYMTYPE, tarfile.LNKTYPE):
+                raise ValueError(f"unsupported archive entry type: {member.name!r}")
+            if member.mode & 0o7000:
+                raise ValueError(f"privileged archive mode: {member.name!r}")
+            for length in range(1, len(name) + 1):
+                prefix = name[:length]
+                key = unicodedata.normalize("NFD", "/".join(prefix).casefold())
+                if folded.setdefault(key, prefix) != prefix:
+                    raise ValueError(f"ambiguous archive path: {member.name!r}")
+                if length < len(name) or member.isdir():
+                    directories.add(prefix)
+            members[name] = member
+        roots = {name[0] for name in members if name}
+        if not roots or (single_root and len(roots) != 1):
+            raise ValueError("source archive must have one top-level directory")
+        for name, member in members.items():
+            if (name in directories or (single_root and len(name) == 1)) and not member.isdir():
+                raise ValueError(f"archive directory/type collision: {member.name!r}")
+        hardlinks = archive_links(members, directories, single_root)
+        for name in sorted(directories - {()}):
+            destination.joinpath(*name).mkdir()
+        for name, member in members.items():
+            if member.isfile():
+                path = destination.joinpath(*name)
+                with archive_file.extractfile(member) as stream, path.open("xb") as output:
+                    shutil.copyfileobj(stream, output)
+                path.chmod(0o600 | (member.mode & 0o155))
+                os.utime(path, (member.mtime, member.mtime))
+        # Copy validated hard links and create symbolic links only after all file writes.
+        for name, target in hardlinks.items():
+            path = destination.joinpath(*name)
+            with destination.joinpath(*target).open("rb") as stream, path.open("xb") as output:
+                shutil.copyfileobj(stream, output)
+            member = members[target]
+            path.chmod(0o600 | (member.mode & 0o155))
+            os.utime(path, (member.mtime, member.mtime))
+        for name, member in members.items():
+            if member.issym():
+                destination.joinpath(*name).symlink_to(member.linkname)
+        return destination / next(iter(roots)) if single_root else destination
