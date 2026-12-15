@@ -146,7 +146,7 @@ All twelve requirements below are deferred. They describe a future compiler pack
 
 ## Phase 3: Dotfiles integration
 
-See [dotfiles #47](https://github.com/wonmin82/dotfiles/issues/47). Public contract: `~/.local/kervlo/active/bin`, `~/.local/kervlo/active/share/man`, optional CLI `~/.local/bin/kervlo`. Resolve version-matched helper interface if needed (e.g. mc). Explicit project tool selection (mise) takes precedence, followed by Kervlo, other user/Homebrew paths in their existing relative order, and system paths; respect user overrides. Preserve non-interactive shells, login/non-login, path_helper, SSH, tmux, DSM, Go/Python/Rust, and existing configuration. Do not introduce startup network/install actions or unrelated filesystem writes. Prepare removal of Dotfiles-generated global build variables, but keep legacy compatibility by default until documented opt-in or authorized cutover with runtime evidence. No deletion of existing user files. Static verification only; existing mandatory CI is not relaxed or bypassed.
+See [dotfiles #47](https://github.com/wonmin82/dotfiles/issues/47). Public contract: `~/.local/kervlo/active/bin`, `~/.local/kervlo/active/share/man`, optional CLI `~/.local/bin/kervlo`. Resolve version-matched helper interface if needed (e.g. mc). Explicit project tool selection (mise) takes precedence, followed by Kervlo, other user/Homebrew paths in their existing relative order, and system paths; respect user overrides. Preserve non-interactive shells, login/non-login, path_helper, SSH, tmux, DSM, Go/Python/Rust, and existing configuration. Do not introduce startup network/install actions or unrelated filesystem writes. The original plan retained legacy compatibility until authorized removal. The approved Phase 3 design superseded it with complete repository removal of buildpkg and its global build-variable injection. Existing user files remain under user control. Static verification only; existing mandatory CI is not relaxed or bypassed.
 
 ## Phase 4: Integration review and closeout
 
@@ -154,16 +154,16 @@ Cross-check interfaces, legacy feature coverage, risks, static results, document
 
 ### Phase 4 completion policy (C01–C12)
 
-Phase 4 Design v1.0 approved these completion decisions. They refine the Phase 4 text above. The approved security and safety rules, user-data protections, verification scope, local software-installation limits, and Git and pull request permissions are unchanged.
+Phase 4 Design v1.0 approved these completion decisions. The [subsequent Core merge authorization](https://github.com/wonmin82/kervlo/commit/335b8326f3792ce2fb745d0d2c71fd4f769bf4bc) records the C04 exception for PR #2.
 
 | ID | Decision | Applied policy |
 | --- | --- | --- |
 | C01 | A | Accept the maintainer verification of the Android Repo 2.65 launcher signature as complete. See the [verification record](packages.md#repo-265-maintainer-verification-record). |
 | C02 | B | Accept the user-reported build of all 26 packages as a development milestone. See the [milestone record](packages.md#full-catalog-build-milestone). |
 | C03 | B | Perform a final integrated review of the core implementation. |
-| C04 | B | Give core safety acceptance priority. It remains a completion condition. |
+| C04 | B, with a later exception | Prioritize Core safety acceptance. The user waived harness execution and Core native acceptance as gates for PR #2 in this closeout. Product safety requirements, runtime verification logic and future release acceptance continue to apply. |
 | C05 | B | Verify platforms in the environments the user actually uses. All four native targets are not required. |
-| C06 | C | Verify `shellenv` statically only. |
+| C06 | C | Verify `shellenv` through static review and mandatory hosted static checks. |
 | C07 | C | Verify Dotfiles through its hosted CI only. |
 | C08 | A | Apply no optional improvements and keep the current implementation. |
 | C09 | A | Keep the existing verification authorization and limits. |
@@ -180,20 +180,23 @@ Phase 4 Design v1.0 approved these completion decisions. They refine the Phase 4
 | Required production code changes | None |
 | Repo 2.65 maintainer signature evidence (R70) | Satisfied by user-provided maintainer evidence |
 | Full-catalog build milestone | Accepted as user-reported (26/26). Revision and environment not recorded. |
-| Documentation consolidation (FCD01–FCD06) | Recorded on the implementation branch. Not merged. |
+| Documentation consolidation (FCD01–FCD06) | Complete. The review and verification records are in this plan, the package guide, Issue #1 and PR #2. |
 | Core acceptance harness (FT01–FT05) | Written and statically checked outside the repository. Not tracked in Git. |
-| Harness execution and FCA01–FCA12 results | Not run. The user chose to skip harness execution for this merge. |
-| Native acceptance | Not performed for this merge |
-| Merge readiness | Required static CI passed. Core safety acceptance was not run and was waived for this merge by explicit user decision. |
-| Merge authorization | Granted by the user for PR #2 on 2026-12-16 |
+| Core safety acceptance (FCA01–FCA12) | Not run and unverified. Waived for PR #2 under C04. |
+| Full native acceptance | Not performed for this closeout. Formal release acceptance requires separate authorization and verification. |
+| Integration gates | Required hosted CI on the actual merge candidate, current review, conflict-free integration and applicable repository protections. See the PRs for revision-specific results. |
+| Merge authorization | Granted for PR #2 on 2026-12-16 and extended to the ordered Phase 4 closeout, subject to the integration gates. |
 
-The user authorized merging PR #2 without core safety acceptance results. FCA01–FCA12 remain unverified, so P2-19 is not marked complete on that basis. Issue closure and the PR #4 and Dotfiles PR #48 merges require separate authorization.
+P2-19 covers the final static review, evidence consolidation, required hosted checks and authorized Core integration. Record completion after PR #2 is integrated under the approved policy. FCA01–FCA12 remain unverified. [Issue #1](https://github.com/wonmin82/kervlo/issues/1) and [PR #2](https://github.com/wonmin82/kervlo/pull/2) carry the final revisions, CI evidence and closeout record.
 
 | Harness group | Requirements | Scope | Result |
 | --- | --- | --- | --- |
 | FT01 | FCA01, FCA02 | Source integrity and archive safety | Not run |
 | FT02 | FCA03–FCA05 | Store integrity and exact-build verification | Not run |
-| FT03 | FCA06–FCA09 | Profile lifecycle and removal protection | Not run |
+| FT03 | FCA06 | Activation | Not run |
+| FT03 | FCA07 | Rollback | Not run |
+| FT03 | FCA08 | Deactivation | Not run |
+| FT03 | FCA09 | Removal protection | Not run |
 | FT04 | FCA10, FCA11 | Failure handling and diagnostic preservation | Not run |
 | FT05 | FCA12 | Host permission policy | Not run |
 
@@ -206,9 +209,9 @@ The harness reports each case as native execution on disposable fixtures, a synt
 
 ### Superseded Phase 3 and Phase 4 assumptions
 
-- The Phase 3 and Phase 4 text above preserves the original plan to keep legacy compatibility and legacy source until equivalence is established or removal is authorized. The approved Dotfiles Phase 3 Design v1.4 in [Dotfiles #47](https://github.com/wonmin82/dotfiles/issues/47) authorized removal. Draft [Dotfiles PR #48](https://github.com/wonmin82/dotfiles/pull/48) removes the legacy buildpkg implementation without a compatibility mode and leaves installed files untouched. It is not merged. Under C12 the user inspects existing legacy installations and removes them manually as a separate step. Neither repository deletes them automatically.
-- Earlier status reports described `kervlo shellenv` as a proposed follow-up. It is now implemented in stacked draft [PR #4](https://github.com/wonmin82/kervlo/pull/4) for [Issue #3](https://github.com/wonmin82/kervlo/issues/3) on top of this branch. It is not part of this branch and is not merged. Under C06 it receives static verification only.
-- Integration order: merge PR #2, retarget PR #4 to `main` and verify it, merge PR #4, then verify and merge Dotfiles PR #48. Keep the PR #2 branch until PR #4 is retargeted and verified. Each merge requires explicit authorization.
+- The approved Dotfiles Phase 3 Design v1.4 in [Dotfiles #47](https://github.com/wonmin82/dotfiles/issues/47) superseded the legacy compatibility plan. [Dotfiles PR #48](https://github.com/wonmin82/dotfiles/pull/48) removes the tracked buildpkg implementation and leaves existing installations in place. User environment cutover and manual retirement of legacy installations are separate user-controlled operations under C12.
+- `kervlo shellenv` is implemented in [PR #4](https://github.com/wonmin82/kervlo/pull/4) for [Issue #3](https://github.com/wonmin82/kervlo/issues/3). It builds on Core and is verified statically under C06.
+- Integrate Core PR #2 first, retarget Shellenv PR #4 to `main` and verify it, then integrate PR #4 before Dotfiles PR #48. Clean up the three source branches after all integrations are confirmed. Record the outcomes and close the existing implementation issues under C11.
 
 ## Exclusions
 

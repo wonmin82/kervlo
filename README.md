@@ -28,7 +28,7 @@ Preview `kervlo remove NAME --all --dry-run`, `kervlo autoremove --dry-run`, `ke
 
 Add `~/.local/kervlo/active/bin` and `~/.local/kervlo/active/share/man` to your shell configuration when you are ready to use the selected builds. The optional CLI link is `~/.local/bin/kervlo`. The [operator guide](docs/usage.md) covers host prerequisites, commands, recovery, and the Midnight Commander helper.
 
-Kervlo works independently of [Dotfiles](https://github.com/wonmin82/dotfiles). The [implementation plan](docs/implementation-plan.md) specifies the phase requirements. [Issue #1](https://github.com/wonmin82/kervlo/issues/1) tracks Kervlo and [Dotfiles #47](https://github.com/wonmin82/dotfiles/issues/47) tracks shell integration.
+Kervlo works independently of [Dotfiles](https://github.com/wonmin82/dotfiles). The [implementation plan](docs/implementation-plan.md) records the Phase 4 completion policy and verification limits. [Issue #1](https://github.com/wonmin82/kervlo/issues/1) tracks Kervlo and [Dotfiles #47](https://github.com/wonmin82/dotfiles/issues/47) tracks shell integration.
 
 ## License
 
