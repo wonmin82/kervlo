@@ -151,7 +151,7 @@ All twelve requirements below are deferred. They describe a future compiler pack
 
 `lib/kervlo.py` adds the subcommand, an early return after argument parsing and before host detection, and the generator. `lib/store.py` adds the shared active-link format check and a lock-free structural check of the public profile directories. `Store.active()` keeps its full profile verification. The change leaves `bin/kervlo`, recipes and pins, `lib/build.sh`, `lib/audit.py`, `lib/build_test.py`, `lib/resources.py`, metadata schemas, identity policy, build isolation, lifecycle behavior and Dotfiles unchanged. Additional shells, caches, launcher optimizations, separate engine and CLI fingerprints, an LLVM shared jobserver, multilib, catalog and versioning changes and legacy removal remain deferred.
 
-The user reported successful builds of all 26 existing packages, including LLVM, at an earlier revision. That report is not evidence for the shellenv revision. Its exact build-test revision, platform coverage and full runtime acceptance remain tracked separately, and shellenv does not require an automatic rebuild of every package. Repo launcher maintainer signature evidence and the earlier native gates remain tracked by #1 and #2.
+The user reported successful builds of all 26 existing packages, including LLVM, at an earlier revision. That report is not evidence for the shellenv revision. Its exact build-test revision, platform coverage and full runtime acceptance remain tracked separately, and shellenv does not require an automatic rebuild of every package. The [Repo launcher maintainer evidence](packages.md#repo-265-maintainer-verification-record) and Core waiver are recorded separately from Shellenv verification.
 
 | Decision | Final policy | Implementation |
 | --- | --- | --- |
@@ -205,7 +205,7 @@ Static verification follows AGENTS.md. The shellenv PR records the exact command
 | SV14–SV17 | Existing CLI regression review, Git whitespace, commit messages and hosted static CI |
 | SV18–SV20 | Documentation and interface consistency, unchanged identity and schema policies, target-relative PR scope |
 
-The static workflow runs for pull requests that target `main`. While the stacked PR targets `codex/1-implement-kervlo`, hosted CI remains pending. After #2 merges with authorization, retarget the shellenv PR to `main`, re-review the complete target-relative diff and run the required checks before any merge decision.
+Shellenv PR #4 was originally stacked on Core PR #2. Core was integrated first, and Shellenv was retargeted to `main`. The target-relative review and required hosted static checks are recorded in [PR #4](https://github.com/wonmin82/kervlo/pull/4).
 
 A standalone Python model of the POSIX `test` and prefix and suffix removal rules checks the generated matching condition against the colon-delimited containment rule. It models the documented semantics and does not evaluate shell code.
 
@@ -235,54 +235,115 @@ The second review added SPR10–SPR15 and approved option B for SPR04. SPR10–S
 
 #### Shell environment acceptance (ST01–ST36)
 
-These cases need user-run or separately authorized native verification in approved disposable environments, which destructive and negative fixtures require. Static review covers the logic, syntax and control flow behind ST01–ST05, ST08–ST13, ST15–ST22 and ST28, but every case below still needs native execution. ST31–ST36 also need the Phase 3 Dotfiles implementation. Keep implementation, static verification, shell, lifecycle and cross-platform acceptance, downstream integration, merge readiness and actual merge separate.
+Under C06 and C11, Shellenv closeout uses static verification and mandatory hosted checks. ST01–ST36 were not run and remain unverified. Future native execution requires approved disposable environments. ST31–ST36 also require the Phase 3 Dotfiles integration. Static review covers the logic, syntax and control flow behind ST01–ST05, ST08–ST13, ST15–ST22 and ST28.
 
 | ID | Acceptance case | Status |
 | --- | --- | --- |
-| ST01 | POSIX sh and dash | Pending |
-| ST02 | Bash 3.2. Sub-case: prefix and suffix removal and exact matching (SPR04) | Pending |
-| ST03 | Current Bash. Sub-case: exact matching with `nocasematch` enabled (SPR04) | Pending |
-| ST04 | Zsh native mode, including the zsh syntax check not run statically (SPR07). Sub-case: native pattern removal with the unquoted literal and the `*` wildcard inside double quotes (SPR04) | Pending |
-| ST05 | `nounset` and `errexit`. Sub-case: unset `PATH` and `MANPATH` take the `-z` branch (SPR04) | Pending |
-| ST06 | Zsh tied and unique variables | Pending |
-| ST07 | Readonly variable error contract | Pending |
-| ST08 | Unset and empty `PATH` | Pending |
-| ST09 | Duplicates and existing position. Sub-cases: the exact Kervlo component at every position, and differently cased, prefixed and suffixed entries, including under Bash `nocasematch` (SPR04) | Pending |
-| ST10 | Spaces, glob characters, newlines and relative components in existing entries with the revised generator (SPR04) | Pending |
-| ST11 | Unset and empty `MANPATH` | Pending |
-| ST12 | Leading, trailing and double colons with the revised generator (SPR04) | Pending |
-| ST13 | Combined colon markers with the revised generator (SPR04) | Pending |
-| ST14 | System and Kervlo manual lookup with `man -w` | Pending |
-| ST15 | Missing Store | Pending |
-| ST16 | Inactive and empty profile. Sub-case: an inactive store with unchanged valid private permissions (SPR10) | Pending |
-| ST17 | Invalid HOME | Pending |
-| ST18 | Invalid Store permissions and marker. Sub-cases: inaccessible `~/.local` and store directories, lookup failures distinguished from absence (SPR01), store permission changes before inactive success (SPR10), parent directory and store root permission failures, and marker mode, ownership and hard-link violations (SPR12) | Pending |
-| ST19 | External and dangling active link. Sub-cases: invalid intermediate symlinks (SPR01) and parent directory symlink substitution (SPR12) | Pending |
-| ST20 | Invalid profile ID and public directory structure. Sub-cases: directory replacement and mode change during validation (SPR02), and initial and final mode and ownership changes (SPR11) | Pending |
-| ST21 | Concurrent profile switch. Sub-cases: active link removal before `readlink` and replacement during validation (SPR03), and root, marker and active link changes during validation, retry exhaustion and a stable permanent failure (SPR13) | Pending |
-| ST22 | Read-only filesystem behavior. Sub-case: descriptor cleanup across every attempt after success, failure, retry and interruption (SPR02, SPR13) | Pending |
-| ST23 | Command discovery after the first install, with a hash refresh if needed | Pending |
-| ST24 | Activate, deactivate and rollback | Pending |
-| ST25 | Verify and activate an exact existing build | Pending |
-| ST26 | Remove, purge and missing active link | Pending |
-| ST27 | Preservation of existing metadata and build IDs | Pending |
-| ST28 | Unsupported shell, extra arguments and failure status. Sub-cases: broken pipe and stdout write failure with status 1, no evaluation of partial output, and separate generator and evaluation statuses in the documented forms and help (SPR05, SPR06, SPR14) | Pending |
-| ST29 | macOS ARM64 and x86-64 | Pending |
-| ST30 | Linux ARM64 and x86-64 | Pending |
-| ST31 | Dotfiles Homebrew precedence | Pending (Phase 3) |
-| ST32 | Dotfiles mise activation and hooks | Pending (Phase 3) |
-| ST33 | Dotfiles overrides and inherited environment | Pending (Phase 3) |
-| ST34 | Login and non-login shells, SSH and tmux | Pending (Phase 3) |
-| ST35 | Missing or failing CLI. Sub-cases: repeated sourcing after a failed automatic invocation (SPR09) and a downstream evaluation failure (SPR15) | Pending (Phase 3) |
-| ST36 | Startup invocation count and approved timing. Sub-case: no redundant invocation in the same initialization (SPR09) | Pending (Phase 3) |
+| ST01 | POSIX sh and dash | Not run |
+| ST02 | Bash 3.2. Sub-case: prefix and suffix removal and exact matching (SPR04) | Not run |
+| ST03 | Current Bash. Sub-case: exact matching with `nocasematch` enabled (SPR04) | Not run |
+| ST04 | Zsh native mode, including the zsh syntax check not run statically (SPR07). Sub-case: native pattern removal with the unquoted literal and the `*` wildcard inside double quotes (SPR04) | Not run |
+| ST05 | `nounset` and `errexit`. Sub-case: unset `PATH` and `MANPATH` take the `-z` branch (SPR04) | Not run |
+| ST06 | Zsh tied and unique variables | Not run |
+| ST07 | Readonly variable error contract | Not run |
+| ST08 | Unset and empty `PATH` | Not run |
+| ST09 | Duplicates and existing position. Sub-cases: the exact Kervlo component at every position, and differently cased, prefixed and suffixed entries, including under Bash `nocasematch` (SPR04) | Not run |
+| ST10 | Spaces, glob characters, newlines and relative components in existing entries with the revised generator (SPR04) | Not run |
+| ST11 | Unset and empty `MANPATH` | Not run |
+| ST12 | Leading, trailing and double colons with the revised generator (SPR04) | Not run |
+| ST13 | Combined colon markers with the revised generator (SPR04) | Not run |
+| ST14 | System and Kervlo manual lookup with `man -w` | Not run |
+| ST15 | Missing Store | Not run |
+| ST16 | Inactive and empty profile. Sub-case: an inactive store with unchanged valid private permissions (SPR10) | Not run |
+| ST17 | Invalid HOME | Not run |
+| ST18 | Invalid Store permissions and marker. Sub-cases: inaccessible `~/.local` and store directories, lookup failures distinguished from absence (SPR01), store permission changes before inactive success (SPR10), parent directory and store root permission failures, and marker mode, ownership and hard-link violations (SPR12) | Not run |
+| ST19 | External and dangling active link. Sub-cases: invalid intermediate symlinks (SPR01) and parent directory symlink substitution (SPR12) | Not run |
+| ST20 | Invalid profile ID and public directory structure. Sub-cases: directory replacement and mode change during validation (SPR02), and initial and final mode and ownership changes (SPR11) | Not run |
+| ST21 | Concurrent profile switch. Sub-cases: active link removal before `readlink` and replacement during validation (SPR03), and root, marker and active link changes during validation, retry exhaustion and a stable permanent failure (SPR13) | Not run |
+| ST22 | Read-only filesystem behavior. Sub-case: descriptor cleanup across every attempt after success, failure, retry and interruption (SPR02, SPR13) | Not run |
+| ST23 | Command discovery after the first install, with a hash refresh if needed | Not run |
+| ST24 | Activate, deactivate and rollback | Not run |
+| ST25 | Verify and activate an exact existing build | Not run |
+| ST26 | Remove, purge and missing active link | Not run |
+| ST27 | Preservation of existing metadata and build IDs | Not run |
+| ST28 | Unsupported shell, extra arguments and failure status. Sub-cases: broken pipe and stdout write failure with status 1, no evaluation of partial output, and separate generator and evaluation statuses in the documented forms and help (SPR05, SPR06, SPR14) | Not run |
+| ST29 | macOS ARM64 and x86-64 | Not run |
+| ST30 | Linux ARM64 and x86-64 | Not run |
+| ST31 | Dotfiles Homebrew precedence | Not run |
+| ST32 | Dotfiles mise activation and hooks | Not run |
+| ST33 | Dotfiles overrides and inherited environment | Not run |
+| ST34 | Login and non-login shells, SSH and tmux | Not run |
+| ST35 | Missing or failing CLI. Sub-cases: repeated sourcing after a failed automatic invocation (SPR09) and a downstream evaluation failure (SPR15) | Not run |
+| ST36 | Startup invocation count and approved timing. Sub-case: no redundant invocation in the same initialization (SPR09) | Not run |
 
 ## Phase 3: Dotfiles integration
 
-See [dotfiles #47](https://github.com/wonmin82/dotfiles/issues/47). Automatic integration follows the [`shellenv` contract](usage.md#dotfiles-integration-contract) from Issue #3. Public contract: `~/.local/kervlo/active/bin`, `~/.local/kervlo/active/share/man`, optional CLI `~/.local/bin/kervlo`. Resolve version-matched helper interface if needed (e.g. mc). Explicit project tool selection (mise) takes precedence, followed by Kervlo, other user/Homebrew paths in their existing relative order, and system paths; respect user overrides. Preserve non-interactive shells, login/non-login, path_helper, SSH, tmux, DSM, Go/Python/Rust, and existing configuration. Do not introduce startup network/install actions or unrelated filesystem writes. Prepare removal of Dotfiles-generated global build variables, but keep legacy compatibility by default until documented opt-in or authorized cutover with runtime evidence. No deletion of existing user files. Static verification only; existing mandatory CI is not relaxed or bypassed.
+See [dotfiles #47](https://github.com/wonmin82/dotfiles/issues/47). Automatic integration follows the [`shellenv` contract](usage.md#dotfiles-integration-contract) from Issue #3. The stable paths are `~/.local/kervlo/active/bin`, `~/.local/kervlo/active/share/man`, the optional CLI `~/.local/bin/kervlo` and the Midnight Commander helper `~/.local/kervlo/active/bin/kervlo-mc-wrapper-path`. Explicit project tool selection (mise) takes precedence, followed by Kervlo, other user/Homebrew paths in their existing relative order, and system paths; respect user overrides. Preserve non-interactive shells, login/non-login, path_helper, SSH, tmux, DSM, Go/Python/Rust, and existing configuration. Do not introduce startup network/install actions or unrelated filesystem writes. The original plan retained legacy compatibility until authorized removal. The approved Phase 3 design superseded it with complete repository removal of buildpkg and its global build-variable injection. Existing user files remain under user control. Static verification only; existing mandatory CI is not relaxed or bypassed.
 
 ## Phase 4: Integration review and closeout
 
 Cross-check interfaces, legacy feature coverage, risks, static results, documented migration/rollback, and future native verification. Retain legacy source/functionality until equivalence is established or removal authorized. Merge Kervlo before Dotfiles only after explicit approval and actual required gates are met. No atomic cross-repository merge guarantee; no automatic issue closure or branch deletion. Completion status: implementation and static verification complete only if evidence supports it; runtime verification pending. No deployment.
+
+### Phase 4 completion policy (C01–C12)
+
+Phase 4 Design v1.0 approved these completion decisions. The [subsequent Core merge authorization](https://github.com/wonmin82/kervlo/commit/335b8326f3792ce2fb745d0d2c71fd4f769bf4bc) records the C04 exception for PR #2.
+
+| ID | Decision | Applied policy |
+| --- | --- | --- |
+| C01 | A | Accept the maintainer verification of the Android Repo 2.65 launcher signature as complete. See the [verification record](packages.md#repo-265-maintainer-verification-record). |
+| C02 | B | Accept the user-reported build of all 26 packages as a development milestone. See the [milestone record](packages.md#full-catalog-build-milestone). |
+| C03 | B | Perform a final integrated review of the core implementation. |
+| C04 | B, with a later exception | Prioritize Core safety acceptance. The user waived harness execution and Core native acceptance as gates for PR #2 in this closeout. Product safety requirements, runtime verification logic and future release acceptance continue to apply. |
+| C05 | B | Verify platforms in the environments the user actually uses. All four native targets are not required. |
+| C06 | C | Verify `shellenv` through static review and mandatory hosted static checks. |
+| C07 | C | Verify Dotfiles through its hosted CI only. |
+| C08 | A | Apply no optional improvements and keep the current implementation. |
+| C09 | A | Keep the existing verification authorization and limits. |
+| C10 | C | Merge once the mandatory conditions are met, without waiting for the remaining verification. Each merge still requires explicit authorization. |
+| C11 | C | At authorized closeout, close the existing implementation issues and open no follow-up verification issues. |
+| C12 | B | Inspect existing legacy installations and clean them up manually as a separate step. |
+
+### Phase 4 status
+
+| Item | Status |
+| --- | --- |
+| Final static review of the core (FCR01–FCR20) | Complete at `916c307`. No required production code change was found. |
+| Exact-build and worker termination review | Complete. No contract violation was found; see below. |
+| Required production code changes | None |
+| Repo 2.65 maintainer signature evidence (R70) | Satisfied by user-provided maintainer evidence |
+| Full-catalog build milestone | Accepted as user-reported (26/26). Revision and environment not recorded. |
+| Documentation consolidation (FCD01–FCD06) | Complete. The review and verification records are in this plan, the package guide, Issue #1 and PR #2. |
+| Core acceptance harness (FT01–FT05) | Written and statically checked outside the repository. Not tracked in Git. |
+| Core safety acceptance (FCA01–FCA12) | Not run and unverified. Waived for PR #2 under C04. |
+| Full native acceptance | Not performed for this closeout. Formal release acceptance requires separate authorization and verification. |
+| Integration gates | Required hosted CI on the actual merge candidate, current review, conflict-free integration and applicable repository protections. See the PRs for revision-specific results. |
+| Merge authorization | Granted for PR #2 on 2026-12-16 and extended to the ordered Phase 4 closeout, subject to the integration gates. |
+
+P2-19 covers the final static review, evidence consolidation, required hosted checks and authorized Core integration. Record completion after PR #2 is integrated under the approved policy. FCA01–FCA12 remain unverified. [Issue #1](https://github.com/wonmin82/kervlo/issues/1) and [PR #2](https://github.com/wonmin82/kervlo/pull/2) carry the final revisions, CI evidence and closeout record.
+
+| Harness group | Requirements | Scope | Result |
+| --- | --- | --- | --- |
+| FT01 | FCA01, FCA02 | Source integrity and archive safety | Not run |
+| FT02 | FCA03–FCA05 | Store integrity and exact-build verification | Not run |
+| FT03 | FCA06 | Activation | Not run |
+| FT03 | FCA07 | Rollback | Not run |
+| FT03 | FCA08 | Deactivation | Not run |
+| FT03 | FCA09 | Removal protection | Not run |
+| FT04 | FCA10, FCA11 | Failure handling and diagnostic preservation | Not run |
+| FT05 | FCA12 | Host permission policy | Not run |
+
+The harness reports each case as native execution on disposable fixtures, a synthetic fixture such as a test double or synthetic stat result, or a static observation. A synthetic fixture result is not native acceptance. Results on synthetic Store records do not establish acceptance of real package builds or of platforms where the harness was not run.
+
+### Final review of exact-build verification and worker termination
+
+- **Exact-build verification.** `verify NAME BUILD-ID` checks the selected build's record, inventory, external runtimes, loader audit and exact runtime closure without reading the active profile. Other builds receive no inventory or runtime inspection. The lookup in `exact_build()` (`lib/removal.py`) reads every installation record of the same package through `Store.builds()` (`lib/store.py`). A structurally invalid record, an unprotected root or an unrecognized entry for another build of the same package therefore makes the lookup fail closed. The [operator guide](usage.md#cli) states that unsafe store paths and invalid installation records can block the lookup, so this is a documented limit, not a contract violation. No change under C08.
+- **Worker failure and interruption.** `spawn()` (`lib/kervlo.py`) starts each worker in a new session. On interruption it sends SIGTERM to the worker process group, waits up to 10 seconds, escalates to SIGKILL and then kills the remaining group members. On an ordinary nonzero exit it keeps the exit status and sends SIGTERM to the group once, without escalation. A descendant that ignores SIGTERM or leaves the session can therefore survive. The install collects failure diagnostics before scratch cleanup and reports a cleanup failure without replacing the original failure. build-test (`lib/build_test.py`) reports a descendant that keeps the output pipe open as a runner error, keeps the observed package outcome, and cannot signal a worker in its own session (R141). These are known limits. No change under C08.
+
+### Superseded Phase 3 and Phase 4 assumptions
+
+- The approved Dotfiles Phase 3 Design v1.4 in [Dotfiles #47](https://github.com/wonmin82/dotfiles/issues/47) superseded the legacy compatibility plan. [Dotfiles PR #48](https://github.com/wonmin82/dotfiles/pull/48) removes the tracked buildpkg implementation and leaves existing installations in place. User environment cutover and manual retirement of legacy installations are separate user-controlled operations under C12.
+- `kervlo shellenv` is implemented in [PR #4](https://github.com/wonmin82/kervlo/pull/4) for [Issue #3](https://github.com/wonmin82/kervlo/issues/3). It builds on Core and is verified statically under C06.
+- Integrate Core PR #2 first, retarget Shellenv PR #4 to `main` and verify it, then integrate PR #4 before Dotfiles PR #48. Clean up the three source branches after all integrations are confirmed. Record the outcomes and close the existing implementation issues under C11.
 
 ## Exclusions
 

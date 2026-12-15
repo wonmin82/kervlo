@@ -202,7 +202,7 @@ The trailing colon for an unset or empty `MANPATH` keeps the system default manu
 - Under `set -u`, an unset variable takes the `-z "${VAR-}"` branch, so the code never expands it without a default. Failed `[` tests are part of an `if` condition, so they do not trigger `set -e` when the variables are writable.
 - Zsh ties `PATH` to `path` and `MANPATH` to `manpath`. An existing unique attribute, such as `typeset -U path`, can remove duplicates when the code assigns the variable. The code does not change tied parameters, attributes or options.
 - Run `shellenv` before activating project tools such as mise so their paths stay first. `shellenv` does not manage precedence among other tools.
-- These properties come from the shell manuals and static review. Native acceptance is pending for dash, Bash 3.2, current Bash with `nocasematch`, Zsh pattern removal, and `nounset` and `errexit` (ST01–ST05 and ST09).
+- These properties come from the shell manuals and static review. Native acceptance was not run for dash, Bash 3.2, current Bash with `nocasematch`, Zsh pattern removal, or `nounset` and `errexit` (ST01–ST05 and ST09). The [Phase 4 plan](implementation-plan.md#shell-environment-acceptance-st01st36) records the static-only closeout policy.
 
 ### Validation and trust boundary
 

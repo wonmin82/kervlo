@@ -6,13 +6,13 @@ Recipe declarations under [packages](../packages/) are the inventory of versions
 
 The `provenance` field in each recipe points to the checksum record for the selected release asset, an upstream checksum file, or a corroborating distribution revision. GitHub release asset IDs expose SHA-256 metadata for a specific asset. CMake and OpenSSL use upstream checksum files attached to their exact releases. For Git, look up the exact filenames from the source and supplementary manual pins in the rolling [signed Kernel.org checksum manifest](https://www.kernel.org/pub/software/scm/git/sha256sums.asc). The [Git release tag](https://github.com/git/git/tree/v2.56.1) identifies the source release. Lua's rolling [upstream archive index](https://www.lua.org/ftp/) and a [fixed Homebrew revision](https://github.com/Homebrew/homebrew-core/blob/6f8bb23d08eee7b62663eb644cbb919f3026cfb0/Formula/l/lua.rb) identify the same release archive and SHA-256. A rolling index can change or lose historical entries. Preserve the reviewed version, archive name and digest in the recipe.
 
-Ninja, Vim and Cppcheck use the exact upstream tag archives identified in pinned Homebrew formula commits. Gettext's GNU archive is listed as a mirror for the same hash in its pinned formula. Ncurses and libssh2 use pinned FreeBSD distinfo where the upstream offers detached signatures without a comparable SHA-256 listing. Android Repo's launcher hash comes from a fixed /e/OS image revision for the exact Google Storage URL. Wget's SHA-256 comes from the maintainer's archived release announcement. GLib and Midnight Commander publish version-specific checksum files.
+Ninja, Vim and Cppcheck use the exact upstream tag archives identified in pinned Homebrew formula commits. Gettext's GNU archive is listed as a mirror for the same hash in its pinned formula. Ncurses and libssh2 use pinned FreeBSD distinfo where the upstream offers detached signatures without a comparable SHA-256 listing. Android Repo's launcher hash comes from a fixed /e/OS image revision for the exact Google Storage URL, and maintainer OpenPGP verification of those exact bytes is [recorded](#repo-265-maintainer-verification-record). Wget's SHA-256 comes from the maintainer's archived release announcement. GLib and Midnight Commander publish version-specific checksum files.
 
 Kervlo checks pinned SHA-256 digests at installation and on cache reuse. Maintainers verify Android Repo's detached launcher signature when registering or updating the pin. CMake and Git publish signed checksum manifests. Expat, libcurl, libevent, LLVM, Meson, OpenSSL, PCRE2, zlib, zstd, ncurses, libssh2 and Wget publish detached release signatures. For these sources Kervlo enforces the pinned SHA-256. This review did not verify those signatures with trusted release keys. Vim has a signed Git tag and uses the pinned distribution hash for archive bytes. The reviewed libffi, pkgconf, tmux and utf8proc release assets did not list detached signatures for the selected files. Main archives and supplementary inputs are both checked before extraction.
 
 ### Verify the Android Repo release pin
 
-The [official 2.65 release](https://gerrit.googlesource.com/git-repo/+/refs/tags/v2.65) identifies the version. The exact [launcher](https://storage.googleapis.com/git-repo-downloads/repo-2.65) and [detached signature](https://storage.googleapis.com/git-repo-downloads/repo-2.65.asc) are published by Google. The current pin in [repo.sh](../packages/repo.sh) comes from a [fixed /e/OS image revision](https://gitlab.e.foundation/e/os/docker-lineage-cicd/-/blob/d7edbf2cdc98be2acfadcaec53759dc7ab5513ba/Dockerfile.community). This records the expected checksum for the exact URL. **Maintainer OpenPGP verification of the launcher bytes is pending.** The Repo pin's release approval and Phase 2 closeout require that evidence.
+The [official 2.65 release](https://gerrit.googlesource.com/git-repo/+/refs/tags/v2.65) identifies the version. The exact [launcher](https://storage.googleapis.com/git-repo-downloads/repo-2.65) and [detached signature](https://storage.googleapis.com/git-repo-downloads/repo-2.65.asc) are published by Google. The current pin in [repo.sh](../packages/repo.sh) comes from a [fixed /e/OS image revision](https://gitlab.e.foundation/e/os/docker-lineage-cicd/-/blob/d7edbf2cdc98be2acfadcaec53759dc7ab5513ba/Dockerfile.community). This records the expected checksum for the exact URL. Maintainer OpenPGP verification of the exact launcher bytes passed on 2026-12-15. See the [Repo 2.65 maintainer verification record](#repo-265-maintainer-verification-record).
 
 When approving a new pin, confirm the signed release and full trusted fingerprint in Google's [AOSP signing instructions](https://source.android.com/docs/setup/start/requirements). Use that published fingerprint as the trust anchor when obtaining the public key. A keyserver is a delivery mechanism. Stop and investigate any disagreement in version, fingerprint, signature or digest.
 
@@ -46,6 +46,33 @@ Run this procedure as a maintainer with existing tools in a separate, authorized
 ```
 
 For a future version, use its exact artifact and signature URLs, verify the signer first, then derive and record the recipe SHA-256 from those exact verified bytes. Compare with any independently published digest and investigate mismatches before approving the pin. Record the version, both URLs, public-key source, full signing and primary fingerprints, SHA-256, verification outcome and date or review revision. This procedure applies to launcher approval. The upstream Repo client retains its separate verification of signed client releases during initialization and updates.
+
+### Repo 2.65 maintainer verification record
+
+The values below come from the maintainer verification that the user ran and reported on 2026-12-15. They are maintainer evidence supplied by the user. The implementation agent did not repeat the OpenPGP verification. The supplied output did not include the GnuPG version, so it is not recorded. Local temporary paths are omitted.
+
+| Field | Recorded value |
+| --- | --- |
+| Package and version | Android Repo 2.65 |
+| Verification time | 2026-12-15T14:05:27Z |
+| Artifact | <https://storage.googleapis.com/git-repo-downloads/repo-2.65> |
+| Detached signature | <https://storage.googleapis.com/git-repo-downloads/repo-2.65.asc> |
+| Public key retrieval | `hkps://keyserver.ubuntu.com` |
+| Trusted fingerprint source | [AOSP signing instructions](https://source.android.com/docs/setup/start/requirements) |
+| Trusted primary fingerprint | `8BB9AD793E8E6153AF0F9A4416530D5E920F5C65` |
+| Verified launcher SHA-256 | `1211b57b57e4122a9c546295a59b37d24068f1164d0e87bef096d5323c413e4f` |
+| Result | PASS, three valid signatures |
+| GnuPG version | Not recorded |
+
+| Signature algorithm | Signing key fingerprint | Signature digest |
+| --- | --- | --- |
+| DSA | `8BB9AD793E8E6153AF0F9A4416530D5E920F5C65` | SHA-1 |
+| RSA | `A34A13BE8E76BFF46A0C022DA2E75A824AAB9624` | SHA-512 |
+| EdDSA | `E1F9040D7A3F6DAFAC897CD3D3B95DA243E48A39` | SHA-512 |
+
+All three signatures chain to the trusted primary key. The DSA signing key is the primary key itself, and the RSA and EdDSA signing keys are bound to that primary key. The isolated keyring reported `TRUST_UNDEFINED`. That status reflects the keyring's trust database rather than the signature check. The primary fingerprint matched the one published in Google's AOSP instructions, which is the trust anchor for this procedure, so the warning is not a verification failure. The SHA-256 of the downloaded launcher equals the pin in [repo.sh](../packages/repo.sh).
+
+This record satisfies the R70 maintainer signature evidence for the Repo 2.65 pin under approved decision C01. The recipe version, URL, SHA-256, runtime dependencies, metadata schema, historical `signature` identity field and verification logic are unchanged. Installation still checks only the pinned SHA-256 and does not require GnuPG. Repo installation and execution, and the client's own verification during initialization and updates, are separate runtime acceptance items that remain pending.
 
 ## Features and activation
 
@@ -187,7 +214,26 @@ The field is empty by default. Use canonical, portable file paths and one colon 
 | P2-16 | [README](../README.md), [usage](usage.md), and this guide |
 | P2-17 | Local static verification results are recorded on the implementation PR at its checked revision. |
 | P2-18 | Git whitespace, Bash syntax, ShellCheck and Python syntax-only CI in [static-checks.yml](../.github/workflows/static-checks.yml). |
-| P2-19 | Single implementation PR for [Kervlo #1](https://github.com/wonmin82/kervlo/issues/1), with [Dotfiles #47](https://github.com/wonmin82/dotfiles/issues/47) referenced. |
+| P2-19 | Single implementation PR for [Kervlo #1](https://github.com/wonmin82/kervlo/issues/1), with [Dotfiles #47](https://github.com/wonmin82/dotfiles/issues/47) referenced. Final review, evidence consolidation and the remaining completion conditions follow the [Phase 4 completion policy](implementation-plan.md#phase-4-completion-policy-c01c12). |
+
+## Full-catalog build milestone
+
+Under approved decision C02, the user-reported build of the full catalog is accepted as a development milestone.
+
+| Field | Recorded value |
+| --- | --- |
+| Result | PASS (user-reported) |
+| Packages | 26/26, including LLVM |
+| Reported package build failures | 0 |
+| Report date | 2026-12-14 |
+| Git revision | Not recorded |
+| Operating system and architecture | Not recorded |
+| Python version | Not recorded |
+| Command | Not recorded |
+| Clean build or cache reuse | Not recorded |
+| Logs and result report | Not supplied |
+
+The milestone is not attributed to a specific revision, including the current branch head. It shows that the ordinary build paths succeeded in the reported environment. It does not establish every package feature, lifecycle operation, negative case or supported platform, and it does not replace the targeted native acceptance cases below. The failure reports in the following sections are historical. The milestone supersedes them only as build blockers.
 
 ## Native verification pending
 
@@ -200,7 +246,7 @@ The following work needs separate authorization and remains pending. Use disposa
 | R29 | All four native targets with the selected managed dependencies and host Python development files. Linux for LLDB. | Check Vim runtime and Lua/Python, tmux utf8proc, Cppcheck PCRE2 rules and data lookup, LLVM CPU OpenMP with normal and private libc++ drivers, Polly, and Linux LLDB with its native server. | Pending |
 | R30 | All four native targets and isolated alternate interpreter or library builds for negative tests. | Compare loader choices with the audited files. On Linux test missing strong and weak version nodes on the exact providers. On both OSes confirm stable Perl and Python launcher paths, reject changed declared host files, and check Vim's shared Python ABI. Exercise CMake HTTPS, Git HTTPS and SSH, Wget TLS, MC SFTP and Android Repo client release verification with test credentials and endpoints. | Pending |
 | R31 | All four native targets with multiple verified independent builds and profiles in a disposable store. | Check install, exact reuse, verify, activation, rollback, reference-protected removal, cleanup and recovery after an interruption or profile damage. Confirm failed operations preserve the old activation and unmanaged data. | Pending |
-| ST01–ST36 | Disposable non-root macOS and Linux accounts on ARM64 and x86-64 with POSIX sh or dash, Bash 3.2, current Bash and Zsh. ST31–ST36 also need the Phase 3 Dotfiles implementation. | Run the [shell environment acceptance cases](implementation-plan.md#shell-environment-acceptance-st01st36) for `kervlo shellenv`. | Pending |
+| ST01–ST36 | Disposable non-root macOS and Linux accounts on ARM64 and x86-64 with POSIX sh or dash, Bash 3.2, current Bash and Zsh. ST31–ST36 also need the Phase 3 Dotfiles implementation. | Run the [shell environment acceptance cases](implementation-plan.md#shell-environment-acceptance-st01st36) for `kervlo shellenv` if separately authorized. | Not run under Phase 4 |
 
 - **R30.** In a disposable environment with multiple packages sharing Python or Perl, change the interpreter, shared library, module or symlink target and check that the affected builds fail exact fingerprint verification. Verify an unchanged build independently, including a build of the same package where available.
 - **R31.** Deactivate one package, several packages in a single switch, and all active packages to leave an empty profile. Try missing, malformed, duplicate and inactive names, including requests with some valid names. Confirm that each rejected request or failed retained dependency check leaves the previous activation intact. Deactivate all packages affected by a shared runtime change and reinstall them. Confirm the previous profile still protects its builds and dependencies. Interrupt a switch before and after the active-link replacement and check that the visible profile is complete. Verify a specific build ID under a read-only lock with a different invalid build and damaged activation present, then confirm that no profile or install record changed.
@@ -282,7 +328,7 @@ kervlo install vim
 kervlo install mc
 ```
 
-Once maintainer signature evidence for Repo 2.65 has been recorded, retest with the old environment variables unset.
+Maintainer signature evidence for Repo 2.65 is now [recorded](#repo-265-maintainer-verification-record). Retest with the old environment variables unset.
 
 ```sh
 (
@@ -297,7 +343,7 @@ Once maintainer signature evidence for Repo 2.65 has been recorded, retest with 
 | R67 | On Ubuntu ARM64 and macOS, check that an unavailable Perl is diagnosed by `doctor libcurl` and that a safe Perl is visible in the worker PATH. Confirm manual rendering, verify the exact installed libcurl build, and check Git over HTTPS. |
 | R68 | Confirm `sleep` is visible to configure and Make in the native worker. Rebuild wide ncurses and verify tmux, Vim and Midnight Commander with their selected features. Check another Autotools recipe using the shared worker tools. |
 | R69 | Confirm Wget configure accepts its flags, leaves IRI/IDN and Metalink/GPGME disabled, and selects the managed OpenSSL, zlib and PCRE2. Verify HTTPS and regex operation. |
-| R70 | Record the launcher signature and checksum verification first. Check Repo installation and version reporting with the old signature variables unset. Compare upstream client verification during initialization. In a disposable cache, confirm checksum mismatch rejection. Inspect old installation records with a historical signature and with a null value. |
+| R70 | The launcher signature and checksum verification are [recorded](#repo-265-maintainer-verification-record). Check Repo installation and version reporting with the old signature variables unset. Compare upstream client verification during initialization. In a disposable cache, confirm checksum mismatch rejection. Inspect old installation records with a historical signature and with a null value. |
 | R71 | Inspect curl's compile commands for managed include paths through `CPPFLAGS`. Verify C/C++ headers, optimization, prefix maps and linker search roots. Continue adapter checks for CMake, Meson, Git and custom Make consumers, and record LLVM stage and nested build results separately. |
 | R72 | Run `openssl version -a` and `openssl list -providers` using the exact OpenSSL installation, and exercise TLS with certificate and hostname verification against a test endpoint. Inspect `OPENSSLDIR`, `MODULESDIR` and engine locations and confirm resource lookup after scratch is gone. |
 | R73 | Check tmux with its exact libevent build. Assess the private `event_rpcgen.py` separately by invoking it with a compatible Python on a test RPC definition and checking the generated sources. Confirm no public export or managed consumer needs a PATH-resolved Python for the helper. |
@@ -335,7 +381,7 @@ Wget 1.25.0 generates `wget.pod` with the bundled Perl converter and renders `wg
 
 | Native follow-up | Checks in disposable non-root Linux and macOS environments |
 | --- | --- |
-| R84–R85 | Rebuild libcurl first. Record the actual `curl-config --configure`, `--cflags` and `--libs` output. Check retained flags and dependency prefixes, use pkg-config and the library after scratch removal, then retest Git HTTPS and Repo installation/client verification. Repo still needs separate maintainer signature evidence. |
+| R84–R85 | Rebuild libcurl first. Record the actual `curl-config --configure`, `--cflags` and `--libs` output. Check retained flags and dependency prefixes, use pkg-config and the library after scratch removal, then retest Git HTTPS and Repo installation/client verification. The separate Repo maintainer signature evidence is [recorded](#repo-265-maintainer-verification-record). |
 | R86–R91 | Build Vim with and without C Shell. Check warning scope, helper bytes and mode, Python 3 and Lua. Install and remove the optional interpreter between checks and confirm the same build ID. In isolation, verify dangling or unsafe interpreter rejection, required and optional scripts sharing a missing interpreter, schema 1–4 compatibility, reuse, activation, rollback and transitive verification. |
 | R92–R95 | Check missing Perl and `pod2man` diagnostics before starting a Wget build. Verify the real man page, existing Info handling, HTTPS and regex features. Exercise missing export and forbidden-path diagnostics. |
 | Prior native retests | Keep R74–R83 cases for MC help and SFTP, tmux parser and Unicode, and worker Python aliases. Keep the earlier loader, package, lifecycle and recovery cases above. |
@@ -368,7 +414,7 @@ The later logs also report an informational path in `libcurl.so.4.8.0`. Curl's v
 | R100–R102 | Observe an offline build with user Cargo settings and caches present and a private worker HOME. Confirm the workspace archive, Make job budget, Rust-enabled binaries, native ABI and exact zlib/libcurl selection. Check actual provenance and repeat verification/reuse after removing Rust from the disposable environment. Exercise exact activation and rollback. | Pending |
 | R103–R105 | Check Git HTTPS, manuals, Perl helpers and `git p4` in Python 3-only and mixed-Python environments. Test Perforce use separately. Confirm Git's normal operations without Perforce. | Pending |
 | R106 and R72 | Capture the actual libcurl and OpenSSL string and binary section, distinguish build diagnostics from CA or loader inputs, and test certificate/resource lookup and HTTPS after the scratch trees are removed. | Pending |
-| Downstream and prior checks | Install Repo, initialize and verify the client, and record the maintainer's signature evidence for Repo 2.65. Retain the earlier R01–R96 native cases. | Pending |
+| Downstream and prior checks | Install Repo, initialize and verify the client. The maintainer's signature evidence for Repo 2.65 is [recorded](#repo-265-maintainer-verification-record). Retain the earlier R01–R96 native cases. | Pending |
 
 ### Integrated Git and build-test retest
 
@@ -378,7 +424,7 @@ On a disposable non-root host, use `kervlo doctor git`, `kervlo build-test git r
 
 | Scope | Pending native verification |
 | --- | --- |
-| Git and Repo | Check actual Rust selection, managed curl-config output and HTTP helper link, Cargo patch with no fuzz, activation, Git HTTPS, manuals, helpers and optional Python 3 git-p4. Install Repo and verify its client separately. Keep maintainer signature evidence for Repo 2.65 pending. |
+| Git and Repo | Check actual Rust selection, managed curl-config output and HTTP helper link, Cargo patch with no fuzz, activation, Git HTTPS, manuals, helpers and optional Python 3 git-p4. Install Repo and verify its client separately. Maintainer signature evidence for Repo 2.65 is [recorded](#repo-265-maintainer-verification-record). |
 | Rust discovery | Cover system, Homebrew, activated rustup and mise and explicit real binary paths. Check unsafe group-writable ancestors, PATH shadowing, mismatched pairs and unresolved shims. Verify exact reuse without Rust. |
 | Optional diagnostics | Compare default and requested scanning with the same build inputs. Check chunk boundaries, escaping and the report limit. Identify the actual OpenSSL/libcurl strings and check CA, provider, TLS and resource lookup after scratch cleanup. |
 | Test execution and recovery | Cover catalog selection, dependencies and disabled recipes, independent run stores, a failed attempt followed by a successful dependency retry inside another install, activation failures, raw logs, write failures, source changes, Ctrl+C, SIGTERM and workers retaining output pipes. Confirm partial events and summaries reflect actual results. |
@@ -389,13 +435,13 @@ The implementation and static checks do not establish native build completion, r
 
 Run `kervlo build-test cmake` and optionally repeat with `--diagnostics` in a separate disposable run. Check bootstrap, configure, CMake, CTest and CPack publication and activation. On Linux, use `readelf -d` on the actual retained executables and check `NEEDED` for `libidn2.so.0` and other unexpected host libraries. Inspect configured OpenSSL paths and link commands, verify ordinary HTTP/HTTPS and TLS, and test the consumer path with `kervlo build-test zstd`.
 
-Cover failed child creation, normal nonzero exit, provenance or source failure after an observed result, replaced Store/cache roots, active interruption and interruption during both summary publications. Confirm attempt counts, durations, report and console failure handling, and the source/execution fingerprint distinction. These cases, earlier Git and Repo tests, runtime acceptance, and Repo 2.65 maintainer signature evidence remain pending.
+Cover failed child creation, normal nonzero exit, provenance or source failure after an observed result, replaced Store/cache roots, active interruption and interruption during both summary publications. Confirm attempt counts, durations, report and console failure handling, and the source/execution fingerprint distinction. These cases, earlier Git and Repo tests and runtime acceptance remain pending.
 
 ### Wget UUID and LLVM toolchain retests
 
 On a non-root disposable host with libuuid development files, run `kervlo build-test wget`. Check configure output, actual ELF `NEEDED` entries, HTTPS validation, FTP and ordinary download behaviors, manuals, and compressed and uncompressed WARC archives with valid record identifiers. On macOS inspect the actual SDK linkage and available UUID implementation. These runs remain pending.
 
-On Linux, run `kervlo doctor llvm` and `kervlo build-test llvm`. Capture the selected GCC/G++ and check Stage 1, Stage 2/3 compiler identification and linking, and nested builtins, compiler-rt, libc++, libc++abi, libunwind and OpenMP. Use the actual published `clang++` to observe GCC selection and includes, then build and run a small host-libstdc++ program and repeat with the private libc++ helper. Check activation links, explicit GCC overrides, target-qualified and separate cross targets, and resource lookup. Include x86-64 with older complete and newer incomplete GCC, an incomplete selected pair, mismatched compilers and native ARM64. Follow the existing Apple SDK checks on macOS ARM64 and x86-64. Preserve the earlier LLVM, Wget and Repo acceptance and Repo signature evidence as pending.
+On Linux, run `kervlo doctor llvm` and `kervlo build-test llvm`. Capture the selected GCC/G++ and check Stage 1, Stage 2/3 compiler identification and linking, and nested builtins, compiler-rt, libc++, libc++abi, libunwind and OpenMP. Use the actual published `clang++` to observe GCC selection and includes, then build and run a small host-libstdc++ program and repeat with the private libc++ helper. Check activation links, explicit GCC overrides, target-qualified and separate cross targets, and resource lookup. Include x86-64 with older complete and newer incomplete GCC, an incomplete selected pair, mismatched compilers and native ARM64. Follow the existing Apple SDK checks on macOS ARM64 and x86-64. Preserve the earlier LLVM, Wget and Repo acceptance as pending.
 
 ### LLVM target-object audit retest (R180–R187)
 
@@ -480,4 +526,4 @@ Confirm that the owner's UID and the process's primary GID match the file, and c
 | Group becomes shared after installation, or a recorded file/target fingerprint changes | Membership alone does not change this permission decision. A fingerprint mismatch still blocks verify, reuse, activation or rollback as applicable. |
 | Group-writable managed Store/cache or system ABI provider, or invalid inventory | Existing rejection. Preserve native ELF/Mach-O checks, the LLVM CRT rule, build-test isolation and reference-protected removal. |
 
-Native cases on Linux and macOS ARM64 and x86-64 remain pending. The previous LLVM and other native retests and Repo 2.65 maintainer signature evidence also remain pending.
+Native cases on Linux and macOS ARM64 and x86-64 remain pending. The previous LLVM and other native retests also remain pending.

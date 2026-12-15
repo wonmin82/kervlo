@@ -6,7 +6,7 @@ The name **Kervlo** combines *carve* and *loom*: carving represents shaping soft
 
 The Phase 2 implementation targets native macOS and glibc Linux on ARM64 and x86-64. Installation, activation, ABI compatibility, and runtime behavior still require native verification. The [package guide](docs/packages.md) records version-specific checksum provenance, restored legacy features and remaining platform limits.
 
-Every source is checked against its pinned SHA-256 at install time. Maintainers verify the Android Repo launcher signature when reviewing its pin. The existing Repo 2.65 pin has checksum provenance, and its maintainer signature evidence is pending. See the [verification procedure](docs/packages.md#verify-the-android-repo-release-pin).
+Every source is checked against its pinned SHA-256 at install time. Maintainers verify the Android Repo launcher signature when reviewing its pin. The Repo 2.65 pin has checksum provenance, and maintainer OpenPGP verification of its exact launcher bytes passed on 2026-12-15. See the [verification procedure and record](docs/packages.md#verify-the-android-repo-release-pin).
 
 Run the CLI from a stable checkout or explicitly link it into your local command directory.
 
@@ -37,11 +37,11 @@ fi
 unset _kervlo_env
 ```
 
-A generator failure leaves `PATH` and `MANPATH` unchanged because its output is not evaluated. An evaluation failure, such as a readonly variable, can leave them partly updated, and Kervlo does not roll them back. The shorter `eval "$(kervlo shellenv)"` cannot detect a failed command, because `eval` succeeds on empty input. See the [shell environment guide](docs/usage.md#shell-environment) for script and Bash or Zsh function forms, failure handling and limits. `shellenv` has static verification only, and its native shell, lifecycle and cross-platform acceptance is pending.
+A generator failure leaves `PATH` and `MANPATH` unchanged because its output is not evaluated. An evaluation failure, such as a readonly variable, can leave them partly updated, and Kervlo does not roll them back. The shorter `eval "$(kervlo shellenv)"` cannot detect a failed command, because `eval` succeeds on empty input. See the [shell environment guide](docs/usage.md#shell-environment) for script and Bash or Zsh function forms, failure handling and limits. `shellenv` received static verification under Phase 4. Native shell, lifecycle and cross-platform acceptance (ST01–ST36) was not run.
 
 The optional CLI link is `~/.local/bin/kervlo`. The [operator guide](docs/usage.md) covers host prerequisites, commands, recovery, and the Midnight Commander helper.
 
-Kervlo works independently of [Dotfiles](https://github.com/wonmin82/dotfiles). The [implementation plan](docs/implementation-plan.md) specifies the phase requirements. [Issue #1](https://github.com/wonmin82/kervlo/issues/1) tracks Kervlo, [Issue #3](https://github.com/wonmin82/kervlo/issues/3) tracks the `shellenv` interface and [Dotfiles #47](https://github.com/wonmin82/dotfiles/issues/47) tracks shell integration.
+Kervlo works independently of [Dotfiles](https://github.com/wonmin82/dotfiles). The [implementation plan](docs/implementation-plan.md) records the Phase 4 completion policy and verification limits. [Issue #1](https://github.com/wonmin82/kervlo/issues/1) tracks Kervlo, [Issue #3](https://github.com/wonmin82/kervlo/issues/3) tracks the `shellenv` interface and [Dotfiles #47](https://github.com/wonmin82/dotfiles/issues/47) tracks shell integration.
 
 ## License
 
