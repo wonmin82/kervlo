@@ -27,8 +27,8 @@ from rust_tools import RUST_TOOLS, check_cargo_config, rust_toolchain
 from source import archive, digest, engine_digests, extract, https, metadata, patch_path
 from store import (
     ID, NAME, RECORD, VERSION, Store, checked, confined, directory, exists,
-    exports, external_requirements, identity_hash, inventory, matches, mode_safe_home, optional_interpreters, ref,
-    require, token, write_data, managed_root,
+    exports, external_requirements, identity_hash, inventory, matches, mode_safe_home, optional_interpreters,
+    public_paths, ref, require, token, write_data, managed_root,
 )
 
 
@@ -46,6 +46,32 @@ RECIPE_FIELDS = {"version", "url", "sha256", "adapter", "upstream", "tag_pattern
                  "disabled", "python_min", "perl_min", "native", "provenance"}
 RECIPE_LISTS = {"build", "runtime", "external", "optional_interpreters", "host",
                 "bin", "man", "helpers", "wrappers", "patch", "extra"}
+SHELLS = ("sh", "bash", "zsh")
+# Evaluated by the caller's shell. It prepends each public path only when no component equals it exactly.
+# `test` string equality and prefix/suffix removal stay case-sensitive under Bash nocasematch, unlike `case`.
+# Pattern operands hold the path unquoted so the leading `*` remains a wildcard; shellenv() rejects any
+# path character that is special in POSIX, Bash or Zsh patterns.
+SHELLENV = """\
+if [ -z "${{PATH-}}" ] || {{
+    [ "$PATH" != {path} ] &&
+    [ "$PATH" = "${{PATH#{path_pattern}:}}" ] &&
+    [ "$PATH" = "${{PATH%:{path_pattern}}}" ] &&
+    [ "$PATH" = "${{PATH#*:{path_pattern}:}}" ]
+}}; then
+    PATH={path}${{PATH:+":$PATH"}}
+fi
+
+if [ -z "${{MANPATH-}}" ] || {{
+    [ "$MANPATH" != {manual} ] &&
+    [ "$MANPATH" = "${{MANPATH#{manual_pattern}:}}" ] &&
+    [ "$MANPATH" = "${{MANPATH%:{manual_pattern}}}" ] &&
+    [ "$MANPATH" = "${{MANPATH#*:{manual_pattern}:}}" ]
+}}; then
+    MANPATH={manual_prefix}"${{MANPATH-}}"
+fi
+
+export PATH MANPATH
+"""
 
 
 def system_tool(name):
@@ -762,6 +788,32 @@ def install_cli(home):
     print(destination)
 
 
+def shell_literal(value):
+    return "'" + value.replace("'", "'\\''") + "'"
+
+
+def write_stdout(data):
+    """Write directly to the descriptor so a failed write is not retried by buffered flushing at exit."""
+    require(sys.stdout is not None, "standard output is unavailable")
+    fd = sys.stdout.fileno()
+    view = memoryview(data)
+    while view:
+        written = os.write(fd, view)
+        require(written > 0, "standard output accepted no data")
+        view = view[written:]
+
+
+def shellenv(home):
+    """Return the same POSIX code for every supported shell after the read-only public path check."""
+    executable, manual = (str(path) for path in public_paths(home))
+    for path in (executable, manual):
+        # The validated HOME characters are literal in every supported shell's patterns.
+        require(re.fullmatch(r"/[A-Za-z0-9_./+-]+", path), f"unsupported characters for shell pattern matching: {path}")
+    return SHELLENV.format(path=shell_literal(executable), path_pattern=executable,
+                           manual=shell_literal(manual), manual_pattern=manual,
+                           manual_prefix=shell_literal(f"{manual}:"))
+
+
 def needs_native(package):
     return package["adapter"] != "script" and package.get("native") != "no"
 
@@ -926,8 +978,19 @@ def arguments():
         "verify": "check one exact build or all builds of a package and their runtime dependencies",
         "clean": "clear managed cache and interrupted scratch data",
         "install-cli": "link this checkout at ~/.local/bin/kervlo",
+        "shellenv": "print shell code that adds the active public paths to PATH and MANPATH",
     }.items():
         child = commands.add_parser(command, help=help_text, description=help_text)
+        if command == "shellenv":
+            child.add_argument("shell", metavar="SHELL", nargs="?", default="sh", choices=SHELLS,
+                               help="target shell: sh (default), bash or zsh; each receives the same POSIX code")
+            child.epilog = ("Evaluate the generated code only if shellenv exits with status 0. Generation failure "
+                            "and evaluation failure are separate conditions: a failed generator changes nothing, "
+                            "while a failed evaluation can leave PATH or MANPATH partly updated. The short form "
+                            'eval "$(kervlo shellenv)" can hide a generator failure because eval accepts empty '
+                            "input. See docs/usage.md for status-aware script and startup forms. An existing "
+                            "exact entry keeps its position. The command creates no files and changes no Kervlo "
+                            "state.")
         if command == "doctor":
             child.add_argument("name", metavar="NAME", nargs="?")
         if command in ("install", "upgrade", "activate", "rollback", "verify"):
@@ -988,6 +1051,10 @@ def main():
             "Python 3.9 or a newer Python 3 release is required")
     args = arguments()
     command = args.command
+    if command == "shellenv":
+        # Validate and build the complete code before writing it, without host, Store or toolchain probes.
+        write_stdout(shellenv(mode_safe_home()).encode("ascii"))
+        return 0
     host = host_platform()
     overrides = job_overrides(args) if command in ("install", "upgrade", "doctor", "build-test") else None
     if command == "doctor":

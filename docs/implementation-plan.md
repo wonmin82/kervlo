@@ -71,6 +71,7 @@ Default layout:
 | `kervlo purge` | Remove all installations and inactive history and clear managed caches while preserving roots, markers, the lock inode and the CLI |
 | `kervlo verify NAME [BUILD-ID]` | Inspect all installed builds of a package or one exact build and its runtime dependencies |
 | `kervlo clean`, `kervlo clean --release-rollback` | Clean managed download/work/staging data or explicitly release inactive rollback profiles |
+| `kervlo shellenv [sh\|bash\|zsh]` | Read-only POSIX code that adds the stable public paths to `PATH` and `MANPATH` after lightweight validation. See [Shell environment interface](#shell-environment-interface-issue-3) |
 | `kervlo --help` | Document arguments, defaults, errors and exit codes |
 
 Provide a user-authorized CLI installation method (e.g. a checked link to a stable checkout), preserving existing `~/.local/bin/kervlo` if unmanaged. No automatic deployment or shell edits.
@@ -144,9 +145,140 @@ All twelve requirements below are deferred. They describe a future compiler pack
 | ML11 | Preserve install, reuse, verify, activate, rollback, deactivate, remove, reference protection and build-test behavior. Keep target objects private and preserve native activation regardless of optional runtime availability. |
 | ML12 | Verify native x86-64 and combined i386/x86-64 builds with complete and incomplete prerequisites. Check C/C++ objects, executable links and supported execution, target CRT/builtins, sanitizers, coverage/profiling, archives and shared runtime closure. Cover bad architecture/ABI and regressions in native ELF, ARM64, macOS and lifecycle operations. |
 
+### Shell environment interface (Issue #3)
+
+[Issue #3](https://github.com/wonmin82/kervlo/issues/3) approves Shell Environment Integration Design v1.1 (2026-12-14), including decisions SE01–SE18 and review findings SER01–SER16. It is a separate Phase 2 follow-up to the core implementation in #1 and #2. `kervlo shellenv [sh|bash|zsh]` is a read-only interface for the stable public paths `~/.local/kervlo/active/bin` and `~/.local/kervlo/active/share/man`. Kervlo owns this interface and validates its managed path structure. Dotfiles owns startup sequencing, overall command precedence, Homebrew and mise integration, user overrides and legacy migration. The [operator contract](usage.md#shell-environment) documents the delivered behavior.
+
+`lib/kervlo.py` adds the subcommand, an early return after argument parsing and before host detection, and the generator. `lib/store.py` adds the shared active-link format check and a lock-free structural check of the public profile directories. `Store.active()` keeps its full profile verification. The change leaves `bin/kervlo`, recipes and pins, `lib/build.sh`, `lib/audit.py`, `lib/build_test.py`, `lib/resources.py`, metadata schemas, identity policy, build isolation, lifecycle behavior and Dotfiles unchanged. Additional shells, caches, launcher optimizations, separate engine and CLI fingerprints, an LLVM shared jobserver, multilib, catalog and versioning changes and legacy removal remain deferred.
+
+The user reported successful builds of all 26 existing packages, including LLVM, at an earlier revision. That report is not evidence for the shellenv revision. Its exact build-test revision, platform coverage and full runtime acceptance remain tracked separately, and shellenv does not require an automatic rebuild of every package. The [Repo launcher maintainer evidence](packages.md#repo-265-maintainer-verification-record) and Core waiver are recorded separately from Shellenv verification.
+
+| Decision | Final policy | Implementation |
+| --- | --- | --- |
+| SE01 C | Python generates evaluation-time shell code | The generated code reads `PATH` and `MANPATH` when the caller's shell evaluates it. The engine runs with the launcher's isolated system `PATH` and receives no `MANPATH`. The caller's `PATH` value reaches it only as `KERVLO_RUST_PATH` for Rust discovery, which `shellenv` does not read. |
+| SE02 A | `sh`, `bash` and `zsh`, with `sh` as the default | Exact argparse choices. Every choice receives the same POSIX code. Other shells, extra arguments and unknown options are usage errors. |
+| SE03 A | `PATH` and `MANPATH` only | The code assigns and exports only these two variables. |
+| SE04 B | Prepend when absent and keep an existing position | `test` string equality with prefix and suffix removal detects an exact, case-sensitive colon-delimited component before each prepend. This implements the approved SPR04 option B in place of the earlier `case` test. |
+| SE05 A | Prevent only new duplicates | Existing duplicates and unrelated components are left alone. |
+| SE06 A | Preserve existing path components | Relative, nonexistent and empty components keep their text and order. An unset or empty `PATH` becomes the Kervlo path alone. |
+| SE07 A | Preserve `MANPATH` colon and default-lookup markers | An unset or empty `MANPATH` becomes `K:`. Otherwise `K:` precedes the original string. |
+| SE08 A | Stable paths when the Store is absent | No directory or file is created. |
+| SE09 A | Stable paths without an active profile | An absent `active` link yields the same paths. |
+| SE10 revised A | Validate HOME, the managed root and the lightweight active structure | `mode_safe_home()` and `managed_root()` without creation, where only a missing entry counts as absent. Each attempt then opens HOME, `~/.local` and the private store root through parent-relative descriptors and reads the marker and active link through them. It holds every directory with its first validated stat until a final check of identity, type, owner and mode. At most three attempts run. |
+| SE11 B | Dotfiles invokes shellenv only when needed | Documented downstream contract. |
+| SE12 revised A | Respect startup order, inherited project tools and user overrides | Documented downstream contract. Shellenv keeps existing positions. |
+| SE13 A | Use the official CLI link for automatic Dotfiles integration | Documented downstream contract. |
+| SE14 revised A | Preserve the environment on generator failure and distinguish evaluation failure | Failed validation prints no code, so a generator failure leaves `PATH` and `MANPATH` unchanged when its output is not evaluated. An evaluation failure can leave them partly updated, with no rollback. Output is written unbuffered so a write error keeps status 1. The documentation gives status-aware script, startup and function forms. |
+| SE15 A | Preserve the engine-wide fingerprint | Engine digest coverage is unchanged. Later installs and upgrades can receive new build IDs. |
+| SE16 B | Independent stacked PR | Branch `codex/3-add-shellenv` targets `codex/1-implement-kervlo` while #2 is open. |
+| SE17 A | Existing static-only policy | Static checks only. Native acceptance remains pending. |
+| SE18 A | Keep legacy buildpkg until an authorized migration | No legacy changes. |
+
+| Review | Disposition |
+| --- | --- |
+| SER01 | Lightweight active-path validation without the full profile or installation scan. |
+| SER02 | Documented trust boundary: a shell that inherits the paths skips the generator and does not revalidate the store. |
+| SER03 | Homebrew ordering, `path_helper` and the current Homebrew prepend are Dotfiles responsibilities. |
+| SER04 | Dotfiles protects inherited mise and project paths and user overrides. Shellenv identifies no tools. |
+| SER05 | Shellenv preserves `MANPATH` markers. Dotfiles handles `MANPATH` apart from directory filtering. |
+| SER06 | Independent stacked PR. Hosted CI stays pending until retargeting to `main`, without workflow changes. |
+| SER07 | An unset or empty `PATH` becomes the Kervlo path alone, with the documented effect on command search. |
+| SER08 | The optional CLI link and manual public path configuration remain compatible. |
+| SER09 | Generation and evaluation failures are distinguished, including partial application. |
+| SER10 | POSIX syntax without option, `IFS` or attribute changes. Zsh tied and unique parameters are documented. Exact matching avoids `case`, so Bash `nocasematch` does not apply (SPR04 option B). |
+| SER11 | Python startup cost remains. Invocation-count goals are structural, and timing awaits approved measurement. |
+| SER12 | Existing exact builds and records are preserved. The engine fingerprint impact is documented. |
+| SER13 | Early dispatch before host detection. Code emission is not a claim of native build support. |
+| SER14 | Stable CLI choices validated by argparse. |
+| SER15 | The output contract is semantic. Whitespace, line count and syntax are not an API. |
+| SER16 | Static checks SV01–SV20 and native acceptance ST01–ST36 below. |
+
+#### Shell environment verification
+
+Static verification follows AGENTS.md. The shellenv PR records the exact commands, checked revision, results and skipped checks. A native case never passes on the strength of source inspection.
+
+| ID | Static review or check |
+| --- | --- |
+| SV01–SV04 | Python 3.9 AST parsing, in-memory compilation without imports, launcher isolation, CLI arguments and exit statuses |
+| SV05–SV08 | POSIX syntax of the rendered template, safe quoting, exact `PATH` matching, `MANPATH` and complex colons |
+| SV09–SV13 | HOME, managed root and active validation, unchanged full `Store.active()` checks, read-only operation without network access or toolchain probes |
+| SV14–SV17 | Existing CLI regression review, Git whitespace, commit messages and hosted static CI |
+| SV18–SV20 | Documentation and interface consistency, unchanged identity and schema policies, target-relative PR scope |
+
+Shellenv PR #4 was originally stacked on Core PR #2. Core was integrated first, and Shellenv was retargeted to `main`. The target-relative review and required hosted static checks are recorded in [PR #4](https://github.com/wonmin82/kervlo/pull/4).
+
+A standalone Python model of the POSIX `test` and prefix and suffix removal rules checks the generated matching condition against the colon-delimited containment rule. It models the documented semantics and does not evaluate shell code.
+
+Static shell checks must not run startup files. Before running a checker, confirm from its documentation that the invocation reads none, and remove inherited startup variables. A non-interactive `dash -n` under `env -i` reads neither `ENV` nor a profile. A non-interactive `bash --norc --noprofile -n` under `env -i` has no `BASH_ENV` and reads no startup file. ShellCheck parses without running a shell. Zsh always sources `/etc/zsh/zshenv`, even with `-f`, so `zsh -n` is not run and its syntax check stays pending for native acceptance. An earlier `zsh -n` check on the PR branch sourced the reviewer's `~/.zshenv`, and the following `zsh -f -n` checks sourced the system `/etc/zsh/zshenv`. The PR records those runs.
+
+#### Shellenv PR review (SPR01–SPR15)
+
+The second review added SPR10–SPR15 and approved option B for SPR04. SPR10–SPR12 complete SPR02, SPR13 completes SPR03, and SPR14 and SPR15 complete SPR06. Option B changes how exact matching is implemented, not the public CLI or its usage.
+
+| Review | Priority | Finding | Disposition |
+| --- | --- | --- | --- |
+| SPR01 | High | Absence and lookup failures were indistinguishable | Resolved in code. `lookup()` treats only a missing entry as absent, and `managed_root()` and the shellenv checks use it. Native verification is pending under ST18 and ST19. |
+| SPR02 | Medium | Directory identities were not rechecked against the active link | Resolved in code, then completed by SPR10–SPR12. Descriptors from HOME to `share/man` stay open with their first validated stat until a final check against the current entry and the held descriptor. Native verification is pending under ST18–ST22. |
+| SPR03 | Medium | Initial active reads were outside the retry | Resolved in code, then completed by SPR13. Each attempt starts again from HOME and reads the link with lstat, `readlink` and lstat. Native verification is pending under ST21. |
+| SPR04 | Medium | Bash `nocasematch` made the earlier `case` test case-insensitive | Resolved in code with the approved option B. `test` string equality and prefix and suffix removal replace `case`. The public CLI and its usage did not change. Native verification is pending under ST02–ST05, ST09, ST10, ST12 and ST13. |
+| SPR05 | Medium | A buffered stdout failure could change status 1 to 120 at exit | Resolved in code. Output is written unbuffered to the descriptor, looping over short writes. Native verification is pending under ST28. |
+| SPR06 | Medium | Usage examples could hide generator or evaluation failure | Resolved in documentation and CLI help, then completed by SPR14 and SPR15. |
+| SPR07 | Low | Static checks ran shell startup files | Resolved in procedure. dash and bash checks run under `env -i` without startup files. The zsh syntax check is not run. |
+| SPR08 | Low | Launcher isolation was described inaccurately | Resolved in documentation. The caller's `PATH` reaches the engine only as `KERVLO_RUST_PATH`, which `shellenv` does not read. |
+| SPR09 | Low | Downstream retry after a failed invocation was undefined | Resolved in the documented Dotfiles contract. Phase 3 verifies it under ST35 and ST36. |
+| SPR10 | Medium | An inactive store succeeded without rechecking the private root | Resolved in code. The final check also runs for an absent `~/.local`, an absent store and an inactive store, so the private root is revalidated in every state. Native verification is pending under ST16 and ST18. |
+| SPR11 | Medium | The final check did not compare with the first validated stat | Resolved in code. Each held directory compares its first stat, the current entry and the descriptor for device, inode, type, owner and mode. A valid change is retried and an unsafe one fails. Native verification is pending under ST20. |
+| SPR12 | Medium | Parent paths and the descriptor marker check were incomplete | Resolved in code. HOME, `~/.local` and the store root are opened through parent-relative descriptors. The marker policy is applied to the opened file, and the entry is rechecked after reading. Native verification is pending under ST18 and ST19. |
+| SPR13 | Low | The retry scope did not match the documented contract | Resolved in code and documentation. Only an observed change in the recorded state retries, with fresh descriptors from HOME and at most three attempts. Unsafe permissions, invalid markers, malformed links and access or I/O errors fail. Native verification is pending under ST21 and ST22. |
+| SPR14 | Low | The help example neither propagated failure nor cleaned up | Resolved in CLI help and documentation. The help states the evaluation rule and points to the status-aware forms in the operator guide. Native verification is pending under ST28. |
+| SPR15 | Low | Environment-preservation wording contradicted partial evaluation | Resolved in documentation. A generator failure leaves the variables unchanged when its output is not evaluated, and an evaluation failure may leave them partly updated, with no rollback. Phase 3 verifies it under ST35. |
+
+#### Shell environment acceptance (ST01–ST36)
+
+Under C06 and C11, Shellenv closeout uses static verification and mandatory hosted checks. ST01–ST36 were not run and remain unverified. Future native execution requires approved disposable environments. ST31–ST36 also require the Phase 3 Dotfiles integration. Static review covers the logic, syntax and control flow behind ST01–ST05, ST08–ST13, ST15–ST22 and ST28.
+
+| ID | Acceptance case | Status |
+| --- | --- | --- |
+| ST01 | POSIX sh and dash | Not run |
+| ST02 | Bash 3.2. Sub-case: prefix and suffix removal and exact matching (SPR04) | Not run |
+| ST03 | Current Bash. Sub-case: exact matching with `nocasematch` enabled (SPR04) | Not run |
+| ST04 | Zsh native mode, including the zsh syntax check not run statically (SPR07). Sub-case: native pattern removal with the unquoted literal and the `*` wildcard inside double quotes (SPR04) | Not run |
+| ST05 | `nounset` and `errexit`. Sub-case: unset `PATH` and `MANPATH` take the `-z` branch (SPR04) | Not run |
+| ST06 | Zsh tied and unique variables | Not run |
+| ST07 | Readonly variable error contract | Not run |
+| ST08 | Unset and empty `PATH` | Not run |
+| ST09 | Duplicates and existing position. Sub-cases: the exact Kervlo component at every position, and differently cased, prefixed and suffixed entries, including under Bash `nocasematch` (SPR04) | Not run |
+| ST10 | Spaces, glob characters, newlines and relative components in existing entries with the revised generator (SPR04) | Not run |
+| ST11 | Unset and empty `MANPATH` | Not run |
+| ST12 | Leading, trailing and double colons with the revised generator (SPR04) | Not run |
+| ST13 | Combined colon markers with the revised generator (SPR04) | Not run |
+| ST14 | System and Kervlo manual lookup with `man -w` | Not run |
+| ST15 | Missing Store | Not run |
+| ST16 | Inactive and empty profile. Sub-case: an inactive store with unchanged valid private permissions (SPR10) | Not run |
+| ST17 | Invalid HOME | Not run |
+| ST18 | Invalid Store permissions and marker. Sub-cases: inaccessible `~/.local` and store directories, lookup failures distinguished from absence (SPR01), store permission changes before inactive success (SPR10), parent directory and store root permission failures, and marker mode, ownership and hard-link violations (SPR12) | Not run |
+| ST19 | External and dangling active link. Sub-cases: invalid intermediate symlinks (SPR01) and parent directory symlink substitution (SPR12) | Not run |
+| ST20 | Invalid profile ID and public directory structure. Sub-cases: directory replacement and mode change during validation (SPR02), and initial and final mode and ownership changes (SPR11) | Not run |
+| ST21 | Concurrent profile switch. Sub-cases: active link removal before `readlink` and replacement during validation (SPR03), and root, marker and active link changes during validation, retry exhaustion and a stable permanent failure (SPR13) | Not run |
+| ST22 | Read-only filesystem behavior. Sub-case: descriptor cleanup across every attempt after success, failure, retry and interruption (SPR02, SPR13) | Not run |
+| ST23 | Command discovery after the first install, with a hash refresh if needed | Not run |
+| ST24 | Activate, deactivate and rollback | Not run |
+| ST25 | Verify and activate an exact existing build | Not run |
+| ST26 | Remove, purge and missing active link | Not run |
+| ST27 | Preservation of existing metadata and build IDs | Not run |
+| ST28 | Unsupported shell, extra arguments and failure status. Sub-cases: broken pipe and stdout write failure with status 1, no evaluation of partial output, and separate generator and evaluation statuses in the documented forms and help (SPR05, SPR06, SPR14) | Not run |
+| ST29 | macOS ARM64 and x86-64 | Not run |
+| ST30 | Linux ARM64 and x86-64 | Not run |
+| ST31 | Dotfiles Homebrew precedence | Not run |
+| ST32 | Dotfiles mise activation and hooks | Not run |
+| ST33 | Dotfiles overrides and inherited environment | Not run |
+| ST34 | Login and non-login shells, SSH and tmux | Not run |
+| ST35 | Missing or failing CLI. Sub-cases: repeated sourcing after a failed automatic invocation (SPR09) and a downstream evaluation failure (SPR15) | Not run |
+| ST36 | Startup invocation count and approved timing. Sub-case: no redundant invocation in the same initialization (SPR09) | Not run |
+
 ## Phase 3: Dotfiles integration
 
-See [dotfiles #47](https://github.com/wonmin82/dotfiles/issues/47). Public contract: `~/.local/kervlo/active/bin`, `~/.local/kervlo/active/share/man`, optional CLI `~/.local/bin/kervlo`. Resolve version-matched helper interface if needed (e.g. mc). Explicit project tool selection (mise) takes precedence, followed by Kervlo, other user/Homebrew paths in their existing relative order, and system paths; respect user overrides. Preserve non-interactive shells, login/non-login, path_helper, SSH, tmux, DSM, Go/Python/Rust, and existing configuration. Do not introduce startup network/install actions or unrelated filesystem writes. The original plan retained legacy compatibility until authorized removal. The approved Phase 3 design superseded it with complete repository removal of buildpkg and its global build-variable injection. Existing user files remain under user control. Static verification only; existing mandatory CI is not relaxed or bypassed.
+See [dotfiles #47](https://github.com/wonmin82/dotfiles/issues/47). Automatic integration follows the [`shellenv` contract](usage.md#dotfiles-integration-contract) from Issue #3. The stable paths are `~/.local/kervlo/active/bin`, `~/.local/kervlo/active/share/man`, the optional CLI `~/.local/bin/kervlo` and the Midnight Commander helper `~/.local/kervlo/active/bin/kervlo-mc-wrapper-path`. Explicit project tool selection (mise) takes precedence, followed by Kervlo, other user/Homebrew paths in their existing relative order, and system paths; respect user overrides. Preserve non-interactive shells, login/non-login, path_helper, SSH, tmux, DSM, Go/Python/Rust, and existing configuration. Do not introduce startup network/install actions or unrelated filesystem writes. The original plan retained legacy compatibility until authorized removal. The approved Phase 3 design superseded it with complete repository removal of buildpkg and its global build-variable injection. Existing user files remain under user control. Static verification only; existing mandatory CI is not relaxed or bypassed.
 
 ## Phase 4: Integration review and closeout
 
