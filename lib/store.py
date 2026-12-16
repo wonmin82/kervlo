@@ -29,6 +29,17 @@ UID = os.getuid()
 SEALED_ROOT = 0o500
 MOVABLE_ROOT = 0o700
 SYSTEM_TOOL_DIRS = ("/usr/bin", "/bin", "/usr/sbin", "/sbin")
+SWITCH_OUTCOMES = {
+    "not published": "The active profile is unchanged.",
+    "published, not switched": ("Profile {profile} was published but the active link was not replaced, so the "
+                                "previous active profile remains. The retained profile protects its builds from "
+                                "removal until clean --release-rollback releases it."),
+    "switched": "The active link already names profile {profile}.",
+    "switched, cleanup failed": ("The active link names profile {profile}. Staging cleanup failed after the "
+                                 "switch; run clean after checking the error."),
+    "unknown": ("The active state could not be determined; run list and inspect profile {profile} before "
+                "retrying."),
+}
 
 
 class CommonError(ValueError):
@@ -151,22 +162,36 @@ def mark(path, role):
 
 
 def managed_root(parent, create, role):
-    # Only a missing entry counts as absent. Permission and other lookup errors propagate.
+    return claim_root(parent, create, role)[0]
+
+
+def claim_root(parent, create, role):
+    """Return the managed root and whether this call created it.
+
+    Only a missing entry counts as absent. Permission and other lookup errors propagate. A root that another
+    process created concurrently is validated as existing state and never adopted as this call's creation.
+    """
     root = parent / "kervlo"
     if lookup(parent) is None and not create:
-        return root
+        return root, False
     directory(parent, create)
+    created = False
     if create and lookup(root) is None:
         try:
             root.mkdir(mode=0o700)
         except FileExistsError:
             pass
         else:
+            created = True
             mark(root, role)
     if lookup(root) is not None:
         directory(root, private=True)
-        marker(root, role)
-    return root
+        try:
+            marker(root, role)
+        except FileNotFoundError as error:
+            raise ValueError(f"missing {role} marker in {root}: initialization is incomplete or the directory "
+                             "is not managed; see usage.md for recovery") from error
+    return root, created
 
 
 def unique_pairs(pairs):
@@ -208,10 +233,35 @@ def exports(value):
     return value
 
 
+def export_destinations(declared):
+    """Profile entries that Store.export_targets() creates for a validated export declaration.
+
+    Wrappers replace the link of an exported executable, so they add no entry of their own.
+    """
+    return ([f"bin/{name}" for name in declared["bin"]] + list(declared["man"])
+            + [f"bin/{name}" for name in declared["helpers"]])
+
+
+def public(declared):
+    """Whether a recipe or installation declaration places any entry in an activation profile."""
+    return bool(export_destinations(declared))
+
+
+def claim_exports(owners, package, relatives):
+    """Claim profile entries for package, rejecting a case-insensitive collision with any earlier claim."""
+    for relative in relatives:
+        folded = relative.casefold()
+        if folded in owners:
+            other = owners[folded]
+            raise ValueError(f"export name conflict: {relative}"
+                             + (f" ({other} and {package})" if other != package else f" ({package})"))
+        owners[folded] = package
+
+
 def optional_interpreters(value, declared):
     require(isinstance(value, dict), "invalid optional interpreter mapping")
-    public = ({f"bin/{name}".casefold() for name in declared["bin"]}
-              | {f"share/kervlo/{name}".casefold() for name in declared["helpers"]})
+    exported = ({f"bin/{name}".casefold() for name in declared["bin"]}
+                | {f"share/kervlo/{name}".casefold() for name in declared["helpers"]})
     seen = set()
     for script, interpreter in value.items():
         require(isinstance(script, str) and all(matches(EXPORT, part) for part in script.split("/")),
@@ -223,7 +273,7 @@ def optional_interpreters(value, declared):
                 f"invalid optional host interpreter for {script}: {interpreter!r}")
         folded = script.casefold()
         require(folded not in seen, f"duplicate optional script path: {script}")
-        require(folded not in public, f"public export cannot have an optional interpreter: {script}")
+        require(folded not in exported, f"public export cannot have an optional interpreter: {script}")
         seen.add(folded)
     return value
 
@@ -577,29 +627,62 @@ def public_paths(home):
 
 
 class Store:
-    def __init__(self, home, *, write=False, cache=False):
-        self.root = managed_root(home / ".local", write, "store")
+    def __init__(self, home, *, create=False, cache=False):
+        self.home = home
+        # Only install passes create. An existing root, including one a concurrent process just made, is never
+        # treated as this process's creation.
+        self.root, self.created = claim_root(home / ".local", create, "store")
         self.cache = managed_root(home / ".cache", False, "cache") if cache else None
         self.state = self.root / "state"
         self.packages = self.root / "packages"
         self.profiles = self.root / "profiles"
 
-    @contextlib.contextmanager
-    def locked(self, write, *, create=None):
-        if create is None:
-            create = write
-        if not exists(self.root):
-            require(not write, "install store missing")
-            yield
-            return
-        directory(self.state, create, private=True)
-        flags = os.O_NOFOLLOW | os.O_NONBLOCK | (os.O_RDWR if write else os.O_RDONLY)
-        if create:
-            flags |= os.O_CREAT
+    def required_paths(self):
+        return (self.state, self.packages, self.profiles, self.state / "staging")
+
+    def initialize(self):
+        """Create the managed paths of a root this process created, without adopting any existing entry."""
         try:
-            fd = os.open(self.state / "lock", flags, 0o600)
+            for path in self.required_paths():
+                path.mkdir(mode=0o700)
+            # Create the lock last so that a concurrent command cannot lock a partly created store.
+            os.close(os.open(self.state / "lock", os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600))
+        except FileExistsError as error:
+            raise ValueError(f"unexpected entry during store initialization: {error.filename}; inspect the store "
+                             "before retrying, see usage.md for store recovery") from error
+        self.created = False
+        print(f"initialized store {self.root}", file=sys.stderr)
+
+    def structure(self):
+        """Validate the managed store paths. Missing paths of an existing store are never recreated."""
+        directory(self.root, private=True)
+        marker(self.root, "store")
+        for path in self.required_paths():
+            try:
+                directory(path, private=True)
+            except FileNotFoundError as error:
+                raise ValueError(f"incomplete or damaged store: missing {path}; Kervlo does not recreate managed "
+                                 "store paths, see usage.md for store recovery") from error
+
+    @contextlib.contextmanager
+    def locked(self, write):
+        """Hold the existing lock exclusively for write or shared for read, and yield whether the store exists.
+
+        An absent store yields False without creating anything. Callers decide whether absence is an error.
+        """
+        if lookup(self.root) is None:
+            require(not self.created, f"store root disappeared during initialization: {self.root}")
+            yield False
+            return
+        if self.created:
+            self.initialize()
+        self.structure()
+        flags = os.O_NOFOLLOW | os.O_NONBLOCK | (os.O_RDWR if write else os.O_RDONLY)
+        try:
+            fd = os.open(self.state / "lock", flags)
         except FileNotFoundError as error:
-            raise ValueError("store initialization incomplete; inspect state before recovery") from error
+            raise ValueError(f"incomplete or damaged store: missing lock {self.state / 'lock'}; Kervlo does not "
+                             "recreate an existing store lock, see usage.md for store recovery") from error
         with os.fdopen(fd, "rb") as stream:
             info = os.fstat(stream.fileno())
             require(stat.S_ISREG(info.st_mode) and info.st_uid == UID and info.st_nlink == 1
@@ -608,9 +691,8 @@ class Store:
                 fcntl.flock(stream, (fcntl.LOCK_EX if write else fcntl.LOCK_SH) | fcntl.LOCK_NB)
             except BlockingIOError as error:
                 raise ValueError("store is busy; retry after the other command exits") from error
-            for path in (self.packages, self.profiles, self.state / "staging"):
-                directory(path, create, private=True)
-            yield
+            self.structure()
+            yield True
 
     def prefix(self, build):
         name, version, build_id = ref(list(build))
@@ -720,6 +802,10 @@ class Store:
                     except OSError as error:
                         raise ValueError(f"could not restore installation protection: {prefix}: {error}; "
                                          "see usage.md for interrupted removal recovery") from error
+
+    def package_names(self):
+        """List stored package directory names without reading any installation record."""
+        return sorted(path.name for path in self.packages.iterdir())
 
     def builds(self, name=None):
         if not exists(self.root):
@@ -835,14 +921,13 @@ class Store:
         dirs = {"bin", "share", "share/man"}
         links = {}
         helpers = {}
-        destinations = set()
+        owners = {}
         for build in builds:
             entry = self.record(build)
             package_links, package_helpers = self.export_targets(
                 self.prefix(build), entry["exports"], package=build[0])
-            for relative in [*package_links, *package_helpers]:
-                require(relative.casefold() not in destinations, f"export name conflict: {relative}")
-                destinations.add(relative.casefold())
+            claim_exports(owners, build[0], [*package_links, *package_helpers])
+            for relative in package_links:
                 if relative.startswith("share/man/"):
                     dirs.add(str(Path(relative).parent))
             links.update(package_links)
@@ -876,10 +961,30 @@ class Store:
                     raise
                 print(f"{error}; preserving the original operation failure", file=sys.stderr)
 
-    def activate(self, builds, previous):
-        links, helpers, dirs = self.profile_entries(builds)
-        profile_id = uuid.uuid4().hex
+    def switch_outcome(self, stage, profile_id):
+        """Classify a failed switch from the last confirmed stage and, where needed, the observed state."""
+        if stage == "not published":
+            return stage
+        if stage == "switched":
+            return "switched, cleanup failed"
         try:
+            link = self.root / "active"
+            if lookup(link) is not None and active_target(link)[0] == profile_id:
+                return "switched"
+            return "published, not switched" if lookup(self.profiles / profile_id) is not None else "not published"
+        except (OSError, ValueError):
+            return "unknown"
+
+    def activate(self, builds, previous):
+        """Publish one complete profile and replace the active link once.
+
+        Profile directory publication and the atomic link replacement, the commit point, are separate steps.
+        A failure reports which of them took effect and preserves the original error.
+        """
+        profile_id = uuid.uuid4().hex
+        stage = "not published"
+        try:
+            links, helpers, dirs = self.profile_entries(builds)
             with self.scratch(self.state / "staging", "stage") as scratch:
                 path = scratch / "profile"
                 path.mkdir()
@@ -897,12 +1002,16 @@ class Store:
                 require(not exists(self.profiles / profile_id), "profile ID collision")
                 (scratch / "next").symlink_to(f"profiles/{profile_id}")
                 require(self.active() == previous, "active profile changed while building")
+                stage = "publishing"
                 path.rename(self.profiles / profile_id)
+                stage = "published, not switched"
                 os.replace(scratch / "next", self.root / "active")
+                stage = "switched"
         except (OSError, ValueError, RuntimeError, KeyboardInterrupt):
-            with contextlib.suppress(OSError, ValueError, RuntimeError):
-                if self.active() == profile_id:
-                    print(f"active profile already switched to {profile_id}", file=sys.stderr)
+            outcome = self.switch_outcome(stage, profile_id)
+            with contextlib.suppress(OSError):
+                print(f"profile switch: {outcome}. {SWITCH_OUTCOMES[outcome].format(profile=profile_id)}",
+                      file=sys.stderr)
             raise
         return profile_id
 

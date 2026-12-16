@@ -321,7 +321,7 @@ def test_environment(home, isolated_home):
 
 def installed_observation(home, name, package):
     store = Store(home)
-    with store.locked(False, create=False):
+    with store.locked(False):
         candidates = [(build, record) for build, record in store.builds(name)
                       if build[1] == package["version"] and record["identity"]["recipe"] == package["digest"]]
     if len(candidates) != 1:
