@@ -38,6 +38,8 @@ WORKER_KEYS = ("CC", "CXX", "LD", "AR", "CFLAGS", "CXXFLAGS", "CPPFLAGS", "LDFLA
                "KERVLO_LLVM_GCC_INSTALL_DIR", "KERVLO_LLVM_GCC_TARGET", "KERVLO_PYTHON",
                "KERVLO_PYTHON_CONFIG", "KERVLO_PYTHON_LIBRARY", "KERVLO_JOBS", "KERVLO_LINK_JOBS")
 SECRET = r"[\w.-]{0,128}(?:token|pass(?:word|phrase|wd)|secret|credential|(?:api|access|private)[_-]?key)[\w.-]{0,128}"
+# Passed as the build of a step that continues the current build. An explicit None marks a common stage.
+UNCHANGED = object()
 
 
 def redact(value):
@@ -310,15 +312,20 @@ class FailureDiagnostics:
             directory(path, private=True)
         require(same_directory(self.path, fd), "inherited diagnostic directory was replaced")
 
-    def step(self, phase, build=None, identity=None, env=None, *, settings=None):
+    def step(self, phase, build=UNCHANGED, identity=None, env=None, *, settings=None):
+        """Record the phase. A different build, or None for a common stage, discards the previous build context."""
         if self.fd is None:
             return
         self.phase = phase
-        if build is not None:
-            if build != self.build:
+        if build is not UNCHANGED:
+            if build != self.build or build is None:
                 self.environment = None
                 self.identity = {}
+                self.audit_info = None
+                self.warnings = []
             self.build = build
+            if build is None:
+                return
             if env is not None:
                 self.environment = {key: env[key] for key in WORKER_KEYS if key in env}
             identity = identity or {}
