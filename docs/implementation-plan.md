@@ -94,7 +94,7 @@ R180–R185 and R187 retain compiler-rt's existing architecture discovery and ad
 
 The follow-up permits four exact private i386 compiler-rt shared runtime paths under the same platform, package and version gate. The `ET_DYN` rule checks ELF structures, loader metadata and target ABI dependency names without resolving them through the native provider checks. The `ET_REL` CRT rule remains in force. Publication, i386 dependency compatibility and i386 execution await native verification. See the [LLVM target audit policy](packages.md#llvm-i386-crt-target-objects).
 
-The shared-runtime inspection requires GNU `readelf` with `-wN` support to disable separate debug-file discovery. It still requires clean mandatory ELF inspection, including lint and symbol versions. The [native retest](packages.md#llvm-install-tree-and-shared-runtime-retest) covers the host capability and the reported DWARF warning.
+The shared-runtime inspection requires GNU `readelf` with `-wN` support to disable separate debug-file discovery. It still requires clean mandatory ELF inspection, including lint and symbol versions. The [native retest](packages.md#llvm-install-tree-and-shared-runtime-retest) covers the host capability and the reported DWARF warning. Issue #5 extends the same invocation and failure policy to every ELF audit inspection. See [LLVM ELF audit corrections](#llvm-elf-audit-corrections-issue-5).
 
 Dependency candidates (verify actual requirements and platform support against target releases): pkgconf, zstd, zlib, OpenSSL, libcurl, libevent, ncurses, Expat, PCRE2, GLib, libssh2, Z3, SWIG, compatible Python and any necessary transitive build tools/libraries. Prefer explicitly allowed host SDK/system libraries when suitable. Do not treat this candidate list as an exhaustive dependency closure or promise every optional feature. Resolve bootstrap order without cycles (e.g. CMake bootstrap before Ninja; if CMake needs TLS, bootstrap OpenSSL with host tools or use a verified supported host TLS configuration). Do not disable TLS in the exported general-purpose CMake merely to simplify bootstrapping.
 
@@ -275,6 +275,26 @@ Under C06 and C11, Shellenv closeout uses static verification and mandatory host
 | ST34 | Login and non-login shells, SSH and tmux | Not run |
 | ST35 | Missing or failing CLI. Sub-cases: repeated sourcing after a failed automatic invocation (SPR09) and a downstream evaluation failure (SPR15) | Not run |
 | ST36 | Startup invocation count and approved timing. Sub-case: no redundant invocation in the same initialization (SPR09) | Not run |
+
+### LLVM ELF audit corrections (Issue #5)
+
+[Issue #5](https://github.com/wonmin82/kervlo/issues/5) approves LLVM ELF Audit Corrections v1.0 (A01–A16) as a scoped follow-up to #1 and #2. It keeps the LLVM i386 CRT and shared-runtime exceptions and the [deferred multilib policy](#deferred-multilib-support-r186). The [package record](packages.md#llvm-i386-crt-target-objects) separates the user-reported failure from the static findings.
+
+`lib/audit.py` adds `libm.so.6` to the exact Scudo entry and routes the six ELF audit inspections through one `readelf()` helper. `lib/build_diagnostics.py` reuses its common options for bounded audit-failure evidence. Recipes and pins, LLVM options, DWARF generation, the bootstrap, the catalog, metadata schemas, identity policy, lifecycle behavior, the build-test report, CI and Dotfiles are unchanged. The unchanged engine-wide fingerprint covers both files, so later installs and upgrades can receive new build IDs. Existing records and build IDs are unchanged.
+
+| ID | Disposition |
+| --- | --- |
+| A01–A03 | Only the Scudo entry gains `libm.so.6`. `I386_C_ABI`, the other three entries, the platform, package, version and path gate, the exact subset and duplicate checks and all structural, `SONAME`, search path and version checks are unchanged. |
+| A04 | `readelf()` serves `check_i386_crt()`, `check_i386_shared_runtime()`, `Audit.elf_arch()`, `Audit.elf_library()`, `Audit.versions()` and `Audit.elf()`. Mach-O inspection and `output()` are unchanged. |
+| A05 | Each inspection adds `-W -wN` to its existing display options. `Audit.versions()` uses `-d -V`, the short forms of `--dynamic --version-info`. There is no fallback without `-wN` and no alternate tool. |
+| A06 | The helper sets `LC_ALL=C` over the launcher's controlled environment and keeps system-PATH tool selection and UTF-8 decoding with replacement. |
+| A07 | The helper captures stdout, stderr, status and launch errors. The shared-runtime check keeps its open flags, `/proc/self/fd/N` with `pass_fds`, identity checks before and after inspection, confinement and descriptor lifetime. |
+| A08 | A launch error, nonzero status, any stderr or a missing `-h`, `-l` or `-d` display fails each inspection. The native paths previously inherited stderr and ignored warnings. Failed inspections are not cached. |
+| A09 | ABI failures list the package and build, artifact, policy, actual names in `DT_NEEDED` order and sorted allowed, unexpected and duplicate names. `readelf` failures report the artifact, inspection and options with the launch error, or with the status and up to eight escaped stderr lines. The message prefix keeps the `i386_dependency_allowlist` diagnostic rule. No CLI option or report schema is added. |
+| A10–A11 | The [operator contract](usage.md#loader-policy) and package guide document the policy, `-wN` limits and the Binutils requirement. Earlier native acceptance stays pending. |
+| A12–A16 | Specified in the [correction retest](packages.md#llvm-elf-audit-correction-retest-issue-5). Not run. |
+
+Applying `-wN` to the native inspections makes GNU Binutils 2.37 or later a requirement for every Linux ELF audit. That includes Vim's host Python library check. Before this change only the four LLVM shared-runtime checks needed it. On a host with an older `readelf`, these audits now fail with a diagnostic. Planning and `doctor` do not test `-wN`, so a new build fails only at its first audit. Existing builds fail `verify`, reuse and profile operations on such a host until the operator provisions a newer `readelf`. The [recovery guide](usage.md#recover-after-an-elf-inspection-change) covers this case. This extends the documented host prerequisites and needs explicit maintainer approval. A preflight capability check would be a separate change. The stricter stderr policy can expose `readelf` warnings that ordinary packages previously passed with. Such a warning needs review and no automatic exception. The GCC preflight and Rust discovery `readelf -W -h` probes inspect host toolchain inputs through `probe()` and remain unchanged.
 
 ## Phase 3: Dotfiles integration
 

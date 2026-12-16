@@ -33,12 +33,55 @@ LLVM_I386_SHARED = {
     LLVM_I386_ROOT / "libclang_rt.asan-i386.so": I386_SANITIZER_ABI | {"libm.so.6"},
     LLVM_I386_ROOT / "libclang_rt.ubsan_standalone-i386.so": I386_SANITIZER_ABI | {"libm.so.6"},
     LLVM_I386_ROOT / "libclang_rt.ubsan_minimal-i386.so": I386_C_ABI,
-    LLVM_I386_ROOT / "libclang_rt.scudo_standalone-i386.so": I386_C_ABI | {"libpthread.so.0", "libdl.so.2"},
+    LLVM_I386_ROOT / "libclang_rt.scudo_standalone-i386.so": I386_C_ABI | {"libpthread.so.0", "libdl.so.2", "libm.so.6"},
+}
+# Every ELF audit inspection uses wide output and skips separate debug-file discovery (GNU Binutils 2.37+).
+READELF_OPTIONS = ("-W", "-wN")
+# In the C locale, each of these displays prints its heading or an explicit absence notice.
+READELF_DISPLAYS = {
+    "-h": ("ELF Header:",),
+    "-l": ("Program Headers:", "There are no program headers in this file."),
+    "-d": ("Dynamic section at offset", "There is no dynamic section in this file."),
 }
 
 
 def output(*command):
     return subprocess.check_output(command, text=True, encoding="utf-8", errors="replace")
+
+
+def escaped(text, limit=240):
+    """Bound untrusted text to one printable ASCII diagnostic line."""
+    clipped = text[:limit]
+    shown = re.sub(r"[^\x20-\x7e]", lambda match: ascii(match[0])[1:-1], clipped)
+    return shown + (" [clipped]" if len(text) > limit else "")
+
+
+def readelf(target, options, *, purpose, artifact=None, fd=None):
+    """Run system-PATH GNU readelf; fail closed on a launch error, nonzero status, any stderr or a missing display."""
+    artifact = target if artifact is None else artifact
+    command = ["readelf", *READELF_OPTIONS, *options, str(target)]
+    details = [f"  Artifact: {escaped(str(artifact), 1024)}", f"  Inspection: {purpose}",
+               f"  Options: {' '.join(command[1:-1])}"]
+    requirement = ("  Requirement: system-PATH GNU readelf with -wN support (Binutils 2.37 or later), "
+                   "exit status 0 and empty stderr")
+    try:
+        result = subprocess.run(command, capture_output=True, pass_fds=() if fd is None else (fd,), text=True,
+                                encoding="utf-8", errors="replace", env={**os.environ, "LC_ALL": "C"})
+    except OSError as error:
+        raise ValueError("\n".join(["cannot run GNU readelf for ELF inspection", *details,
+                                    f"  Error: {escaped(str(error))}", requirement])) from error
+    if result.returncode or result.stderr:
+        lines = result.stderr.splitlines()
+        details += [f"  Exit status: {result.returncode}",
+                    f"  Stderr lines: {len(lines)}" + (f" (first {min(len(lines), 8)} shown)" if lines else "")]
+        details += [f"    {escaped(line)}" for line in lines[:8]]
+        raise ValueError("\n".join(["GNU readelf reported an error or warning during ELF inspection",
+                                    *details, requirement]))
+    for option in options:
+        markers = READELF_DISPLAYS.get(option, ())
+        require(not markers or any(marker in result.stdout for marker in markers),
+                "\n".join([f"incomplete GNU readelf {option} display during ELF inspection", *details]))
+    return result.stdout
 
 
 def check_elf_arch(file, arch, info):
@@ -49,11 +92,7 @@ def check_elf_arch(file, arch, info):
 
 
 def check_i386_crt(file, logical, size):
-    result = subprocess.run(["readelf", "-W", "-h", "-l", "-d", "-t", str(file)],
-                            capture_output=True, text=True, encoding="utf-8", errors="replace")
-    require(result.returncode == 0 and not result.stderr,
-            f"cannot inspect LLVM CRT object {logical}: {result.stderr.strip() or result.returncode}")
-    info = result.stdout
+    info = readelf(file, ("-h", "-l", "-d", "-t"), purpose="LLVM i386 CRT object", artifact=logical)
     header, _, section_info = info.partition("\nSection Headers:\n")
     expected = {
         "Class": "ELF32", "Data": "2's complement, little endian", "Machine": "Intel 80386",
@@ -226,7 +265,7 @@ def i386_dynamic(stream, size, logical):
     return tags, block(*strtab[4:6])
 
 
-def check_i386_shared_runtime(file, logical, expected, allowed, image, prefix):
+def check_i386_shared_runtime(file, logical, expected, allowed, image, prefix, package):
     def same_file(found):
         return (stat.S_ISREG(found.st_mode) and os.path.samestat(found, expected) and found.st_uid == UID
                 and found.st_nlink == 1 and found.st_mode == expected.st_mode and not found.st_mode & 0o7222
@@ -237,9 +276,8 @@ def check_i386_shared_runtime(file, logical, expected, allowed, image, prefix):
         fd = stream.fileno()
         require(same_file(os.fstat(fd)), f"unsafe or replaced LLVM target runtime: {logical}")
         tags, strings = i386_dynamic(stream, expected.st_size, logical)
-        result = subprocess.run(["readelf", "-W", "-h", "-l", "-S", "-d", "-V", "-L", "-wN", "--dyn-syms",
-                                 f"/proc/self/fd/{fd}"], capture_output=True, pass_fds=(fd,),
-                                text=True, encoding="utf-8", errors="replace", env={**os.environ, "LC_ALL": "C"})
+        info = readelf(f"/proc/self/fd/{fd}", ("-h", "-l", "-S", "-d", "-V", "-L", "--dyn-syms"),
+                       purpose="LLVM i386 shared runtime", artifact=logical, fd=fd)
         require(same_file(os.fstat(fd)) and same_file(file.lstat()) and confined(file, image) == file,
                 f"LLVM target runtime changed during inspection: {logical}")
     # Standard linker tags only. DT_DEBUG, audit/filter hooks and unrecognized loader features fail closed.
@@ -258,8 +296,22 @@ def check_i386_shared_runtime(file, logical, expected, allowed, image, prefix):
         return values
 
     needed = names(1)
-    require(len(needed) == len(set(needed)) and set(needed) <= allowed,
-            f"unapproved i386 target ABI dependency in {logical}: {needed}")
+    unexpected = sorted(set(needed) - allowed)
+    duplicates = sorted({name for name in needed if needed.count(name) > 1})
+    if unexpected or duplicates:
+        def listed(values):
+            return ", ".join(escaped(value) for value in values) or "none"
+
+        raise ValueError("\n".join([
+            f"unapproved i386 target ABI dependency in {escaped(str(logical), 1024)}",
+            f"  Package: {escaped(str(package))} {escaped(prefix.name)}",
+            f"  Artifact: {escaped(logical.relative_to(prefix).as_posix(), 1024)}",
+            "  Policy: exact LLVM_I386_SHARED entry for LLVM 23.1.7 on Linux x86-64",
+            f"  Actual dependencies (DT_NEEDED order): {listed(needed)}",
+            f"  Allowed dependencies: {listed(sorted(allowed))}",
+            f"  Unexpected dependencies: {listed(unexpected)}",
+            f"  Duplicate dependencies: {listed(duplicates)}",
+        ]))
     require(names(14) in ([], [file.name]), f"LLVM target runtime SONAME mismatch: {logical}")
     # The pinned recipe passes this single install RPATH to nested stage-3 CMake builds.
     search = names(15) + names(29)
@@ -270,14 +322,12 @@ def check_i386_shared_runtime(file, logical, expected, allowed, image, prefix):
         require(confined(directory, image) == directory and directory.is_dir()
                 and not any(os.path.lexists(directory / name) for name in needed),
                 f"LLVM target runtime search path could select a managed provider: {logical}")
-    require(result.returncode == 0 and not result.stderr,
-            f"cannot inspect LLVM target runtime {logical}: {result.stderr.strip() or result.returncode}")
-    require(all(label in result.stdout for label in ("ELF Header:", "Program Headers:", "Section Headers:",
-                "Dynamic section at offset", "Symbol table")) and "<corrupt>" not in result.stdout
-            and "<no-strings>" not in result.stdout, f"incomplete GNU readelf metadata: {logical}")
-    requirements, _ = parse_elf_versions(result.stdout, logical)
+    require(all(label in info for label in ("ELF Header:", "Program Headers:", "Section Headers:",
+                "Dynamic section at offset", "Symbol table")) and "<corrupt>" not in info
+            and "<no-strings>" not in info, f"incomplete GNU readelf metadata: {logical}")
+    requirements, _ = parse_elf_versions(info, logical)
     require(requirements.keys() <= set(needed)
-            and (0x6ffffff0 in tags) == ("Version symbols section" in result.stdout)
+            and (0x6ffffff0 in tags) == ("Version symbols section" in info)
             and (0x6ffffffe in tags) == bool(requirements), f"invalid i386 symbol version metadata: {logical}")
 
 
@@ -323,13 +373,13 @@ class Audit:
         if file in self.elf_headers:
             return
         if info is None:
-            info = output("readelf", "-W", "-h", str(file))
+            info = readelf(file, ("-h",), purpose="native ELF architecture")
         check_elf_arch(file, self.arch, info)
         self.elf_headers.add(file)
 
     def elf_library(self, file, needed):
         if file not in self.elf_sonames:
-            info = output("readelf", "-W", "-h", "-d", str(file))
+            info = readelf(file, ("-h", "-d"), purpose="ELF dependency provider")
             self.elf_arch(file, info)
             require(re.search(r"^\s*Type:\s+DYN\b", info, re.M),
                     f"ELF dependency is not a shared object: {file}")
@@ -358,13 +408,13 @@ class Audit:
 
     def versions(self, file):
         if file not in self.elf_versions:
-            info = output("readelf", "-W", "--dynamic", "--version-info", str(file))
+            info = readelf(file, ("-d", "-V"), purpose="ELF symbol versions")
             self.elf_versions[file] = parse_elf_versions(info, file)
         return self.elf_versions[file]
 
     def elf(self, file, logical):
         require(self.os == "Linux", f"ELF on a non-Linux host: {file}")
-        info = output("readelf", "-W", "-h", "-l", "-d", str(file))
+        info = readelf(file, ("-h", "-l", "-d"), purpose="native ELF loader metadata")
         self.elf_arch(file, info)
         interpreters = re.findall(r"Requesting program interpreter: ([^\]]+)\]", info)
         require(not interpreters or interpreters == [ELF_LOADERS[self.arch]], f"unexpected ELF interpreter: {file}")
@@ -616,7 +666,7 @@ class Audit:
                 self.subject = (None, "package_inspection")
                 continue
             if target_shared:
-                check_i386_shared_runtime(file, logical, info, target_shared, image, self.prefix)
+                check_i386_shared_runtime(file, logical, info, target_shared, image, self.prefix, self.package)
                 magic = b"\x7fELF"
             else:
                 with file.open("rb") as stream:

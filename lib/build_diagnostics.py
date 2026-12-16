@@ -13,6 +13,7 @@ import tarfile
 import time
 from pathlib import Path
 
+from audit import READELF_OPTIONS
 from host_tools import SYSTEM_PATH, host_file
 from store import UID, directory, opened_directory, opened_scratch, require, same_directory
 
@@ -369,7 +370,7 @@ class FailureDiagnostics:
                     binary_fd = stream.fileno()
                     os_path = f"/proc/self/fd/{binary_fd}" if inspector.os == "Linux" else f"/dev/fd/{binary_fd}"
                     command = ("otool", "-hv", "-l", os_path) if rule == "mach_o" else (
-                        "readelf", "-W", "-h", "-l", "-d", "-V", os_path)
+                        "readelf", *READELF_OPTIONS, "-h", "-l", "-d", "-V", os_path)
                     output, warning = binary_output(command, binary_fd)
                     if warning:
                         self.warnings.append(warning)
