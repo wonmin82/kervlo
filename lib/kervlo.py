@@ -15,7 +15,8 @@ import sysconfig
 import tarfile
 from pathlib import Path
 
-from audit import Audit, output
+from audit import (LLVM_TARGET_READELF, READELF_REQUIRED, Audit, check_readelf, llvm_target_audit, output,
+                   readelf_common, readelf_missing, readelf_tool)
 from build_diagnostics import ERRORS as DIAGNOSTIC_ERRORS, FailureDiagnostics, redact
 from build_test import run_build_test
 from gcc_tools import gcc_development
@@ -837,6 +838,9 @@ def requirements(name, package, host):
             tools.add("readelf")
     rust = None
     paths = {tool: system_tool(tool) for tool in sorted(tools - RUST_TOOLS)}
+    if needs_native(package) and host["os"] == "Linux":
+        # Find a missing audit capability before a long build. Each audit checks the tool again.
+        check_readelf(llvm_target_audit(host["os"], host["arch"], name, package["version"]))
     if tools & RUST_TOOLS:
         require(RUST_TOOLS <= tools, f"{name} must declare Cargo and rustc together")
         check_cargo_config()
@@ -928,6 +932,30 @@ def doctor(host, name, overrides):
                 except (OSError, ValueError, subprocess.SubprocessError) as error:
                     print(error, file=sys.stderr)
                     status = 1
+    if host["os"] == "Linux" and any(needs_native(item) for item in selected.values()):
+        llvm = selected.get("llvm")
+        target_audit = bool(llvm) and llvm_target_audit(host["os"], host["arch"], "llvm", llvm["version"])
+        print("Native ELF inspection")
+        try:
+            path, version, supported = readelf_tool()
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            print(f"Native ELF inspection prerequisite: {error}", file=sys.stderr)
+            status = 1
+        else:
+            missing = readelf_missing(supported, READELF_REQUIRED)
+            target = readelf_missing(supported, LLVM_TARGET_READELF) if target_audit else []
+            print(f"  GNU readelf: {path} | {version}")
+            print(f"  Common options: {' '.join(readelf_common(supported))}")
+            print("  Separate debug-file discovery: " + ("disabled with -wN" if "-wN" in supported else
+                                                         "tool default (--help does not list -wN)"))
+            print(f"  Required inspection options: {'missing ' + ', '.join(missing) if missing else 'listed'}")
+            if target_audit:
+                print(f"  LLVM target-object audit options: {'missing ' + ', '.join(target) if target else 'listed'}")
+            if missing or target:
+                status = 1
+            # Listed options do not establish that every artifact inspection will pass.
+            print("  Status: " + ("required options missing" if missing or target else "options available"
+                                  + ("" if "-wN" in supported else " (compatibility mode)")))
     for item_name, item in selected.items():
         try:
             _, rust = requirements(item_name, item, host)

@@ -9,9 +9,10 @@ import stat
 import struct
 import subprocess
 import sys
+from collections import Counter
 from pathlib import Path
 
-from host_tools import SYSTEM_PATH, host_file, optional_host_absent
+from host_tools import SYSTEM_PATH, host_file, optional_host_absent, probe
 from store import BUILD_DIR, NAME, SYSTEM_TOOL_DIRS, UID, confined, inside, require, walk
 
 
@@ -35,8 +36,19 @@ LLVM_I386_SHARED = {
     LLVM_I386_ROOT / "libclang_rt.ubsan_minimal-i386.so": I386_C_ABI,
     LLVM_I386_ROOT / "libclang_rt.scudo_standalone-i386.so": I386_C_ABI | {"libpthread.so.0", "libdl.so.2", "libm.so.6"},
 }
-# Every ELF audit inspection uses wide output and skips separate debug-file discovery (GNU Binutils 2.37+).
-READELF_OPTIONS = ("-W", "-wN")
+# Short and long names GNU readelf --help lists. -wN is optional (GNU Binutils 2.37+); the others are required by
+# the inspections that pass them.
+READELF_HELP = {
+    "-W": "--wide", "-h": "--file-header", "-l": "--program-headers", "-S": "--section-headers",
+    "-t": "--section-details", "-d": "--dynamic", "-V": "--version-info", "-L": "--lint",
+    "--dyn-syms": "--dyn-syms", "-wN": "--debug-dump=no-follow-links",
+}
+READELF_REQUIRED = ("-W", "-h", "-l", "-d", "-V")
+LLVM_TARGET_READELF = ("-t", "-S", "-L", "--dyn-syms")
+# Capabilities of each verified readelf file identity seen by this process.
+READELF_TOOLS = {}
+# Keep a whole audit error inside the 4,096-character excerpt that build-test diagnostics retain.
+MESSAGE_LIMIT = 3584
 # In the C locale, each of these displays prints its heading or an explicit absence notice.
 READELF_DISPLAYS = {
     "-h": ("ELF Header:",),
@@ -50,37 +62,113 @@ def output(*command):
 
 
 def escaped(text, limit=240):
-    """Bound untrusted text to one printable ASCII diagnostic line."""
-    clipped = text[:limit]
-    shown = re.sub(r"[^\x20-\x7e]", lambda match: ascii(match[0])[1:-1], clipped)
-    return shown + (" [clipped]" if len(text) > limit else "")
+    """Escape untrusted text as one printable ASCII line of at most limit characters and a clip marker."""
+    shown = re.sub(r"[^\x20-\x7e]", lambda match: ascii(match[0])[1:-1], text[:limit])
+    return shown if len(text) <= limit and len(shown) <= limit else shown[:limit] + " [clipped]"
+
+
+def message(lines):
+    """Join diagnostic lines, keeping whole leading lines within MESSAGE_LIMIT characters."""
+    kept, size = [], 0
+    for index, line in enumerate(lines):
+        if index and size + len(line) + 1 > MESSAGE_LIMIT - 48:
+            kept.append(f"  [{len(lines) - index} further diagnostic lines omitted]")
+            break
+        kept.append(line)
+        size += len(line) + 1
+    return "\n".join(kept)
+
+
+def listing(label, values, limit=16):
+    """Diagnostic lines for a bounded, already ordered list."""
+    if not values:
+        return [f"  {label}: none"]
+    shown = f", first {limit} shown" if len(values) > limit else ""
+    lines = [f"  {label} ({len(values)}{shown}):", *(f"    {escaped(value, 120)}" for value in values[:limit])]
+    return lines + ([f"    [{len(values) - limit} additional entries omitted]"] if len(values) > limit else [])
+
+
+def llvm_target_audit(os_name, arch, package, version):
+    """Whether the scoped LLVM i386 target-object rules apply to a build."""
+    return (os_name, arch, package, version) == ("Linux", "x86_64", "llvm", "23.1.7")
+
+
+def readelf_tool():
+    """Return the system-PATH GNU readelf, its version line and the READELF_HELP options its --help lists.
+
+    Results are reused for the same resolved file identity. A changed or replaced tool is probed again.
+    """
+    path = shutil.which("readelf", path=SYSTEM_PATH)
+    require(path is not None, "missing host tool readelf; provision GNU readelf on the system PATH")
+    try:
+        info = os.stat(path)
+        key = (path, info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns,
+               info.st_mode, info.st_uid)
+        if key in READELF_TOOLS:
+            return READELF_TOOLS[key]
+        version = probe(path, "--version").splitlines()[0]
+        usage = probe(path, "--help")
+    except (OSError, ValueError, IndexError, subprocess.SubprocessError) as error:
+        raise ValueError(f"cannot determine GNU readelf capabilities at {path}: {escaped(str(error))}") from error
+    require(version.startswith("GNU readelf"), f"system readelf is not GNU readelf: {path}: {escaped(version, 120)}")
+    supported = frozenset(option for option, name in READELF_HELP.items()
+                          if any(re.search(rf"(?<![\w-]){re.escape(token)}(?![\w-])", usage)
+                                 for token in (option, name)))
+    require(supported, f"cannot determine GNU readelf capabilities at {path}: unrecognized --help output")
+    READELF_TOOLS[key] = (path, escaped(version, 120), supported)
+    return READELF_TOOLS[key]
+
+
+def readelf_common(supported):
+    """Options for every inspection: wide output, and -wN when the tool lists it."""
+    return ("-W", "-wN") if "-wN" in supported else ("-W",)
+
+
+def readelf_missing(supported, options):
+    return [f"{option} ({READELF_HELP.get(option, 'unlisted')})" for option in options if option not in supported]
+
+
+def check_readelf(target_audit=False):
+    """Fail before a build when the selected readelf does not list an option its ELF audits require."""
+    path, version, supported = readelf_tool()
+    missing = readelf_missing(supported, READELF_REQUIRED + (LLVM_TARGET_READELF if target_audit else ()))
+    require(not missing, f"GNU readelf at {path} ({version}) does not list required inspection options in --help: "
+                         + ", ".join(missing))
 
 
 def readelf(target, options, *, purpose, artifact=None, fd=None):
-    """Run system-PATH GNU readelf; fail closed on a launch error, nonzero status, any stderr or a missing display."""
+    """Run system-PATH GNU readelf once; fail closed on a missing capability or display, launch error, status or stderr.
+
+    Without -wN the tool's own debug-link default applies. No failure is retried with other options.
+    """
+    path, version, supported = readelf_tool()
     artifact = target if artifact is None else artifact
-    command = ["readelf", *READELF_OPTIONS, *options, str(target)]
-    details = [f"  Artifact: {escaped(str(artifact), 1024)}", f"  Inspection: {purpose}",
-               f"  Options: {' '.join(command[1:-1])}"]
-    requirement = ("  Requirement: system-PATH GNU readelf with -wN support (Binutils 2.37 or later), "
-                   "exit status 0 and empty stderr")
+    command = [path, *readelf_common(supported), *options, str(target)]
+    details = [f"  Artifact: {escaped(str(artifact), 512)}", f"  Inspection: {purpose}",
+               f"  Tool: {escaped(path)} | {version}", f"  Options: {' '.join(command[1:-1])}"]
+    if "-wN" not in supported:
+        details.append("  Debug-file discovery: tool default; --help does not list --debug-dump=no-follow-links")
+    requirement = "  Requirement: exit status 0 and empty stderr from GNU readelf"
+    missing = readelf_missing(supported, ("-W", *options))
+    require(not missing, message(["GNU readelf does not list a required inspection option in --help", *details,
+                                  f"  Missing: {', '.join(missing)}"]))
     try:
         result = subprocess.run(command, capture_output=True, pass_fds=() if fd is None else (fd,), text=True,
                                 encoding="utf-8", errors="replace", env={**os.environ, "LC_ALL": "C"})
     except OSError as error:
-        raise ValueError("\n".join(["cannot run GNU readelf for ELF inspection", *details,
-                                    f"  Error: {escaped(str(error))}", requirement])) from error
+        raise ValueError(message(["cannot run GNU readelf for ELF inspection", *details,
+                                  f"  Error: {escaped(str(error))}", requirement])) from error
     if result.returncode or result.stderr:
         lines = result.stderr.splitlines()
         details += [f"  Exit status: {result.returncode}",
                     f"  Stderr lines: {len(lines)}" + (f" (first {min(len(lines), 8)} shown)" if lines else "")]
         details += [f"    {escaped(line)}" for line in lines[:8]]
-        raise ValueError("\n".join(["GNU readelf reported an error or warning during ELF inspection",
-                                    *details, requirement]))
+        raise ValueError(message(["GNU readelf reported an error or warning during ELF inspection",
+                                  *details, requirement]))
     for option in options:
         markers = READELF_DISPLAYS.get(option, ())
         require(not markers or any(marker in result.stdout for marker in markers),
-                "\n".join([f"incomplete GNU readelf {option} display during ELF inspection", *details]))
+                message([f"incomplete GNU readelf {option} display during ELF inspection", *details]))
     return result.stdout
 
 
@@ -296,21 +384,20 @@ def check_i386_shared_runtime(file, logical, expected, allowed, image, prefix, p
         return values
 
     needed = names(1)
-    unexpected = sorted(set(needed) - allowed)
-    duplicates = sorted({name for name in needed if needed.count(name) > 1})
+    counts = Counter(needed)
+    unexpected = sorted(counts.keys() - allowed)
+    duplicates = sorted(name for name, count in counts.items() if count > 1)
     if unexpected or duplicates:
-        def listed(values):
-            return ", ".join(escaped(value) for value in values) or "none"
-
-        raise ValueError("\n".join([
-            f"unapproved i386 target ABI dependency in {escaped(str(logical), 1024)}",
+        # Every entry was checked above. Only the report is bounded, most specific lists first.
+        raise ValueError(message([
+            f"unapproved i386 target ABI dependency in {escaped(str(logical), 512)}",
             f"  Package: {escaped(str(package))} {escaped(prefix.name)}",
-            f"  Artifact: {escaped(logical.relative_to(prefix).as_posix(), 1024)}",
+            f"  Artifact: {escaped(logical.relative_to(prefix).as_posix(), 512)}",
             "  Policy: exact LLVM_I386_SHARED entry for LLVM 23.1.7 on Linux x86-64",
-            f"  Actual dependencies (DT_NEEDED order): {listed(needed)}",
-            f"  Allowed dependencies: {listed(sorted(allowed))}",
-            f"  Unexpected dependencies: {listed(unexpected)}",
-            f"  Duplicate dependencies: {listed(duplicates)}",
+            *listing("Unexpected dependencies", unexpected),
+            *listing("Duplicate dependencies", duplicates),
+            *listing("Allowed dependencies", sorted(allowed)),
+            *listing("Actual dependencies in DT_NEEDED order", needed),
         ]))
     require(names(14) in ([], [file.name]), f"LLVM target runtime SONAME mismatch: {logical}")
     # The pinned recipe passes this single install RPATH to nested stage-3 CMake builds.
@@ -639,7 +726,7 @@ class Audit:
         pending = set(self.optional)
         build = BUILD_DIR.fullmatch(self.prefix.name)
         crt_paths, shared_paths = (), {}
-        if (self.os, self.arch, self.package) == ("Linux", "x86_64", "llvm") and build and build[1] == "23.1.7":
+        if build and llvm_target_audit(self.os, self.arch, self.package, build[1]):
             crt_paths, shared_paths = LLVM_I386_CRT, LLVM_I386_SHARED
         public = set()
         if pending or crt_paths or shared_paths:
