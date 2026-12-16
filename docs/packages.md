@@ -533,7 +533,7 @@ run version readelf --version && run help readelf --help && head -n 1 version.ou
     printf 'common options: %s\n' "${common[*]}"
 ```
 
-The chain stops if a query fails. Each query should exit 0 with empty stderr, and the first version line must begin with `GNU readelf`. Kervlo itself checks the status and content of these queries, not their stderr. Compare the common options and the listed `--lint` and `--dyn-syms` with the `Native ELF inspection` block of `./bin/kervlo doctor llvm`. If an earlier run left the exact Scudo runtime, set `runtime` to that file and inspect it.
+The chain stops if a query fails. Each query must exit 0 with empty stderr, and the first version line must begin with `GNU readelf`. Kervlo applies the same rule and fails on a query that writes to stderr. Compare the common options and the listed `--lint` and `--dyn-syms` with the `Native ELF inspection` block of `./bin/kervlo doctor llvm`. If an earlier run left the exact Scudo runtime, set `runtime` to that file and inspect it.
 
 ```bash
 inspect scudo "$runtime" "${common[@]}" -h -l -S -d -V -L --dyn-syms &&
@@ -578,16 +578,16 @@ The reported failure occurred before publication, so no build exists to verify. 
 | ID | Case | Expected result |
 | --- | --- | --- |
 | A12 | Valid Scudo i386 runtime with or without `libm.so.6` and otherwise valid metadata | Accept in staging and installed audits, exact reuse, activation and rollback. |
-| A13 | Scudo with an unlisted name such as `libunexpected.so.1` | Reject. The error lists the package and build, artifact, policy, unexpected names, duplicates, allowed names and actual names. |
+| A13 | Scudo with an unlisted name such as `libunexpected.so.1` | Reject. The error lists the package and build, artifact and policy, the counts, then the unexpected names, duplicates, allowed names and actual names. |
 | A13 | Repeated `DT_NEEDED` name, including an allowed one | Reject and list it as a duplicate, separate from unexpected names. |
 | A13 | Minimal UBSan needing `libm.so.6` | Reject. Only ASan, standalone UBSan and Scudo allow it. |
 | A13 | An i386 ELF outside the six exact paths, or the wrong package, version, platform or architecture | Reject through the native architecture check. |
 | A13 | Wrong ELF class, machine or type, an executable, PIE or interpreter, or malformed or truncated headers and sections | Reject. |
 | A13 | Invalid dynamic table, loader hook or flags, search path or `SONAME` | Reject. |
 | A13 | Symbol version tables inconsistent with the dynamic tags, or a version requirement without a listed dependency | Reject. |
-| A13 | Long unexpected, duplicate or actual lists | Every entry is checked. The report lists unexpected and duplicate names first, at most 16 entries per list, and states the omitted count. The message stays within 3,584 characters. |
+| A13 | Long unexpected, duplicate or actual lists | Every entry is checked. The report gives the counts first, then unexpected and duplicate details, at most 16 entries per list with the omitted count. The message stays within 3,584 characters. |
 | A14 | Each of the six ELF audit inspections | Runs the selected `readelf` once in the C locale with `-W`, `-wN` when listed and its display options. The shared-runtime check passes `/proc/self/fd/N` through `pass_fds` and keeps its open flags and identity checks before and after inspection. |
-| A14 | Repeated inspections in one process | The tool is probed once and probed again after its file identity changes. |
+| A14 | Repeated inspections in one process | The host tool checks run each time. The capability queries run once per checked file identity and again after it changes. |
 | A14 | Capability cases above | As listed in the capability table. |
 | A14 | `readelf` missing or not executable | Fail with a capability or launch error that names the tool. |
 | A14 | Any stderr output, including `Unrecognized form: 0x23` or lint warnings | Fail with at most eight escaped lines and the total line count. |
@@ -599,6 +599,25 @@ The reported failure occurred before publication, so no build exists to verify. 
 | A15 | macOS Mach-O artifacts and commands | Unchanged `otool` and `lipo` inspection, with no `readelf` query. |
 | A15 | Staging, verify, exact reuse, dependency verification, activation and rollback | Same mandatory audits. |
 | A15 | Build-test failure diagnostics | `audit.json` keeps its `readelf` field, uses the common options with bounded output, and an ABI failure keeps the `i386_dependency_allowlist` rule. |
+
+The follow-up review added these cases. Exercise path, permission and tool replacement cases only in a disposable container or VM, never on the user's host tools.
+
+| ID | Case | Expected result |
+| --- | --- | --- |
+| R08-1 | Repeated use of the same trusted `readelf` in one process | The host tool checks run each time, and the capability result is reused. |
+| R08-2 | The `readelf` file identity changes | The capabilities are queried again. |
+| R08-3 | A parent directory becomes unsafe after the first query, for example group-writable outside the primary group | The next use fails the host tool check despite the cached result. |
+| R08-4 | A symbolic link in the tool path changes owner or target | A failed host tool check rejects the tool. A safe new target is queried again. |
+| R09-1 | Normal `--version` and `--help` queries | The capability check succeeds. |
+| R09-2 | A query exits 0 but writes to stderr | The capability query fails, and compatibility mode is not selected. |
+| R09-3 | Nonzero status, launch failure or a timeout after 20 seconds | The query fails with the tool, the query, the status or cause and bounded stderr. |
+| R09-4 | A call after a failed query | The query runs again. The failure is not reused. |
+| R09-5 | Valid help without `-wN` | Compatibility mode. |
+| R09-6 | GCC preflight, Rust discovery, Perl and other host probes | Unchanged `probe()` behavior. Static review covers this. |
+| R10-1 | Many unexpected names | Every name is checked. The counts precede at most 16 escaped details. |
+| R10-2 | Many repeated names | The distinct repeated names and extra entries are counted, with bounded details showing each name's entry count. |
+| R10-3 | A report over 3,584 characters | The counts remain, and the omission of later lines is stated. |
+| R10-4 | Build-test classification | `audit.json` keeps the `i386_dependency_allowlist` rule. |
 
 ### Failure diagnostics retest
 

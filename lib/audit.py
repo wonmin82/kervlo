@@ -12,7 +12,7 @@ import sys
 from collections import Counter
 from pathlib import Path
 
-from host_tools import SYSTEM_PATH, host_file, optional_host_absent, probe
+from host_tools import PROBE_ENV, SYSTEM_PATH, host_file, optional_host_absent
 from store import BUILD_DIR, NAME, SYSTEM_TOOL_DIRS, UID, confined, inside, require, walk
 
 
@@ -80,11 +80,11 @@ def message(lines):
 
 
 def listing(label, values, limit=16):
-    """Diagnostic lines for a bounded, already ordered list."""
+    """Bounded detail lines for an already ordered list; the caller reports its size first."""
     if not values:
-        return [f"  {label}: none"]
-    shown = f", first {limit} shown" if len(values) > limit else ""
-    lines = [f"  {label} ({len(values)}{shown}):", *(f"    {escaped(value, 120)}" for value in values[:limit])]
+        return []
+    shown = f" (first {limit} shown)" if len(values) > limit else ""
+    lines = [f"  {label}{shown}:", *(f"    {escaped(value, 120)}" for value in values[:limit])]
     return lines + ([f"    [{len(values) - limit} additional entries omitted]"] if len(values) > limit else [])
 
 
@@ -93,23 +93,44 @@ def llvm_target_audit(os_name, arch, package, version):
     return (os_name, arch, package, version) == ("Linux", "x86_64", "llvm", "23.1.7")
 
 
+def readelf_query(path, option):
+    """Run one capability query like host_tools.probe(), but also fail on stderr or empty output."""
+    heading = f"GNU readelf capability query failed: {escaped(path)} {option}"
+    try:
+        result = subprocess.run([path, option], cwd="/", env=PROBE_ENV, capture_output=True, text=True,
+                                encoding="utf-8", errors="replace", timeout=20)
+    except (OSError, subprocess.SubprocessError) as error:
+        raise ValueError(message([heading, f"  Error: {escaped(str(error))}"])) from error
+    if result.returncode or result.stderr or not result.stdout.strip():
+        lines = result.stderr.splitlines()
+        raise ValueError(message([
+            heading, f"  Exit status: {result.returncode}",
+            f"  Stderr lines: {len(lines)}" + (f" (first {min(len(lines), 8)} shown)" if lines else ""),
+            *(f"    {escaped(line)}" for line in lines[:8]),
+            *([] if result.stdout.strip() else ["  Stdout: empty"]),
+        ]))
+    return result.stdout
+
+
 def readelf_tool():
     """Return the system-PATH GNU readelf, its version line and the READELF_HELP options its --help lists.
 
-    Results are reused for the same resolved file identity. A changed or replaced tool is probed again.
+    The host tool checks run on every call. Query results are reused only for the same checked file identity,
+    and a changed or replaced tool is queried again.
     """
     path = shutil.which("readelf", path=SYSTEM_PATH)
     require(path is not None, "missing host tool readelf; provision GNU readelf on the system PATH")
     try:
-        info = os.stat(path)
-        key = (path, info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns,
-               info.st_mode, info.st_uid)
-        if key in READELF_TOOLS:
-            return READELF_TOOLS[key]
-        version = probe(path, "--version").splitlines()[0]
-        usage = probe(path, "--help")
-    except (OSError, ValueError, IndexError, subprocess.SubprocessError) as error:
-        raise ValueError(f"cannot determine GNU readelf capabilities at {path}: {escaped(str(error))}") from error
+        resolved = host_file(Path(path), executable=True)
+        info = os.stat(resolved)
+    except (OSError, ValueError) as error:
+        raise ValueError(f"host tool check failed for readelf at {path}: {escaped(str(error))}") from error
+    key = (path, str(resolved), info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns,
+           info.st_mode, info.st_uid)
+    if key in READELF_TOOLS:
+        return READELF_TOOLS[key]
+    version = readelf_query(path, "--version").splitlines()[0]
+    usage = readelf_query(path, "--help")
     require(version.startswith("GNU readelf"), f"system readelf is not GNU readelf: {path}: {escaped(version, 120)}")
     supported = frozenset(option for option, name in READELF_HELP.items()
                           if any(re.search(rf"(?<![\w-]){re.escape(token)}(?![\w-])", usage)
@@ -388,15 +409,20 @@ def check_i386_shared_runtime(file, logical, expected, allowed, image, prefix, p
     unexpected = sorted(counts.keys() - allowed)
     duplicates = sorted(name for name, count in counts.items() if count > 1)
     if unexpected or duplicates:
-        # Every entry was checked above. Only the report is bounded, most specific lists first.
+        # Every entry was checked above. The counts come first, so a bounded report still shows the scale.
         raise ValueError(message([
             f"unapproved i386 target ABI dependency in {escaped(str(logical), 512)}",
             f"  Package: {escaped(str(package))} {escaped(prefix.name)}",
             f"  Artifact: {escaped(logical.relative_to(prefix).as_posix(), 512)}",
             "  Policy: exact LLVM_I386_SHARED entry for LLVM 23.1.7 on Linux x86-64",
-            *listing("Unexpected dependencies", unexpected),
-            *listing("Duplicate dependencies", duplicates),
-            *listing("Allowed dependencies", sorted(allowed)),
+            f"  Unexpected dependencies (distinct names): {len(unexpected)}",
+            f"  Duplicate dependencies (distinct names repeated): {len(duplicates)}, "
+            f"extra DT_NEEDED entries: {sum(counts[name] - 1 for name in duplicates)}",
+            f"  Allowed dependencies (names): {len(allowed)}",
+            f"  Actual dependencies (DT_NEEDED entries): {len(needed)}",
+            *listing("Unexpected dependency details", unexpected),
+            *listing("Duplicate dependency details", [f"{counts[name]} entries: {name}" for name in duplicates]),
+            *listing("Allowed dependency details", sorted(allowed)),
             *listing("Actual dependencies in DT_NEEDED order", needed),
         ]))
     require(names(14) in ([], [file.name]), f"LLVM target runtime SONAME mismatch: {logical}")
