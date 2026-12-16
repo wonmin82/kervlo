@@ -15,7 +15,7 @@ from pathlib import Path
 
 from audit import readelf_common, readelf_tool
 from host_tools import SYSTEM_PATH, host_file
-from store import UID, directory, opened_directory, opened_scratch, require, same_directory
+from store import UID, CommonError, directory, opened_directory, opened_scratch, require, same_directory
 
 
 FD_KEY = "KERVLO_BUILD_TEST_DIAGNOSTICS_FD"
@@ -437,7 +437,9 @@ class FailureDiagnostics:
                 status = "partial" if evidence.files else "unavailable"
                 evidence.warn("interruption curtailed worker diagnostic collection")
             metadata = {"status": status, "failure_phase": self.phase, "collected_files": evidence.files,
-                        "warnings": evidence.warnings, "requested": self.request, "failed_build": self.build,
+                        "warnings": evidence.warnings, "requested": self.request,
+                        # A common host tool or interpreter failure is not the failure of the build in progress.
+                        "failed_build": None if isinstance(error, CommonError) else self.build,
                         "error": str(error)[:4096] or "interrupted", "build_context": self.identity,
                         "worker_launch_environment": self.environment, "worker_checkpoint": checkpoint}
             payload = json_payload(metadata)

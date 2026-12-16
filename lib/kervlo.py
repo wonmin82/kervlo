@@ -486,12 +486,13 @@ def spawn(command, environment, work):
 class Progress:
     """Operation-scoped console progress, kept apart from the FD-backed FailureDiagnostics evidence.
 
-    It records the current phase and the actual build of each step whether or not diagnostics are enabled,
-    and forwards each step to the evidence collector when one is present.
+    It records the stage and phase, the build being checked or built (current) and the actual build of the latest
+    step (build) whether or not diagnostics are enabled, and forwards each step to the evidence collector.
     """
 
     def __init__(self, diagnostics=None):
         self.diagnostics = diagnostics
+        self.stage = "setup"
         self.phase = None
         self.build = None
         self.current = None
@@ -499,9 +500,11 @@ class Progress:
         self.needs = {}
         self.plan = {}
         self.pending = []
-        self.reused = []
+        # Verified reusable builds, recorded when each verification succeeds. A dict keeps the order.
+        self.reused = {}
         self.completed = []
-        self.unverified = None
+        self.preflight_failed = {}
+        self.outcome = None
 
     def step(self, phase, build=UNCHANGED, identity=None, env=None, *, settings=None):
         self.phase = phase
@@ -510,55 +513,68 @@ class Progress:
         if self.diagnostics is not None:
             self.diagnostics.step(phase, build, identity, env, settings=settings)
 
+    def common(self, phase):
+        """Record a step shared by the whole request. It has no current or failing build."""
+        self.current = None
+        self.step(phase, None)
+
     def note_audit(self, inspector, image, error):
         if self.diagnostics is not None:
             self.diagnostics.note_audit(inspector, image, error)
 
-    def blocked_by(self, failed):
-        """Pending builds whose exact build or runtime dependencies reach the failed build."""
-        blocked = {failed}
-        for build in self.pending:
-            identity = self.plan[build[0]][1]
-            if any(ref(list(item)) in blocked for item in identity["build_only"] + identity["runtime"]):
-                blocked.add(build)
-        return blocked - {failed}
+    def report_failure(self, error=None):
+        """Describe what an install or upgrade completed before it stopped. The caller reports the error itself.
 
-    def report_failure(self):
-        """Describe what an install or upgrade completed before it stopped. The caller reports the error itself."""
-        if self.phase == "store_setup":
+        A CommonError belongs to the whole request, so it is never counted as the failure of the build in progress.
+        """
+        if self.stage == "setup":
             # Request, store and upgrade validation failures precede planning and change nothing.
             return
-        build, target = self.build, self.current
-        lines = [f"stopped during {self.phase or 'setup'}"]
+        common = isinstance(error, CommonError)
+        build, current = self.build, self.current
+        lines = [f"stopped during {self.stage} ({self.phase})"]
         if build:
-            lines[0] += f" for {exact(build) if build[2] else build[0]} ({build[1]})"
-        if target and target != build:
-            lines.append(f"  while processing {exact(target)}")
-        failed = target if target in self.pending and target not in self.completed else None
+            lines[0] += f" {'while checking' if common else 'at'} {exact(build) if build[2] else build[0]} ({build[1]})"
+        if current and current != build:
+            lines.append(f"  while processing {exact(current)}")
+        if self.reused:
+            lines.append(f"  reused after verification: {len(self.reused)}")
+        failed = set(self.preflight_failed)
+        if self.preflight_failed:
+            lines.append(f"  preflight failed: {bounded(map(exact, self.preflight_failed))}")
+        if self.stage == "execution" and current in self.pending and current not in self.completed:
+            state = self.outcome or "unknown"
+            lines.append(f"  new build {exact(current)}: {state}")
+            # A verified build, a common failure or an interruption does not make the build itself a failed build.
+            if state != "verified, cleanup failed" and not common and not isinstance(error, KeyboardInterrupt):
+                failed.add(current)
         if self.pending:
-            blocked = self.blocked_by(failed) if failed else set()
-            rest = [item for item in self.pending if item not in self.completed and item != failed]
             lines.append(f"  new builds completed: {len(self.completed)} of {len(self.pending)}"
                          + (f" ({bounded(map(exact, self.completed))})" if self.completed else ""))
-            if self.unverified:
-                lines.append(f"  published but not verified, so not completed: {exact(self.unverified)}")
-            if failed:
-                lines.append(f"  failed new build: {exact(failed)}")
-            if blocked:
-                lines.append(f"  blocked by the failure: {bounded(exact(item) for item in rest if item in blocked)}")
-            independent = [item for item in rest if item not in blocked]
-            if independent:
-                lines.append(f"  not attempted: {bounded(map(exact, independent))}")
-        if self.reused:
-            lines.append(f"  verified reusable builds: {len(self.reused)}")
-        affected = [root for root in self.roots if target and target in self.needs.get(root, ())]
+            blocked = set(failed)
+            for item in self.pending:
+                identity = self.plan[item[0]][1]
+                if any(ref(list(dependency)) in blocked for dependency in identity["build_only"] + identity["runtime"]):
+                    blocked.add(item)
+            rest = [item for item in self.pending if item not in self.completed and item not in failed
+                    and item != current]
+            if any(item in blocked for item in rest):
+                lines.append(f"  blocked by a failed build: {bounded(exact(item) for item in rest if item in blocked)}")
+            if any(item not in blocked for item in rest):
+                lines.append(f"  not attempted: {bounded(exact(item) for item in rest if item not in blocked)}")
+        targets = failed or ({current} if current and not common else set())
+        affected = [root for root in self.roots if targets & self.needs.get(root, set())]
         if affected:
-            lines.append(f"  requested packages that need {exact(target)}: {bounded(affected)}")
-        elif build is None and self.roots:
+            lines.append(f"  requested packages affected: {bounded(affected)}")
+        if common or (not affected and build is None and current is None and self.roots):
             lines.append(f"  the failure is common to the request ({bounded(self.roots)})")
+        unanalyzed = [root for root in self.roots if root not in self.needs]
+        if self.stage == "resolution" and unanalyzed:
+            lines.append(f"  requested packages not yet analyzed: {bounded(unanalyzed)}")
         if self.phase != "activation":
             lines.append("  no profile switch was attempted; the active profile is unchanged")
-        lines.append("  completed and verified builds remain installed; rerun the command to reuse them")
+        if self.completed or self.reused:
+            lines.append("  completed and verified builds remain installed; rerun the command to reuse them")
         with contextlib.suppress(OSError):
             print("kervlo: " + "\n".join(lines), file=sys.stderr)
 
@@ -586,7 +602,8 @@ class Builder:
 
     def plan_roots(self, roots):
         """Plan exact identities for every root and dependency in one graph, dependencies first."""
-        self.progress.step("build_planning", None)
+        self.progress.stage = "planning"
+        self.progress.common("build_planning")
         packages = dependency_order(roots, self.recipes.get)
         for name, package in packages.items():
             self.progress.step("build_planning", (name, package["version"], None))
@@ -600,6 +617,10 @@ class Builder:
                     label = f"{users[0]} dependency {name}"
                 else:
                     label = f"dependency {name} of {bounded(users)}"
+                if isinstance(error, CommonError):
+                    # A common host or interpreter failure keeps its classification and names no build.
+                    self.progress.common("build_planning")
+                    raise CommonError(f"{label} build planning: {error}") from error
                 raise ValueError(f"{label} build planning: {error}") from error
         self.progress.plan = self.plan
         return packages
@@ -635,116 +656,187 @@ class Builder:
         return build
 
     def resolve(self, roots):
-        """Return the required, reusable and pending builds in plan order, and the builds each root needs.
+        """Return the required, reusable and pending builds and the exact builds each root needs.
 
-        An exact reuse needs its recorded runtime closure, even if its former build tools were removed. A
-        build-only dependency is required only when a pending build uses it or it is requested itself.
+        An exact reuse needs its recorded runtime closure, even if its former build tools were removed, so each
+        root's needs include that closure. A build-only dependency is needed only by a pending build or a request.
+        The identity plan stays separate: it can hold planned builds that no root needs.
         """
-        reusable = {}
+        self.progress.stage = "resolution"
+        exists_now = {}
+        closures = {}
         needs = self.progress.needs = {}
 
         def include(build, needed):
             if build in needed:
                 return
             needed.add(build)
-            if build not in reusable:
+            if build not in exists_now:
                 # A permission or lookup error is not absence. An existing prefix must verify, never be replaced.
-                reusable[build] = lookup(self.store.prefix(build)) is not None
-                if reusable[build]:
-                    self.progress.current = build
-                    self.progress.step("reuse_verification", build, self.plan[build[0]][1])
-                    verify_builds(self.store, [build], self.host, self.verified, diagnostics=self.diagnostics,
-                                  failure=self.progress)
-                    self.progress.current = None
-                    print(f"reuse {build[0]} {build[1]} {build[2]}", file=sys.stderr)
-            if not reusable[build]:
+                self.progress.current = build
+                self.progress.step("build_resolution", build, self.plan[build[0]][1])
+                exists_now[build] = lookup(self.store.prefix(build)) is not None
+                self.progress.current = None
+            if not exists_now[build]:
                 identity = self.plan[build[0]][1]
                 for dependency in identity["build_only"] + identity["runtime"]:
                     include(ref(list(dependency)), needed)
+                return
+            if build not in closures:
+                self.progress.current = build
+                self.progress.step("reuse_verification", build, self.plan[build[0]][1])
+                records = self.store.dependencies([build])
+                try:
+                    verify_builds(self.store, [build], self.host, self.verified, diagnostics=self.diagnostics,
+                                  failure=self.progress, records=records)
+                finally:
+                    # Record each verified build at once, so a later failure still reports it. A failed check is
+                    # never added to verified, so it is never recorded here.
+                    for item in records:
+                        if item in self.verified:
+                            self.progress.reused.setdefault(item)
+                closures[build] = tuple(records)
+                self.progress.current = None
+                print(f"reuse {build[0]} {build[1]} {build[2]}", file=sys.stderr)
+            needed.update(closures[build])
 
         for root in roots:
             include(self.plan[root][0], needs.setdefault(root, set()))
-        required = [build for build, _, _ in self.plan.values() if any(build in needed for needed in needs.values())]
-        return (required, [build for build in required if reusable[build]],
-                [build for build in required if not reusable[build]], needs)
+        wanted = set().union(*needs.values())
+        planned = [build for build, _, _ in self.plan.values() if build in wanted]
+        # Recorded runtime dependencies of a reused build can be exact builds outside the current plan.
+        required = planned + sorted(wanted - set(planned))
+        # A planned build that entered only through a reused closure exists and was verified with it.
+        pending = [build for build in planned if not exists_now.get(build, True)]
+        return required, [build for build in required if build not in pending], pending, needs
 
     def preflight(self, pending, declarations):
-        """Check every pending build and definite export conflicts before the first new build starts.
+        """Check every pending build, its installation path and definite export conflicts before any build starts.
 
-        Artifact audits and the final export checks need the built files and still run after each build.
+        Failures of one pending build are collected for all of them. A common failure stops at once. Artifact
+        audits, publication and the final export checks need the built files and still run during execution.
         """
+        self.progress.stage = "preflight"
         prepared = {}
+        failed = self.progress.preflight_failed
+        phases = {}
+        device = None
+        if pending:
+            # A build is staged here and renamed into its package directory on the same filesystem.
+            self.progress.common("path_preflight")
+            device = writable_directory(self.store.state / "staging").st_dev
+            if any(lookup(self.store.prefix(build).parent) is None for build in pending):
+                writable_directory(self.store.packages, device)
         for build in pending:
             _, identity, package = self.plan[build[0]]
-            self.progress.step("build_prerequisite", build, identity)
+            self.progress.current = build
+            check = "build prerequisite"
             try:
+                self.progress.step("build_prerequisite", build, identity)
                 prepared[build] = requirements(build[0], package, self.host)
-            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
-                raise ValueError(f"{build[0]} build prerequisite: {error}") from error
-            self.progress.step("runtime_requirements", build, identity)
-            try:
+                check = "external runtime prerequisite"
+                self.progress.step("runtime_requirements", build, identity)
                 verify_external(identity["external"], self.host)
-            except (OSError, ValueError, RuntimeError) as error:
-                raise ValueError(f"{build[0]} external runtime prerequisite: {error}") from error
-        self.progress.step("export_conflicts", None)
+                check = "installation path"
+                self.progress.step("path_preflight", build, identity)
+                parent = self.store.prefix(build).parent
+                # Check an existing package directory without creating a missing one.
+                if lookup(parent) is not None:
+                    writable_directory(parent, device)
+            except CommonError as error:
+                self.progress.common(self.progress.phase)
+                earlier = "".join(f"\n  earlier preflight failure: {message}" for message in failed.values())
+                raise CommonError(f"{check}: {error}{earlier}") from error
+            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+                failed[build] = f"{build[0]} {check}: {error}"
+                phases[build] = self.progress.phase
+        self.progress.current = None
+        if failed:
+            if len(failed) == 1:
+                # Keep a single failure attributed to its build and check, as the evidence of a single install expects.
+                build = next(iter(failed))
+                self.progress.step(phases[build], build, self.plan[build[0]][1])
+            else:
+                self.progress.common("preflight")
+            raise ValueError("preflight failed; no new build was started:\n  " + "\n  ".join(failed.values()))
+        self.progress.common("export_conflicts")
         owners = {}
         for package, declared in declarations:
             claim_exports(owners, package, export_destinations(declared))
         if pending:
-            self.progress.step("cache_setup", None)
+            self.progress.common("cache_setup")
             system_tool("curl")
-            writable_directory(self.store.state / "staging")
             # The cache is created only after every other check passed.
             self.store.cache = managed_root(self.store.home / ".cache", True, "cache")
             for path in (self.store.cache / "work", self.store.cache / "downloads"):
                 directory(path, True, private=True)
+                writable_directory(path)
         return prepared
+
+    def installation_state(self, build):
+        """Classify a failed new build from the store state. Lookup problems make it unknown, never hide errors."""
+        prefix = self.store.prefix(build)
+        try:
+            if lookup(prefix) is None:
+                return "build failed, not published"
+            self.store.record(build)
+        except (OSError, ValueError, RuntimeError):
+            return "unknown"
+        return "verified, cleanup failed" if build in self.verified else "published, not verified"
 
     def execute(self, pending, prepared):
         """Build pending installations one at a time in plan order. Each one verifies before the next starts."""
-        work_root = self.store.cache / "work" if pending else None
-        downloads = self.store.cache / "downloads" if pending else None
+        self.progress.stage = "execution"
         for index, build in enumerate(pending, 1):
-            tools, rust = prepared[build]
-            _, identity, package = self.plan[build[0]]
             self.progress.current = build
+            self.progress.outcome = None
             print(f"[{index}/{len(pending)}] new build {exact(build)} ({build[1]})", file=sys.stderr)
-            self.progress.step("runtime_requirements", build, identity)
-            verify_external(identity["external"], self.host)
-            direct = [ref(list(item)) for item in identity["runtime"]]
-            used = direct + [ref(list(item)) for item in identity["build_only"]]
-            verify_builds(self.store, used, self.host, self.verified, diagnostics=self.diagnostics,
-                          failure=self.progress)
-            self.progress.step("source_acquisition", build, identity)
-            runtime = [self.store.prefix(item) for item in self.store.dependencies(direct)]
-            prefix = self.store.prefix(build)
-            directory(prefix.parent, True, private=True)
-            inputs = [archive(downloads, url, sha, lambda path: checked(path, stat.S_ISREG, private=True))
-                      for url, sha in identity["source"]]
-
-            def verify_published():
-                # Staging checks cannot establish the integrity of a published build.
-                verify_builds(self.store, [build], self.host, self.verified, diagnostics=self.diagnostics,
-                              failure=self.progress)
-
             try:
-                self.progress.step("scratch_setup", build, identity)
-                with self.store.scratch(work_root, "work") as work:
-                    with self.failure.capture(work):
-                        with self.store.scratch(self.store.state / "staging", "stage") as stage:
-                            self.build(build, identity, package, prefix, runtime, inputs, work, stage, tools, rust)
-                        if self.failure.enabled:
-                            verify_published()
-                if not self.failure.enabled:
-                    verify_published()
+                self.install(build, *prepared[build])
             except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, tarfile.TarError, KeyboardInterrupt):
-                with contextlib.suppress(OSError, ValueError, RuntimeError):
-                    self.store.record(build)
-                    print(f"installation already published at {prefix}", file=sys.stderr)
-                    self.progress.unverified = build
+                # The normal and evidence-collecting paths both report the observed store state and the shared
+                # verification result, whatever order they verified and cleaned up in.
+                self.progress.outcome = self.installation_state(build)
+                if self.progress.outcome in ("published, not verified", "verified, cleanup failed"):
+                    with contextlib.suppress(OSError):
+                        print(f"installation already published at {self.store.prefix(build)}", file=sys.stderr)
                 raise
             self.progress.completed.append(build)
         self.progress.current = None
+
+    def install(self, build, tools, rust):
+        _, identity, package = self.plan[build[0]]
+        self.progress.step("runtime_requirements", build, identity)
+        verify_external(identity["external"], self.host)
+        direct = [ref(list(item)) for item in identity["runtime"]]
+        used = direct + [ref(list(item)) for item in identity["build_only"]]
+        verify_builds(self.store, used, self.host, self.verified, diagnostics=self.diagnostics,
+                      failure=self.progress)
+        self.progress.step("source_acquisition", build, identity)
+        runtime = [self.store.prefix(item) for item in self.store.dependencies(direct)]
+        prefix = self.store.prefix(build)
+        directory(prefix.parent, True, private=True)
+        inputs = [archive(self.store.cache / "downloads", url, sha,
+                          lambda path: checked(path, stat.S_ISREG, private=True))
+                  for url, sha in identity["source"]]
+
+        def verify_published():
+            # Staging checks cannot establish the integrity of a published build.
+            verify_builds(self.store, [build], self.host, self.verified, diagnostics=self.diagnostics,
+                          failure=self.progress)
+
+        self.progress.step("scratch_setup", build, identity)
+        with self.store.scratch(self.store.cache / "work", "work") as work:
+            with self.failure.capture(work):
+                with self.store.scratch(self.store.state / "staging", "stage") as stage:
+                    self.build(build, identity, package, prefix, runtime, inputs, work, stage, tools, rust)
+                    self.progress.step("scratch_cleanup")
+                if self.failure.enabled:
+                    # Evidence collection needs the workspace, so verification precedes its cleanup here.
+                    verify_published()
+            self.progress.step("scratch_cleanup")
+        if not self.failure.enabled:
+            verify_published()
 
     def build(self, build, identity, package, prefix, runtime, inputs, work, stage, tools, rust):
         self.progress.step("source_preparation", build, identity)
@@ -1482,8 +1574,8 @@ def install_packages(args, home, host, overrides):
             check_build_python()
         try:
             return update_packages(args, home, host, recipes, roots, overrides, failure, progress)
-        except (KeyboardInterrupt, *DIAGNOSTIC_ERRORS):
-            progress.report_failure()
+        except (KeyboardInterrupt, *DIAGNOSTIC_ERRORS) as error:
+            progress.report_failure(error)
             raise
 
 
@@ -1522,7 +1614,7 @@ def update_packages(args, home, host, recipes, roots, overrides, failure, progre
                           progress=progress)
         builder.plan_roots(roots)
         required, reusable, pending, _ = builder.resolve(roots)
-        progress.pending, progress.reused = pending, reusable
+        progress.pending = pending
         print(f"Plan: {len(builder.plan)} identities | {len(required)} required | {len(reusable)} reusable "
               f"| {len(pending)} new", file=sys.stderr)
         # Only requested public packages are activated. Dependencies and private packages stay inactive.
@@ -1532,7 +1624,8 @@ def update_packages(args, home, host, recipes, roots, overrides, failure, progre
                          if name not in changes]
         prepared = builder.preflight(pending, declarations)
         builder.execute(pending, prepared)
-        progress.step("activation_preparation", None)
+        progress.stage = "activation"
+        progress.common("activation_preparation")
         for name in roots:
             build = builder.plan[name][0]
             require(public(store.record(build)["exports"]) == (name in changes),
