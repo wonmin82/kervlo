@@ -164,9 +164,11 @@ The same platform, package and version gate permits these four private i386 comp
 
 Shared target runtimes require little-endian ELF32 Intel 80386 `ET_DYN`, bounded file structures, a valid loader dynamic table, and clean GNU `readelf` header, section, dynamic symbol and version inspection. The Linux audit uses `/proc/self/fd` so `readelf` reads the same opened file. An entry point, interpreter, PIE flags, loader hooks and a conflicting `SONAME` fail. A `SONAME` may be absent or equal the exact filename. An optional `RPATH` or `RUNPATH` must contain only the recipe's final `lib/kervlo-cxx` directory, under the same build prefix, with no matching managed dependency entry. All other search paths fail.
 
-The reported ASan inspection emitted `Unrecognized form: 0x23` for DWARF 5's `DW_FORM_rnglistx`. The shared-runtime invocation uses `-wN` (`--debug-dump=no-follow-links`) to stop separate debug-file discovery, which can inspect the input's DWARF to find links. ELF header, program and section headers, dynamic entries, symbols, symbol versions and `-L` lint checks still run. A nonzero exit or any stderr still fails inspection. GNU Binutils added `-wN` in 2.37. A host tool without that capability, or one that still emits a warning while inspecting the runtime, blocks the audit. The option controls debug links, and other readelf processing can still inspect internal DWARF. The reported host and artifact await native retesting. [Binutils 2.37 release notes](https://gnu.googlesource.com/binutils-gdb/+/refs/tags/binutils-2_37/binutils/NEWS), [GNU readelf reference](https://sourceware.org/binutils/docs-2.37/binutils.html#readelf), [DWARF 5 specification](https://dwarfstd.org/doc/DWARF5.pdf).
+The reported ASan inspection emitted `Unrecognized form: 0x23` for DWARF 5's `DW_FORM_rnglistx`. When the host `readelf --help` lists `-wN` (`--debug-dump=no-follow-links`), the shared-runtime invocation, like every ELF audit inspection under the [common policy](usage.md#loader-policy), uses it to stop separate debug-file discovery, which can inspect the input's DWARF to find links. ELF header, program and section headers, dynamic entries, symbols, symbol versions and `-L` lint checks still run. GNU Binutils added `-wN` in 2.37. A tool that does not list it inspects in compatibility mode with its own debug-link behavior, where the reported warning can recur. A nonzero exit or any stderr fails inspection in either mode, so a tool that still emits a warning while inspecting the runtime blocks the audit. The option controls debug links, and other readelf processing can still inspect internal DWARF. The reported host and artifact await native retesting. [Binutils 2.37 release notes](https://gnu.googlesource.com/binutils-gdb/+/refs/tags/binutils-2_37/binutils/NEWS), [GNU readelf reference](https://sourceware.org/binutils/docs-2.37/binutils.html#readelf), [DWARF 5 specification](https://dwarfstd.org/doc/DWARF5.pdf).
 
-The `DT_NEEDED` check allows only exact target ABI names. All four can reference `libc.so.6`, `libgcc_s.so.1` and the glibc i386 loader `ld-linux.so.2` through libc's link interface. ASan and standalone UBSan can also reference `libdl.so.2`, `librt.so.1`, `libpthread.so.0`, `libm.so.6` and `libstdc++.so.6`. Standalone Scudo can also reference `libpthread.so.0` and `libdl.so.2`. Version requirements must name a listed dependency. The audit checks target metadata without using the host x86-64 resolver, probing for installed i386 copies or comparing provider symbol versions. [Pinned common link settings](https://github.com/llvm/llvm-project/blob/llvmorg-23.1.7/compiler-rt/CMakeLists.txt), [ASan](https://github.com/llvm/llvm-project/blob/llvmorg-23.1.7/compiler-rt/lib/asan/CMakeLists.txt), [UBSan](https://github.com/llvm/llvm-project/blob/llvmorg-23.1.7/compiler-rt/lib/ubsan/CMakeLists.txt), [minimal UBSan](https://github.com/llvm/llvm-project/blob/llvmorg-23.1.7/compiler-rt/lib/ubsan_minimal/CMakeLists.txt), [Scudo](https://github.com/llvm/llvm-project/blob/llvmorg-23.1.7/compiler-rt/lib/scudo/standalone/CMakeLists.txt).
+The `DT_NEEDED` check allows only exact target ABI names. All four can reference `libc.so.6`, `libgcc_s.so.1` and the glibc i386 loader `ld-linux.so.2` through libc's link interface. ASan and standalone UBSan can also reference `libdl.so.2`, `librt.so.1`, `libpthread.so.0`, `libm.so.6` and `libstdc++.so.6`. Standalone Scudo can also reference `libpthread.so.0`, `libdl.so.2` and `libm.so.6`. Minimal UBSan is limited to the three common names. A repeated `DT_NEEDED` name fails even when it is allowed. Version requirements must name a listed dependency. The audit checks target metadata without using the host x86-64 resolver, probing for installed i386 copies or comparing provider symbol versions. [Pinned common link settings](https://github.com/llvm/llvm-project/blob/llvmorg-23.1.7/compiler-rt/CMakeLists.txt), [ASan](https://github.com/llvm/llvm-project/blob/llvmorg-23.1.7/compiler-rt/lib/asan/CMakeLists.txt), [UBSan](https://github.com/llvm/llvm-project/blob/llvmorg-23.1.7/compiler-rt/lib/ubsan/CMakeLists.txt), [minimal UBSan](https://github.com/llvm/llvm-project/blob/llvmorg-23.1.7/compiler-rt/lib/ubsan_minimal/CMakeLists.txt), [Scudo](https://github.com/llvm/llvm-project/blob/llvmorg-23.1.7/compiler-rt/lib/scudo/standalone/CMakeLists.txt).
+
+A later user-run LLVM 23.1.7 installation on Linux x86-64 with GNU Binutils 2.38 failed at the audit stage, not during compilation or linking. The user reported a rejected `libm.so.6` dependency in the Scudo runtime and about 9,900 GNU `readelf` warnings, reported as `readelf: Warning: Unrecognized form: 0x23`, while the native x86-64 sanitizer runtimes were inspected. The user also reported adding `libm.so.6` to the Scudo entry and `-wN` to two readelf invocations locally. The exact artifact, build revision and post-change results were not provided and have not been independently verified. Static review of `main` at `a79f522` confirmed that the Scudo entry omitted `libm.so.6`, which the exact subset check rejects. The CRT inspection and the native architecture, provider, symbol version and loader inspections omitted `-wN`, and the native inspections left `readelf` stderr unchecked. The [Issue #5](https://github.com/wonmin82/kervlo/issues/5) correction adds `libm.so.6` to the Scudo entry only and applies the [common policy](usage.md#loader-policy) to all six ELF audit inspections, with `-wN` wherever the selected tool lists it. This record does not trace the dependency to a specific upstream link input. The [correction retest](#llvm-elf-audit-correction-retest-issue-5) covers the actual artifact.
 
 Both exceptions require private, confined regular files and reject public export targets and aliases. All six paths stay in the sealed inventory and qualify for the opt-in byte scan during installed verification. The same mandatory rules apply during staging, verify, exact reuse, runtime dependency verification, activation and rollback. Host executable and shared-library provider checks still require native architecture. Other i386 ELF artifacts fail the mandatory native architecture check. General `.a` member inspection and multilib remain deferred. Native i386 linking, dependency resolution, execution and the new acceptance cases are pending. See the [deferred multilib specification](implementation-plan.md#deferred-multilib-support-r186) and [native retest](#llvm-target-object-audit-retest-r180r187).
 
@@ -447,16 +449,20 @@ On Linux, run `kervlo doctor llvm` and `kervlo build-test llvm`. Capture the sel
 
 The reported three-stage build adds evidence for the previous GCC fix on one host. Publication and the full GCC, LLVM and platform acceptance matrix remain pending. In a disposable non-root environment, use `kervlo doctor llvm` and `kervlo build-test llvm` from the reviewed checkout. Record the revision, host, compiler selection, and each stage's outcome. Confirm Stage 3 publication, installed verification and activation, then require an overall `PASS` report. In the retained test HOME, verify the reported exact build with `kervlo verify llvm BUILD-ID` and check activation and reuse. Repeat with `--diagnostics` where applicable to confirm it affects advisory output only.
 
-From a successful Linux x86-64 run with i386 CRT generation, set `clang_bin` to the actual installed executable and inspect the two private objects.
+From a successful Linux x86-64 run with i386 CRT generation, set `clang_bin` to the actual installed executable. Define `run`, `inspect` and `common` as in the [correction retest](#llvm-elf-audit-correction-retest-issue-5), then inspect the two private objects. Each status and stderr is recorded before the output is read.
 
 ```bash
 resource_dir=$("$clang_bin" -print-resource-dir)
-find "$resource_dir" -type f \
-    \( -name 'clang_rt.crtbegin-i386.o' -o -name 'clang_rt.crtend-i386.o' \) \
-    -exec readelf -W -h -l -d -S {} \;
+for name in clang_rt.crtbegin-i386.o clang_rt.crtend-i386.o; do
+    if [ -f "$resource_dir/lib/linux/$name" ]; then
+        inspect "$name" "$resource_dir/lib/linux/$name" "${common[@]}" -h -l -d -t
+    else
+        printf '%s: absent\n' "$name"
+    fi
+done
 ```
 
-Expect ELF32, Intel 80386, little-endian `REL`, zero program headers and no dynamic section. An absent object leaves its acceptance unverified. In a disposable working directory, `-m32 -c` can separately verify 32-bit object generation. Linking and running a complete i386 program requires a separate supported multilib environment.
+Each inspection must exit 0 with empty stderr. Expect ELF32, Intel 80386, little-endian `REL`, zero program headers and no dynamic section. An absent object leaves its acceptance unverified. In a disposable working directory, `-m32 -c` can separately verify 32-bit object generation. Linking and running a complete i386 program requires a separate supported multilib environment.
 
 | Case | Expected result |
 | --- | --- |
@@ -474,22 +480,144 @@ Before rerunning a costly build, check the previous run's package log for a publ
 
 ### LLVM install-tree and shared-runtime retest
 
-On Linux x86-64, record the system-PATH GNU `readelf` version and check `-wN` support before rebuilding. If the failed run left the exact ASan DSO, set `runtime` to that existing file and use the following read-only inspection. The final command opens it through an inherited file descriptor, as the audit does.
+On Linux x86-64, record the system-PATH GNU `readelf` version and whether its help lists `-wN` before rebuilding. If the failed run left the exact ASan DSO, set `runtime` to that existing file and use the following read-only inspection. It opens the file through an inherited file descriptor, as the audit does.
+
+Use the capability commands and the `inspect` function from the [correction retest](#llvm-elf-audit-correction-retest-issue-5), which record each status and stderr before any output is parsed.
 
 ```bash
-env PATH=/usr/bin:/bin:/usr/sbin:/sbin LC_ALL=C readelf --version
-env PATH=/usr/bin:/bin:/usr/sbin:/sbin LC_ALL=C readelf --help | grep -F -- '-wN'
-env PATH=/usr/bin:/bin:/usr/sbin:/sbin LC_ALL=C readelf \
-  -W -h -l -S -d -V -L -wN --dyn-syms /proc/self/fd/3 3<"$runtime"
+inspect asan "$runtime" "${common[@]}" -h -l -S -d -V -L --dyn-syms
 ```
 
-Require exit 0 and empty stderr, including absence of `Unrecognized form: 0x23`. Confirm that ELF metadata, dynamic symbols and version tables are still shown when present. If `-wN` is unavailable or the warning persists, record the version, exact artifact and output as a blocker. This probe isolates the host tool behavior. The complete audit also checks file identity, bounds, dependencies and inventory.
+Require exit 0 and empty stderr, including absence of `Unrecognized form: 0x23`. Confirm that ELF metadata, dynamic symbols and version tables are still shown when present. If the help does not list `-wN`, this is the compatibility-mode inspection the audit performs. If any warning appears in either mode, record the version, the help capabilities, the exact artifact and the output as a blocker. This probe isolates the host tool behavior. The complete audit also checks file identity, bounds, dependencies and inventory.
 
 From the reviewed checkout on a disposable non-root native host, run `./bin/kervlo doctor llvm` and `./bin/kervlo build-test llvm --diagnostics`. Add `-j N --link-jobs N` with values appropriate for the host if needed. Save the run path printed by the CLI. Check `logs/llvm.log` for Stage 1 and Stage 2 bootstrap, the Stage 3 build and utility installation, and `summary.txt` for the LLVM and overall results. For failures, check the retained `diagnostics/llvm/metadata.json` and `diagnostics/llvm/audit.json` when present. Failure collection runs by default. The flag enables the advisory binary path scan.
 
 In the full Linux x86-64 test, check both CRT objects and all four shared runtimes using the [target-object retest](#llvm-target-object-audit-retest-r180r187). For the shared runtimes, confirm clean mandatory inspection and check the symbol version records and their dependency names.
 
 After publication, use the printed run directory and reported build ID with `HOME="$run/home" ./bin/kervlo verify llvm "$build_id"`. At that build's LLVM prefix, inspect `lib/cmake/llvm/LLVMConfig.cmake` and the installed CMake exports for temporary work and staging paths. Check that `LLVM_DEFAULT_EXTERNAL_LIT` resolves under the final prefix and record whether its target exists and is executable. A missing launcher remains a limitation for consumers relying on the default even if mandatory verification passes. Confirm that the installed native utilities have no public activation links and pass the existing interpreter, loader and integration audits. Publication, installed verification and the utility checks await a native run.
+
+### LLVM ELF audit correction retest (Issue #5)
+
+These cases cover the Scudo allowlist, the capability-based `readelf` policy and the bounded diagnostics from [Issue #5](https://github.com/wonmin82/kervlo/issues/5). They require a user run or separate authorization. Every case below is pending.
+
+| Evidence | Status |
+| --- | --- |
+| Static implementation and checks | Recorded in the pull request |
+| User report from the Binutils 2.38 host | Reported, not independently verified |
+| Native verification of the corrected revision | Not run |
+| Full LLVM and platform acceptance | Not established |
+
+Work in a disposable directory with only read access to any retained artifact, and run the blocks in one Bash session. The `run` and `inspect` functions record the exit status, stdout and stderr before any output is parsed, so a pipeline cannot hide a `readelf` failure. `inspect` opens the artifact through an inherited descriptor, as the audit does.
+
+```bash
+run() {
+    label=$1
+    shift
+    env PATH=/usr/bin:/bin:/usr/sbin:/sbin LC_ALL=C "$@" >"$label.out" 2>"$label.err"
+    rc=$?
+    printf '%s: exit %s, stdout %s lines, stderr %s lines\n' "$label" "$rc" \
+        "$(wc -l <"$label.out")" "$(wc -l <"$label.err")"
+    return "$rc"
+}
+inspect() {
+    label=$1 artifact=$2
+    shift 2
+    env PATH=/usr/bin:/bin:/usr/sbin:/sbin LC_ALL=C readelf "$@" /proc/self/fd/3 \
+        3<"$artifact" >"$label.out" 2>"$label.err"
+    rc=$?
+    printf '%s: exit %s, stderr %s lines\n' "$label" "$rc" "$(wc -l <"$label.err")"
+    return "$rc"
+}
+run version readelf --version && run help readelf --help && head -n 1 version.out &&
+    if grep -q -e '--debug-dump=no-follow-links' -e '-wN' help.out; then common=(-W -wN); else common=(-W); fi &&
+    printf 'common options: %s\n' "${common[*]}"
+```
+
+The chain stops if a query fails. Each query must exit 0 with empty stderr, and the first version line must begin with `GNU readelf`. Kervlo applies the same rule and fails on a query that writes to stderr. Compare the common options and the listed `--lint` and `--dyn-syms` with the `Native ELF inspection` block of `./bin/kervlo doctor llvm`. If an earlier run left the exact Scudo runtime, set `runtime` to that file and inspect it.
+
+```bash
+inspect scudo "$runtime" "${common[@]}" -h -l -S -d -V -L --dyn-syms &&
+    test ! -s scudo.err &&
+    grep -F 'Dynamic section at offset' scudo.out &&
+    grep -F '(NEEDED)' scudo.out
+```
+
+The chain stops at the first failure. Each Scudo name must be in its six-name set. If the help lists `-wN` and a native x86-64 sanitizer runtime such as `libclang_rt.asan-x86_64.so` was retained, set `native` to it and compare both modes. Without `-wN` in the help, run only the first command, which is the compatibility-mode inspection.
+
+```bash
+inspect follow-links "$native" -W -h -l -d -V
+inspect no-follow-links "$native" -W -wN -h -l -d -V
+```
+
+Record each status and stderr line count. The run that matches the audit's common options must exit 0 with empty stderr. A warning, an unexpected name or another failure is a blocker for review. Do not add a warning exception or approve a name from observation.
+
+| Capability case | Expected result |
+| --- | --- |
+| Help lists `-wN` (expected for Binutils 2.37 or later) | `doctor` shows `-W -wN`. Every inspection uses it. |
+| Help does not list `-wN`, for example Binutils 2.35 or 2.36 | `doctor` reports compatibility mode and `-W`. The build proceeds. An audit passes only with exit 0, empty stderr and complete metadata, and a DWARF warning fails it. No success on such a host has been observed. |
+| Version line older than 2.37, but the help lists `-wN` (a backport) | Kervlo uses `-W -wN`, following the help, not the version. |
+| Help lacks a required option, for example `--lint` before Binutils 2.35 | `doctor` reports the missing option. LLVM 23.1.7 on Linux x86-64 fails before its build. Packages without the LLVM target audit need only `-W`, `-h`, `-l`, `-d` and `-V`. |
+| Version line not from GNU readelf, or a failed or unrecognized `--version` or `--help` | `doctor`, build prerequisites and audits fail with a capability error. Exercise this only in a disposable container or VM whose system `readelf` was replaced for the test. |
+| Nonzero status or stderr during an audit | The audit fails with the artifact, tool, options, status and stderr lines. |
+| Failed inspection | It is not repeated with other options. Static review covers this. A logging wrapper on the system PATH of a disposable container can count invocations natively. |
+
+The reported failure occurred before publication, so no build exists to verify. Kervlo has no command to verify, resume or publish an unpublished staging image. Do not change sealed inventory, publish a failed image manually or bypass the audit. Keep retained staging data private and follow [locked scratch recovery](usage.md#recover-an-interrupted-installation-or-removal). The engine change gives later installs a new build ID, so the end-to-end case needs a full build. In a disposable non-root environment, run `./bin/kervlo doctor llvm` and `./bin/kervlo build-test llvm --diagnostics` from the reviewed checkout. Record the revision, platform, `readelf` version and help capabilities, run directory and summary.
+
+`build-test llvm` runs `install llvm` in the run's isolated HOME after building the dependencies it needs. That single install covers the build, staging audit, publication, installed audit and activation, because LLVM has public exports. Exact reuse and rollback need separate commands against the same run HOME.
+
+| Verification target | Evidence |
+| --- | --- |
+| LLVM build | `logs/llvm.log` stage output and the LLVM result in `summary.txt` |
+| Staging audit | The same attempt. A failure reports the error in the log and keeps `diagnostics/llvm/audit.json`. |
+| Publication | The published prefix and record, shown by `HOME="$run/home" ./bin/kervlo list` |
+| Installed audit | The same attempt verifies the published build before activation. Repeat with `HOME="$run/home" ./bin/kervlo verify llvm "$build_id"`. |
+| Exact reuse | Not part of the build-test for LLVM itself. Run `HOME="$run/home" ./bin/kervlo install llvm` again and check for `reuse llvm 23.1.7 BUILD-ID`. Use the same checkout, selected Python (`KERVLO_PYTHON`) and `KERVLO_LLVM_EXTRA_TARGET` as the build-test, or the identity differs and Kervlo builds again. |
+| Activation | `active profile` in `logs/llvm.log` and the active row in `list` |
+| Rollback | Not part of the build-test. Run `deactivate llvm` and then `rollback llvm` with the same HOME, and check that the same build ID is active again. |
+
+| ID | Case | Expected result |
+| --- | --- | --- |
+| A12 | Valid Scudo i386 runtime with or without `libm.so.6` and otherwise valid metadata | Accept in staging and installed audits, exact reuse, activation and rollback. |
+| A13 | Scudo with an unlisted name such as `libunexpected.so.1` | Reject. The error lists the package and build, artifact and policy, the counts, then the unexpected names, duplicates, allowed names and actual names. |
+| A13 | Repeated `DT_NEEDED` name, including an allowed one | Reject and list it as a duplicate, separate from unexpected names. |
+| A13 | Minimal UBSan needing `libm.so.6` | Reject. Only ASan, standalone UBSan and Scudo allow it. |
+| A13 | An i386 ELF outside the six exact paths, or the wrong package, version, platform or architecture | Reject through the native architecture check. |
+| A13 | Wrong ELF class, machine or type, an executable, PIE or interpreter, or malformed or truncated headers and sections | Reject. |
+| A13 | Invalid dynamic table, loader hook or flags, search path or `SONAME` | Reject. |
+| A13 | Symbol version tables inconsistent with the dynamic tags, or a version requirement without a listed dependency | Reject. |
+| A13 | Long unexpected, duplicate or actual lists | Every entry is checked. The report gives the counts first, then unexpected and duplicate details, at most 16 entries per list with the omitted count. The message stays within 3,584 characters. |
+| A14 | Each of the six ELF audit inspections | Runs the selected `readelf` once in the C locale with `-W`, `-wN` when listed and its display options. The shared-runtime check passes `/proc/self/fd/N` through `pass_fds` and keeps its open flags and identity checks before and after inspection. |
+| A14 | Repeated inspections in one process | The host tool checks run each time. The capability queries run once per checked file identity and again after it changes. |
+| A14 | Capability cases above | As listed in the capability table. |
+| A14 | `readelf` missing or not executable | Fail with a capability or launch error that names the tool. |
+| A14 | Any stderr output, including `Unrecognized form: 0x23` or lint warnings | Fail with at most eight escaped lines and the total line count. |
+| A14 | Missing header, program-header or dynamic display, or malformed version output | Fail. |
+| A14 | A failed inspection or capability query | Not recorded in the header, `SONAME`, version or capability caches. |
+| A15 | LLVM i386 CRT objects and shared runtimes | Existing acceptance and rejection rules. |
+| A15 | Linux x86-64 and ARM64 executables, libraries and objects | Existing architecture, interpreter, provider, `SONAME`, RPATH/RUNPATH and version checks with clean inspection. Record any warning the stricter stderr policy exposes. |
+| A15 | Host providers and Vim's host Python library | Clean inspection with the common options. |
+| A15 | macOS Mach-O artifacts and commands | Unchanged `otool` and `lipo` inspection, with no `readelf` query. |
+| A15 | Staging, verify, exact reuse, dependency verification, activation and rollback | Same mandatory audits. |
+| A15 | Build-test failure diagnostics | `audit.json` keeps its `readelf` field, uses the common options with bounded output, and an ABI failure keeps the `i386_dependency_allowlist` rule. |
+
+The follow-up review added these cases. Exercise path, permission and tool replacement cases only in a disposable container or VM, never on the user's host tools.
+
+| ID | Case | Expected result |
+| --- | --- | --- |
+| R08-1 | Repeated use of the same trusted `readelf` in one process | The host tool checks run each time, and the capability result is reused. |
+| R08-2 | The `readelf` file identity changes | The capabilities are queried again. |
+| R08-3 | A parent directory becomes unsafe after the first query, for example group-writable outside the primary group | The next use fails the host tool check despite the cached result. |
+| R08-4 | A symbolic link in the tool path changes owner or target | A failed host tool check rejects the tool. A safe new target is queried again. |
+| R09-1 | Normal `--version` and `--help` queries | The capability check succeeds. |
+| R09-2 | A query exits 0 but writes to stderr | The capability query fails, and compatibility mode is not selected. |
+| R09-3 | Nonzero status, launch failure or a timeout after 20 seconds | The query fails with the tool, the query, the status or cause and bounded stderr. |
+| R09-4 | A call after a failed query | The query runs again. The failure is not reused. |
+| R09-5 | Valid help without `-wN` | Compatibility mode. |
+| R09-6 | GCC preflight, Rust discovery, Perl and other host probes | Unchanged `probe()` behavior. Static review covers this. |
+| R10-1 | Many unexpected names | Every name is checked. The counts precede at most 16 escaped details. |
+| R10-2 | Many repeated names | The distinct repeated names and extra entries are counted, with bounded details showing each name's entry count. |
+| R10-3 | A report over 3,584 characters | The counts remain, and the omission of later lines is stated. |
+| R10-4 | Build-test classification | `audit.json` keeps the `i386_dependency_allowlist` rule. |
 
 ### Failure diagnostics retest
 
