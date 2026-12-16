@@ -27,7 +27,7 @@ from resources import DEFAULT_LINK_JOBS, MAX_JOBS, Parallelism, detect_resources
 from rust_tools import RUST_TOOLS, check_cargo_config, rust_toolchain
 from source import archive, digest, engine_digests, extract, https, metadata, patch_path
 from store import (
-    ID, NAME, RECORD, VERSION, Store, checked, confined, directory, exists,
+    ID, NAME, RECORD, VERSION, CommonError, Store, checked, confined, directory, exists,
     exports, external_requirements, identity_hash, inventory, matches, mode_safe_home, optional_interpreters,
     public_paths, ref, require, token, write_data, managed_root,
 )
@@ -77,8 +77,12 @@ export PATH MANPATH
 
 def system_tool(name):
     path = shutil.which(name, path=SYSTEM_PATH)
-    require(path is not None, f"missing host tool {name}; provision it on the system PATH")
-    host_file(Path(path), executable=True)
+    if path is None:
+        raise CommonError(f"missing host tool {name}; provision it on the system PATH")
+    try:
+        host_file(Path(path), executable=True)
+    except (OSError, ValueError) as error:
+        raise CommonError(f"host tool check failed for {name} at {path}: {error}") from error
     return path
 
 
@@ -186,8 +190,11 @@ def recipe(name):
     path = ROOT / "packages" / f"{name}.sh"
     require(path.is_file() and not path.is_symlink(), f"no trusted recipe for {name}")
     recipe_digest = digest(path)
-    raw = subprocess.check_output(["/bin/bash", "-p", str(ROOT / "lib/build.sh"), "describe", name],
-                                  env={**os.environ, "KERVLO_OS": platform.system()})
+    try:
+        raw = subprocess.check_output(["/bin/bash", "-p", str(ROOT / "lib/build.sh"), "describe", name],
+                                      env={**os.environ, "KERVLO_OS": platform.system()})
+    except OSError as error:
+        raise CommonError(f"cannot run the recipe interpreter /bin/bash: {error}") from error
     require(digest(path) == recipe_digest, f"recipe changed during planning: {name}")
     require(raw.endswith(b"\x00"), f"malformed recipe data: {name}")
     fields = raw[:-1].decode().split("\0")
@@ -738,10 +745,17 @@ def verify_builds(store, builds, host, verified=None, *, diagnostics=False, fail
         if host["os"] == "Linux" and identity["host"].get("abi"):
             recorded = identity["host"]["abi"]
             require(isinstance(recorded, str), f"invalid installed glibc ABI record: {prefix}")
-            current = output(system_tool("getconf"), "GNU_LIBC_VERSION").strip()
             pattern = r"glibc ([0-9]+)\.([0-9]+)"
-            old, new = re.fullmatch(pattern, recorded), re.fullmatch(pattern, current)
-            require(old and new and old[1] == new[1] and int(old[2]) <= int(new[2]),
+            # The host query is shared by every build. Only the comparison with this record is build-specific.
+            try:
+                current = output(system_tool("getconf"), "GNU_LIBC_VERSION").strip()
+            except subprocess.CalledProcessError as error:
+                raise CommonError(f"host glibc version query failed: {error}") from error
+            new = re.fullmatch(pattern, current)
+            if not new:
+                raise CommonError(f"unrecognized host glibc version: {current!r}")
+            old = re.fullmatch(pattern, recorded)
+            require(old and old[1] == new[1] and int(old[2]) <= int(new[2]),
                     f"installed build requires {recorded}, current host reports {current}: {prefix}")
         if identity["schema"] in (3, 4):
             try:

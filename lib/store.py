@@ -31,6 +31,10 @@ MOVABLE_ROOT = 0o700
 SYSTEM_TOOL_DIRS = ("/usr/bin", "/bin", "/usr/sbin", "/sbin")
 
 
+class CommonError(ValueError):
+    """A failure of a host tool or interpreter shared by every target, not of one selected target."""
+
+
 def require(condition, message):
     if not condition:
         raise ValueError(message)
