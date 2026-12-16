@@ -210,6 +210,24 @@ def require_empty_activation(store, active):
             "unexpected activation or rollback history after reset")
 
 
+def resolve_targets(builds, names, exact_targets):
+    """Match explicit removal targets against trusted build references and return candidates and failures."""
+    if names:
+        return ({build for build in builds if build[0] in names},
+                [f"no installed builds of {name}" for name in names if not any(build[0] == name for build in builds)])
+    candidates, unresolved = set(), []
+    for name, build_id in exact_targets:
+        try:
+            candidates.add(select_exact(builds, name, build_id))
+        except ValueError as error:
+            unresolved.append(str(error))
+    return candidates, unresolved
+
+
+def target_texts(names, exact_targets):
+    return [f"{name}:{build_id}" for name, build_id in exact_targets] or list(names)
+
+
 def remove_installations(store, args):
     targets = getattr(args, "targets", [])
     select_all = getattr(args, "all", False)
@@ -229,11 +247,16 @@ def remove_installations(store, args):
         operation = args.command
         mode = "unreferenced private builds" if operation == "autoremove" else "full reset"
     if lookup(store.root) is None:
+        # Only a missing entry counts as absent: Store() and lookup() raise on unsafe or unreadable paths.
         require(store.cache is None or not exists(store.cache),
                 "managed cache exists without a store lock; see usage.md for cache recovery")
-        require(not names, f"no installed builds of {', '.join(names)}")
-        require(not exact_targets, "no installed build " + ", ".join(f"{name}:{build_id}"
-                                                                 for name, build_id in exact_targets))
+        if names or exact_targets:
+            # Nothing is installed, so every explicit target is unresolved. Nothing is created or changed.
+            _, unresolved = resolve_targets((), names, exact_targets)
+            show_plan = bulk or args.dry_run
+            if show_plan:
+                print_plan(operation, mode, target_texts(names, exact_targets), [], False, (), [], [], unresolved)
+            raise ValueError("removal blocked; no changes made" if show_plan else "\n".join(unresolved))
         print("nothing to remove; install store missing")
         return 0
 
@@ -258,17 +281,7 @@ def execute_removal(store, args, operation, mode, bulk, reset, names, exact_targ
     else:
         # Every explicit target must resolve. The inventory and graph above are trusted, so an unresolved target
         # blocks the plan instead of stopping before it; the resolved part is still checked and reported.
-        if names:
-            unresolved = [f"no installed builds of {name}" for name in names
-                          if not any(build[0] == name for build in records)]
-            candidates = {build for build in records if build[0] in names}
-        else:
-            candidates = set()
-            for name, build_id in exact_targets:
-                try:
-                    candidates.add(select_exact(records, name, build_id))
-                except ValueError as error:
-                    unresolved.append(str(error))
+        candidates, unresolved = resolve_targets(records, names, exact_targets)
         # References are checked against the whole candidate set, so internal references allow removal.
         for build in sorted(candidates & runtime_closure(roots, graph, order)):
             blocked.append(f"{exact(build)} is protected by a retained profile; deactivate the active "
@@ -313,8 +326,8 @@ def execute_removal(store, args, operation, mode, bulk, reset, names, exact_targ
     # Plan output, confirmation and execution are separate decisions.
     show_plan = bulk or args.dry_run
     if show_plan:
-        targets = [f"{name}:{build_id}" for name, build_id in exact_targets] or list(names)
-        print_plan(operation, mode, targets, builds, deactivate, history, cleanup, blocked, unresolved)
+        print_plan(operation, mode, target_texts(names, exact_targets), builds, deactivate, history, cleanup, blocked,
+                   unresolved)
     require(not (blocked or unresolved), "removal blocked; no changes made" if show_plan
             else "\n".join(unresolved + blocked))
     if args.dry_run:
