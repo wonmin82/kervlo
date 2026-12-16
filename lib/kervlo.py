@@ -1646,6 +1646,7 @@ def verify_selection(store, args, host, present):
         selectors = args.targets
     inventories = {}
     selected = {}
+    resolved = []
     failed_selectors = []
 
     def resolve(name, build_id):
@@ -1666,7 +1667,6 @@ def verify_selection(store, args, host, present):
         require(found or args.all, f"no installed builds of {name}")
         return found
 
-    order = []
     results = {}
     failed_builds = {}
     verified = set()
@@ -1675,16 +1675,15 @@ def verify_selection(store, args, host, present):
     records = {}
 
     def summary():
-        passed = [build for build in order if build in results and results[build] is None]
-        failed = [build for build in order if results.get(build) is not None]
-        unchecked = len(order) - len(passed) - len(failed)
-        dependency_passed = len(verified - set(selected))
-        dependency_failed = len(set(failed_builds) - set(selected))
+        passed = sum(1 for build in selected if build in results and results[build] is None)
+        failed = sum(1 for build in selected if results.get(build) is not None)
+        unresolved = len(selectors) - len(resolved) - len(failed_selectors)
         kind = "packages" if args.all else "selectors"
-        return (f"{kind} {len(selectors)} ({len(selectors) - len(failed_selectors)} resolved, "
-                f"{len(failed_selectors)} failed) | selected builds {len(order)} ({len(passed)} passed, "
-                f"{len(failed)} failed, {unchecked} not checked) | dependency-only builds {dependency_passed} "
-                f"passed, {dependency_failed} failed")
+        # Builds of selectors that were not resolved are unknown, so they are not counted or estimated.
+        return (f"{kind} {len(selectors)} ({len(resolved)} resolved, {len(failed_selectors)} failed, "
+                f"{unresolved} not resolved) | selected builds {len(selected)} ({passed} passed, {failed} failed, "
+                f"{len(selected) - passed - failed} not checked) | dependency-only builds "
+                f"{len(verified - set(selected))} passed, {len(set(failed_builds) - set(selected))} failed")
 
     def recheck():
         # Continue after a scoped failure only while the shared store structure is still intact.
@@ -1699,20 +1698,21 @@ def verify_selection(store, args, host, present):
         try:
             matched = resolve(name, build_id)
         except CommonError:
+            print(f"kervlo: verification stopped by a common failure: {summary()}", file=sys.stderr)
             raise
         except ValueError as error:
             failed_selectors.append(selector_text((name, build_id)))
             print(f"kervlo: selector {selector_text((name, build_id))}: {error}", file=sys.stderr)
             recheck()
             continue
+        resolved.append((name, build_id))
         for build in matched:
             # Overlapping selectors name the same exact build reference once.
             selected.setdefault(build, None)
-    order = list(selected)
-    if args.all and not order and not failed_selectors:
+    if args.all and not selected and not failed_selectors:
         print("no installed builds; nothing to verify")
         return 0
-    for build in order:
+    for build in list(selected):
         try:
             closure = store.dependencies([build], known=records)
             records.update(closure)
@@ -1749,7 +1749,8 @@ def verify_selection(store, args, host, present):
         return 1
     if len(selectors) == 1 and not args.all:
         name, build_id = selectors[0]
-        print(f"verified {name} build {build_id}" if build_id else f"verified {len(order)} installation(s) of {name}")
+        print(f"verified {name} build {build_id}" if build_id
+              else f"verified {len(selected)} installation(s) of {name}")
     else:
         print(f"verified: {summary()}")
     return 0
