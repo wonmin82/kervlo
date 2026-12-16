@@ -157,12 +157,18 @@ def readelf_missing(supported, options):
 
 
 def check_readelf(target_audit=False):
-    """Fail before a build when the selected readelf does not list an option its ELF audits require."""
+    """Fail before a build when the selected readelf does not list an option its ELF audits require.
+
+    A missing common option affects every ELF audit. A missing LLVM target-object option affects that audit only.
+    """
     path, version, supported = readelf_tool()
-    missing = readelf_missing(supported, READELF_REQUIRED + (LLVM_TARGET_READELF if target_audit else ()))
+    missing = readelf_missing(supported, READELF_REQUIRED)
     if missing:
         raise CommonError(f"GNU readelf at {path} ({version}) does not list required inspection options in --help: "
                           + ", ".join(missing))
+    target = readelf_missing(supported, LLVM_TARGET_READELF) if target_audit else []
+    require(not target, f"GNU readelf at {path} ({version}) does not list the LLVM target-object inspection options "
+                        "in --help: " + ", ".join(target))
 
 
 def readelf(target, options, *, purpose, artifact=None, fd=None):
@@ -180,8 +186,11 @@ def readelf(target, options, *, purpose, artifact=None, fd=None):
     requirement = "  Requirement: exit status 0 and empty stderr from GNU readelf"
     missing = readelf_missing(supported, ("-W", *options))
     if missing:
-        raise CommonError(message(["GNU readelf does not list a required inspection option in --help", *details,
-                                   f"  Missing: {', '.join(missing)}"]))
+        # A common option affects every ELF audit. An LLVM target-object option affects only this inspection.
+        common = any(option not in supported for option in READELF_REQUIRED if option in ("-W", *options))
+        raise (CommonError if common else ValueError)(message([
+            "GNU readelf does not list a required inspection option in --help", *details,
+            f"  Missing: {', '.join(missing)}"]))
     try:
         result = subprocess.run(command, capture_output=True, pass_fds=() if fd is None else (fd,), text=True,
                                 encoding="utf-8", errors="replace", env={**os.environ, "LC_ALL": "C"})

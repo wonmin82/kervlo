@@ -1032,21 +1032,31 @@ def requirements(name, package, host):
     if "python_min" in package:
         minimum = tuple(map(int, package["python_min"].split(".")))
         require(sys.version_info[:2] >= minimum, f"{name} requires Python {package['python_min']}+; set KERVLO_PYTHON")
-    tools = INSTALL_TOOLS | set(package["host"])
+    # Every build of this kind needs the shared tools, so their failure stays common. A tool that the recipe,
+    # its adapter or its patches add affects only this package.
+    shared = set(INSTALL_TOOLS)
+    if needs_native(package):
+        shared |= NATIVE_BUILD_TOOLS | {"ar", "as", "ld", "nm", "ranlib"}
+        if host["os"] == "Darwin":
+            shared |= {"xcrun", "libtool", "lipo"}
+            for tool in ("lipo", "otool"):
+                system_tool(tool)
+        else:
+            shared.add("readelf")
+    tools = shared | set(package["host"])
     if package["adapter"] in MAKE_ADAPTERS:
         tools.add("make")
     if package["patch"]:
         tools.add("patch")
-    if needs_native(package):
-        tools |= NATIVE_BUILD_TOOLS | {"ar", "as", "ld", "nm", "ranlib"}
-        if host["os"] == "Darwin":
-            tools |= {"xcrun", "libtool", "lipo"}
-            for tool in ("lipo", "otool"):
-                system_tool(tool)
-        else:
-            tools.add("readelf")
     rust = None
-    paths = {tool: system_tool(tool) for tool in sorted(tools - RUST_TOOLS)}
+    paths = {}
+    for tool in sorted(tools - RUST_TOOLS):
+        try:
+            paths[tool] = system_tool(tool)
+        except CommonError as error:
+            if tool in shared:
+                raise
+            raise ValueError(f"{name} requires a host tool: {error}") from error
     if needs_native(package) and host["os"] == "Linux":
         # Find a missing audit capability before a long build. Each audit checks the tool again.
         check_readelf(llvm_target_audit(host["os"], host["arch"], name, package["version"]))
@@ -1057,7 +1067,12 @@ def requirements(name, package, host):
         rust = rust_toolchain(host, inspection_tool)
         paths.update({tool: info["path"] for tool, info in rust.tools.items()})
     if "make" in paths:
-        require(output(paths["make"], "--version").startswith("GNU Make"), f"{name} requires GNU Make")
+        try:
+            version = output(paths["make"], "--version")
+        except CommonError as error:
+            # make is an adapter tool, so a make that cannot start affects only this package.
+            raise ValueError(f"{name} requires GNU Make: {error}") from error
+        require(version.startswith("GNU Make"), f"{name} requires GNU Make")
     if "bison" in paths:
         require(probe(paths["bison"], "--version").startswith("bison (GNU Bison)"),
                 f"{name} requires GNU Bison")
