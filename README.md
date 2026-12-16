@@ -16,15 +16,28 @@ Run the CLI from a stable checkout or explicitly link it into your local command
 /path/to/kervlo/bin/kervlo install-cli
 ```
 
-Use `doctor` for catalog-wide diagnostics or pass a package name to check the prerequisites of that package and its dependencies before planning a build.
+Use `doctor` for catalog-wide diagnostics or pass package names to check the prerequisites of those packages and their dependencies before planning a build.
 
 Kervlo chooses build jobs from visible CPU limits. Preview the detected limits and an override with `kervlo doctor llvm -j 8 --link-jobs 2`. See the [parallel build policy](docs/usage.md#parallel-builds) for container limits and override precedence.
 
 Run `kervlo build-test git repo` for a focused native install test, or `kervlo build-test` for the available catalog. Each run keeps its own HOME, installations, cache and reports. See the [build-test guide](docs/usage.md#native-build-tests).
 
-Use `kervlo verify NAME` to inspect all installed builds of a package or `kervlo verify NAME BUILD-ID` to inspect one build and its recorded runtime dependencies. Get the full build ID from `kervlo list`.
+Most commands accept several packages in one request. `install` and `upgrade` plan all builds together, build them one at a time and switch the active profile at most once. `NAME:BUILD-ID` selects an exact installed build by the full ID from `kervlo list`. `NAME@VERSION` is reserved and unsupported.
 
-Preview `kervlo remove NAME --all --dry-run`, `kervlo autoremove --dry-run`, `kervlo remove --all --dry-run` or `kervlo purge --dry-run` before removing installations. See the [removal scopes and confirmation rules](docs/usage.md#remove-installations-and-reset-the-store).
+```sh
+kervlo install git vim tmux
+kervlo upgrade --all
+kervlo verify git vim
+kervlo deactivate git vim
+kervlo rollback git vim
+kervlo remove git vim --all --dry-run
+```
+
+Use `kervlo verify NAME` to inspect all installed builds of a package or `kervlo verify NAME:BUILD-ID` to inspect one build and its recorded runtime dependencies.
+
+This release removes the positional `activate NAME BUILD-ID`, `remove NAME BUILD-ID` and `verify NAME BUILD-ID` forms. Scripts must use `NAME:BUILD-ID`, for example `kervlo verify git:BUILD-ID`. A request is not transactional: completed builds stay installed after a later failure and are reused when you run the command again. The engine change can give the next install or upgrade new build IDs and rebuild packages. See [multi-package operations](docs/usage.md#multi-package-operations) for `--all`, overlapping `verify` selections, removal modes, the rejection of upgrades that would lose public exports, and recovery.
+
+Preview `kervlo remove NAME:BUILD-ID --dry-run`, `kervlo remove NAME --all --dry-run`, `kervlo autoremove --dry-run`, `kervlo remove --all --dry-run` or `kervlo purge --dry-run` before removing installations. See the [removal scopes and confirmation rules](docs/usage.md#remove-installations-and-reset-the-store).
 
 When you are ready to use the selected builds, add `~/.local/kervlo/active/bin` and `~/.local/kervlo/active/share/man` to your shell configuration, or evaluate the output of `kervlo shellenv` there. The command checks the existing managed path structure without changing it. It prints POSIX code for sh, Bash and Zsh that prepends each path to `PATH` or `MANPATH` only when it is absent. Kervlo never edits startup files. This startup form evaluates the code only after the command succeeds. It reports failures and continues:
 
@@ -41,7 +54,7 @@ A generator failure leaves `PATH` and `MANPATH` unchanged because its output is 
 
 The optional CLI link is `~/.local/bin/kervlo`. The [operator guide](docs/usage.md) covers host prerequisites, commands, recovery, and the Midnight Commander helper.
 
-Kervlo works independently of [Dotfiles](https://github.com/wonmin82/dotfiles). The [implementation plan](docs/implementation-plan.md) records the Phase 4 completion policy and verification limits. [Issue #1](https://github.com/wonmin82/kervlo/issues/1) tracks Kervlo, [Issue #3](https://github.com/wonmin82/kervlo/issues/3) tracks the `shellenv` interface and [Dotfiles #47](https://github.com/wonmin82/dotfiles/issues/47) tracks shell integration.
+Kervlo works independently of [Dotfiles](https://github.com/wonmin82/dotfiles). The [implementation plan](docs/implementation-plan.md) records the Phase 4 completion policy and verification limits. [Issue #1](https://github.com/wonmin82/kervlo/issues/1) tracks Kervlo, [Issue #3](https://github.com/wonmin82/kervlo/issues/3) tracks the `shellenv` interface, [Issue #7](https://github.com/wonmin82/kervlo/issues/7) tracks multi-package operations and [Dotfiles #47](https://github.com/wonmin82/dotfiles/issues/47) tracks shell integration.
 
 ## License
 
