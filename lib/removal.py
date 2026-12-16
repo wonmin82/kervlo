@@ -163,9 +163,11 @@ def runtime_closure(roots, graph, order):
     return protected
 
 
-def print_plan(operation, mode, targets, builds, deactivate, history, cleanup, blocked):
+def print_plan(operation, mode, targets, builds, deactivate, history, cleanup, blocked, unresolved=()):
     print(f"Removal plan: {operation}")
     print(f"  Mode: {mode}")
+    # A blocked plan, including one with unresolved targets, is reported but can never run.
+    print(f"  Status: {'blocked; not executable' if blocked or unresolved else 'ready'}")
     if targets:
         shown = targets[:32]
         more = f" and {len(targets) - len(shown)} more" if len(targets) > len(shown) else ""
@@ -178,6 +180,10 @@ def print_plan(operation, mode, targets, builds, deactivate, history, cleanup, b
     print("  Preserve store and cache roots, markers, lock inode, CLI, checkout and unmanaged data")
     if operation == "autoremove":
         print(f"  {PRIVATE_NOTICE}")
+    for problem in unresolved:
+        print(f"  unresolved: {problem}")
+    if builds:
+        print("  Removal order" + (" of the resolved builds:" if unresolved else ":"))
     for index, build in enumerate(builds, 1):
         print(f"  {index}. {exact(build)} ({build[1]})")
     for path, _, _ in cleanup:
@@ -243,25 +249,26 @@ def execute_removal(store, args, operation, mode, bulk, reset, names, exact_targ
     graph, order = removal_order(records)
     roots = {build for _, builds in profiles.values() for build in builds}
     blocked = []
+    unresolved = []
     if reset:
         candidates = set(records)
     elif args.command == "autoremove":
         roots.update(build for build, entry in records.items() if public(entry["exports"]))
         candidates = records.keys() - runtime_closure(roots, graph, order)
     else:
-        # Every explicit target must resolve before anything changes.
+        # Every explicit target must resolve. The inventory and graph above are trusted, so an unresolved target
+        # blocks the plan instead of stopping before it; the resolved part is still checked and reported.
         if names:
-            missing = [name for name in names if not any(build[0] == name for build in records)]
-            require(not missing, f"no installed builds of {', '.join(missing)}")
+            unresolved = [f"no installed builds of {name}" for name in names
+                          if not any(build[0] == name for build in records)]
             candidates = {build for build in records if build[0] in names}
         else:
-            candidates, missing = set(), []
+            candidates = set()
             for name, build_id in exact_targets:
                 try:
                     candidates.add(select_exact(records, name, build_id))
                 except ValueError as error:
-                    missing.append(str(error))
-            require(not missing, "; ".join(missing))
+                    unresolved.append(str(error))
         # References are checked against the whole candidate set, so internal references allow removal.
         for build in sorted(candidates & runtime_closure(roots, graph, order)):
             blocked.append(f"{exact(build)} is protected by a retained profile; deactivate the active "
@@ -307,8 +314,9 @@ def execute_removal(store, args, operation, mode, bulk, reset, names, exact_targ
     show_plan = bulk or args.dry_run
     if show_plan:
         targets = [f"{name}:{build_id}" for name, build_id in exact_targets] or list(names)
-        print_plan(operation, mode, targets, builds, deactivate, history, cleanup, blocked)
-    require(not blocked, "removal blocked; no changes made" if show_plan else "\n".join(blocked))
+        print_plan(operation, mode, targets, builds, deactivate, history, cleanup, blocked, unresolved)
+    require(not (blocked or unresolved), "removal blocked; no changes made" if show_plan
+            else "\n".join(unresolved + blocked))
     if args.dry_run:
         print("dry run; no changes made")
         return 0
