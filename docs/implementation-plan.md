@@ -406,6 +406,22 @@ The PR #8 review added requirements R21–R30 within the same design, and valida
 
 The runtime behavior of AC41–AC48 has not been demonstrated.
 
+The PR #8 re-review added R31–R33 to close remaining edge cases of R23, R28 and R30, with validation items MT201–MT205. They add no design decision or acceptance criterion and keep AC01–AC48.
+
+| Review item | Completes | Disposition | Status |
+| --- | --- | --- | --- |
+| R31 | R23 | `Builder.resolve()` adds a reuse candidate's recorded runtime closure to the requesting package's needs as soon as it is read, before verification, and records only verified builds as reused. `Progress.report_failure()` computes the affected packages from the actual failing build, separates it from the build being processed and lists partly analyzed and unanalyzed packages. A failed closure read adds nothing | Implemented, static checks only |
+| R32 | R28 | Verify counts each selected build by its actual result, including a result from another build's closure check. A recorded failure takes precedence, a completed verification of the build and its closure counts as passed, and the rest are not checked. Dependency-only builds are never counted twice | Implemented, static checks only |
+| R33 | R30 | For an absent store, explicit targets are unresolved: dry-runs and bulk forms print a blocked plan with no candidates through the shared plan output, and a single exact removal without `--dry-run` prints the error. Unsafe or unreadable paths and invalid markers still stop with an error | Implemented, static checks only |
+
+| Item | Validation | Status |
+| --- | --- | --- |
+| MT201 | Recorded runtime closure reflected before a failed reuse verification (R31) | Static-reviewed, not run |
+| MT202 | Actual failing dependency, build being processed and confirmed affected scope (R31) | Static-reviewed, not run |
+| MT203 | Selected builds verified as dependencies before a common stop are counted as passed (R32) | Static-reviewed, not run |
+| MT204 | Selected builds that failed as dependencies are counted as failed (R32) | Static-reviewed, not run |
+| MT205 | Blocked dry-run plan for an absent store (R33) | Static-reviewed, not run |
+
 ## Phase 3: Dotfiles integration
 
 See [dotfiles #47](https://github.com/wonmin82/dotfiles/issues/47). Automatic integration follows the [`shellenv` contract](usage.md#dotfiles-integration-contract) from Issue #3. The stable paths are `~/.local/kervlo/active/bin`, `~/.local/kervlo/active/share/man`, the optional CLI `~/.local/bin/kervlo` and the Midnight Commander helper `~/.local/kervlo/active/bin/kervlo-mc-wrapper-path`. Explicit project tool selection (mise) takes precedence, followed by Kervlo, other user/Homebrew paths in their existing relative order, and system paths; respect user overrides. Preserve non-interactive shells, login/non-login, path_helper, SSH, tmux, DSM, Go/Python/Rust, and existing configuration. Do not introduce startup network/install actions or unrelated filesystem writes. The original plan retained legacy compatibility until authorized removal. The approved Phase 3 design superseded it with complete repository removal of buildpkg and its global build-variable injection. Existing user files remain under user control. Static verification only; existing mandatory CI is not relaxed or bypassed.
