@@ -1568,13 +1568,16 @@ def rollback_candidates(store, active, selected, names):
     candidates = {}
     seen = set()
     profile = active
-    while profile and len(candidates) < len(names):
+    while profile:
         require(profile not in seen, "cycle in profile history")
         seen.add(profile)
         record, builds = store.profile(profile)
         for build in builds:
             if build[0] in names and build[0] not in candidates and build != selected.get(build[0]):
                 candidates[build[0]] = build
+        if len(candidates) == len(names):
+            # Older profiles are not needed, so their state cannot fail the request.
+            break
         profile = record["previous"]
         # A released or lost previous profile ends the history. Lookup and permission errors still fail.
         if profile and lookup(store.profiles / profile) is None:
