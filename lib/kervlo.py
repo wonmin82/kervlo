@@ -505,6 +505,8 @@ class Progress:
         self.completed = []
         self.preflight_failed = {}
         self.outcome = None
+        # Requested packages whose required builds were fully resolved. Others in needs are partly analyzed.
+        self.analyzed = set()
 
     def step(self, phase, build=UNCHANGED, identity=None, env=None, *, settings=None):
         self.phase = phase
@@ -562,15 +564,22 @@ class Progress:
                 lines.append(f"  blocked by a failed build: {bounded(exact(item) for item in rest if item in blocked)}")
             if any(item not in blocked for item in rest):
                 lines.append(f"  not attempted: {bounded(exact(item) for item in rest if item not in blocked)}")
-        targets = failed or ({current} if current and not common else set())
+        # The scope follows the actual failing build when it is known, not the parent being processed.
+        actual = build if build and build[2] and not common and not isinstance(error, KeyboardInterrupt) else None
+        targets = failed or ({actual} if actual else {current} if current and not common else set())
         affected = [root for root in self.roots if targets & self.needs.get(root, set())]
         if affected:
             lines.append(f"  requested packages affected: {bounded(affected)}")
         if common or (not affected and build is None and current is None and self.roots):
             lines.append(f"  the failure is common to the request ({bounded(self.roots)})")
-        unanalyzed = [root for root in self.roots if root not in self.needs]
-        if self.stage == "resolution" and unanalyzed:
-            lines.append(f"  requested packages not yet analyzed: {bounded(unanalyzed)}")
+        if self.stage == "resolution":
+            # Packages outside the analyzed set may need the failed build too; their scope is not known.
+            partial = [root for root in self.roots if root in self.needs and root not in self.analyzed]
+            unanalyzed = [root for root in self.roots if root not in self.needs]
+            if partial:
+                lines.append(f"  requested packages partly analyzed: {bounded(partial)}")
+            if unanalyzed:
+                lines.append(f"  requested packages not yet analyzed: {bounded(unanalyzed)}")
         if self.phase != "activation":
             lines.append("  no profile switch was attempted; the active profile is unchanged")
         if self.completed or self.reused:
@@ -682,26 +691,31 @@ class Builder:
                 for dependency in identity["build_only"] + identity["runtime"]:
                     include(ref(list(dependency)), needed)
                 return
-            if build not in closures:
-                self.progress.current = build
-                self.progress.step("reuse_verification", build, self.plan[build[0]][1])
-                records = self.store.dependencies([build])
-                try:
-                    verify_builds(self.store, [build], self.host, self.verified, diagnostics=self.diagnostics,
-                                  failure=self.progress, records=records)
-                finally:
-                    # Record each verified build at once, so a later failure still reports it. A failed check is
-                    # never added to verified, so it is never recorded here.
-                    for item in records:
-                        if item in self.verified:
-                            self.progress.reused.setdefault(item)
-                closures[build] = tuple(records)
-                self.progress.current = None
-                print(f"reuse {build[0]} {build[1]} {build[2]}", file=sys.stderr)
+            if build in closures:
+                needed.update(closures[build])
+                return
+            self.progress.current = build
+            self.progress.step("reuse_verification", build, self.plan[build[0]][1])
+            # The recorded closure is needed as soon as it is read, before and whatever its verification result.
+            # A failed read adds nothing, so unread dependencies are never assumed.
+            records = self.store.dependencies([build])
+            closures[build] = tuple(records)
             needed.update(closures[build])
+            try:
+                verify_builds(self.store, [build], self.host, self.verified, diagnostics=self.diagnostics,
+                              failure=self.progress, records=records)
+            finally:
+                # Record each verified build at once, so a later failure still reports it. A record that was only
+                # read, or whose check failed, never enters verified, so it is never recorded here.
+                for item in records:
+                    if item in self.verified:
+                        self.progress.reused.setdefault(item)
+            self.progress.current = None
+            print(f"reuse {build[0]} {build[1]} {build[2]}", file=sys.stderr)
 
         for root in roots:
             include(self.plan[root][0], needs.setdefault(root, set()))
+            self.progress.analyzed.add(root)
         wanted = set().union(*needs.values())
         planned = [build for build, _, _ in self.plan.values() if build in wanted]
         # Recorded runtime dependencies of a reused build can be exact builds outside the current plan.
