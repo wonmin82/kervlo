@@ -1795,9 +1795,19 @@ def verify_selection(store, args, host, present):
     # results: verify_builds() still verifies each record and inventory, and only successes enter verified.
     records = {}
 
+    def outcome(build):
+        """The actual result of a build, whether the loop checked it directly or as another build's dependency.
+
+        A recorded failure wins over a success, so a conflict is never counted as a pass. verified holds a build
+        only after its whole runtime closure passed, because verify_builds() checks dependencies first.
+        """
+        if build in failed_builds or results.get(build) is not None:
+            return "failed"
+        return "passed" if build in verified else "not checked"
+
     def summary():
-        passed = sum(1 for build in selected if build in results and results[build] is None)
-        failed = sum(1 for build in selected if results.get(build) is not None)
+        outcomes = [outcome(build) for build in selected]
+        passed, failed = outcomes.count("passed"), outcomes.count("failed")
         unresolved = len(selectors) - len(resolved) - len(failed_selectors)
         kind = "packages" if args.all else "selectors"
         # Builds of selectors that were not resolved are unknown, so they are not counted or estimated.
@@ -1865,7 +1875,7 @@ def verify_selection(store, args, host, present):
             continue
         print(f"kervlo: verification failed for {exact(build)}: {results[build]}", file=sys.stderr)
         recheck()
-    if failed_selectors or any(results.values()):
+    if failed_selectors or failed_builds or any(outcome(build) != "passed" for build in selected):
         print(f"kervlo: verification failed: {summary()}", file=sys.stderr)
         return 1
     if len(selectors) == 1 and not args.all:
