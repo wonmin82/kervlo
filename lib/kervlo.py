@@ -924,10 +924,16 @@ def inspect_build(audit, image, store, declared, *, diagnostics=False, failure=N
         raise
 
 
-def verify_builds(store, builds, host, verified=None, *, diagnostics=False, failure=None):
+def verify_builds(store, builds, host, verified=None, *, diagnostics=False, failure=None, records=None):
+    """Verify builds and their exact runtime closures, adding each success to verified.
+
+    records may supply the closure that store.dependencies() already read under the same lock. Each build's
+    record and inventory are still verified again from the store.
+    """
     if verified is None:
         verified = set()
-    dependencies = store.dependencies(build for build in builds if build not in verified)
+    dependencies = records if records is not None else \
+        store.dependencies(build for build in builds if build not in verified)
     for build, record in dependencies.items():
         if build in verified:
             continue
@@ -971,7 +977,7 @@ def verify_builds(store, builds, host, verified=None, *, diagnostics=False, fail
                   file=sys.stderr)
         store.record(build, verify=True)
         direct = [ref(item) for item in identity["runtime"]]
-        runtime = [store.prefix(item) for item in store.dependencies(direct)]
+        runtime = [store.prefix(item) for item in store.dependencies(direct, known=dependencies)]
         if failure is not None:
             failure.step("installed_audit")
         audit = Audit(host, prefix, prefix, runtime, package_root=store.packages, external=identity.get("external"),
@@ -1664,6 +1670,9 @@ def verify_selection(store, args, host, present):
     results = {}
     failed_builds = {}
     verified = set()
+    # Runtime closure records read under this lock, shared by exact build reference. They are not verification
+    # results: verify_builds() still verifies each record and inventory, and only successes enter verified.
+    records = {}
 
     def summary():
         passed = [build for build in order if build in results and results[build] is None]
@@ -1705,7 +1714,8 @@ def verify_selection(store, args, host, present):
         return 0
     for build in order:
         try:
-            closure = list(store.dependencies([build]))
+            closure = store.dependencies([build], known=records)
+            records.update(closure)
             blocked = next((item for item in closure if item in failed_builds), None)
             if blocked == build:
                 results[build] = failed_builds[build]
@@ -1713,7 +1723,7 @@ def verify_selection(store, args, host, present):
                 results[build] = f"runtime dependency {exact(blocked)} failed verification"
             else:
                 try:
-                    verify_builds(store, [build], host, verified, diagnostics=args.diagnostics)
+                    verify_builds(store, [build], host, verified, diagnostics=args.diagnostics, records=closure)
                     results[build] = None
                 except CommonError:
                     raise

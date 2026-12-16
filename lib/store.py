@@ -821,7 +821,12 @@ class Store:
                 build = (package.name, *match.groups())
                 yield build, self.record(build)
 
-    def dependencies(self, builds, *, verify=False):
+    def dependencies(self, builds, *, verify=False, known=None):
+        """Return the exact runtime closure of builds with their records, dependencies first.
+
+        known holds records already read under the same lock, such as an earlier result. They are reused
+        without reading the store again, so they are never treated as verified.
+        """
         result = {}
         visiting = set()
 
@@ -830,7 +835,8 @@ class Store:
             if build in result:
                 return
             visiting.add(build)
-            entry = self.record(build, verify=verify)
+            entry = known[build] if known is not None and build in known and not verify \
+                else self.record(build, verify=verify)
             for item in entry["identity"]["runtime"]:
                 visit(ref(item))
             visiting.remove(build)
