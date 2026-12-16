@@ -366,6 +366,46 @@ Capability detection depends on `--help` naming each option. The official manual
 
 The validation matrix MT01–MT180 and acceptance criteria AC01–AC40 were traced by static review of the code paths, dependency graph, error handling and documentation. Implementation and static verification are separate from runtime acceptance, which needs explicit authorization and has not been run. The [native retest](packages.md#multi-package-operations-retest-issue-7) lists the pending runtime cases.
 
+The PR #8 review added requirements R21–R30 within the same design, and validation items MT181–MT200 and acceptance criteria AC41–AC48 for tracing them. D01–D28, R01–R20, MT01–MT180 and AC01–AC40 are unchanged. These review IDs belong to Issue #7 and are separate from the Phase 2 review numbers used elsewhere, such as the R27–R31 native verification rows in the package guide.
+
+| Review item | Disposition | Status |
+| --- | --- | --- |
+| R21 | `Builder.preflight()` checks staging, each pending build's existing package directory or, for a missing one, the `packages` directory, on the staging filesystem without creating package directories, and confirms that the cache `work` and `downloads` directories are writable after the other checks. Requests without new builds touch no cache. Execution keeps its own checks | Implemented, static checks only |
+| R22 | `Progress` separates the stage, phase, current build and actual failing build. It reports reused, completed, preflight-failed, failed, blocked and not attempted builds and the affected requested packages. Per-build preflight failures are collected for every pending build and repeated when a common failure follows. A `CommonError`, also during reuse verification or a build, is reported as common and never counted as the failure of the build in progress, and FailureDiagnostics records no failing build for it | Implemented, static checks only |
+| R23 | `Builder.resolve()` adds each reused build's recorded runtime closure to the requesting packages' needs, records each verified build when its verification succeeds and reports packages not yet analyzed | Implemented, static checks only |
+| R24 | A missing common `readelf` option or an unusable or untrusted tool stays a `CommonError`. A missing LLVM target-object option is a failure of that audit and the builds depending on it. Recipe-declared host tools, including a GNU Make that cannot start, are scoped to their package, and shared tools stay common | Implemented, static checks only |
+| R25 | `rollback_candidates()` stops before reading an older profile once every candidate is found | Implemented, static checks only |
+| R26 | `Builder.installation_state()` classifies a failed new build from the store state and the verification set as build failed and not published, published but not verified, verified with a cleanup failure, or unknown, for both evidence paths | Implemented, static checks only |
+| R27 | `verify_builds()` accepts the closure records already read under the lock, and `Store.dependencies()` reuses known records. Verify shares records between selected builds. Records and verification results stay separate | Implemented, static checks only |
+| R28 | Verify counts resolved, failed and not resolved selectors explicitly and prints the partial summary when a common failure stops resolution | Implemented, static checks only |
+| R29 | `install --all` lists every disabled recipe, public or private, and lists the selected packages and the required dependencies after resolution separately | Implemented, static checks only |
+| R30 | Removal reports unresolved targets in a blocked plan with the resolved builds and blockers. An untrusted inventory still stops before any plan | Implemented, static checks only |
+
+| Item | Validation | Status |
+| --- | --- | --- |
+| MT181–MT184 | Installation path, cache, filesystem checks of all pending builds and no package directory creation (R21) | Static-reviewed, not run |
+| MT185, MT186 | Preflight-failed and not attempted builds, common attribution (R22) | Static-reviewed, not run |
+| MT187–MT189 | Reused runtime closures, preserved results after a failure, shared dependency failure scope (R23) | Static-reviewed, not run |
+| MT190, MT191 | Verify continuation after a missing LLVM-only `readelf` option, stop after a common `readelf` failure (R24) | Static-reviewed, not run |
+| MT192 | No profile lookup after all rollback candidates are found (R25) | Static-reviewed, not run |
+| MT193, MT194 | Cleanup failure after verification, consistent reports with and without evidence collection (R26) | Static-reviewed, not run |
+| MT195–MT197 | Closure record reuse and exact counts when a common failure stops selector resolution or verification (R27, R28) | Static-reviewed, not run |
+| MT198 | Disabled public and private recipe reporting (R29) | Static-reviewed, not run |
+| MT199, MT200 | Blocked plans for unresolved targets, no plan for an untrusted inventory (R30) | Static-reviewed, not run |
+
+| Criterion | Definition | Status |
+| --- | --- | --- |
+| AC41 | R21–R30 are all addressed | Implemented, static checks only |
+| AC42 | Managed paths of every new build are checked before the first build | Implemented, static checks only |
+| AC43 | Actual failing builds and reuse verification states are reported accurately | Implemented, static checks only |
+| AC44 | LLVM-only inspection failures are separated from common inspection failures | Implemented, static checks only |
+| AC45 | The rollback history boundary is kept exactly | Implemented, static checks only |
+| AC46 | Installation verification and cleanup states are separated | Implemented, static checks only |
+| AC47 | Verify lookups and result counts are improved | Implemented, static checks only |
+| AC48 | Disabled exclusions and blocked removal plans are reported accurately | Implemented, static checks only |
+
+The runtime behavior of AC41–AC48 has not been demonstrated.
+
 ## Phase 3: Dotfiles integration
 
 See [dotfiles #47](https://github.com/wonmin82/dotfiles/issues/47). Automatic integration follows the [`shellenv` contract](usage.md#dotfiles-integration-contract) from Issue #3. The stable paths are `~/.local/kervlo/active/bin`, `~/.local/kervlo/active/share/man`, the optional CLI `~/.local/bin/kervlo` and the Midnight Commander helper `~/.local/kervlo/active/bin/kervlo-mc-wrapper-path`. Explicit project tool selection (mise) takes precedence, followed by Kervlo, other user/Homebrew paths in their existing relative order, and system paths; respect user overrides. Preserve non-interactive shells, login/non-login, path_helper, SSH, tmux, DSM, Go/Python/Rust, and existing configuration. Do not introduce startup network/install actions or unrelated filesystem writes. The original plan retained legacy compatibility until authorized removal. The approved Phase 3 design superseded it with complete repository removal of buildpkg and its global build-variable injection. Existing user files remain under user control. Static verification only; existing mandatory CI is not relaxed or bypassed.
