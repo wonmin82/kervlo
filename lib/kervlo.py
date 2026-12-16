@@ -1531,14 +1531,20 @@ def main():
 
 
 def public_roots(recipes):
-    """Select enabled recipes with public exports for install --all and report disabled ones with reasons."""
+    """Select enabled recipes with public exports for install --all and report every disabled recipe.
+
+    Only disabled recipes are excluded. A disabled private recipe was never a root; a required one still fails the
+    dependency plan. Other prerequisite failures are errors, not exclusions.
+    """
     roots = []
     for name, package in recipes.items():
-        if public(declared_exports(package)):
-            if "disabled" in package:
-                print(f"Excluded disabled recipe {name}: {package['disabled']}", file=sys.stderr)
-            else:
-                roots.append(name)
+        exported = public(declared_exports(package))
+        if "disabled" in package:
+            kind = "public recipe, excluded from the roots" if exported else \
+                "private recipe, never a root; the request fails if a root requires it"
+            print(f"Disabled {kind}: {name}: {package['disabled']}", file=sys.stderr)
+        elif exported:
+            roots.append(name)
     require(roots, "install --all found no enabled recipe with public exports")
     return roots
 
@@ -1615,6 +1621,11 @@ def update_packages(args, home, host, recipes, roots, overrides, failure, progre
         builder.plan_roots(roots)
         required, reusable, pending, _ = builder.resolve(roots)
         progress.pending = pending
+        # The required dependencies exclude identity-plan nodes that no root needs, such as former build tools.
+        root_builds = {builder.plan[name][0] for name in roots}
+        dependencies = [exact(build) for build in required if build not in root_builds]
+        print(f"Required dependencies: {len(dependencies)}"
+              + (f": {bounded(dependencies, 64)}" if dependencies else ""), file=sys.stderr)
         print(f"Plan: {len(builder.plan)} identities | {len(required)} required | {len(reusable)} reusable "
               f"| {len(pending)} new", file=sys.stderr)
         # Only requested public packages are activated. Dependencies and private packages stay inactive.
