@@ -53,6 +53,8 @@ Default layout:
 
 ### P2-11: CLI
 
+This table records the Phase 2 contract. [Issue #7](#multi-package-operations-issue-7) later replaced the positional `NAME BUILD-ID` forms with `NAME:BUILD-ID` and added multiple targets and `--all`. See the [operator guide](usage.md#cli) for the current interface.
+
 | Command | Contract |
 | --- | --- |
 | `kervlo list` | Supported, installed, and active package information |
@@ -317,6 +319,109 @@ The PR #6 review approved decisions D01–D03 and requirements R01–R07, and it
 
 Capability detection depends on `--help` naming each option. The official manual lists the long names. The exact `--help` text of each release was not confirmed from source, and under the static-only policy no `readelf` was run. If the help omits an optional name the tool supports, Kervlo uses compatibility mode. If it omits a required name, Kervlo fails with an error that names the option. In compatibility mode Kervlo cannot ensure that separate debug files go unread. The stricter stderr policy can expose `readelf` warnings that ordinary packages previously passed with. Such a warning needs review, not an automatic exception. Existing builds are audited again under this policy, as the [recovery guide](usage.md#recover-after-an-elf-inspection-change) describes. The GCC preflight and Rust discovery `readelf -W -h` probes inspect host toolchain inputs through `probe()` and remain unchanged. The R08–R10 cases are part of the [correction retest](packages.md#llvm-elf-audit-correction-retest-issue-5) and have not been run.
 
+### Multi-package operations (Issue #7)
+
+[Issue #7](https://github.com/wonmin82/kervlo/issues/7) approves Kervlo Multi-Package Operations Design v2.2 with decisions D01–D28 and review resolutions R01–R20, as one issue, one PR and one phase. It generalizes the existing single-target paths instead of adding a second engine. The [operator contract](usage.md#multi-package-operations) describes the delivered behavior.
+
+`lib/kervlo.py` adds one selector parser and command-specific validation, a unified identity plan with required, reusable and pending builds, a preflight of every pending build, sequential execution, a single selection switch for install, upgrade, activate, deactivate and rollback, scoped doctor and verify continuation, and console progress kept apart from failure evidence. `lib/store.py` separates safe store creation from locking, validates an existing store without repairing it, centralizes the export destination and case-insensitive claim rules, and reports profile publication and switch outcomes. `lib/removal.py` builds one exact candidate set for each removal mode, separates plan output, confirmation and execution, and reports per-build failure outcomes. `lib/build_diagnostics.py` resets stale build context, and `lib/audit.py` classifies host inspection tool failures as common failures. `lib/build_test.py` only follows the changed lock signature. `lib/source.py`, the engine digest policy, recipes, identity, record and profile schemas, the store and cache layout, the public paths and the `list` and build-test report fields are unchanged.
+
+| Decision | Policy |
+| --- | --- |
+| D01–D03 | Whitespace-separated targets for all principal commands. `NAME:BUILD-ID` is the exact selector |
+| D04, D26 | `verify` mixes names and exact selectors and merges overlapping selections by exact build reference |
+| D05 | Command-specific duplicate rules |
+| D06–D10 | `--all` for install, upgrade, deactivate, verify and remove with command-specific meaning. `install --all` selects enabled public recipes and skips only disabled ones. `upgrade --all` selects active packages. Empty selections are command-specific no-ops |
+| D11–D13 | One dependency plan, a preflight of every pending build and sequential package builds |
+| D14, D15 | Only directly requested public packages are activated, in one profile switch after all required work succeeds |
+| D16 | Fail fast and preserve completed builds |
+| D17 | Rollback selects the previous build per package |
+| D18, D19 | Removal references are checked against the whole candidate set. Activation and history protections stay |
+| D20, D25 | Dry-run in every removal mode and one bulk confirmation. Exact and `--all` removal modes stay separate |
+| D21, D22 | Doctor and verify continue only where safe. Multi-target progress and diagnostics |
+| D23 | Single issue, PR and phase |
+| D24, D27 | The positional build-ID syntax is removed. `NAME@VERSION` is reserved and not implemented |
+| D28 | An upgrade is rejected before any build if a target's current recipe lost its public exports |
+
+| Review item | Disposition | Status |
+| --- | --- | --- |
+| R01 | `Store` tracks whether this process created the root. Only `install` creates a store, with exclusive creation of each managed path and the lock last. An existing store with a missing marker, lock or managed directory fails and is never repaired | Implemented, static checks only |
+| R02 | `upgrade --all` reads the active selection under the lock first. An empty selection returns before the catalog, Builder, cache and tool checks | Implemented, static checks only |
+| R03 | `Builder.resolve()` separates the identity plan, required, reusable and pending builds. Reuse needs only the recorded runtime closure | Implemented, static checks only |
+| R04 | `Builder.preflight()` checks build prerequisites and external runtimes of every pending build. `Builder.execute()` keeps the per-build rechecks | Implemented, static checks only |
+| R05 | A no-op selection verifies only the requested builds and their runtime closures. Private-only installs change no profile | Implemented, static checks only |
+| R06 | D28 is checked under the lock before identity planning | Implemented, static checks only |
+| R07 | Explicit verify reads only the selected packages' inventories, once each | Implemented, static checks only |
+| R08 | `CommonError` marks host tool and recipe interpreter failures. Verify and doctor continue after scoped failures only, recheck the store structure and propagate dependency failures | Implemented, static checks only |
+| R09 | Rollback walks the history once, ends at a missing previous profile, fails on damaged or cyclic history and permission errors, and stops when every candidate is found | Implemented, static checks only |
+| R10 | `Store.activate()` reports `not published`, `published, not switched`, `switched`, `switched, cleanup failed` or `unknown` and preserves the original error | Implemented, static checks only |
+| R11 | `Progress` keeps console progress independent of `FailureDiagnostics`. A build change or shared phase resets the recorded build context | Implemented, static checks only |
+| R12 | Removal decides plan output, confirmation and execution separately | Implemented, static checks only |
+| R13, R14 | `public()`, `export_destinations()` and `claim_exports()` serve `install --all`, upgrade preflight, activation, autoremove, the export conflict preflight and profile creation | Implemented, static checks only |
+| R15 | Explicit doctor loads only the named recipes and dependencies | Implemented, static checks only |
+| R16 | Verify counts selector failures separately from selected and dependency-only build results | Implemented, static checks only |
+| R17 | Install and upgrade report the selected packages and disabled exclusions deterministically | Implemented, static checks only |
+| R18 | Recovery guidance and messages use `NAME:BUILD-ID` | Implemented and documented |
+| R19 | The `list` fields and build-test reports are unchanged | Implemented, static checks only |
+| R20 | The possible rebuild after the engine change is documented. The digest policy is unchanged | Documented |
+
+The validation matrix MT01–MT180 and acceptance criteria AC01–AC40 were traced by static review of the code paths, dependency graph, error handling and documentation. Implementation and static verification are separate from runtime acceptance, which needs explicit authorization and has not been run. The [native retest](packages.md#multi-package-operations-retest-issue-7) lists the pending runtime cases.
+
+The PR #8 review added requirements R21–R30 within the same design, and validation items MT181–MT200 and acceptance criteria AC41–AC48 for tracing them. D01–D28, R01–R20, MT01–MT180 and AC01–AC40 are unchanged. These review IDs belong to Issue #7 and are separate from the Phase 2 review numbers used elsewhere, such as the R27–R31 native verification rows in the package guide.
+
+| Review item | Disposition | Status |
+| --- | --- | --- |
+| R21 | `Builder.preflight()` checks staging, each pending build's existing package directory or, for a missing one, the `packages` directory, on the staging filesystem without creating package directories, and confirms that the cache `work` and `downloads` directories are writable after the other checks. Requests without new builds touch no cache. Execution keeps its own checks | Implemented, static checks only |
+| R22 | `Progress` separates the stage, phase, current build and actual failing build. It reports reused, completed, preflight-failed, failed, blocked and not attempted builds and the affected requested packages. Per-build preflight failures are collected for every pending build and repeated when a common failure follows. A `CommonError`, also during reuse verification or a build, is reported as common and never counted as the failure of the build in progress, and FailureDiagnostics records no failing build for it | Implemented, static checks only |
+| R23 | `Builder.resolve()` adds each reused build's recorded runtime closure to the requesting packages' needs, records each verified build when its verification succeeds and reports packages not yet analyzed | Implemented, static checks only |
+| R24 | A missing common `readelf` option or an unusable or untrusted tool stays a `CommonError`. A missing LLVM target-object option is a failure of that audit and the builds depending on it. Recipe-declared host tools, including a GNU Make that cannot start, are scoped to their package, and shared tools stay common | Implemented, static checks only |
+| R25 | `rollback_candidates()` stops before reading an older profile once every candidate is found | Implemented, static checks only |
+| R26 | `Builder.installation_state()` classifies a failed new build from the store state and the verification set as build failed and not published, published but not verified, verified with a cleanup failure, or unknown, for both evidence paths | Implemented, static checks only |
+| R27 | `verify_builds()` accepts the closure records already read under the lock, and `Store.dependencies()` reuses known records. Verify shares records between selected builds. Records and verification results stay separate | Implemented, static checks only |
+| R28 | Verify counts resolved, failed and not resolved selectors explicitly and prints the partial summary when a common failure stops resolution | Implemented, static checks only |
+| R29 | `install --all` lists every disabled recipe, public or private, and lists the selected packages and the required dependencies after resolution separately | Implemented, static checks only |
+| R30 | Removal reports unresolved targets in a blocked plan with the resolved builds and blockers. An untrusted inventory still stops before any plan | Implemented, static checks only |
+
+| Item | Validation | Status |
+| --- | --- | --- |
+| MT181–MT184 | Installation path, cache, filesystem checks of all pending builds and no package directory creation (R21) | Static-reviewed, not run |
+| MT185, MT186 | Preflight-failed and not attempted builds, common attribution (R22) | Static-reviewed, not run |
+| MT187–MT189 | Reused runtime closures, preserved results after a failure, shared dependency failure scope (R23) | Static-reviewed, not run |
+| MT190, MT191 | Verify continuation after a missing LLVM-only `readelf` option, stop after a common `readelf` failure (R24) | Static-reviewed, not run |
+| MT192 | No profile lookup after all rollback candidates are found (R25) | Static-reviewed, not run |
+| MT193, MT194 | Cleanup failure after verification, consistent reports with and without evidence collection (R26) | Static-reviewed, not run |
+| MT195–MT197 | Closure record reuse and exact counts when a common failure stops selector resolution or verification (R27, R28) | Static-reviewed, not run |
+| MT198 | Disabled public and private recipe reporting (R29) | Static-reviewed, not run |
+| MT199, MT200 | Blocked plans for unresolved targets, no plan for an untrusted inventory (R30) | Static-reviewed, not run |
+
+| Criterion | Definition | Status |
+| --- | --- | --- |
+| AC41 | R21–R30 are all addressed | Implemented, static checks only |
+| AC42 | Managed paths of every new build are checked before the first build | Implemented, static checks only |
+| AC43 | Actual failing builds and reuse verification states are reported accurately | Implemented, static checks only |
+| AC44 | LLVM-only inspection failures are separated from common inspection failures | Implemented, static checks only |
+| AC45 | The rollback history boundary is kept exactly | Implemented, static checks only |
+| AC46 | Installation verification and cleanup states are separated | Implemented, static checks only |
+| AC47 | Verify lookups and result counts are improved | Implemented, static checks only |
+| AC48 | Disabled exclusions and blocked removal plans are reported accurately | Implemented, static checks only |
+
+The runtime behavior of AC41–AC48 has not been demonstrated.
+
+The PR #8 re-review added R31–R33 to close remaining edge cases of R23, R28 and R30, with validation items MT201–MT205. They add no design decision or acceptance criterion and keep AC01–AC48.
+
+| Review item | Completes | Disposition | Status |
+| --- | --- | --- | --- |
+| R31 | R23 | `Builder.resolve()` adds a reuse candidate's recorded runtime closure to the requesting package's needs as soon as it is read, before verification, and records only verified builds as reused. `Progress.report_failure()` computes the affected packages from the actual failing build, separates it from the build being processed and lists partly analyzed and unanalyzed packages. A failed closure read adds nothing | Implemented, static checks only |
+| R32 | R28 | Verify counts each selected build by its actual result, including a result from another build's closure check. A recorded failure takes precedence, a completed verification of the build and its closure counts as passed, and the rest are not checked. Dependency-only builds are never counted twice | Implemented, static checks only |
+| R33 | R30 | For an absent store, explicit targets are unresolved: dry-runs and bulk forms print a blocked plan with no candidates through the shared plan output, and a single exact removal without `--dry-run` prints the error. Unsafe or unreadable paths and invalid markers still stop with an error | Implemented, static checks only |
+
+| Item | Validation | Status |
+| --- | --- | --- |
+| MT201 | Recorded runtime closure reflected before a failed reuse verification (R31) | Static-reviewed, not run |
+| MT202 | Actual failing dependency, build being processed and confirmed affected scope (R31) | Static-reviewed, not run |
+| MT203 | Selected builds verified as dependencies before a common stop are counted as passed (R32) | Static-reviewed, not run |
+| MT204 | Selected builds that failed as dependencies are counted as failed (R32) | Static-reviewed, not run |
+| MT205 | Blocked dry-run plan for an absent store (R33) | Static-reviewed, not run |
+
 ## Phase 3: Dotfiles integration
 
 See [dotfiles #47](https://github.com/wonmin82/dotfiles/issues/47). Automatic integration follows the [`shellenv` contract](usage.md#dotfiles-integration-contract) from Issue #3. The stable paths are `~/.local/kervlo/active/bin`, `~/.local/kervlo/active/share/man`, the optional CLI `~/.local/bin/kervlo` and the Midnight Commander helper `~/.local/kervlo/active/bin/kervlo-mc-wrapper-path`. Explicit project tool selection (mise) takes precedence, followed by Kervlo, other user/Homebrew paths in their existing relative order, and system paths; respect user overrides. Preserve non-interactive shells, login/non-login, path_helper, SSH, tmux, DSM, Go/Python/Rust, and existing configuration. Do not introduce startup network/install actions or unrelated filesystem writes. The original plan retained legacy compatibility until authorized removal. The approved Phase 3 design superseded it with complete repository removal of buildpkg and its global build-variable injection. Existing user files remain under user control. Static verification only; existing mandatory CI is not relaxed or bypassed.
@@ -377,7 +482,7 @@ The harness reports each case as native execution on disposable fixtures, a synt
 
 ### Final review of exact-build verification and worker termination
 
-- **Exact-build verification.** `verify NAME BUILD-ID` checks the selected build's record, inventory, external runtimes, loader audit and exact runtime closure without reading the active profile. Other builds receive no inventory or runtime inspection. The lookup in `exact_build()` (`lib/removal.py`) reads every installation record of the same package through `Store.builds()` (`lib/store.py`). A structurally invalid record, an unprotected root or an unrecognized entry for another build of the same package therefore makes the lookup fail closed. The [operator guide](usage.md#cli) states that unsafe store paths and invalid installation records can block the lookup, so this is a documented limit, not a contract violation. No change under C08.
+- **Exact-build verification.** `verify NAME BUILD-ID`, the positional form at the time and now `verify NAME:BUILD-ID`, checks the selected build's record, inventory, external runtimes, loader audit and exact runtime closure without reading the active profile. Other builds receive no inventory or runtime inspection. The lookup in `exact_build()` (`lib/removal.py`) reads every installation record of the same package through `Store.builds()` (`lib/store.py`). A structurally invalid record, an unprotected root or an unrecognized entry for another build of the same package therefore makes the lookup fail closed. The [operator guide](usage.md#cli) states that unsafe store paths and invalid installation records can block the lookup, so this is a documented limit, not a contract violation. No change under C08.
 - **Worker failure and interruption.** `spawn()` (`lib/kervlo.py`) starts each worker in a new session. On interruption it sends SIGTERM to the worker process group, waits up to 10 seconds, escalates to SIGKILL and then kills the remaining group members. On an ordinary nonzero exit it keeps the exit status and sends SIGTERM to the group once, without escalation. A descendant that ignores SIGTERM or leaves the session can therefore survive. The install collects failure diagnostics before scratch cleanup and reports a cleanup failure without replacing the original failure. build-test (`lib/build_test.py`) reports a descendant that keeps the output pipe open as a runner error, keeps the observed package outcome, and cannot signal a worker in its own session (R141). These are known limits. No change under C08.
 
 ### Superseded Phase 3 and Phase 4 assumptions

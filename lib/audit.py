@@ -13,7 +13,7 @@ from collections import Counter
 from pathlib import Path
 
 from host_tools import PROBE_ENV, SYSTEM_PATH, host_file, optional_host_absent
-from store import BUILD_DIR, NAME, SYSTEM_TOOL_DIRS, UID, confined, inside, require, walk
+from store import BUILD_DIR, NAME, SYSTEM_TOOL_DIRS, UID, CommonError, confined, inside, require, walk
 
 
 LINUX_ABI = re.compile(
@@ -58,7 +58,11 @@ READELF_DISPLAYS = {
 
 
 def output(*command):
-    return subprocess.check_output(command, text=True, encoding="utf-8", errors="replace")
+    """Return a host tool's output. A tool that cannot be started is a common failure, not one artifact's."""
+    try:
+        return subprocess.check_output(command, text=True, encoding="utf-8", errors="replace")
+    except OSError as error:
+        raise CommonError(f"cannot run host tool {command[0]}: {error}") from error
 
 
 def escaped(text, limit=240):
@@ -100,10 +104,10 @@ def readelf_query(path, option):
         result = subprocess.run([path, option], cwd="/", env=PROBE_ENV, capture_output=True, text=True,
                                 encoding="utf-8", errors="replace", timeout=20)
     except (OSError, subprocess.SubprocessError) as error:
-        raise ValueError(message([heading, f"  Error: {escaped(str(error))}"])) from error
+        raise CommonError(message([heading, f"  Error: {escaped(str(error))}"])) from error
     if result.returncode or result.stderr or not result.stdout.strip():
         lines = result.stderr.splitlines()
-        raise ValueError(message([
+        raise CommonError(message([
             heading, f"  Exit status: {result.returncode}",
             f"  Stderr lines: {len(lines)}" + (f" (first {min(len(lines), 8)} shown)" if lines else ""),
             *(f"    {escaped(line)}" for line in lines[:8]),
@@ -119,23 +123,26 @@ def readelf_tool():
     and a changed or replaced tool is queried again.
     """
     path = shutil.which("readelf", path=SYSTEM_PATH)
-    require(path is not None, "missing host tool readelf; provision GNU readelf on the system PATH")
+    if path is None:
+        raise CommonError("missing host tool readelf; provision GNU readelf on the system PATH")
     try:
         resolved = host_file(Path(path), executable=True)
         info = os.stat(resolved)
     except (OSError, ValueError) as error:
-        raise ValueError(f"host tool check failed for readelf at {path}: {escaped(str(error))}") from error
+        raise CommonError(f"host tool check failed for readelf at {path}: {escaped(str(error))}") from error
     key = (path, str(resolved), info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns,
            info.st_mode, info.st_uid)
     if key in READELF_TOOLS:
         return READELF_TOOLS[key]
     version = readelf_query(path, "--version").splitlines()[0]
     usage = readelf_query(path, "--help")
-    require(version.startswith("GNU readelf"), f"system readelf is not GNU readelf: {path}: {escaped(version, 120)}")
+    if not version.startswith("GNU readelf"):
+        raise CommonError(f"system readelf is not GNU readelf: {path}: {escaped(version, 120)}")
     supported = frozenset(option for option, name in READELF_HELP.items()
                           if any(re.search(rf"(?<![\w-]){re.escape(token)}(?![\w-])", usage)
                                  for token in (option, name)))
-    require(supported, f"cannot determine GNU readelf capabilities at {path}: unrecognized --help output")
+    if not supported:
+        raise CommonError(f"cannot determine GNU readelf capabilities at {path}: unrecognized --help output")
     READELF_TOOLS[key] = (path, escaped(version, 120), supported)
     return READELF_TOOLS[key]
 
@@ -150,11 +157,18 @@ def readelf_missing(supported, options):
 
 
 def check_readelf(target_audit=False):
-    """Fail before a build when the selected readelf does not list an option its ELF audits require."""
+    """Fail before a build when the selected readelf does not list an option its ELF audits require.
+
+    A missing common option affects every ELF audit. A missing LLVM target-object option affects that audit only.
+    """
     path, version, supported = readelf_tool()
-    missing = readelf_missing(supported, READELF_REQUIRED + (LLVM_TARGET_READELF if target_audit else ()))
-    require(not missing, f"GNU readelf at {path} ({version}) does not list required inspection options in --help: "
-                         + ", ".join(missing))
+    missing = readelf_missing(supported, READELF_REQUIRED)
+    if missing:
+        raise CommonError(f"GNU readelf at {path} ({version}) does not list required inspection options in --help: "
+                          + ", ".join(missing))
+    target = readelf_missing(supported, LLVM_TARGET_READELF) if target_audit else []
+    require(not target, f"GNU readelf at {path} ({version}) does not list the LLVM target-object inspection options "
+                        "in --help: " + ", ".join(target))
 
 
 def readelf(target, options, *, purpose, artifact=None, fd=None):
@@ -171,14 +185,18 @@ def readelf(target, options, *, purpose, artifact=None, fd=None):
         details.append("  Debug-file discovery: tool default; --help does not list --debug-dump=no-follow-links")
     requirement = "  Requirement: exit status 0 and empty stderr from GNU readelf"
     missing = readelf_missing(supported, ("-W", *options))
-    require(not missing, message(["GNU readelf does not list a required inspection option in --help", *details,
-                                  f"  Missing: {', '.join(missing)}"]))
+    if missing:
+        # A common option affects every ELF audit. An LLVM target-object option affects only this inspection.
+        common = any(option not in supported for option in READELF_REQUIRED if option in ("-W", *options))
+        raise (CommonError if common else ValueError)(message([
+            "GNU readelf does not list a required inspection option in --help", *details,
+            f"  Missing: {', '.join(missing)}"]))
     try:
         result = subprocess.run(command, capture_output=True, pass_fds=() if fd is None else (fd,), text=True,
                                 encoding="utf-8", errors="replace", env={**os.environ, "LC_ALL": "C"})
     except OSError as error:
-        raise ValueError(message(["cannot run GNU readelf for ELF inspection", *details,
-                                  f"  Error: {escaped(str(error))}", requirement])) from error
+        raise CommonError(message(["cannot run GNU readelf for ELF inspection", *details,
+                                   f"  Error: {escaped(str(error))}", requirement])) from error
     if result.returncode or result.stderr:
         lines = result.stderr.splitlines()
         details += [f"  Exit status: {result.returncode}",

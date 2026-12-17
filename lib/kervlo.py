@@ -17,19 +17,19 @@ from pathlib import Path
 
 from audit import (LLVM_TARGET_READELF, READELF_REQUIRED, Audit, check_readelf, llvm_target_audit, output,
                    readelf_common, readelf_missing, readelf_tool)
-from build_diagnostics import ERRORS as DIAGNOSTIC_ERRORS, FailureDiagnostics, redact
+from build_diagnostics import ERRORS as DIAGNOSTIC_ERRORS, UNCHANGED, FailureDiagnostics, redact
 from build_test import run_build_test
 from gcc_tools import gcc_development
 from host_tools import (SYSTEM_PATH, capture_runtime, host_directory, host_file, perl_version, probe, python_library,
                         runtime_context, verify_external)
-from removal import PRIVATE_NOTICE, clean, exact_build, release_history, remove_installations
+from removal import PRIVATE_NOTICE, clean, exact_build, release_history, remove_installations, select_exact
 from resources import DEFAULT_LINK_JOBS, MAX_JOBS, Parallelism, detect_resources, parallelism, print_parallelism
 from rust_tools import RUST_TOOLS, check_cargo_config, rust_toolchain
 from source import archive, digest, engine_digests, extract, https, metadata, patch_path
 from store import (
-    ID, NAME, RECORD, VERSION, Store, checked, confined, directory, exists,
-    exports, external_requirements, identity_hash, inventory, matches, mode_safe_home, optional_interpreters,
-    public_paths, ref, require, token, write_data, managed_root,
+    ID, NAME, RECORD, VERSION, CommonError, Store, checked, claim_exports, confined, directory, exists,
+    export_destinations, exports, external_requirements, identity_hash, inventory, lookup, managed_root, matches,
+    mode_safe_home, optional_interpreters, public, public_paths, ref, require, token, writable_directory, write_data,
 )
 
 
@@ -43,6 +43,11 @@ readlink rm rmdir sed sleep sort stat strip tail tar tee test touch tr true unam
 PYTHON_COMMANDS = ("python", "python3")
 MAKE_ADAPTERS = {"make", "autotools", "cmake"}
 EXPORT_FIELDS = ("bin", "man", "helpers", "wrappers")
+# Commands that take package targets, and the commands among them that select every target with --all.
+TARGET_COMMANDS = ("install", "upgrade", "activate", "deactivate", "rollback", "remove", "verify", "doctor")
+NAME_COMMANDS = ("install", "upgrade", "deactivate", "rollback", "doctor")
+ALL_COMMANDS = ("install", "upgrade", "deactivate", "remove", "verify")
+VERIFY_ERRORS = (OSError, ValueError, RuntimeError, subprocess.SubprocessError)
 RECIPE_FIELDS = {"version", "url", "sha256", "adapter", "upstream", "tag_pattern",
                  "disabled", "python_min", "perl_min", "native", "provenance"}
 RECIPE_LISTS = {"build", "runtime", "external", "optional_interpreters", "host",
@@ -77,8 +82,12 @@ export PATH MANPATH
 
 def system_tool(name):
     path = shutil.which(name, path=SYSTEM_PATH)
-    require(path is not None, f"missing host tool {name}; provision it on the system PATH")
-    host_file(Path(path), executable=True)
+    if path is None:
+        raise CommonError(f"missing host tool {name}; provision it on the system PATH")
+    try:
+        host_file(Path(path), executable=True)
+    except (OSError, ValueError) as error:
+        raise CommonError(f"host tool check failed for {name} at {path}: {error}") from error
     return path
 
 
@@ -186,8 +195,11 @@ def recipe(name):
     path = ROOT / "packages" / f"{name}.sh"
     require(path.is_file() and not path.is_symlink(), f"no trusted recipe for {name}")
     recipe_digest = digest(path)
-    raw = subprocess.check_output(["/bin/bash", "-p", str(ROOT / "lib/build.sh"), "describe", name],
-                                  env={**os.environ, "KERVLO_OS": platform.system()})
+    try:
+        raw = subprocess.check_output(["/bin/bash", "-p", str(ROOT / "lib/build.sh"), "describe", name],
+                                      env={**os.environ, "KERVLO_OS": platform.system()})
+    except OSError as error:
+        raise CommonError(f"cannot run the recipe interpreter /bin/bash: {error}") from error
     require(digest(path) == recipe_digest, f"recipe changed during planning: {name}")
     require(raw.endswith(b"\x00"), f"malformed recipe data: {name}")
     fields = raw[:-1].decode().split("\0")
@@ -218,7 +230,7 @@ def recipe(name):
             f"external Perl requires a valid minimum version: {name}")
     require(result["adapter"] in ("make", "autotools", "cmake", "bootstrap", "custom", "script"),
             f"unrecognized build adapter: {name}")
-    declared = exports({key: result[key] for key in EXPORT_FIELDS})
+    declared = exports(declared_exports(result))
     optional = {}
     for item in result["optional_interpreters"]:
         script, _, interpreter = item.partition(":")
@@ -258,8 +270,9 @@ def dependency_order(names, lookup):
         if name in ordered:
             return
         package = lookup(name)
-        require(package is not None, f"missing recipe: {name}")
-        require("disabled" not in package, f"{name} unavailable: {package.get('disabled', '')}")
+        chain = f" (required by {' -> '.join(stack)})" if stack else ""
+        require(package is not None, f"missing recipe: {name}{chain}")
+        require("disabled" not in package, f"{name} unavailable: {package.get('disabled', '')}{chain}")
         stack.append(name)
         for dependency in package["build"] + package["runtime"]:
             visit(dependency)
@@ -269,6 +282,60 @@ def dependency_order(names, lookup):
     for name in names:
         visit(name)
     return ordered
+
+
+def parse_selector(value):
+    """Parse NAME or NAME:BUILD-ID from the token alone, independent of the catalog and the store."""
+    if "@" in value:
+        raise ValueError(f"unsupported version selector {value!r}: NAME@VERSION is reserved for future "
+                         "version management")
+    name, separator, build_id = value.partition(":")
+    if separator:
+        if not (matches(NAME, name) and matches(ID, build_id)):
+            raise ValueError(f"invalid exact build selector {value!r}: use NAME:BUILD-ID with the full "
+                             "lowercase 64-character build ID")
+        return name, build_id
+    if matches(ID, value):
+        raise ValueError(f"invalid selector {value!r}: a build ID alone is not a package name; use NAME:BUILD-ID")
+    if not matches(NAME, value):
+        raise ValueError(f"invalid package name: {value!r}")
+    return value, None
+
+
+def selector_text(selector):
+    return ":".join(part for part in selector if part)
+
+
+def exact(build):
+    """The user-facing exact selector of an installed build reference."""
+    return f"{build[0]}:{build[2]}"
+
+
+def bounded(items, limit=16):
+    """Join up to limit items and disclose how many were left out."""
+    items = list(items)
+    shown = ", ".join(items[:limit]) or "none"
+    return shown + (f" and {len(items) - limit} more" if len(items) > limit else "")
+
+
+def declared_exports(package):
+    return {key: package[key] for key in EXPORT_FIELDS}
+
+
+def dependents(packages, roots, name):
+    """Requested roots whose build or runtime dependency graph in packages includes name."""
+    result = []
+    for root in roots:
+        seen, stack = set(), [root]
+        while stack:
+            item = stack.pop()
+            if item == name:
+                result.append(root)
+                break
+            if item not in seen:
+                seen.add(item)
+                stack.extend(packages[item]["build"] + packages[item]["runtime"])
+    return result
 
 
 def check_updates(recipes):
@@ -416,10 +483,119 @@ def spawn(command, environment, work):
         raise subprocess.CalledProcessError(status, command)
 
 
+class Progress:
+    """Operation-scoped console progress, kept apart from the FD-backed FailureDiagnostics evidence.
+
+    It records the stage and phase, the build being checked or built (current) and the actual build of the latest
+    step (build) whether or not diagnostics are enabled, and forwards each step to the evidence collector.
+    """
+
+    def __init__(self, diagnostics=None):
+        self.diagnostics = diagnostics
+        self.stage = "setup"
+        self.phase = None
+        self.build = None
+        self.current = None
+        self.roots = []
+        self.needs = {}
+        self.plan = {}
+        self.pending = []
+        # Verified reusable builds, recorded when each verification succeeds. A dict keeps the order.
+        self.reused = {}
+        self.completed = []
+        self.preflight_failed = {}
+        self.outcome = None
+        # Requested packages whose required builds were fully resolved. Others in needs are partly analyzed.
+        self.analyzed = set()
+
+    def step(self, phase, build=UNCHANGED, identity=None, env=None, *, settings=None):
+        self.phase = phase
+        if build is not UNCHANGED:
+            self.build = build
+        if self.diagnostics is not None:
+            self.diagnostics.step(phase, build, identity, env, settings=settings)
+
+    def common(self, phase):
+        """Record a step shared by the whole request. It has no current or failing build."""
+        self.current = None
+        self.step(phase, None)
+
+    def note_audit(self, inspector, image, error):
+        if self.diagnostics is not None:
+            self.diagnostics.note_audit(inspector, image, error)
+
+    def report_failure(self, error=None):
+        """Describe what an install or upgrade completed before it stopped. The caller reports the error itself.
+
+        A CommonError belongs to the whole request, so it is never counted as the failure of the build in progress.
+        """
+        if self.stage == "setup":
+            # Request, store and upgrade validation failures precede planning and change nothing.
+            return
+        common = isinstance(error, CommonError)
+        build, current = self.build, self.current
+        lines = [f"stopped during {self.stage} ({self.phase})"]
+        if build:
+            lines[0] += f" {'while checking' if common else 'at'} {exact(build) if build[2] else build[0]} ({build[1]})"
+        if current and current != build:
+            lines.append(f"  while processing {exact(current)}")
+        if self.reused:
+            lines.append(f"  reused after verification: {len(self.reused)}")
+        failed = set(self.preflight_failed)
+        if self.preflight_failed:
+            lines.append(f"  preflight failed: {bounded(map(exact, self.preflight_failed))}")
+        if self.stage == "execution" and current in self.pending and current not in self.completed:
+            state = self.outcome or "unknown"
+            lines.append(f"  new build {exact(current)}: {state}")
+            # A verified build, a common failure or an interruption does not make the build itself a failed build.
+            if state != "verified, cleanup failed" and not common and not isinstance(error, KeyboardInterrupt):
+                failed.add(current)
+        if self.pending:
+            lines.append(f"  new builds completed: {len(self.completed)} of {len(self.pending)}"
+                         + (f" ({bounded(map(exact, self.completed))})" if self.completed else ""))
+            blocked = set(failed)
+            for item in self.pending:
+                identity = self.plan[item[0]][1]
+                if any(ref(list(dependency)) in blocked for dependency in identity["build_only"] + identity["runtime"]):
+                    blocked.add(item)
+            rest = [item for item in self.pending if item not in self.completed and item not in failed
+                    and item != current]
+            if any(item in blocked for item in rest):
+                lines.append(f"  blocked by a failed build: {bounded(exact(item) for item in rest if item in blocked)}")
+            if any(item not in blocked for item in rest):
+                lines.append(f"  not attempted: {bounded(exact(item) for item in rest if item not in blocked)}")
+        # The scope follows the actual failing build when it is known, not the parent being processed.
+        actual = build if build and build[2] and not common and not isinstance(error, KeyboardInterrupt) else None
+        targets = failed or ({actual} if actual else {current} if current and not common else set())
+        affected = [root for root in self.roots if targets & self.needs.get(root, set())]
+        if affected:
+            lines.append(f"  requested packages affected: {bounded(affected)}")
+        if common or (not affected and build is None and current is None and self.roots):
+            lines.append(f"  the failure is common to the request ({bounded(self.roots)})")
+        if self.stage == "resolution":
+            # Packages outside the analyzed set may need the failed build too; their scope is not known.
+            partial = [root for root in self.roots if root in self.needs and root not in self.analyzed]
+            unanalyzed = [root for root in self.roots if root not in self.needs]
+            if partial:
+                lines.append(f"  requested packages partly analyzed: {bounded(partial)}")
+            if unanalyzed:
+                lines.append(f"  requested packages not yet analyzed: {bounded(unanalyzed)}")
+        if self.phase != "activation":
+            lines.append("  no profile switch was attempted; the active profile is unchanged")
+        if self.completed or self.reused:
+            lines.append("  completed and verified builds remain installed; rerun the command to reuse them")
+        with contextlib.suppress(OSError):
+            print("kervlo: " + "\n".join(lines), file=sys.stderr)
+
+
+def check_build_python():
+    require(re.fullmatch(r"/[A-Za-z0-9_./+-]+", sys.executable),
+            "build Python interpreter path must use portable path characters")
+
+
 class Builder:
-    def __init__(self, store, host, recipes, overrides, *, diagnostics=False, failure):
-        require(re.fullmatch(r"/[A-Za-z0-9_./+-]+", sys.executable),
-                "build Python interpreter path must use portable path characters")
+    def __init__(self, store, host, recipes, overrides, *, diagnostics=False, failure, progress):
+        check_build_python()
         self.store = store
         self.host = host
         self.native_host = None
@@ -427,20 +603,36 @@ class Builder:
         self.overrides = overrides
         self.diagnostics = diagnostics
         self.failure = failure
+        self.progress = progress
         self.extra_target = llvm_extra_target(host)
         self.engine = engine_digests(ROOT)
         self.plan = {}
         self.verified = set()
 
-    def visit(self, name):
-        for package_name, package in dependency_order([name], self.recipes.get).items():
-            self.failure.step("build_planning", (package_name, package["version"], None))
+    def plan_roots(self, roots):
+        """Plan exact identities for every root and dependency in one graph, dependencies first."""
+        self.progress.stage = "planning"
+        self.progress.common("build_planning")
+        packages = dependency_order(roots, self.recipes.get)
+        for name, package in packages.items():
+            self.progress.step("build_planning", (name, package["version"], None))
             try:
-                self.plan_build(package_name, package)
+                self.plan_build(name, package)
             except ValueError as error:
-                label = name if package_name == name else f"{name} dependency {package_name}"
+                users = dependents(packages, roots, name)
+                if name in roots:
+                    label = name
+                elif len(users) == 1:
+                    label = f"{users[0]} dependency {name}"
+                else:
+                    label = f"dependency {name} of {bounded(users)}"
+                if isinstance(error, CommonError):
+                    # A common host or interpreter failure keeps its classification and names no build.
+                    self.progress.common("build_planning")
+                    raise CommonError(f"{label} build planning: {error}") from error
                 raise ValueError(f"{label} build planning: {error}") from error
-        return self.plan[name][0]
+        self.progress.plan = self.plan
+        return packages
 
     def plan_build(self, name, package):
         dependencies = {kind: [self.plan[item][0] for item in package[kind]]
@@ -467,85 +659,201 @@ class Builder:
                     "engine": self.engine, "host": build_host, "options": build_options,
                     "runtime": dependencies["runtime"], "build_only": dependencies["build"],
                     "prefix_root": str(self.store.root), "signature": None,
-                    "exports": {key: package[key] for key in EXPORT_FIELDS}}
+                    "exports": declared_exports(package)}
         build = (name, package["version"], identity_hash(identity))
         self.plan[name] = (build, identity, package)
         return build
 
-    def install(self, requested):
-        # An exact reuse needs its recorded runtime closure, even if its former build tools were removed.
-        needed = set()
+    def resolve(self, roots):
+        """Return the required, reusable and pending builds and the exact builds each root needs.
 
-        def include(build):
+        An exact reuse needs its recorded runtime closure, even if its former build tools were removed, so each
+        root's needs include that closure. A build-only dependency is needed only by a pending build or a request.
+        The identity plan stays separate: it can hold planned builds that no root needs.
+        """
+        self.progress.stage = "resolution"
+        exists_now = {}
+        closures = {}
+        needs = self.progress.needs = {}
+
+        def include(build, needed):
             if build in needed:
                 return
             needed.add(build)
-            if exists(self.store.prefix(build)):
-                verify_builds(self.store, [build], self.host, self.verified, diagnostics=self.diagnostics,
-                              failure=self.failure)
-                print(f"reuse {build[0]} {build[1]} {build[2]}", file=sys.stderr)
+            if build not in exists_now:
+                # A permission or lookup error is not absence. An existing prefix must verify, never be replaced.
+                self.progress.current = build
+                self.progress.step("build_resolution", build, self.plan[build[0]][1])
+                exists_now[build] = lookup(self.store.prefix(build)) is not None
+                self.progress.current = None
+            if not exists_now[build]:
+                identity = self.plan[build[0]][1]
+                for dependency in identity["build_only"] + identity["runtime"]:
+                    include(ref(list(dependency)), needed)
                 return
-            identity = self.plan[build[0]][1]
-            for dependency in identity["build_only"] + identity["runtime"]:
-                include(ref(list(dependency)))
-
-        include(requested)
-        pending = {}
-        for build, identity, package in self.plan.values():
-            if build in needed and build not in self.verified:
-                self.failure.step("build_prerequisite", build, identity)
-                try:
-                    tools, rust = requirements(build[0], package, self.host)
-                except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
-                    raise ValueError(f"{build[0]} build prerequisite: {error}") from error
-                pending[build] = (tools, rust, identity, package)
-        if not pending:
-            return
-        self.failure.step("cache_setup", requested, self.plan[requested[0]][1])
-        system_tool("curl")
-        require(self.store.cache is not None, "cache not initialized")
-        self.store.cache = managed_root(self.store.cache.parent, True, "cache")
-        work_root = self.store.cache / "work"
-        downloads = self.store.cache / "downloads"
-        for path in (work_root, downloads):
-            directory(path, True, private=True)
-        for build, (tools, rust, identity, package) in pending.items():
-            self.failure.step("runtime_requirements", build, identity)
-            verify_external(identity["external"], self.host)
-            direct = [ref(list(item)) for item in identity["runtime"]]
-            used = direct + [ref(list(item)) for item in identity["build_only"]]
-            verify_builds(self.store, used, self.host, self.verified, diagnostics=self.diagnostics,
-                          failure=self.failure)
-            self.failure.step("source_acquisition", build, identity)
-            runtime = [self.store.prefix(item) for item in self.store.dependencies(direct)]
-            prefix = self.store.prefix(build)
-            directory(prefix.parent, True, private=True)
-            inputs = [archive(downloads, url, sha, lambda path: checked(path, stat.S_ISREG, private=True))
-                      for url, sha in identity["source"]]
-
-            def verify_published():
-                # Staging checks cannot establish the integrity of a published build.
-                verify_builds(self.store, [build], self.host, self.verified, diagnostics=self.diagnostics,
-                              failure=self.failure)
-
+            if build in closures:
+                needed.update(closures[build])
+                return
+            self.progress.current = build
+            self.progress.step("reuse_verification", build, self.plan[build[0]][1])
+            # The recorded closure is needed as soon as it is read, before and whatever its verification result.
+            # A failed read adds nothing, so unread dependencies are never assumed.
+            records = self.store.dependencies([build])
+            closures[build] = tuple(records)
+            needed.update(closures[build])
             try:
-                self.failure.step("scratch_setup", build, identity)
-                with self.store.scratch(work_root, "work") as work:
-                    with self.failure.capture(work):
-                        with self.store.scratch(self.store.state / "staging", "stage") as stage:
-                            self.build(build, identity, package, prefix, runtime, inputs, work, stage, tools, rust)
-                        if self.failure.enabled:
-                            verify_published()
-                if not self.failure.enabled:
-                    verify_published()
+                verify_builds(self.store, [build], self.host, self.verified, diagnostics=self.diagnostics,
+                              failure=self.progress, records=records)
+            finally:
+                # Record each verified build at once, so a later failure still reports it. A record that was only
+                # read, or whose check failed, never enters verified, so it is never recorded here.
+                for item in records:
+                    if item in self.verified:
+                        self.progress.reused.setdefault(item)
+            self.progress.current = None
+            print(f"reuse {build[0]} {build[1]} {build[2]}", file=sys.stderr)
+
+        for root in roots:
+            include(self.plan[root][0], needs.setdefault(root, set()))
+            self.progress.analyzed.add(root)
+        wanted = set().union(*needs.values())
+        planned = [build for build, _, _ in self.plan.values() if build in wanted]
+        # Recorded runtime dependencies of a reused build can be exact builds outside the current plan.
+        required = planned + sorted(wanted - set(planned))
+        # A planned build that entered only through a reused closure exists and was verified with it.
+        pending = [build for build in planned if not exists_now.get(build, True)]
+        return required, [build for build in required if build not in pending], pending, needs
+
+    def preflight(self, pending, declarations):
+        """Check every pending build, its installation path and definite export conflicts before any build starts.
+
+        Failures of one pending build are collected for all of them. A common failure stops at once. Artifact
+        audits, publication and the final export checks need the built files and still run during execution.
+        """
+        self.progress.stage = "preflight"
+        prepared = {}
+        failed = self.progress.preflight_failed
+        phases = {}
+        device = None
+        if pending:
+            # A build is staged here and renamed into its package directory on the same filesystem.
+            self.progress.common("path_preflight")
+            device = writable_directory(self.store.state / "staging").st_dev
+            if any(lookup(self.store.prefix(build).parent) is None for build in pending):
+                writable_directory(self.store.packages, device)
+        for build in pending:
+            _, identity, package = self.plan[build[0]]
+            self.progress.current = build
+            check = "build prerequisite"
+            try:
+                self.progress.step("build_prerequisite", build, identity)
+                prepared[build] = requirements(build[0], package, self.host)
+                check = "external runtime prerequisite"
+                self.progress.step("runtime_requirements", build, identity)
+                verify_external(identity["external"], self.host)
+                check = "installation path"
+                self.progress.step("path_preflight", build, identity)
+                parent = self.store.prefix(build).parent
+                # Check an existing package directory without creating a missing one.
+                if lookup(parent) is not None:
+                    writable_directory(parent, device)
+            except CommonError as error:
+                self.progress.common(self.progress.phase)
+                earlier = "".join(f"\n  earlier preflight failure: {message}" for message in failed.values())
+                raise CommonError(f"{check}: {error}{earlier}") from error
+            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+                failed[build] = f"{build[0]} {check}: {error}"
+                phases[build] = self.progress.phase
+        self.progress.current = None
+        if failed:
+            if len(failed) == 1:
+                # Keep a single failure attributed to its build and check, as the evidence of a single install expects.
+                build = next(iter(failed))
+                self.progress.step(phases[build], build, self.plan[build[0]][1])
+            else:
+                self.progress.common("preflight")
+            raise ValueError("preflight failed; no new build was started:\n  " + "\n  ".join(failed.values()))
+        self.progress.common("export_conflicts")
+        owners = {}
+        for package, declared in declarations:
+            claim_exports(owners, package, export_destinations(declared))
+        if pending:
+            self.progress.common("cache_setup")
+            system_tool("curl")
+            # The cache is created only after every other check passed.
+            self.store.cache = managed_root(self.store.home / ".cache", True, "cache")
+            for path in (self.store.cache / "work", self.store.cache / "downloads"):
+                directory(path, True, private=True)
+                writable_directory(path)
+        return prepared
+
+    def installation_state(self, build):
+        """Classify a failed new build from the store state. Lookup problems make it unknown, never hide errors."""
+        prefix = self.store.prefix(build)
+        try:
+            if lookup(prefix) is None:
+                return "build failed, not published"
+            self.store.record(build)
+        except (OSError, ValueError, RuntimeError):
+            return "unknown"
+        return "verified, cleanup failed" if build in self.verified else "published, not verified"
+
+    def execute(self, pending, prepared):
+        """Build pending installations one at a time in plan order. Each one verifies before the next starts."""
+        self.progress.stage = "execution"
+        for index, build in enumerate(pending, 1):
+            self.progress.current = build
+            self.progress.outcome = None
+            print(f"[{index}/{len(pending)}] new build {exact(build)} ({build[1]})", file=sys.stderr)
+            try:
+                self.install(build, *prepared[build])
             except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, tarfile.TarError, KeyboardInterrupt):
-                with contextlib.suppress(OSError, ValueError, RuntimeError):
-                    self.store.record(build)
-                    print(f"installation already published at {prefix}", file=sys.stderr)
+                # The normal and evidence-collecting paths both report the observed store state and the shared
+                # verification result, whatever order they verified and cleaned up in.
+                self.progress.outcome = self.installation_state(build)
+                if self.progress.outcome in ("published, not verified", "verified, cleanup failed"):
+                    with contextlib.suppress(OSError):
+                        print(f"installation already published at {self.store.prefix(build)}", file=sys.stderr)
                 raise
+            self.progress.completed.append(build)
+        self.progress.current = None
+
+    def install(self, build, tools, rust):
+        _, identity, package = self.plan[build[0]]
+        self.progress.step("runtime_requirements", build, identity)
+        verify_external(identity["external"], self.host)
+        direct = [ref(list(item)) for item in identity["runtime"]]
+        used = direct + [ref(list(item)) for item in identity["build_only"]]
+        verify_builds(self.store, used, self.host, self.verified, diagnostics=self.diagnostics,
+                      failure=self.progress)
+        self.progress.step("source_acquisition", build, identity)
+        runtime = [self.store.prefix(item) for item in self.store.dependencies(direct)]
+        prefix = self.store.prefix(build)
+        directory(prefix.parent, True, private=True)
+        inputs = [archive(self.store.cache / "downloads", url, sha,
+                          lambda path: checked(path, stat.S_ISREG, private=True))
+                  for url, sha in identity["source"]]
+
+        def verify_published():
+            # Staging checks cannot establish the integrity of a published build.
+            verify_builds(self.store, [build], self.host, self.verified, diagnostics=self.diagnostics,
+                          failure=self.progress)
+
+        self.progress.step("scratch_setup", build, identity)
+        with self.store.scratch(self.store.cache / "work", "work") as work:
+            with self.failure.capture(work):
+                with self.store.scratch(self.store.state / "staging", "stage") as stage:
+                    self.build(build, identity, package, prefix, runtime, inputs, work, stage, tools, rust)
+                    self.progress.step("scratch_cleanup")
+                if self.failure.enabled:
+                    # Evidence collection needs the workspace, so verification precedes its cleanup here.
+                    verify_published()
+            self.progress.step("scratch_cleanup")
+        if not self.failure.enabled:
+            verify_published()
 
     def build(self, build, identity, package, prefix, runtime, inputs, work, stage, tools, rust):
-        self.failure.step("source_preparation", build, identity)
+        self.progress.step("source_preparation", build, identity)
         dest = stage / "dest"
         dest.mkdir()
         image = dest / prefix.relative_to("/")
@@ -581,12 +889,12 @@ class Builder:
             settings = Parallelism(1, 1, "not applicable", "not applicable", [])
             print("  Compilation and link jobs do not apply to this recipe.", file=sys.stderr)
         env.update(KERVLO_JOBS=str(settings.jobs), KERVLO_LINK_JOBS=str(settings.link_jobs))
-        self.failure.step("worker_setup", build, identity, env, settings=settings)
+        self.progress.step("worker_setup", build, identity, env, settings=settings)
         provenance = self.provenance(identity, tools, settings, rust)
         self.failure.prepare_worker(work, env)
-        self.failure.step("worker")
+        self.progress.step("worker")
         spawn(["/bin/bash", "-p", str(ROOT / "lib/build.sh"), "build", build[0]], env, work)
-        self.failure.step("staging_validation")
+        self.progress.step("staging_validation")
         verify_external(identity["external"], self.host)
         # A DESTDIR image may only contain the path to the final prefix and its descendants.
         cursor = dest
@@ -599,11 +907,11 @@ class Builder:
         declared = identity["exports"]
         files = inventory(image, seal=True)
         self.store.export_targets(image, declared, package=build[0])
-        self.failure.step("staging_audit")
+        self.progress.step("staging_audit")
         audit = Audit(self.host, image, prefix, runtime, package_root=self.store.packages, external=identity["external"],
                       package=build[0], optional=identity["optional_interpreters"])
-        inspect_build(audit, image, self.store, declared, failure=self.failure)
-        self.failure.step("publication")
+        inspect_build(audit, image, self.store, declared, failure=self.progress)
+        self.progress.step("publication")
         write_data(image / RECORD, {"schema": 2, "build": build, "identity": identity,
                                     "exports": declared, "files": files, "provenance": provenance})
         (image / RECORD).chmod(0o400)
@@ -722,10 +1030,16 @@ def inspect_build(audit, image, store, declared, *, diagnostics=False, failure=N
         raise
 
 
-def verify_builds(store, builds, host, verified=None, *, diagnostics=False, failure=None):
+def verify_builds(store, builds, host, verified=None, *, diagnostics=False, failure=None, records=None):
+    """Verify builds and their exact runtime closures, adding each success to verified.
+
+    records may supply the closure that store.dependencies() already read under the same lock. Each build's
+    record and inventory are still verified again from the store.
+    """
     if verified is None:
         verified = set()
-    dependencies = store.dependencies(build for build in builds if build not in verified)
+    dependencies = records if records is not None else \
+        store.dependencies(build for build in builds if build not in verified)
     for build, record in dependencies.items():
         if build in verified:
             continue
@@ -738,10 +1052,17 @@ def verify_builds(store, builds, host, verified=None, *, diagnostics=False, fail
         if host["os"] == "Linux" and identity["host"].get("abi"):
             recorded = identity["host"]["abi"]
             require(isinstance(recorded, str), f"invalid installed glibc ABI record: {prefix}")
-            current = output(system_tool("getconf"), "GNU_LIBC_VERSION").strip()
             pattern = r"glibc ([0-9]+)\.([0-9]+)"
-            old, new = re.fullmatch(pattern, recorded), re.fullmatch(pattern, current)
-            require(old and new and old[1] == new[1] and int(old[2]) <= int(new[2]),
+            # The host query is shared by every build. Only the comparison with this record is build-specific.
+            try:
+                current = output(system_tool("getconf"), "GNU_LIBC_VERSION").strip()
+            except subprocess.CalledProcessError as error:
+                raise CommonError(f"host glibc version query failed: {error}") from error
+            new = re.fullmatch(pattern, current)
+            if not new:
+                raise CommonError(f"unrecognized host glibc version: {current!r}")
+            old = re.fullmatch(pattern, recorded)
+            require(old and old[1] == new[1] and int(old[2]) <= int(new[2]),
                     f"installed build requires {recorded}, current host reports {current}: {prefix}")
         if identity["schema"] in (3, 4):
             try:
@@ -762,7 +1083,7 @@ def verify_builds(store, builds, host, verified=None, *, diagnostics=False, fail
                   file=sys.stderr)
         store.record(build, verify=True)
         direct = [ref(item) for item in identity["runtime"]]
-        runtime = [store.prefix(item) for item in store.dependencies(direct)]
+        runtime = [store.prefix(item) for item in store.dependencies(direct, known=dependencies)]
         if failure is not None:
             failure.step("installed_audit")
         audit = Audit(host, prefix, prefix, runtime, package_root=store.packages, external=identity.get("external"),
@@ -823,21 +1144,31 @@ def requirements(name, package, host):
     if "python_min" in package:
         minimum = tuple(map(int, package["python_min"].split(".")))
         require(sys.version_info[:2] >= minimum, f"{name} requires Python {package['python_min']}+; set KERVLO_PYTHON")
-    tools = INSTALL_TOOLS | set(package["host"])
+    # Every build of this kind needs the shared tools, so their failure stays common. A tool that the recipe,
+    # its adapter or its patches add affects only this package.
+    shared = set(INSTALL_TOOLS)
+    if needs_native(package):
+        shared |= NATIVE_BUILD_TOOLS | {"ar", "as", "ld", "nm", "ranlib"}
+        if host["os"] == "Darwin":
+            shared |= {"xcrun", "libtool", "lipo"}
+            for tool in ("lipo", "otool"):
+                system_tool(tool)
+        else:
+            shared.add("readelf")
+    tools = shared | set(package["host"])
     if package["adapter"] in MAKE_ADAPTERS:
         tools.add("make")
     if package["patch"]:
         tools.add("patch")
-    if needs_native(package):
-        tools |= NATIVE_BUILD_TOOLS | {"ar", "as", "ld", "nm", "ranlib"}
-        if host["os"] == "Darwin":
-            tools |= {"xcrun", "libtool", "lipo"}
-            for tool in ("lipo", "otool"):
-                system_tool(tool)
-        else:
-            tools.add("readelf")
     rust = None
-    paths = {tool: system_tool(tool) for tool in sorted(tools - RUST_TOOLS)}
+    paths = {}
+    for tool in sorted(tools - RUST_TOOLS):
+        try:
+            paths[tool] = system_tool(tool)
+        except CommonError as error:
+            if tool in shared:
+                raise
+            raise ValueError(f"{name} requires a host tool: {error}") from error
     if needs_native(package) and host["os"] == "Linux":
         # Find a missing audit capability before a long build. Each audit checks the tool again.
         check_readelf(llvm_target_audit(host["os"], host["arch"], name, package["version"]))
@@ -848,52 +1179,106 @@ def requirements(name, package, host):
         rust = rust_toolchain(host, inspection_tool)
         paths.update({tool: info["path"] for tool, info in rust.tools.items()})
     if "make" in paths:
-        require(output(paths["make"], "--version").startswith("GNU Make"), f"{name} requires GNU Make")
+        try:
+            version = output(paths["make"], "--version")
+        except CommonError as error:
+            # make is an adapter tool, so a make that cannot start affects only this package.
+            raise ValueError(f"{name} requires GNU Make: {error}") from error
+        require(version.startswith("GNU Make"), f"{name} requires GNU Make")
     if "bison" in paths:
         require(probe(paths["bison"], "--version").startswith("bison (GNU Bison)"),
                 f"{name} requires GNU Bison")
     return paths, rust
 
 
-def doctor(host, name, overrides):
-    recipes = None if name else catalog()
+def doctor(host, names, overrides):
+    """Report prerequisites for the catalog, or for the named packages and their dependencies only.
+
+    A root whose plan is invalid fails without blocking independent roots. A failed check marks every root
+    that needs it. A failure of the recipe interpreter or another common trust check stops the command.
+    """
     status = 0
+    plans = {}
+    failures = {name: [] for name in names}
+
+    def fail(reason, roots):
+        nonlocal status
+        status = 1
+        for root in roots:
+            if reason not in failures[root]:
+                failures[root].append(reason)
+
+    def needing(item_name):
+        return [root for root, plan in plans.items() if item_name in plan]
+
+    def label(item_name):
+        users = needing(item_name)
+        if not names or users == [item_name]:
+            return item_name
+        if len(users) == 1:
+            return f"{users[0]} dependency {item_name}"
+        return f"{item_name}, needed by {bounded(users)}"
+
     print(f"Core: Bash 3.2+ | Python {platform.python_version()} | {host['os']} {host['arch']}")
     try:
         system_tool("curl")
     except ValueError as error:
         print(f"Core download prerequisite: {error}", file=sys.stderr)
-        status = 1
+        fail("core download prerequisite", names)
     try:
         mode_safe_home()
     except (OSError, ValueError, RuntimeError) as error:
         print(f"Core storage prerequisite: {error}", file=sys.stderr)
-        status = 1
-    if name:
-        lookup = recipe
-        roots = [name]
+        fail("core storage prerequisite", names)
+    if names:
+        loaded = {}
+
+        def lookup_recipe(name):
+            # Load each requested recipe and dependency once. Unrelated recipes are never read.
+            if name not in loaded:
+                try:
+                    loaded[name] = recipe(name)
+                except CommonError:
+                    raise
+                except (OSError, ValueError, subprocess.SubprocessError) as error:
+                    loaded[name] = str(error)
+            require(not isinstance(loaded[name], str), loaded[name])
+            return loaded[name]
+
+        for root in names:
+            try:
+                plans[root] = dependency_order([root], lookup_recipe)
+            except CommonError:
+                raise
+            except ValueError as error:
+                print(f"Dependency plan ({root}): {error}", file=sys.stderr)
+                fail("invalid dependency plan", [root])
+        selected = {}
+        for plan in plans.values():
+            selected.update(plan)
     else:
-        lookup = recipes.get
+        recipes = catalog()
         roots = []
         for item_name, item in recipes.items():
             if "disabled" in item:
                 print(f"Disabled recipe {item_name}: {item['disabled']}")
             else:
                 roots.append(item_name)
-    selected = dependency_order(roots, lookup)
+        selected = dependency_order(roots, recipes.get)
+    native = [root for root, plan in plans.items() if any(needs_native(item) for item in plan.values())]
     resources = detect_resources(host["os"])
     print(f"System resources ({host['os']} {host['arch']})")
     print(f"  Logical CPUs: {resources.logical or 'unavailable'}")
     if host["os"] == "Linux":
         print(f"  CPU affinity: {resources.affinity or 'unavailable'}")
         quota = f"{float(resources.quota):.2f} CPUs" if resources.quota is not None else None
-        for controller, label, value in (("cpuset", "CPU set", resources.cpuset), ("cpu", "CPU quota", quota)):
+        for controller, label_text, value in (("cpuset", "CPU set", resources.cpuset), ("cpu", "CPU quota", quota)):
             incomplete = controller in resources.incomplete_controllers
             if value is None:
                 value = "unavailable" if incomplete else "no visible limit"
             elif incomplete:
                 value = f"{value} (partial)"
-            print(f"  cgroup {label}: {value}")
+            print(f"  cgroup {label_text}: {value}")
     print(f"  Visible effective CPUs: {resources.cpus or 'unavailable'}")
     for message in resources.diagnostics:
         print(f"  Note: {message}")
@@ -917,7 +1302,7 @@ def doctor(host, name, overrides):
                 print(f"Apple SDK {current['sdk_version']} at {current['sdk']}")
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             print(f"Native adapter prerequisite: {error}", file=sys.stderr)
-            status = 1
+            fail("native adapter prerequisite", native)
         else:
             if "llvm" in selected and host["os"] == "Linux":
                 try:
@@ -931,7 +1316,7 @@ def doctor(host, name, overrides):
                     print(f"  Bootstrap and installed drivers: {gcc['driver_target']}.cfg")
                 except (OSError, ValueError, subprocess.SubprocessError) as error:
                     print(error, file=sys.stderr)
-                    status = 1
+                    fail("LLVM native GCC prerequisite", needing("llvm"))
     if host["os"] == "Linux" and any(needs_native(item) for item in selected.values()):
         llvm = selected.get("llvm")
         target_audit = bool(llvm) and llvm_target_audit(host["os"], host["arch"], "llvm", llvm["version"])
@@ -940,7 +1325,7 @@ def doctor(host, name, overrides):
             path, version, supported = readelf_tool()
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             print(f"Native ELF inspection prerequisite: {error}", file=sys.stderr)
-            status = 1
+            fail("native ELF inspection prerequisite", native)
         else:
             missing = readelf_missing(supported, READELF_REQUIRED)
             target = readelf_missing(supported, LLVM_TARGET_READELF) if target_audit else []
@@ -951,8 +1336,10 @@ def doctor(host, name, overrides):
             print(f"  Required inspection options: {'missing ' + ', '.join(missing) if missing else 'listed'}")
             if target_audit:
                 print(f"  LLVM target-object audit options: {'missing ' + ', '.join(target) if target else 'listed'}")
-            if missing or target:
-                status = 1
+            if missing:
+                fail("native ELF inspection options", native)
+            if target:
+                fail("LLVM ELF inspection options", needing("llvm"))
             # Listed options do not establish that every artifact inspection will pass.
             print("  Status: " + ("required options missing" if missing or target else "options available"
                                   + ("" if "-wN" in supported else " (compatibility mode)")))
@@ -967,8 +1354,8 @@ def doctor(host, name, overrides):
                 print(f"    Sysroot {rust.sysroot}")
                 print("    Cargo uses a fresh private home and offline mode")
         except (OSError, ValueError, subprocess.SubprocessError) as error:
-            print(f"Build prerequisite ({item_name}): {error}", file=sys.stderr)
-            status = 1
+            print(f"Build prerequisite ({label(item_name)}): {error}", file=sys.stderr)
+            fail(f"build prerequisite of {item_name}", needing(item_name))
         if item["external"]:
             try:
                 _, external = external_inputs(item_name, item, host)
@@ -977,38 +1364,97 @@ def doctor(host, name, overrides):
                       ", ".join(f"{kind} {spec['version']} at {spec['file']['path']}"
                                 for kind, spec in external.items()))
             except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
-                label = f"{name} dependency {item_name}" if name and name != item_name else item_name
-                print(f"External runtime prerequisite ({label}): {error}", file=sys.stderr)
-                status = 1
+                print(f"External runtime prerequisite ({label(item_name)}): {error}", file=sys.stderr)
+                fail(f"external runtime of {item_name}", needing(item_name))
+    if names:
+        print("Requested packages")
+        for root in names:
+            reasons = failures[root]
+            print(f"  {root}: " + (f"failed ({bounded(reasons, 8)})" if reasons else "no failed prerequisite check"))
     return status
+
+
+def validate_targets(parser, args):
+    """Apply the command's selector, --all and duplicate rules before any catalog or store access."""
+    command = args.command
+    try:
+        targets = [parse_selector(value) for value in args.targets]
+    except ValueError as error:
+        parser.error(str(error))
+    every = getattr(args, "all", False)
+    names = [selector_text(target) for target in targets if target[1] is None]
+    exact_targets = [selector_text(target) for target in targets if target[1] is not None]
+    if command in NAME_COMMANDS and exact_targets:
+        parser.error(f"{command} accepts package names, not exact build selectors: {bounded(exact_targets, 4)}")
+    if command == "activate" and names:
+        parser.error(f"activate requires exact build selectors NAME:BUILD-ID, not package names: {bounded(names, 4)}")
+    if command == "remove":
+        if names and exact_targets:
+            parser.error("remove accepts exact build selectors or package names with --all, not both")
+        if exact_targets and every:
+            parser.error("remove --all does not accept exact build selectors")
+        if names and not every:
+            parser.error("removing every build of a package requires --all: remove NAME [NAME ...] --all")
+        if not targets and not every:
+            parser.error("use remove NAME:BUILD-ID [NAME:BUILD-ID ...], remove NAME [NAME ...] --all or remove --all")
+    elif every and targets:
+        parser.error(f"{command} --all does not accept package targets")
+    elif not targets and not every and command != "doctor":
+        parser.error(f"{command} requires at least one target" + (" or --all" if command in ALL_COMMANDS else ""))
+    seen = set()
+    for target in targets:
+        # Activation selects one build per package. Other commands reject only a repeated identical selector.
+        key = target[0] if command == "activate" else target
+        if key in seen:
+            kind = "package name" if command == "activate" or target[1] is None else "build selector"
+            parser.error(f"duplicate {kind}: {target[0] if command == 'activate' else selector_text(target)!r}")
+        seen.add(key)
+    args.targets = targets
 
 
 def arguments():
     parser = argparse.ArgumentParser(
         prog="kervlo",
         description="Build reviewed source pins into independent prefixes and activate selected commands.",
-        epilog="Exit 0 on success, 1 on an operation failure, 2 on invalid usage, 130 on interruption.",
+        epilog="NAME selects a package. NAME:BUILD-ID selects an exact installed build by the full lowercase "
+               "64-character ID that list prints. NAME@VERSION is reserved and unsupported. "
+               "Exit 0 on success, 1 on an operation failure, 2 on invalid usage, 130 on interruption.",
     )
     commands = parser.add_subparsers(dest="command", required=True)
+    children = {}
+    usage = {
+        "install": "%(prog)s NAME [NAME ...] [options]\n       %(prog)s --all [options]",
+        "upgrade": "%(prog)s NAME [NAME ...] [options]\n       %(prog)s --all [options]",
+        "activate": "%(prog)s NAME:BUILD-ID [NAME:BUILD-ID ...] [--diagnostics]",
+        "deactivate": "%(prog)s NAME [NAME ...] [--diagnostics]\n       %(prog)s --all [--diagnostics]",
+        "rollback": "%(prog)s NAME [NAME ...] [--diagnostics]",
+        "remove": ("%(prog)s NAME:BUILD-ID [NAME:BUILD-ID ...] [--dry-run] [-y]\n"
+                   "       %(prog)s NAME [NAME ...] --all [--dry-run] [-y]\n"
+                   "       %(prog)s --all [--dry-run] [-y]"),
+        "verify": "%(prog)s SELECTOR [SELECTOR ...] [--diagnostics]\n       %(prog)s --all [--diagnostics]",
+        "doctor": "%(prog)s [NAME ...] [-j N] [--link-jobs N]",
+    }
+    metavars = {"activate": "NAME:BUILD-ID", "remove": "TARGET", "verify": "SELECTOR"}
     for command, help_text in {
         "list": "list recipe, installed and active versions",
         "build-test": "run sequential installs in a fresh test HOME and retain results",
-        "doctor": "inspect build and runtime prerequisites for the catalog or one package",
+        "doctor": "inspect build and runtime prerequisites for the catalog or the named packages",
         "check": "read upstream release metadata without changing Kervlo state",
-        "install": "install the reviewed pin and activate its exports",
-        "upgrade": "build the reviewed pin for an active package and switch its exports",
-        "activate": "activate an eligible installation by full build ID",
-        "deactivate": "remove one or more packages' exports in a single profile switch",
-        "rollback": "activate an older build from retained profile history",
-        "remove": "remove an exact build, all builds of one package, or every installation",
+        "install": "build or reuse reviewed pins in one plan, then activate the requested public packages once",
+        "upgrade": "build reviewed pins for active public packages and switch their exports once",
+        "activate": "activate exact installed builds in one profile switch",
+        "deactivate": "remove packages' exports, or every export with --all, in one profile switch",
+        "rollback": "activate each package's previous retained build in one profile switch",
+        "remove": "remove exact builds, every build of the named packages, or every installation",
         "autoremove": "remove unreferenced private builds",
         "purge": "reset profiles, installations and managed caches",
-        "verify": "check one exact build or all builds of a package and their runtime dependencies",
+        "verify": "check selected installed builds, or every build, with their runtime dependencies",
         "clean": "clear managed cache and interrupted scratch data",
         "install-cli": "link this checkout at ~/.local/bin/kervlo",
         "shellenv": "print shell code that adds the active public paths to PATH and MANPATH",
     }.items():
-        child = commands.add_parser(command, help=help_text, description=help_text)
+        child = commands.add_parser(command, help=help_text, description=help_text, usage=usage.get(command))
+        children[command] = child
         if command == "shellenv":
             child.add_argument("shell", metavar="SHELL", nargs="?", default="sh", choices=SHELLS,
                                help="target shell: sh (default), bash or zsh; each receives the same POSIX code")
@@ -1019,19 +1465,23 @@ def arguments():
                             "input. See docs/usage.md for status-aware script and startup forms. An existing "
                             "exact entry keeps its position. The command creates no files and changes no Kervlo "
                             "state.")
-        if command == "doctor":
-            child.add_argument("name", metavar="NAME", nargs="?")
-        if command in ("install", "upgrade", "activate", "rollback", "verify"):
-            child.add_argument("name", metavar="NAME")
-        if command in ("deactivate", "build-test"):
-            child.add_argument("names", metavar="NAME", nargs="+" if command == "deactivate" else "*")
+        if command in TARGET_COMMANDS:
+            child.add_argument("targets", metavar=metavars.get(command, "NAME"), nargs="*")
+            child.epilog = ("NAME selects a package. NAME:BUILD-ID selects an exact installed build by its full "
+                            "lowercase 64-character ID from list. NAME@VERSION is reserved and unsupported.")
+        if command == "build-test":
+            child.add_argument("names", metavar="NAME", nargs="*")
+        if command in ALL_COMMANDS:
+            child.add_argument("--all", action="store_true", help={
+                "install": "select every enabled recipe with public exports and the dependencies it requires",
+                "upgrade": "select every active package",
+                "deactivate": "deactivate every active package",
+                "remove": "with NAME, remove every build of each package; alone, reset all installations",
+                "verify": "verify every installed build",
+            }[command])
         if command in ("install", "upgrade", "verify", "activate", "rollback", "deactivate", "build-test"):
             child.add_argument("--diagnostics", action="store_true",
                                help="scan native binaries for advisory path references")
-        if command == "activate":
-            child.add_argument("build_id", metavar="BUILD-ID")
-        if command == "verify":
-            child.add_argument("build_id", metavar="BUILD-ID", nargs="?")
         if command in ("install", "upgrade", "doctor", "build-test"):
             child.add_argument("-j", "--jobs", metavar="N", type=job_count,
                                help="override general compile jobs or LLVM's total stage job limit")
@@ -1039,37 +1489,23 @@ def arguments():
                                help="override the LLVM stage link pool limit")
         if command == "clean":
             child.add_argument("--release-rollback", action="store_true", help="release inactive rollback history instead of cleaning caches")
-        if command == "remove":
-            child.usage = "kervlo remove NAME BUILD-ID | kervlo remove [NAME] --all [--dry-run] [-y]"
-            child.add_argument("name", metavar="NAME", nargs="?")
-            child.add_argument("build_id", metavar="BUILD-ID", nargs="?")
-            child.add_argument("--all", action="store_true",
-                               help="remove all builds of NAME or reset all installations when NAME is omitted")
         if command == "autoremove":
             child.epilog = PRIVATE_NOTICE
         if command in ("remove", "autoremove", "purge"):
-            child.add_argument("--dry-run", action="store_true", help="print a read-only bulk removal plan")
-            child.add_argument("-y", "--yes", action="store_true", help="skip confirmation for bulk removal")
+            child.add_argument("--dry-run", action="store_true", help="print the read-only removal plan and stop")
+            child.add_argument("-y", "--yes", action="store_true",
+                               help="skip the confirmation of a removal of several builds or a reset")
     args = parser.parse_args()
-    if args.command == "remove":
-        if args.all:
-            if args.build_id is not None:
-                parser.error("remove --all does not accept a build ID")
-        elif args.name is None or args.build_id is None or args.dry_run or args.yes:
-            parser.error("use remove NAME BUILD-ID or remove [NAME] --all with optional --dry-run or --yes")
-    names = args.names if args.command in ("deactivate", "build-test") else [getattr(args, "name", None)]
-    seen = set()
-    for name in names:
-        if name is None:
-            continue
-        if not matches(NAME, name):
-            parser.error(f"invalid name: {name!r}")
-        if name in seen:
-            parser.error(f"duplicate package name: {name!r}")
-        seen.add(name)
-    build_id = getattr(args, "build_id", None)
-    if build_id is not None and not matches(ID, build_id):
-        parser.error(f"invalid build ID: {build_id!r}")
+    if args.command in TARGET_COMMANDS:
+        validate_targets(children[args.command], args)
+    if args.command == "build-test":
+        seen = set()
+        for name in args.names:
+            if not matches(NAME, name):
+                children["build-test"].error(f"invalid name: {name!r}")
+            if name in seen:
+                children["build-test"].error(f"duplicate package name: {name!r}")
+            seen.add(name)
     return args
 
 
@@ -1086,7 +1522,7 @@ def main():
     host = host_platform()
     overrides = job_overrides(args) if command in ("install", "upgrade", "doctor", "build-test") else None
     if command == "doctor":
-        return doctor(host, args.name, overrides)
+        return doctor(host, [name for name, _ in args.targets], overrides)
     if command == "check":
         return check_updates(catalog())
     home = mode_safe_home()
@@ -1103,39 +1539,182 @@ def main():
         return 0
     if command in ("remove", "autoremove", "purge"):
         return remove_installations(Store(home, cache=command == "purge"), args)
-    building = command in ("install", "upgrade")
-    write = command not in ("list", "verify")
-    # Resolve and reject unavailable build requests before creating any managed directories.
-    recipes = catalog() if building or command == "list" else {}
-    if building:
-        require(args.name in recipes, f"no trusted recipe for {args.name}")
-        require("disabled" not in recipes[args.name], f"{args.name} unavailable: {recipes[args.name].get('disabled', '')}")
-    failure = None
-    if building:
-        failure = FailureDiagnostics(home, args.name, recipes[args.name]["version"], install=command == "install")
-        failure.step("store_setup")
-    with failure.capture() if failure is not None else contextlib.nullcontext():
-        return operate(args, home, host, recipes, overrides, failure, building, write)
+    if command in ("install", "upgrade"):
+        return install_packages(args, home, host, overrides)
+    return operate(args, home, host)
 
 
-def operate(args, home, host, recipes, overrides, failure, building, write):
+def public_roots(recipes):
+    """Select enabled recipes with public exports for install --all and report every disabled recipe.
+
+    Only disabled recipes are excluded. A disabled private recipe was never a root; a required one still fails the
+    dependency plan. Other prerequisite failures are errors, not exclusions.
+    """
+    roots = []
+    for name, package in recipes.items():
+        exported = public(declared_exports(package))
+        if "disabled" in package:
+            kind = "public recipe, excluded from the roots" if exported else \
+                "private recipe, never a root; the request fails if a root requires it"
+            print(f"Disabled {kind}: {name}: {package['disabled']}", file=sys.stderr)
+        elif exported:
+            roots.append(name)
+    require(roots, "install --all found no enabled recipe with public exports")
+    return roots
+
+
+def available(recipes, names, label="no trusted recipe for"):
+    problems = [f"{label} {name}" if name not in recipes else f"{name} unavailable: {recipes[name]['disabled']}"
+                for name in names if name not in recipes or "disabled" in recipes[name]]
+    require(not problems, "; ".join(problems))
+
+
+def install_packages(args, home, host, overrides):
     command = args.command
-    uses_cache = building or (command == "clean" and not args.release_rollback)
-    store = Store(home, write=command == "install", cache=uses_cache)
-    if command == "clean" and not exists(store.root):
-        return 0
-    with store.locked(write):
-        if command == "verify":
-            if args.build_id is None:
-                builds = [build for build, _ in store.builds(args.name)]
-                require(builds, f"no installed builds of {args.name}")
-                verify_builds(store, builds, host, diagnostics=args.diagnostics)
-                print(f"verified {len(builds)} installation(s) of {args.name}")
-            else:
-                build = exact_build(store, args.name, args.build_id)
-                verify_builds(store, [build], host, diagnostics=args.diagnostics)
-                print(f"verified {args.name} build {args.build_id}")
+    roots = [name for name, _ in args.targets]
+    recipes = {}
+    if command == "install" or not args.all:
+        # Resolve and reject unavailable requests before creating any managed directories.
+        recipes = catalog()
+        if args.all:
+            roots = public_roots(recipes)
+        else:
+            available(recipes, roots)
+    # Build-test evidence belongs to one explicitly named install. Other requests keep console reports only.
+    single = not args.all and len(roots) == 1
+    failure = FailureDiagnostics(home, roots[0] if single else None, recipes[roots[0]]["version"] if single else None,
+                                 install=command == "install" and single)
+    progress = Progress(failure)
+    progress.step("store_setup")
+    with failure.capture():
+        if command == "install":
+            # Reject an invalid dependency graph or build setting before a new store can be created.
+            dependency_order(roots, recipes.get)
+            llvm_extra_target(host)
+            check_build_python()
+        try:
+            return update_packages(args, home, host, recipes, roots, overrides, failure, progress)
+        except (KeyboardInterrupt, *DIAGNOSTIC_ERRORS) as error:
+            progress.report_failure(error)
+            raise
+
+
+def update_packages(args, home, host, recipes, roots, overrides, failure, progress):
+    command = args.command
+    store = Store(home, create=command == "install")
+    with store.locked(True) as present:
+        if not present:
+            require(command == "upgrade" and args.all, "install store missing")
+            print("no active packages; nothing to upgrade")
             return 0
+        active = store.active()
+        selected = active_builds(store, active)
+        if command == "upgrade":
+            if args.all:
+                roots = sorted(selected)
+                if not roots:
+                    # An empty selection needs no catalog, cache, download tool or build tool.
+                    print("no active packages; nothing to upgrade")
+                    return 0
+                recipes = catalog()
+                available(recipes, roots, "no current recipe for active package")
+            inactive = [name for name in roots if name not in selected]
+            require(not inactive, f"{bounded(inactive)} {'is' if len(inactive) == 1 else 'are'} not active; "
+                                  "use install first")
+            private = [name for name in roots if not public(declared_exports(recipes[name]))]
+            require(not private, (
+                f"upgrade rejected before any build: the current recipe for {bounded(private)} declares no public "
+                "exports, so the upgrade would replace an active public build with a private one. Nothing was "
+                f"built or switched. Run 'kervlo install {' '.join(private)}' to install the private build while "
+                "the current build stays active, and deactivate separately if intended."))
+        progress.roots = roots
+        print(f"{command} {'--all' if args.all else 'request'}: {len(roots)} package(s): {bounded(roots, 64)}",
+              file=sys.stderr)
+        builder = Builder(store, host, recipes, overrides, diagnostics=args.diagnostics, failure=failure,
+                          progress=progress)
+        builder.plan_roots(roots)
+        required, reusable, pending, _ = builder.resolve(roots)
+        progress.pending = pending
+        # The required dependencies exclude identity-plan nodes that no root needs, such as former build tools.
+        root_builds = {builder.plan[name][0] for name in roots}
+        dependencies = [exact(build) for build in required if build not in root_builds]
+        print(f"Required dependencies: {len(dependencies)}"
+              + (f": {bounded(dependencies, 64)}" if dependencies else ""), file=sys.stderr)
+        print(f"Plan: {len(builder.plan)} identities | {len(required)} required | {len(reusable)} reusable "
+              f"| {len(pending)} new", file=sys.stderr)
+        # Only requested public packages are activated. Dependencies and private packages stay inactive.
+        changes = {name: builder.plan[name][0] for name in roots if public(builder.plan[name][1]["exports"])}
+        declarations = [(name, builder.plan[name][1]["exports"]) for name in changes]
+        declarations += [(name, store.record(build)["exports"]) for name, build in selected.items()
+                         if name not in changes]
+        prepared = builder.preflight(pending, declarations)
+        builder.execute(pending, prepared)
+        progress.stage = "activation"
+        progress.common("activation_preparation")
+        for name in roots:
+            build = builder.plan[name][0]
+            require(public(store.record(build)["exports"]) == (name in changes),
+                    f"installed exports differ from the planned exports: {exact(build)}")
+            if name not in changes:
+                print(f"installed private package {name} {build[2]}")
+        return apply_selection(store, host, active, selected, changes, verified=builder.verified,
+                               diagnostics=args.diagnostics, failure=progress)
+
+
+def apply_selection(store, host, active, selected, changes=None, removed=(), *, verified=None, diagnostics=False,
+                    failure=None):
+    """Verify the scope a request needs and switch the active profile at most once."""
+    changes = changes or {}
+    result = {name: build for name, build in selected.items() if name not in removed}
+    result.update(changes)
+    if result == selected:
+        # Verify the requested builds and their runtime closures, not unrelated active packages.
+        verify_builds(store, changes.values(), host, verified, diagnostics=diagnostics, failure=failure)
+        for name, build in changes.items():
+            print(f"{name} already active at {build[2]}")
+        print("active profile unchanged")
+        return 0
+    verify_builds(store, result.values(), host, verified, diagnostics=diagnostics, failure=failure)
+    if failure is not None:
+        failure.step("activation", None)
+    print(f"active profile {store.activate(result.values(), active)}")
+    return 0
+
+
+def rollback_candidates(store, active, selected, names):
+    """Choose, per package, the newest retained build that differs from the build active at command start."""
+    candidates = {}
+    seen = set()
+    profile = active
+    while profile:
+        require(profile not in seen, "cycle in profile history")
+        seen.add(profile)
+        record, builds = store.profile(profile)
+        for build in builds:
+            if build[0] in names and build[0] not in candidates and build != selected.get(build[0]):
+                candidates[build[0]] = build
+        if len(candidates) == len(names):
+            # Older profiles are not needed, so their state cannot fail the request.
+            break
+        profile = record["previous"]
+        # A released or lost previous profile ends the history. Lookup and permission errors still fail.
+        if profile and lookup(store.profiles / profile) is None:
+            break
+    missing = [name for name in names if name not in candidates]
+    require(not missing, f"no retained previous installation of {bounded(missing)}; activate an installed build "
+                         "with NAME:BUILD-ID")
+    return {name: candidates[name] for name in names}
+
+
+def operate(args, home, host):
+    command = args.command
+    recipes = catalog() if command == "list" else {}
+    store = Store(home, cache=command == "clean" and not args.release_rollback)
+    if command == "clean" and lookup(store.root) is None:
+        return 0
+    with store.locked(command not in ("list", "verify")) as present:
+        if command == "verify":
+            return verify_selection(store, args, host, present)
         if command == "list":
             list_status = 0
             try:
@@ -1150,6 +1729,10 @@ def operate(args, home, host, recipes, overrides, failure, building, write):
             for build, _ in store.builds():
                 print("\t".join(["active" if selected.get(build[0]) == build else "installed", *build]))
             return list_status
+        if not present:
+            require(command == "deactivate" and args.all, "install store missing")
+            print("no active packages; active profile unchanged")
+            return 0
         active = store.active()
         selected = active_builds(store, active)
         if command == "clean":
@@ -1158,57 +1741,150 @@ def operate(args, home, host, recipes, overrides, failure, building, write):
             else:
                 clean(store)
             return 0
-        if building:
-            if command == "upgrade":
-                require(args.name in selected, f"{args.name} is not active; use install first")
-            builder = Builder(store, host, recipes, overrides, diagnostics=args.diagnostics, failure=failure)
-            failure.step("build_planning")
-            build = builder.visit(args.name)
-            builder.install(build)
-            failure.step("activation_preparation", build)
-            declared = store.record(build)["exports"]
-            if not any(declared.values()):
-                print(f"installed private package {build[0]} {build[2]}")
-                return 0
-        elif command == "activate":
-            build = exact_build(store, args.name, args.build_id)
-        elif command == "rollback":
-            seen = set()
-            profile = active
-            build = None
-            while profile:
-                require(profile not in seen, "cycle in profile history")
-                seen.add(profile)
-                record, builds = store.profile(profile)
-                for candidate in builds:
-                    if candidate[0] == args.name and candidate != selected.get(args.name):
-                        build = candidate
-                        break
-                if build:
-                    break
-                profile = record["previous"]
-                if profile and not exists(store.profiles / profile):
-                    break
-            require(build is not None, f"no retained previous installation of {args.name}; activate an installed build by ID")
+        names = [name for name, _ in args.targets]
         if command == "deactivate":
-            for name in args.names:
-                require(name in selected, f"{name} is not active")
-            for name in args.names:
-                del selected[name]
+            names = sorted(selected) if args.all else names
+            inactive = [name for name in names if name not in selected]
+            require(not inactive, f"{bounded(inactive)} {'is' if len(inactive) == 1 else 'are'} not active")
+            return apply_selection(store, host, active, selected, removed=names, diagnostics=args.diagnostics)
+        if command == "activate":
+            changes = {name: exact_build(store, name, build_id) for name, build_id in args.targets}
         else:
-            require(any(store.record(build)["exports"].values()), f"{args.name} has no public exports")
-            if selected.get(args.name) == build:
-                verify_builds(store, [build], host, builder.verified if building else None,
-                              diagnostics=args.diagnostics, failure=failure)
-                print(f"{args.name} already active at {build[2]}")
-                return 0
-            selected[args.name] = build
-        verify_builds(store, selected.values(), host, builder.verified if building else None,
-                      diagnostics=args.diagnostics, failure=failure)
-        if failure is not None:
-            failure.step("activation", build)
-        print(f"active profile {store.activate(selected.values(), active)}")
+            changes = rollback_candidates(store, active, selected, names)
+        for name, build in changes.items():
+            require(public(store.record(build)["exports"]), f"{name} has no public exports")
+        return apply_selection(store, host, active, selected, changes, diagnostics=args.diagnostics)
+
+
+def verify_selection(store, args, host, present):
+    """Verify selected installed builds, continuing only past failures scoped to one selector or build."""
+    stored = store.package_names() if present else []
+    if args.all:
+        for name in stored:
+            token(NAME, name, "stored package name")
+        selectors = [(name, None) for name in stored]
+    else:
+        selectors = args.targets
+    inventories = {}
+    selected = {}
+    resolved = []
+    failed_selectors = []
+
+    def resolve(name, build_id):
+        # Read only this package's inventory, once per command, with the exact_build() integrity checks.
+        require(name in stored, f"no installed builds of {name}" if build_id is None
+                else f"no installed build {name}:{build_id}")
+        if name not in inventories:
+            try:
+                inventories[name] = [build for build, _ in store.builds(name)]
+            except CommonError:
+                raise
+            except (OSError, ValueError, RuntimeError) as error:
+                inventories[name] = f"cannot read the installations of {name}: {error}"
+        found = inventories[name]
+        require(not isinstance(found, str), found)
+        if build_id is not None:
+            return [select_exact(found, name, build_id)]
+        require(found or args.all, f"no installed builds of {name}")
+        return found
+
+    results = {}
+    failed_builds = {}
+    verified = set()
+    # Runtime closure records read under this lock, shared by exact build reference. They are not verification
+    # results: verify_builds() still verifies each record and inventory, and only successes enter verified.
+    records = {}
+
+    def outcome(build):
+        """The actual result of a build, whether the loop checked it directly or as another build's dependency.
+
+        A recorded failure wins over a success, so a conflict is never counted as a pass. verified holds a build
+        only after its whole runtime closure passed, because verify_builds() checks dependencies first.
+        """
+        if build in failed_builds or results.get(build) is not None:
+            return "failed"
+        return "passed" if build in verified else "not checked"
+
+    def summary():
+        outcomes = [outcome(build) for build in selected]
+        passed, failed = outcomes.count("passed"), outcomes.count("failed")
+        unresolved = len(selectors) - len(resolved) - len(failed_selectors)
+        kind = "packages" if args.all else "selectors"
+        # Builds of selectors that were not resolved are unknown, so they are not counted or estimated.
+        return (f"{kind} {len(selectors)} ({len(resolved)} resolved, {len(failed_selectors)} failed, "
+                f"{unresolved} not resolved) | selected builds {len(selected)} ({passed} passed, {failed} failed, "
+                f"{len(selected) - passed - failed} not checked) | dependency-only builds "
+                f"{len(verified - set(selected))} passed, {len(set(failed_builds) - set(selected))} failed")
+
+    def recheck():
+        # Continue after a scoped failure only while the shared store structure is still intact.
+        if present:
+            try:
+                store.structure()
+            except (OSError, ValueError) as error:
+                print(f"kervlo: verification stopped by a common store failure: {summary()}", file=sys.stderr)
+                raise ValueError(f"store check after a failed target: {error}") from error
+
+    for name, build_id in selectors:
+        try:
+            matched = resolve(name, build_id)
+        except CommonError:
+            print(f"kervlo: verification stopped by a common failure: {summary()}", file=sys.stderr)
+            raise
+        except ValueError as error:
+            failed_selectors.append(selector_text((name, build_id)))
+            print(f"kervlo: selector {selector_text((name, build_id))}: {error}", file=sys.stderr)
+            recheck()
+            continue
+        resolved.append((name, build_id))
+        for build in matched:
+            # Overlapping selectors name the same exact build reference once.
+            selected.setdefault(build, None)
+    if args.all and not selected and not failed_selectors:
+        print("no installed builds; nothing to verify")
         return 0
+    for build in list(selected):
+        try:
+            closure = store.dependencies([build], known=records)
+            records.update(closure)
+            blocked = next((item for item in closure if item in failed_builds), None)
+            if blocked == build:
+                results[build] = failed_builds[build]
+            elif blocked is not None:
+                results[build] = f"runtime dependency {exact(blocked)} failed verification"
+            else:
+                try:
+                    verify_builds(store, [build], host, verified, diagnostics=args.diagnostics, records=closure)
+                    results[build] = None
+                except CommonError:
+                    raise
+                except VERIFY_ERRORS as error:
+                    # verify_builds() checks the closure in this order, so the first unverified build failed.
+                    culprit = next((item for item in closure if item not in verified), build)
+                    failed_builds[culprit] = str(error)
+                    results[build] = str(error) if culprit == build else \
+                        f"runtime dependency {exact(culprit)} failed verification: {error}"
+        except CommonError:
+            print(f"kervlo: verification stopped by a common failure: {summary()}", file=sys.stderr)
+            raise
+        except VERIFY_ERRORS as error:
+            results[build] = f"cannot read the runtime closure: {error}"
+        if results[build] is None:
+            if len(selectors) > 1 or args.all:
+                print(f"verified {exact(build)}")
+            continue
+        print(f"kervlo: verification failed for {exact(build)}: {results[build]}", file=sys.stderr)
+        recheck()
+    if failed_selectors or failed_builds or any(outcome(build) != "passed" for build in selected):
+        print(f"kervlo: verification failed: {summary()}", file=sys.stderr)
+        return 1
+    if len(selectors) == 1 and not args.all:
+        name, build_id = selectors[0]
+        print(f"verified {name} build {build_id}" if build_id
+              else f"verified {len(selected)} installation(s) of {name}")
+    else:
+        print(f"verified: {summary()}")
+    return 0
 
 
 def interrupted(_signum, _frame):

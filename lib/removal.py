@@ -8,19 +8,37 @@ import stat
 import sys
 
 from store import (
-    ID, MARKER, checked, directory, exists, inspect_scratch, matches, purge, ref, require, require_cleaner,
-    writable_directory,
+    ID, MARKER, checked, directory, exists, inspect_scratch, lookup, matches, public, purge, ref, require,
+    require_cleaner, writable_directory,
 )
 
 
 PRIVATE_NOTICE = "Unreferenced private builds can include packages you installed explicitly."
 
 
-def exact_build(store, name, build_id):
-    candidates = [build for build, _ in store.builds(name) if build[2] == build_id]
-    require(candidates, f"no installed build of {name} with ID {build_id}")
-    require(len(candidates) == 1, f"multiple installed builds of {name} with ID {build_id}")
+def select_exact(builds, name, build_id):
+    """Match NAME:BUILD-ID by exact name and full ID among already validated build references."""
+    candidates = [build for build in builds if build[0] == name and build[2] == build_id]
+    require(candidates, f"no installed build {name}:{build_id}")
+    require(len(candidates) == 1, f"multiple installed builds match {name}:{build_id}")
     return candidates[0]
+
+
+def exact_build(store, name, build_id):
+    # Reading every record of this package keeps its integrity and ambiguity checks; other packages are not read.
+    return select_exact([build for build, _ in store.builds(name)], name, build_id)
+
+
+def exact(build):
+    return f"{build[0]}:{build[2]}"
+
+
+def presence(path):
+    """True or False for an observed entry, or None when the lookup itself failed."""
+    try:
+        return lookup(path) is not None
+    except OSError:
+        return None
 
 
 def retained(store):
@@ -35,17 +53,26 @@ def retained(store):
 
 
 @contextlib.contextmanager
-def removal_scratch(store, path):
+def removal_scratch(store, path, outcomes=None):
     scratch = None
     try:
         with store.scratch(store.state / "staging", "stage") as scratch:
             yield scratch
     except (OSError, ValueError, RuntimeError, KeyboardInterrupt):
-        if scratch is not None and not exists(path):
-            if exists(scratch):
-                print(f"moved {path}; cleanup pending at {scratch}", file=sys.stderr)
+        if scratch is not None:
+            original, staged = presence(path), presence(scratch)
+            if original is None or staged is None:
+                outcome = f"unknown; inspect {path} and {scratch}"
+            elif original:
+                outcome = f"still in the store at {path}"
+            elif staged:
+                outcome = f"moved out of the store; cleanup pending at {scratch}"
             else:
-                print(f"removed from store: {path}", file=sys.stderr)
+                outcome = "removed from the store"
+            if outcomes is not None:
+                outcomes[path] = outcome
+            if not original:
+                print(f"{path}: {outcome}", file=sys.stderr)
         raise
 
 
@@ -136,8 +163,15 @@ def runtime_closure(roots, graph, order):
     return protected
 
 
-def print_plan(operation, builds, deactivate, history, cleanup, blocked):
+def print_plan(operation, mode, targets, builds, deactivate, history, cleanup, blocked, unresolved=()):
     print(f"Removal plan: {operation}")
+    print(f"  Mode: {mode}")
+    # A blocked plan, including one with unresolved targets, is reported but can never run.
+    print(f"  Status: {'blocked; not executable' if blocked or unresolved else 'ready'}")
+    if targets:
+        shown = targets[:32]
+        more = f" and {len(targets) - len(shown)} more" if len(targets) > len(shown) else ""
+        print(f"  Targets: {' '.join(shown)}{more}")
     print(f"  Packages: {len({build[0] for build in builds})} | Installed builds: {len(builds)}")
     print(f"  Switch to an empty active profile: {'yes' if deactivate else 'no'}")
     print(f"  Release inactive rollback profiles: {len(history)}")
@@ -146,8 +180,12 @@ def print_plan(operation, builds, deactivate, history, cleanup, blocked):
     print("  Preserve store and cache roots, markers, lock inode, CLI, checkout and unmanaged data")
     if operation == "autoremove":
         print(f"  {PRIVATE_NOTICE}")
+    for problem in unresolved:
+        print(f"  unresolved: {problem}")
+    if builds:
+        print("  Removal order" + (" of the resolved builds:" if unresolved else ":"))
     for index, build in enumerate(builds, 1):
-        print(f"  {index}. {' '.join(build)}")
+        print(f"  {index}. {exact(build)} ({build[1]})")
     for path, _, _ in cleanup:
         print(f"  cleanup {path}")
     for problem in blocked:
@@ -172,48 +210,85 @@ def require_empty_activation(store, active):
             "unexpected activation or rollback history after reset")
 
 
+def resolve_targets(builds, names, exact_targets):
+    """Match explicit removal targets against trusted build references and return candidates and failures."""
+    if names:
+        return ({build for build in builds if build[0] in names},
+                [f"no installed builds of {name}" for name in names if not any(build[0] == name for build in builds)])
+    candidates, unresolved = set(), []
+    for name, build_id in exact_targets:
+        try:
+            candidates.add(select_exact(builds, name, build_id))
+        except ValueError as error:
+            unresolved.append(str(error))
+    return candidates, unresolved
+
+
+def target_texts(names, exact_targets):
+    return [f"{name}:{build_id}" for name, build_id in exact_targets] or list(names)
+
+
 def remove_installations(store, args):
-    reset = args.command == "purge" or (args.command == "remove" and args.all and args.name is None)
-    bulk = reset or args.command == "autoremove" or args.all
-    operation = args.command
-    if args.command == "remove" and args.all:
-        operation = f"remove {args.name} --all" if args.name else "remove --all"
-    if not exists(store.root):
+    targets = getattr(args, "targets", [])
+    select_all = getattr(args, "all", False)
+    names = [name for name, build_id in targets if build_id is None]
+    exact_targets = [target for target in targets if target[1] is not None]
+    reset = args.command == "purge" or (args.command == "remove" and select_all and not targets)
+    # A single exact build keeps its prompt-free removal. Every other mode is bulk and confirms once.
+    bulk = reset or args.command == "autoremove" or bool(names) or len(exact_targets) > 1
+    if args.command == "remove":
+        if reset:
+            operation, mode = "remove --all", "full reset"
+        elif names:
+            operation, mode = f"remove {' '.join(names)} --all", "every build of the named packages"
+        else:
+            operation, mode = "remove", "exact builds"
+    else:
+        operation = args.command
+        mode = "unreferenced private builds" if operation == "autoremove" else "full reset"
+    if lookup(store.root) is None:
+        # Only a missing entry counts as absent: Store() and lookup() raise on unsafe or unreadable paths.
         require(store.cache is None or not exists(store.cache),
                 "managed cache exists without a store lock; see usage.md for cache recovery")
-        if args.command == "remove" and args.name is not None:
-            raise ValueError(f"no installed builds of {args.name}")
+        if names or exact_targets:
+            # Nothing is installed, so every explicit target is unresolved. Nothing is created or changed.
+            _, unresolved = resolve_targets((), names, exact_targets)
+            show_plan = bulk or args.dry_run
+            if show_plan:
+                print_plan(operation, mode, target_texts(names, exact_targets), [], False, (), [], [], unresolved)
+            raise ValueError("removal blocked; no changes made" if show_plan else "\n".join(unresolved))
         print("nothing to remove; install store missing")
         return 0
 
-    with store.locked(not args.dry_run, create=False):
-        return execute_removal(store, args, operation, bulk, reset)
+    with store.locked(not args.dry_run) as present:
+        require(present, f"install store disappeared: {store.root}")
+        return execute_removal(store, args, operation, mode, bulk, reset, names, exact_targets)
 
 
-def execute_removal(store, args, operation, bulk, reset):
+def execute_removal(store, args, operation, mode, bulk, reset, names, exact_targets):
     active = store.active()
     profiles = retained(store)
     records = dict(store.builds())
     graph, order = removal_order(records)
     roots = {build for _, builds in profiles.values() for build in builds}
     blocked = []
+    unresolved = []
     if reset:
         candidates = set(records)
     elif args.command == "autoremove":
-        roots.update(build for build, entry in records.items() if any(entry["exports"].values()))
+        roots.update(build for build, entry in records.items() if public(entry["exports"]))
         candidates = records.keys() - runtime_closure(roots, graph, order)
     else:
-        if args.all:
-            candidates = {build for build in records if build[0] == args.name}
-            require(candidates, f"no installed builds of {args.name}")
-        else:
-            candidates = {exact_build(store, args.name, args.build_id)}
+        # Every explicit target must resolve. The inventory and graph above are trusted, so an unresolved target
+        # blocks the plan instead of stopping before it; the resolved part is still checked and reported.
+        candidates, unresolved = resolve_targets(records, names, exact_targets)
+        # References are checked against the whole candidate set, so internal references allow removal.
         for build in sorted(candidates & runtime_closure(roots, graph, order)):
-            blocked.append(f"{' '.join(build)} is protected by a retained profile; deactivate the active "
+            blocked.append(f"{exact(build)} is protected by a retained profile; deactivate the active "
                            "package if needed and review clean --release-rollback (all inactive profiles)")
         for consumer in sorted(records.keys() - candidates):
             for build in sorted(candidates.intersection(graph[consumer])):
-                blocked.append(f"{' '.join(build)} is required by {' '.join(consumer)}")
+                blocked.append(f"{exact(build)} is required by {exact(consumer)}")
 
     deactivate = reset and active is not None and bool(profiles[active][1])
     history = tuple(key for key in profiles if reset and (deactivate or key != active))
@@ -246,11 +321,15 @@ def execute_removal(store, args, operation, bulk, reset):
                 store.record(build, verify=True)
                 expected_roots[build] = root_info
             except (OSError, ValueError, RuntimeError) as error:
-                blocked.append(f"{' '.join(build)}: {error}")
+                blocked.append(f"{exact(build)}: {error}")
 
-    if bulk:
-        print_plan(operation, builds, deactivate, history, cleanup, blocked)
-    require(not blocked, "removal blocked; no changes made" if bulk else "\n".join(blocked))
+    # Plan output, confirmation and execution are separate decisions.
+    show_plan = bulk or args.dry_run
+    if show_plan:
+        print_plan(operation, mode, target_texts(names, exact_targets), builds, deactivate, history, cleanup, blocked,
+                   unresolved)
+    require(not (blocked or unresolved), "removal blocked; no changes made" if show_plan
+            else "\n".join(unresolved + blocked))
     if args.dry_run:
         print("dry run; no changes made")
         return 0
@@ -262,6 +341,9 @@ def execute_removal(store, args, operation, bulk, reset):
         return 1
 
     step = "profile switch"
+    removed = []
+    current = None
+    outcomes = {}
     try:
         if deactivate:
             active = store.activate([], active)
@@ -273,12 +355,15 @@ def execute_removal(store, args, operation, bulk, reset):
             step = "empty activation verification"
             require_empty_activation(store, active)
         for build in builds:
+            current = build
             prefix = store.prefix(build)
-            step = f"remove {' '.join(build)} at {prefix}"
+            step = f"remove {exact(build)} at {prefix}"
             store.record(build)
-            with removal_scratch(store, prefix) as scratch:
+            with removal_scratch(store, prefix, outcomes) as scratch:
                 store.stage_removal(build, scratch, expected_roots[build])
-            print(f"removed {build[0]} {build[2]}", flush=True)
+            removed.append(build)
+            current = None
+            print(f"removed {exact(build)}", flush=True)
         if args.command == "purge":
             step = "cache and scratch cleanup"
             clear_cleanup_targets(cleanup, report=True)
@@ -289,21 +374,39 @@ def execute_removal(store, args, operation, bulk, reset):
             require_empty_activation(store, active)
             require(not list(store.builds()), "installed builds remain after reset")
     except (OSError, ValueError, RuntimeError, KeyboardInterrupt):
-        if bulk:
-            print(f"removal stopped during {step}. Completed changes remain in effect.", file=sys.stderr)
-            if deactivate:
-                with contextlib.suppress(OSError, ValueError, RuntimeError):
-                    current = store.active()
-                    if current and not store.profile(current)[1]:
-                        print(f"active profile {current} is empty", file=sys.stderr)
-            remaining = [build for build in builds if exists(store.prefix(build))]
-            if remaining:
-                print("builds still in the store:", file=sys.stderr)
-                for build in remaining:
-                    print(f"  {' '.join(build)}", file=sys.stderr)
-            print("Review the error, then retry or see usage.md for recovery of marked staging data.",
-                  file=sys.stderr)
+        report_removal_failure(store, step, builds, removed, current, outcomes, deactivate)
         raise
     if bulk:
         print(f"completed {operation}; removed {len(builds)} installed build(s)")
     return 0
+
+
+def report_removal_failure(store, step, builds, removed, current, outcomes, deactivate):
+    """Report completed, partial and unattempted removals after an execution failure, without restoring."""
+    lines = [f"removal stopped during {step}. Completed changes remain in effect."]
+    if deactivate:
+        with contextlib.suppress(OSError, ValueError, RuntimeError):
+            active = store.active()
+            if active and not store.profile(active)[1]:
+                lines.append(f"  active profile {active} is empty")
+    if builds:
+        lines.append(f"  removed: {len(removed)} of {len(builds)}"
+                     + (f" ({', '.join(map(exact, removed[:16]))}{' and more' if len(removed) > 16 else ''})"
+                        if removed else ""))
+    if current is not None:
+        prefix = store.prefix(current)
+        state = outcomes.get(prefix)
+        if state is None:
+            state = f"still in the store at {prefix}" if presence(prefix) else f"unknown; inspect {prefix}"
+        lines.append(f"  {exact(current)}: {state}")
+    if current in builds:
+        rest = builds[builds.index(current) + 1:]
+    else:
+        rest = [build for build in builds if build not in removed]
+    if rest:
+        shown = ", ".join(map(exact, rest[:16])) + (f" and {len(rest) - 16} more" if len(rest) > 16 else "")
+        lines.append(f"  not attempted: {shown}")
+    lines.append("  Review the error, then retry from the current store state or see usage.md for recovery of "
+                 "marked staging data.")
+    with contextlib.suppress(OSError):
+        print("\n".join(lines), file=sys.stderr)
