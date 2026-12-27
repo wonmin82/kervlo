@@ -510,6 +510,8 @@ Git's optional `git p4` integration uses `/usr/bin/env python3`. Running that he
 ```text
 ~/.local/bin/kervlo
 ~/.local/kervlo/
+  .kervlo-owner
+  .kervlo-generation
   packages/<name>/<version>-<build-id>/
   profiles/<profile-id>/bin/
   profiles/<profile-id>/share/man/
@@ -520,11 +522,11 @@ Git's optional `git p4` integration uses `/usr/bin/env python3`. Running that he
   work/
 ```
 
-The Bash entry point resolves the checkout and starts the Python standard-library engine with an explicit environment. The Bash build worker reads trusted repo recipes and runs Make, Autotools, CMake, bootstrap, or recipe-specific steps. Python handles source validation, exact dependency resolution, store state and static inspection of installed artifacts during user-invoked installs.
+The Bash entry point resolves the checkout and starts the Python standard-library engine with an explicit environment. On the integration branch, the trusted Bash catalog supplies metadata. Python adapters execute common steps directly. [Registered procedures](n01-evidence.md#remaining-branches) retain the original Bash worker for specific recipes. Python handles source validation, exact dependency resolution, store state and static inspection of installed artifacts during user-invoked installs.
 
 Each recipe declares dependency names. The planner resolves versions from the single checked-out catalog, orders builds before their consumers and records exact version and build ID edges for both build-only tools and runtime dependencies. A catalog update cannot change the edges in an installed record. Reuse verifies the installed inventories, native loader references and exact transitive runtime builds before giving tools to consumers. The result is reused only during the same locked operation. An exact reuse does not rebuild or retain its former build-only tools.
 
-Build identity includes sources, recipe and patch contents, the whole engine and build worker, host toolchain and SDK, ABI options, LLVM targets, features, declared external runtime pins and exact dependency identities. Even an engine edit unrelated to a package's outputs can cause a new build, including a full LLVM rebuild. Use explicit activation to continue using a previously verified build ID. Compile and link parallelism stay outside identity. Build IDs are reuse keys. Independent builds may produce different bytes.
+Linux OpenSSL pins /etc/pki/tls when it is a directory, otherwise /etc/ssl. A different selection before Configure aborts the build. Existing records retain their recorded value. macOS continues to use /etc/ssl without a host field. Build identity includes sources, recipe and patch contents, the whole engine and build worker, host toolchain and SDK, ABI options, LLVM targets, features, declared external runtime pins and exact dependency identities. Even an engine edit unrelated to a package's outputs can cause a new build, including a full LLVM rebuild. Use explicit activation to continue using a previously verified build ID. Compile and link parallelism stay outside identity. Build IDs are reuse keys. Independent builds may produce different bytes.
 
 Only installation schema 2 with identity 4 is supported inside this generation. Each identity includes optional_interpreters and signature (null). Records log the selected compiler, linker/binutils, SDK, Python, GNU Make and Perl where used, including tool versions where available. Provenance records the job limits used for that package. For a recipe without independent link control, `link_jobs: 1` is a compatibility value. For a recipe that performs no compilation, `jobs: 1` is also a compatibility value. Resource measurements, settings and their sources are outside identity.
 

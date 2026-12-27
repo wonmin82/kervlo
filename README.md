@@ -1,5 +1,7 @@
 # Kervlo
 
+**Epic #9 integration branch.** Existing stores are rejected. Preserve them unchanged and use a separate safe HOME for fresh installations. The Bash catalog remains in use. See the [N01 contracts and static evidence](docs/n01-evidence.md) before using the baseline examples below.
+
 Kervlo builds reviewed source releases as an ordinary user, installs them into independent prefixes, and exposes selected commands through a local activation profile. It uses the host compiler, SDK, linker and system ABI. A single recipe catalog supplies dependency versions, and each installed build records its exact dependency build IDs.
 
 The name **Kervlo** combines *carve* and *loom*: carving represents shaping software from source, while a loom represents weaving individual components into a cohesive environment. Together, they express the project's guiding idea: craft your own software environment.
