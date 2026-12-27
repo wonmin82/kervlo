@@ -49,7 +49,7 @@ for path in recipes:
 check(counts == [26, 10, 17, 30, 2], f"baseline changed: {counts}")
 print("catalog", counts)
 
-ordered("store", "initialize_store", "flock(", "flag(MARKER", '"lock"', "flag(GENERATION", "check()")
+ordered("store", "initialize_store", "flock(", "flag(MARKER", '"lock"', "flag(GENERATION", "complete()")
 ordered("store", "locked", "self.structure()", "os.open(", "flock(", "self.structure()", "yield True")
 ordered("store", "_read_installation", 'entry["schema"] == 2', 'identity["schema"] == 4', "identity_hash(")
 ordered("kervlo", "main", "store_snapshot(", "remove_installations(", "install_packages(")

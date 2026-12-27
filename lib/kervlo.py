@@ -758,6 +758,11 @@ class Builder:
             try:
                 self.progress.step("build_prerequisite", build, identity)
                 prepared[build] = requirements(build[0], package, self.host, self.plans[build[0]])
+                for dependency in identity["build_only"]:
+                    tool_build = ref(dependency)
+                    if tool_build not in pending:
+                        require(tool_build in self.verified, f"unverified managed tool: {dependency[0]}")
+                        managed_tool(self.store.prefix(tool_build), dependency[0])
                 check = "external runtime prerequisite"
                 self.progress.step("runtime_requirements", build, identity)
                 verify_external(identity["external"], self.host)
@@ -1055,9 +1060,7 @@ class Builder:
                 path = self.store.prefix(ref(list(dep)))
                 env["KERVLO_DEP_" + dep[0].upper().replace("-", "_")] = str(path)
                 if kind == "build_only":
-                    tool = path / "bin" / dep[0]
-                    info = checked(confined(tool, path), stat.S_ISREG)
-                    require(info.st_mode & 0o100, f"build tool is not executable: {tool}")
+                    tool = managed_tool(path, dep[0])
                     (tools / dep[0]).symlink_to(tool)
         # Link using only the installation itself and its declared runtime closure.
         lib_dirs = [prefix / "lib"]
@@ -1095,6 +1098,13 @@ class Builder:
         if embed := build_host.get("python_embed"):
             env.update(KERVLO_PYTHON_LIBRARY=embed["library"], KERVLO_PYTHON_CONFIG=embed["config"])
         return env
+
+
+def managed_tool(prefix, name):
+    tool = prefix / "bin" / name
+    info = checked(confined(tool, prefix), stat.S_ISREG)
+    require(info.st_mode & 0o100, f"build tool is not executable: {tool}")
+    return tool
 
 
 def forbidden_build_roots(store):

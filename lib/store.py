@@ -750,12 +750,28 @@ def initialize_store(root, parent_fd, fd):
         check()
         require(not os.listdir(state), "unexpected initial store state")
         os.mkdir("staging", 0o700, dir_fd=state)
+        staging = checked(root / "state/staging", stat.S_ISDIR, private=True, fd=state)
         check()
-        os.close(os.open("lock", os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=state))
-        require(sorted(os.listdir(state)) == ["lock", "staging"], "unexpected initial store state")
-    marker(root, "store", fd=fd)
-    flag(GENERATION, FORMAT)
-    check()
+        lock = os.open("lock", os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=state)
+        try:
+            def complete():
+                check()
+                marker(root, "store", fd=fd)
+                require(sorted(os.listdir(state)) == ["lock", "staging"]
+                        and same_entry(os.fstat(lock), checked(root / "state/lock", stat.S_ISREG,
+                                                               private=True, fd=state)),
+                        "unexpected initial store state")
+                for name, parent, expected in (("packages", fd, created["packages"][0]),
+                                               ("profiles", fd, created["profiles"][0]),
+                                               ("state/staging", state, staging)):
+                    with opened_directory(root / name, parent_fd=parent, expected=expected) as child:
+                        require(not os.listdir(child), f"unexpected initial contents: {name}")
+
+            complete()
+            flag(GENERATION, FORMAT)
+            complete()
+        finally:
+            os.close(lock)
 
 
 def observed_entry(info):
