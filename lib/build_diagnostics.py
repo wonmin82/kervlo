@@ -15,6 +15,7 @@ from pathlib import Path
 
 from audit import readelf_common, readelf_tool
 from host_tools import SYSTEM_PATH, host_file
+from store import StoreBoundary
 from store import UID, CommonError, directory, opened_directory, opened_scratch, require, same_directory
 
 
@@ -403,7 +404,7 @@ class FailureDiagnostics:
         try:
             yield
         except (KeyboardInterrupt, *ERRORS) as error:
-            if self.fd is not None and not self.captured:
+            if not isinstance(error, StoreBoundary) and self.fd is not None and not self.captured:
                 self.captured = True
                 try:
                     self.save(error, work, expected)

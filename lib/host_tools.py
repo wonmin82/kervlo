@@ -230,3 +230,6 @@ def verify_external(requirements, host):
                     check_fingerprint(spec["library"])
                 if kind == "python-embed":
                     host_directory(Path(spec["prefix"]))
+                    require(sysconfig.get_config_var("SOABI") == spec["abi"]
+                            and sys.prefix == spec["prefix"] and sys.executable == path,
+                            "use the original pinned CPython and embedding ABI")

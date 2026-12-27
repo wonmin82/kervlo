@@ -17,7 +17,7 @@ from pathlib import Path
 from build_diagnostics import FD_KEY, diagnostic_result, exclusive_file, file_info, json_payload, redact, save_file
 from host_tools import SYSTEM_PATH
 from source import digest, engine_digests, patch_path
-from store import Store, directory, identity_hash, marker, opened_directory, require, same_directory
+from store import Store, store_snapshot, directory, identity_hash, marker, opened_directory, require, same_directory
 
 
 RUN_ERRORS = (OSError, ValueError, RuntimeError, subprocess.SubprocessError)
@@ -308,7 +308,10 @@ class TestStorePaths:
             if self.observe(root, private=True):
                 # A child may be between mkdir and writing its first marker.
                 if not active or root in self.initialized:
-                    marker(root, role)
+                    if role == "store":
+                        require(store_snapshot(parent), "test store disappeared")
+                    else:
+                        marker(root, role)
                     self.initialized.add(root)
 
 

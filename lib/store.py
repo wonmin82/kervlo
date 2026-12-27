@@ -13,7 +13,7 @@ import tempfile
 import uuid
 from pathlib import Path
 
-from source import digest
+from source import digest, https
 
 
 NAME = re.compile(r"[a-z][a-z0-9-]{0,47}\Z")
@@ -23,6 +23,8 @@ PROFILE = re.compile(r"[0-9a-f]{32}\Z")
 EXPORT = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.+-]*\Z")
 MAN = re.compile(r"share/man/man([1-9][a-z]?)/[A-Za-z0-9][A-Za-z0-9_.+-]*\.\1(?:\.gz)?\Z")
 BUILD_DIR = re.compile(rf"({VERSION.pattern[:-2]})-({ID.pattern[:-2]})\Z")
+GENERATION = ".kervlo-generation"
+FORMAT = b"kervlo store 1\n"
 MARKER = ".kervlo-owner"
 RECORD = ".kervlo.json"
 UID = os.getuid()
@@ -171,6 +173,7 @@ def claim_root(parent, create, role):
     Only a missing entry counts as absent. Permission and other lookup errors propagate. A root that another
     process created concurrently is validated as existing state and never adopted as this call's creation.
     """
+    require(role != "store", "store requires generation validation")
     root = parent / "kervlo"
     if lookup(parent) is None and not create:
         return root, False
@@ -223,8 +226,7 @@ def ref(value):
 
 
 def exports(value):
-    require(isinstance(value, dict) and set(value) in ({"bin", "man", "helpers"},
-                                                       {"bin", "man", "helpers", "wrappers"}), "invalid exports")
+    require(isinstance(value, dict) and set(value) == {"bin", "man", "helpers", "wrappers"}, "invalid exports")
     for key, pattern in (("bin", EXPORT), ("man", MAN), ("helpers", EXPORT), ("wrappers", EXPORT)):
         entries = value.get(key, [])
         require(isinstance(entries, list) and all(matches(pattern, entry) for entry in entries)
@@ -318,10 +320,75 @@ def external_requirements(value):
     return value
 
 
+def validate_identity(identity):
+    name = identity["name"]
+    host = identity["host"]
+    external = external_requirements(identity["external"])
+    require(not {"python", "python-embed"} <= set(external), "ambiguous Python runtime")
+    for field in ("engine", "patches"):
+        values = identity[field]
+        require(isinstance(values, dict) and all(
+            re.fullmatch(r"[A-Za-z0-9_+.-]+(?:/[A-Za-z0-9_+.-]+)*", key)
+            and not {"..", "."}.intersection(key.split("/")) and matches(ID, value)
+            for key, value in values.items()), f"invalid {field} digests")
+    require({"bin/kervlo", "lib/kervlo.py"} <= identity["engine"].keys()
+            and matches(ID, identity["recipe"]) and identity["signature"] is None
+            and isinstance(identity["source"], list) and identity["source"], "invalid source identity")
+    for source in identity["source"]:
+        require(isinstance(source, list) and len(source) == 2 and isinstance(source[0], str)
+                and https(source[0]) and matches(ID, source[1]), "invalid source reference")
+
+    def strings(value):
+        return isinstance(value, list) and len(value) == 2 and all(isinstance(v, str) and v for v in value)
+
+    def absolute(value):
+        return isinstance(value, str) and Path(value).is_absolute() and ".." not in Path(value).parts
+
+    keys = {"os", "arch", "python"}
+    require(host.get("os") in ("Linux", "Darwin") and host.get("arch") in ("arm64", "x86_64")
+            and strings(host.get("python")) and absolute(host["python"][0]), "invalid platform")
+    if "tools" in host:
+        fields = {"sdk", "sdk_version", "abi", "host_release", "compiler_target"}
+        keys.update(fields, {"tools", "compiler", "tool_digests"})
+        tools = {"cc", "cxx", "ld", "ar", "ranlib", "nm"}
+        require(all(isinstance(host.get(k), str) for k in fields) and strings(host.get("compiler"))
+                and isinstance(host["tools"], dict) and isinstance(host.get("tool_digests"), dict)
+                and set(host["tools"]) == set(host["tool_digests"]) == tools
+                and all(absolute(host["tools"][k]) and matches(ID, host["tool_digests"][k]) for k in tools),
+                "invalid native toolchain")
+    if "python-embed" in external:
+        keys.add("python_embed")
+        spec, embed = external["python-embed"], host.get("python_embed")
+        require(isinstance(embed, dict) and set(embed) == {
+            "library", "checksum", "header", "platform_header", "config", "prefix"}
+            and embed["library"] == spec["library"]["path"] and embed["checksum"] == spec["library"]["sha256"]
+            and embed["prefix"] == spec["prefix"] and absolute(embed["config"])
+            and all(matches(ID, embed[key]) for key in ("header", "platform_header")), "invalid embedding inputs")
+    if name == "openssl" and host["os"] == "Linux":
+        keys.add("openssldir")
+        require(host.get("openssldir") in ("/etc/pki/tls", "/etc/ssl"), "invalid Linux openssldir")
+    options = identity["options"]
+    if name == "llvm":
+        extra = "X86" if host["arch"] == "arm64" else "AArch64"
+        require(options in ({"extra_target": ""}, {"extra_target": extra}), "invalid LLVM options")
+        if host["os"] == "Linux":
+            keys.add("gcc_installation")
+            gcc = host.get("gcc_installation")
+            require(isinstance(gcc, dict) and set(gcc) == {"directory", "release", "driver_target", "inputs"}
+                    and absolute(gcc["directory"]) and isinstance(gcc["release"], str)
+                    and isinstance(gcc["driver_target"], str) and isinstance(gcc["inputs"], dict)
+                    and gcc["inputs"] and all(isinstance(v, dict) and set(v) == {"path", "resolved", "sha256"}
+                    and absolute(v["path"]) and absolute(v["resolved"]) and matches(ID, v["sha256"])
+                    for v in gcc["inputs"].values()), "invalid GCC installation")
+    else:
+        require(options == {}, "unexpected build options")
+    require(set(host) == keys, "unexpected platform inputs")
+
+
 def build_provenance(value):
     require(isinstance(value, dict) and set(value) == {"tools", "sdk", "jobs", "link_jobs"},
             "invalid build provenance")
-    require(isinstance(value["tools"], dict) and all(
+    require(isinstance(value["tools"], dict) and "python" in value["tools"] and all(
         isinstance(entry, dict) and set(entry) == {"path", "version"} and isinstance(entry["path"], str)
         and Path(entry["path"]).is_absolute() and isinstance(entry["version"], str)
         for entry in value["tools"].values()), "invalid provenance tools")
@@ -584,7 +651,7 @@ def public_snapshot(home):
                 return consistent()
             root_fd = hold(root, local_fd, private=True)
             current = root / MARKER
-            marker(root, "store", fd=root_fd)
+            generation(root, root_fd)
             link = root / "active"
             if absent(link, root_fd):
                 return consistent()
@@ -619,19 +686,107 @@ def public_paths(home):
     paths = (link / "bin", link / "share" / "man")
     # Every attempt applies the shared managed_root policy, then repeats it through descriptors from HOME.
     for _ in range(3):
-        managed_root(home / ".local", False, "store")
+        store_snapshot(home / ".local")
         if public_snapshot(home):
             return paths
     raise ValueError(f"managed paths changed during each validation attempt: {home / '.local'}; "
                      "retry after the profile switch")
 
 
+class StoreBoundary(ValueError):
+    """A rejected root must not trigger diagnostic writes."""
+
+
+@contextlib.contextmanager
+def boundary(root):
+    try:
+        yield
+    except (OSError, ValueError) as error:
+        raise StoreBoundary(f"store rejected at {root}: {error}. Preserve it unchanged and install afresh "
+                            "in a separate empty root under a different safe HOME.") from error
+
+
+def generation(root, fd):
+    flag = root / GENERATION
+    info = checked(flag, stat.S_ISREG, private=True, fd=fd)
+    with os.fdopen(os.open(GENERATION, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd), "rb") as stream:
+        require(same_entry(info, os.fstat(stream.fileno())) and stream.read(64) == FORMAT
+                and same_entry(info, checked(flag, stat.S_ISREG, private=True, fd=fd)),
+                f"unknown, corrupt or replaced store generation: {flag}")
+    marker(root, "store", fd=fd)
+    return info
+
+
+def initialize_store(root, parent_fd, fd):
+    # Serialize even when two installers find the same empty directory.
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    created = {}
+
+    def check():
+        require(same_directory(root.parent, parent_fd) and same_directory(root, fd)
+                and same_entry(directory(root, private=True), os.fstat(fd))
+                and set(os.listdir(fd)) == set(created)
+                and all(same_entry(info, checked(root / name, kind, private=True, fd=fd))
+                        for name, (info, kind) in created.items()), f"store changed during initialization: {root}")
+
+    def flag(name, content):
+        check()
+        with os.fdopen(os.open(name, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW,
+                               0o600, dir_fd=fd), "wb") as stream:
+            stream.write(content)
+            created[name] = os.fstat(stream.fileno()), stat.S_ISREG
+
+    flag(MARKER, b"kervlo 1 store\n")
+    for name in ("state", "packages", "profiles"):
+        check()
+        os.mkdir(name, 0o700, dir_fd=fd)
+        created[name] = checked(root / name, stat.S_ISDIR, private=True, fd=fd), stat.S_ISDIR
+    with opened_directory(root / "state", parent_fd=fd, expected=created["state"][0]) as state:
+        check()
+        require(not os.listdir(state), "unexpected initial store state")
+        os.mkdir("staging", 0o700, dir_fd=state)
+        check()
+        os.close(os.open("lock", os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=state))
+        require(sorted(os.listdir(state)) == ["lock", "staging"], "unexpected initial store state")
+    marker(root, "store", fd=fd)
+    flag(GENERATION, FORMAT)
+    check()
+
+
+def store_snapshot(parent, *, create=False, allow_empty=False):
+    root = parent / "kervlo"
+    with boundary(root):
+        if lookup(parent) is None and not create:
+            return None
+        directory(parent, create)
+        with opened_directory(parent) as parent_fd:
+            initial = lookup(root, parent_fd)
+            if initial is None:
+                if not create:
+                    return None
+                require(same_directory(parent, parent_fd), "store parent changed")
+                os.mkdir(root.name, 0o700, dir_fd=parent_fd)
+            info = checked(root, stat.S_ISDIR, private=True, fd=parent_fd)
+            require(initial is None or same_entry(initial, info), "store root replaced")
+            with opened_directory(root, parent_fd=parent_fd, expected=info) as fd:
+                empty = not os.listdir(fd)
+                require(initial is not None or empty, "new store is no longer empty")
+                if empty and create:
+                    initialize_store(root, parent_fd, fd)
+                    print(f"initialized store {root}", file=sys.stderr)
+                elif empty and allow_empty:
+                    return None
+                stamp = generation(root, fd)
+                require(same_directory(parent, parent_fd) and same_directory(root, fd), "store path replaced")
+                return tuple((s.st_dev, s.st_ino, s.st_mode, s.st_uid)
+                             for s in (os.fstat(parent_fd), info, stamp))
+
+
 class Store:
     def __init__(self, home, *, create=False, cache=False):
         self.home = home
-        # Only install passes create. An existing root, including one a concurrent process just made, is never
-        # treated as this process's creation.
-        self.root, self.created = claim_root(home / ".local", create, "store")
+        self.root = home / ".local" / "kervlo"
+        self.snapshot = store_snapshot(self.root.parent, create=create)
         self.cache = managed_root(home / ".cache", False, "cache") if cache else None
         self.state = self.root / "state"
         self.packages = self.root / "packages"
@@ -640,23 +795,8 @@ class Store:
     def required_paths(self):
         return (self.state, self.packages, self.profiles, self.state / "staging")
 
-    def initialize(self):
-        """Create the managed paths of a root this process created, without adopting any existing entry."""
-        try:
-            for path in self.required_paths():
-                path.mkdir(mode=0o700)
-            # Create the lock last so that a concurrent command cannot lock a partly created store.
-            os.close(os.open(self.state / "lock", os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600))
-        except FileExistsError as error:
-            raise ValueError(f"unexpected entry during store initialization: {error.filename}; inspect the store "
-                             "before retrying, see usage.md for store recovery") from error
-        self.created = False
-        print(f"initialized store {self.root}", file=sys.stderr)
-
     def structure(self):
-        """Validate the managed store paths. Missing paths of an existing store are never recreated."""
-        directory(self.root, private=True)
-        marker(self.root, "store")
+        require(self.snapshot and store_snapshot(self.root.parent) == self.snapshot, "store generation changed")
         for path in self.required_paths():
             try:
                 directory(path, private=True)
@@ -670,13 +810,16 @@ class Store:
 
         An absent store yields False without creating anything. Callers decide whether absence is an error.
         """
-        if lookup(self.root) is None:
-            require(not self.created, f"store root disappeared during initialization: {self.root}")
+        if self.snapshot is None:
+            with boundary(self.root):
+                require(lookup(self.root) is None, "store appeared during lookup")
             yield False
             return
-        if self.created:
-            self.initialize()
-        self.structure()
+        with boundary(self.root):
+            self.structure()
+            lock = self.state / "lock"
+            expected = checked(lock, stat.S_ISREG, private=True)
+            require(stat.S_IMODE(expected.st_mode) == 0o600, "unsafe lock mode")
         flags = os.O_NOFOLLOW | os.O_NONBLOCK | (os.O_RDWR if write else os.O_RDONLY)
         try:
             fd = os.open(self.state / "lock", flags)
@@ -691,7 +834,10 @@ class Store:
                 fcntl.flock(stream, (fcntl.LOCK_EX if write else fcntl.LOCK_SH) | fcntl.LOCK_NB)
             except BlockingIOError as error:
                 raise ValueError("store is busy; retry after the other command exits") from error
-            self.structure()
+            with boundary(self.root):
+                self.structure()
+                require(same_entry(expected, info) and same_entry(info, checked(lock, stat.S_ISREG)),
+                        "store lock replaced")
             yield True
 
     def prefix(self, build):
@@ -712,10 +858,9 @@ class Store:
                 f"unexpected installation record mode: {prefix}")
         entry = data(prefix / RECORD)
         require(isinstance(entry, dict) and type(entry.get("schema")) is int
-                and entry["schema"] in (1, 2), f"unknown installation schema: {prefix}")
+                and entry["schema"] == 2, f"unknown installation schema: {prefix}")
         keys = {"schema", "build", "identity", "exports", "files"}
-        if entry["schema"] == 2:
-            keys.add("provenance")
+        keys.add("provenance")
         require(set(entry) == keys and ref(entry["build"]) == build
                 and isinstance(entry["files"], dict), f"invalid installation record: {prefix}")
         identity = entry["identity"]
@@ -725,37 +870,37 @@ class Store:
             "options", "runtime", "build_only", "prefix_root", "exports", "signature",
         }
         require(isinstance(identity, dict) and type(identity.get("schema")) is int
-                and identity["schema"] in ((3, 4) if entry["schema"] == 2 else (1, 2)),
-                f"unknown build identity schema: {prefix}")
-        schema = identity["schema"]
-        if entry["schema"] == 2:
-            identity_keys.add("external")
-            build_provenance(entry["provenance"])
-        if schema == 4:
-            identity_keys.add("optional_interpreters")
+                and identity["schema"] == 4, f"unknown build identity schema: {prefix}")
+        identity_keys.update(("external", "optional_interpreters"))
+        build_provenance(entry["provenance"])
         require(set(identity) == identity_keys
                 and isinstance(identity["host"], dict)
                 and identity["name"] == build[0]
                 and identity["version"] == build[1] and identity["prefix_root"] == str(self.root)
                 and identity_hash(identity) == build[2], f"invalid installation identity: {prefix}")
-        if schema in (3, 4):
-            external_requirements(identity["external"])
-        if schema in (2, 3, 4):
-            options = identity["options"]
-            require(isinstance(options, dict) and (options == {} if build[0] != "llvm"
-                    else set(options) == {"extra_target"} and options["extra_target"] in ("", "X86", "AArch64")),
-                    f"invalid build options: {prefix}")
+        validate_identity(identity)
+        seen = {build[0]}
         for key in ("runtime", "build_only"):
             require(isinstance(identity[key], list), f"invalid dependency records: {prefix}")
             dependencies = [ref(item) for item in identity[key]]
-            require(len({item[0] for item in dependencies}) == len(dependencies),
+            names = {item[0] for item in dependencies}
+            require(not names & seen and len(names) == len(dependencies),
                     f"ambiguous recorded dependency: {prefix}")
+            seen.update(names)
         require(exports(entry["exports"]) == identity["exports"], f"exports differ from build identity: {prefix}")
-        if schema == 4:
-            optional_interpreters(identity["optional_interpreters"], entry["exports"])
+        optional_interpreters(identity["optional_interpreters"], entry["exports"])
+        for path, item in entry["files"].items():
+            require(path and not {"", ".", ".."}.intersection(path.split("/")) and path != RECORD
+                    and isinstance(item, list) and len(item) >= 2 and (
+                        (item[0] == "link" and len(item) == 2 and isinstance(item[1], str)
+                         and item[1] and not Path(item[1]).is_absolute())
+                        or (type(item[1]) is int and 0 <= item[1] <= 0o555 and not item[1] & 0o222 and (
+                            (item[0] == "dir" and len(item) == 2)
+                            or (item[0] == "file" and len(item) == 3 and matches(ID, item[2]))))),
+                    f"invalid inventory item: {path}")
         if verify:
             self.export_targets(prefix, entry["exports"], package=build[0])
-            require(inventory(prefix) == entry["files"], f"installation inventory has changed: {prefix}")
+            require(identity_hash(inventory(prefix)) == identity_hash(entry["files"]), f"installation inventory has changed: {prefix}")
         return entry
 
     def publish(self, image, build):

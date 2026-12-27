@@ -27,7 +27,7 @@ from resources import DEFAULT_LINK_JOBS, MAX_JOBS, Parallelism, detect_resources
 from rust_tools import RUST_TOOLS, check_cargo_config, rust_toolchain
 from source import archive, digest, engine_digests, extract, https, metadata, patch_path
 from store import (
-    ID, NAME, RECORD, VERSION, CommonError, Store, checked, claim_exports, confined, directory, exists,
+    ID, NAME, RECORD, VERSION, CommonError, Store, store_snapshot, checked, claim_exports, confined, directory, exists,
     export_destinations, exports, external_requirements, identity_hash, inventory, lookup, managed_root, matches,
     mode_safe_home, optional_interpreters, public, public_paths, ref, require, token, writable_directory, write_data,
 )
@@ -1064,23 +1064,14 @@ def verify_builds(store, builds, host, verified=None, *, diagnostics=False, fail
             old = re.fullmatch(pattern, recorded)
             require(old and old[1] == new[1] and int(old[2]) <= int(new[2]),
                     f"installed build requires {recorded}, current host reports {current}: {prefix}")
-        if identity["schema"] in (3, 4):
-            try:
-                verify_external(identity["external"], host)
-            except (OSError, ValueError, RuntimeError) as error:
-                raise ValueError(
-                    f"external runtime check failed for {prefix}: {error}. "
-                    "If multiple active packages are affected, pass all affected active package names "
-                    "to one 'kervlo deactivate' command before reinstalling."
-                ) from error
-        else:
-            if embed := identity["host"].get("python_embed"):
-                require(isinstance(embed, dict) and isinstance(embed.get("library"), str)
-                        and matches(ID, embed.get("checksum")), f"invalid legacy Python ABI record: {prefix}")
-                require(digest(host_file(Path(embed["library"]))) == embed["checksum"],
-                        f"legacy host Python shared library changed: {prefix}")
-            print(f"kervlo: {prefix} predates explicit external runtime records; launcher coverage is limited",
-                  file=sys.stderr)
+        try:
+            verify_external(identity["external"], host)
+        except (OSError, ValueError, RuntimeError) as error:
+            raise ValueError(
+                f"external runtime check failed for {prefix}: {error}. "
+                "If multiple active packages are affected, pass all affected active package names "
+                "to one 'kervlo deactivate' command before reinstalling."
+            ) from error
         store.record(build, verify=True)
         direct = [ref(item) for item in identity["runtime"]]
         runtime = [store.prefix(item) for item in store.dependencies(direct, known=dependencies)]
@@ -1526,6 +1517,8 @@ def main():
     if command == "check":
         return check_updates(catalog())
     home = mode_safe_home()
+    if command not in ("build-test", "install-cli"):
+        store_snapshot(home / ".local", allow_empty=command == "install")
     if command == "build-test":
         recipes = catalog()
         excluded = {name: item for name, item in recipes.items() if "disabled" in item} if not args.names else {}

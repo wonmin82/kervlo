@@ -8,6 +8,7 @@ import stat
 import sys
 
 from store import (
+    GENERATION,
     ID, MARKER, checked, directory, exists, inspect_scratch, lookup, matches, public, purge, ref, require,
     require_cleaner, writable_directory,
 )
@@ -295,7 +296,7 @@ def execute_removal(store, args, operation, mode, bulk, reset, names, exact_targ
     cleanup = []
     if args.command == "purge":
         cleanup, preserved = cleanup_plan(store)
-        for parent, expected in ((store.root, {MARKER, "active", "packages", "profiles", "state"}),
+        for parent, expected in ((store.root, {MARKER, GENERATION, "active", "packages", "profiles", "state"}),
                                  (store.state, {"lock", "staging"})):
             preserved.extend(path for path in sorted(parent.iterdir()) if path.name not in expected)
         blocked.extend(f"unrecognized entry will be preserved: {path}; see usage.md for recovery"
