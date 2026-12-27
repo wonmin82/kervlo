@@ -4,6 +4,7 @@ import hashlib
 import os
 import re
 import shutil
+import stat
 import subprocess
 import tarfile
 import tempfile
@@ -21,13 +22,41 @@ def digest(path):
 
 
 def engine_digests(root):
-    paths = sorted([root / "bin/kervlo", *root.glob("lib/*.py"), root / "lib/build.sh"])
-    return {path.relative_to(root).as_posix(): digest(path) for path in paths}
+    """Hash the complete executable tree, including unused policies and fixture data."""
+    if root.resolve(strict=True) != root:
+        raise ValueError(f"noncanonical engine root: {root}")
+    files = {}
+
+    def collect(path):
+        info = path.lstat()
+        relative = path.relative_to(root).as_posix()
+        if stat.S_ISLNK(info.st_mode) or not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode)):
+            raise ValueError(f"unsafe engine input: {path}")
+        if path.name in ("__pycache__", ".pytest_cache", ".mypy_cache", ".DS_Store", "docs", ".vscode") or (
+                path.name.endswith((".pyc", ".pyo", "~", ".swp", ".tmp", ".md", ".rst", ".schema.json"))):
+            return
+        if stat.S_ISDIR(info.st_mode):
+            for child in path.iterdir():
+                collect(child)
+        else:
+            if path.resolve(strict=True) != path or info.st_nlink != 1:
+                raise ValueError(f"unsafe engine file: {path}")
+            files[relative] = digest(path)
+            if not os.path.samestat(info, path.lstat()):
+                raise ValueError(f"engine file replaced: {path}")
+
+    for name in ("bin", "lib", "fixtures"):
+        path = root / name
+        if name != "fixtures" or os.path.lexists(path):
+            collect(path)
+    if not {"bin/kervlo", "lib/kervlo.py", "lib/build.sh"} <= files.keys():
+        raise ValueError("missing engine entry point or worker")
+    return dict(sorted(files.items()))
 
 
 def patch_path(root, name, version, patch):
     path = root / "patches" / name / version / patch
-    if not path.is_file() or path.is_symlink() or root not in path.resolve(strict=True).parents:
+    if not path.is_file() or path.is_symlink() or path.resolve(strict=True) != path or root not in path.parents:
         raise ValueError(f"missing or unsafe patch: {path}")
     return path
 

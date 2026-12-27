@@ -347,6 +347,9 @@ def validate_identity(identity):
     keys = {"os", "arch", "python"}
     require(host.get("os") in ("Linux", "Darwin") and host.get("arch") in ("arm64", "x86_64")
             and strings(host.get("python")) and absolute(host["python"][0]), "invalid platform")
+    require("tools" in host or "python" in external, "missing native toolchain or file launcher")
+    if "python" in external:
+        require(external["python"]["launcher"] == f"bin/{name}", "incorrect launcher target")
     if "tools" in host:
         fields = {"sdk", "sdk_version", "abi", "host_release", "compiler_target"}
         keys.update(fields, {"tools", "compiler", "tool_digests"})
@@ -686,9 +689,11 @@ def public_paths(home):
     paths = (link / "bin", link / "share" / "man")
     # Every attempt applies the shared managed_root policy, then repeats it through descriptors from HOME.
     for _ in range(3):
-        store_snapshot(home / ".local")
-        if public_snapshot(home):
-            return paths
+        snapshot = store_snapshot(home / ".local")
+        with boundary(link.parent):
+            if public_snapshot(home):
+                require(snapshot == store_snapshot(home / ".local"), "store changed during shellenv")
+                return paths
     raise ValueError(f"managed paths changed during each validation attempt: {home / '.local'}; "
                      "retry after the profile switch")
 
@@ -753,17 +758,29 @@ def initialize_store(root, parent_fd, fd):
     check()
 
 
-def store_snapshot(parent, *, create=False, allow_empty=False):
+def observed_entry(info):
+    return None if info is None else (info.st_dev, info.st_ino, info.st_mode, info.st_uid)
+
+
+def store_snapshot(parent, *, create=False, allow_empty=False, expected=None):
     root = parent / "kervlo"
     with boundary(root):
+        directory(parent.parent)
+        require(parent.parent.resolve(strict=True) == parent.parent, "unsafe HOME path")
+        if expected is not None:
+            require(expected == store_snapshot(parent, allow_empty=True), "store changed since request validation")
         if lookup(parent) is None and not create:
-            return None
+            return (None, None, None)
         directory(parent, create)
         with opened_directory(parent) as parent_fd:
             initial = lookup(root, parent_fd)
+            parent_id = observed_entry(os.fstat(parent_fd))
+            if expected is not None:
+                require((expected[0] is None or expected[0] == parent_id)
+                        and expected[1] == observed_entry(initial), "store replaced during setup")
             if initial is None:
                 if not create:
-                    return None
+                    return (parent_id, None, None)
                 require(same_directory(parent, parent_fd), "store parent changed")
                 os.mkdir(root.name, 0o700, dir_fd=parent_fd)
             info = checked(root, stat.S_ISDIR, private=True, fd=parent_fd)
@@ -771,22 +788,25 @@ def store_snapshot(parent, *, create=False, allow_empty=False):
             with opened_directory(root, parent_fd=parent_fd, expected=info) as fd:
                 empty = not os.listdir(fd)
                 require(initial is not None or empty, "new store is no longer empty")
+                if expected is not None:
+                    require(empty == (expected[2] is None), "store contents changed during setup")
                 if empty and create:
                     initialize_store(root, parent_fd, fd)
                     print(f"initialized store {root}", file=sys.stderr)
                 elif empty and allow_empty:
-                    return None
+                    return (parent_id, observed_entry(info), None)
                 stamp = generation(root, fd)
                 require(same_directory(parent, parent_fd) and same_directory(root, fd), "store path replaced")
-                return tuple((s.st_dev, s.st_ino, s.st_mode, s.st_uid)
-                             for s in (os.fstat(parent_fd), info, stamp))
+                if expected is not None and expected[2] is not None:
+                    require(expected[2] == observed_entry(stamp), "generation marker replaced")
+                return (parent_id, observed_entry(info), observed_entry(stamp))
 
 
 class Store:
-    def __init__(self, home, *, create=False, cache=False):
+    def __init__(self, home, *, create=False, cache=False, expected=None):
         self.home = home
         self.root = home / ".local" / "kervlo"
-        self.snapshot = store_snapshot(self.root.parent, create=create)
+        self.snapshot = store_snapshot(self.root.parent, create=create, expected=expected)
         self.cache = managed_root(home / ".cache", False, "cache") if cache else None
         self.state = self.root / "state"
         self.packages = self.root / "packages"
@@ -796,7 +816,7 @@ class Store:
         return (self.state, self.packages, self.profiles, self.state / "staging")
 
     def structure(self):
-        require(self.snapshot and store_snapshot(self.root.parent) == self.snapshot, "store generation changed")
+        require(self.snapshot[2] and store_snapshot(self.root.parent) == self.snapshot, "store generation changed")
         for path in self.required_paths():
             try:
                 directory(path, private=True)
@@ -810,7 +830,7 @@ class Store:
 
         An absent store yields False without creating anything. Callers decide whether absence is an error.
         """
-        if self.snapshot is None:
+        if self.snapshot[1] is None:
             with boundary(self.root):
                 require(lookup(self.root) is None, "store appeared during lookup")
             yield False
@@ -820,16 +840,12 @@ class Store:
             lock = self.state / "lock"
             expected = checked(lock, stat.S_ISREG, private=True)
             require(stat.S_IMODE(expected.st_mode) == 0o600, "unsafe lock mode")
-        flags = os.O_NOFOLLOW | os.O_NONBLOCK | (os.O_RDWR if write else os.O_RDONLY)
-        try:
-            fd = os.open(self.state / "lock", flags)
-        except FileNotFoundError as error:
-            raise ValueError(f"incomplete or damaged store: missing lock {self.state / 'lock'}; Kervlo does not "
-                             "recreate an existing store lock, see usage.md for store recovery") from error
+            flags = os.O_NOFOLLOW | os.O_NONBLOCK | (os.O_RDWR if write else os.O_RDONLY)
+            fd = os.open(lock, flags)
         with os.fdopen(fd, "rb") as stream:
             info = os.fstat(stream.fileno())
-            require(stat.S_ISREG(info.st_mode) and info.st_uid == UID and info.st_nlink == 1
-                    and stat.S_IMODE(info.st_mode) == 0o600, "unsafe store lock")
+            with boundary(self.root):
+                require(same_entry(expected, info) and info.st_nlink == 1, "unsafe store lock")
             try:
                 fcntl.flock(stream, (fcntl.LOCK_EX if write else fcntl.LOCK_SH) | fcntl.LOCK_NB)
             except BlockingIOError as error:
@@ -859,8 +875,7 @@ class Store:
         entry = data(prefix / RECORD)
         require(isinstance(entry, dict) and type(entry.get("schema")) is int
                 and entry["schema"] == 2, f"unknown installation schema: {prefix}")
-        keys = {"schema", "build", "identity", "exports", "files"}
-        keys.add("provenance")
+        keys = {"schema", "build", "identity", "exports", "files", "provenance"}
         require(set(entry) == keys and ref(entry["build"]) == build
                 and isinstance(entry["files"], dict), f"invalid installation record: {prefix}")
         identity = entry["identity"]
@@ -900,7 +915,7 @@ class Store:
                     f"invalid inventory item: {path}")
         if verify:
             self.export_targets(prefix, entry["exports"], package=build[0])
-            require(identity_hash(inventory(prefix)) == identity_hash(entry["files"]), f"installation inventory has changed: {prefix}")
+            require(inventory(prefix) == entry["files"], f"installation inventory has changed: {prefix}")
         return entry
 
     def publish(self, image, build):
@@ -1075,6 +1090,7 @@ class Store:
         owners = {}
         for build in builds:
             entry = self.record(build)
+            require(public(entry["exports"]), f"private profile entry: {build[0]}")
             package_links, package_helpers = self.export_targets(
                 self.prefix(build), entry["exports"], package=build[0])
             claim_exports(owners, build[0], [*package_links, *package_helpers])
@@ -1103,14 +1119,11 @@ class Store:
         finally:
             try:
                 purge(path, role, expected)
-            except KeyboardInterrupt:
-                if original is not None and not isinstance(original, KeyboardInterrupt):
-                    print(f"operation failed before cleanup was interrupted: {original}", file=sys.stderr)
-                raise
-            except ValueError as error:
+            except (KeyboardInterrupt, OSError, ValueError) as error:
                 if original is None:
                     raise
-                print(f"{error}; preserving the original operation failure", file=sys.stderr)
+                with contextlib.suppress(OSError):
+                    print(f"{error}; preserving the original operation failure", file=sys.stderr)
 
     def switch_outcome(self, stage, profile_id):
         """Classify a failed switch from the last confirmed stage and, where needed, the observed state."""

@@ -15,8 +15,7 @@ from pathlib import Path
 
 from audit import readelf_common, readelf_tool
 from host_tools import SYSTEM_PATH, host_file
-from store import StoreBoundary
-from store import UID, CommonError, directory, opened_directory, opened_scratch, require, same_directory
+from store import UID, CommonError, StoreBoundary, directory, opened_directory, opened_scratch, require, same_directory
 
 
 FD_KEY = "KERVLO_BUILD_TEST_DIAGNOSTICS_FD"
@@ -181,7 +180,7 @@ class WorkEvidence:
                     self.warn(f"directory scan limit reached under {prefix}")
                     return
                 remaining[0] -= 1
-                if item.name in skip:
+                if item.name in skip or item.name in ("home", "tmp", "tools", "prefix"):
                     continue
                 relative = prefix / item.name
                 try:
@@ -224,10 +223,11 @@ class WorkEvidence:
         self.files.append(relative.as_posix())
         self.bytes += min(len(clean), limit)
 
-    def collect(self, work, expected):
+    def collect(self, work, expected, stage_roots):
         with opened_scratch(work, "work", expected) as (_, fd, _, _):
             # Give each LLVM stage and the source tree an independent scan budget.
-            for name in ROOTS:
+            roots = tuple(dict.fromkeys((*stage_roots, *ROOTS)))
+            for name in roots:
                 if len(self.files) >= MAX_FILES or self.bytes >= MAX_BYTES:
                     break
                 try:
@@ -242,7 +242,7 @@ class WorkEvidence:
                     self.warn(error)
             if len(self.files) < MAX_FILES and self.bytes < MAX_BYTES:
                 self.scan(fd, Path("work"), [MAX_ENTRIES],
-                          skip=(*ROOTS, "home", "tmp", "tools", "bootstrap-1", "bootstrap-2", CHECKPOINT_DIR))
+                          skip=(*roots, "home", "tmp", "tools", "bootstrap-1", "bootstrap-2", CHECKPOINT_DIR))
             require(same_directory(work, fd), f"diagnostic workspace changed: {work}")
 
 
@@ -280,6 +280,7 @@ def binary_output(command, fd):
 class FailureDiagnostics:
     def __init__(self, home, requested, version, *, install):
         self.request = (requested, version)
+        self.search_roots = ()
         self.build = None
         self.phase = None
         self.environment = None
@@ -336,7 +337,11 @@ class FailureDiagnostics:
                                   ("compiler_target", "sdk", "sdk_version", "gcc_installation", "python_embed")
                                   if key in host})
             if settings:
-                self.identity["jobs"] = {"compile": settings.jobs, "link": settings.link_jobs}
+                self.identity["jobs"] = {
+                    "compile": settings.jobs, "link": settings.link_jobs, "nested": settings.nested_jobs,
+                    "jobs_source": settings.jobs_source, "link_source": settings.link_source,
+                    "compile_applies": settings.jobs_source != "not applicable",
+                    "link_applies": settings.link_source != "not applicable", "warnings": settings.warnings}
 
     def prepare_worker(self, work, env):
         if self.fd is None:
@@ -424,12 +429,15 @@ class FailureDiagnostics:
                 except ERRORS as problem:
                     evidence.warn(f"worker checkpoint unavailable: {problem}")
                 try:
-                    evidence.collect(work, expected)
+                    evidence.collect(work, expected, self.search_roots)
                 except ERRORS as problem:
                     evidence.warn(problem)
             if self.audit_info is not None:
                 try:
-                    save_file(fd, "audit.json", json_payload(self.audit_info))
+                    audit = json_payload(self.audit_info)
+                    require(len(evidence.files) < MAX_FILES and len(audit) <= min(MAX_FILE, MAX_BYTES - evidence.bytes),
+                            "audit evidence exceeds collection budget")
+                    save_file(fd, "audit.json", audit)
                     evidence.files.append("audit.json")
                 except ERRORS as problem:
                     evidence.warn(problem)
@@ -437,10 +445,11 @@ class FailureDiagnostics:
             if interrupted:
                 status = "partial" if evidence.files else "unavailable"
                 evidence.warn("interruption curtailed worker diagnostic collection")
-            metadata = {"status": status, "failure_phase": self.phase, "collected_files": evidence.files,
+            metadata = {"stage_roots": self.search_roots, "status": status, "failure_phase": self.phase, "collected_files": evidence.files,
                         "warnings": evidence.warnings, "requested": self.request,
                         # A common host tool or interpreter failure is not the failure of the build in progress.
                         "failed_build": None if isinstance(error, CommonError) else self.build,
+                        "returncode": getattr(error, "returncode", 130 if interrupted else 1),
                         "error": str(error)[:4096] or "interrupted", "build_context": self.identity,
                         "worker_launch_environment": self.environment, "worker_checkpoint": checkpoint}
             payload = json_payload(metadata)

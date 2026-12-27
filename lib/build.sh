@@ -28,6 +28,7 @@ extra=()
 configure_args=()
 make_args=()
 cmake_args=()
+meson_args=()
 # shellcheck source=/dev/null
 source "$lib/../packages/$name.sh"
 
@@ -40,6 +41,7 @@ emit() {
 }
 
 if [[ $command == describe ]]; then
+    emit features "${configure_args[@]}" "${cmake_args[@]}" "${meson_args[@]}"
     emit version "$version"
     emit url "$url"
     emit adapter "$adapter"
@@ -74,7 +76,19 @@ if [[ $command != build || -n ${disabled-} ]]; then
 fi
 
 diagnostic_step=0
+operation=setup
+operation_path=$PWD
+worker_exit() {
+    local status=$?
+    if (( status != 0 )); then
+        printf 'kervlo: %s operation=%s path=%s exit=%s\n' "$name" "$operation" "$operation_path" "$status" >&2 || :
+    fi
+    exit "$status"
+}
+trap worker_exit EXIT
 build_checkpoint() {
+    operation=$1
+    operation_path=${2:-$PWD}
     if [[ ${KERVLO_BUILD_CHECKPOINT-} == 1 ]]; then
         diagnostic_step=$((diagnostic_step + 1))
         "$KERVLO_PYTHON" -E -s -S -B "$lib/build_diagnostics.py" "$diagnostic_step" "$1" "${2-}" ||

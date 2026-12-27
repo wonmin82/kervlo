@@ -233,3 +233,20 @@ def verify_external(requirements, host):
                     require(sysconfig.get_config_var("SOABI") == spec["abi"]
                             and sys.prefix == spec["prefix"] and sys.executable == path,
                             "use the original pinned CPython and embedding ABI")
+
+
+def openssl_directory():
+    """Select before identification and repeat the same safety checks before Configure."""
+    preferred = Path("/etc/pki/tls")
+    try:
+        info = preferred.stat()
+    except FileNotFoundError:
+        if preferred.is_symlink() or (preferred.parent.is_symlink() and not preferred.parent.exists()):
+            raise ValueError(f"broken certificate directory link: {preferred}")
+    else:
+        if stat.S_ISDIR(info.st_mode):
+            host_directory(preferred)
+            return str(preferred)
+    fallback = Path("/etc/ssl")
+    host_directory(fallback)
+    return str(fallback)

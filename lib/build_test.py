@@ -44,7 +44,11 @@ def json_line(value):
 
 def source_inputs(root, plan):
     recipes = {}
-    for path in sorted((root / "packages").glob("*.sh")):
+    catalog = root / "packages"
+    require(catalog.resolve(strict=True) == catalog, "unsafe recipe directory")
+    for path in sorted(catalog.iterdir()):
+        if path.suffix != ".sh":
+            continue
         require(path.is_file() and not path.is_symlink(), f"unsafe test recipe: {path}")
         recipes[path.stem] = digest(path)
     patches = {path.relative_to(root).as_posix(): digest(path)
@@ -309,7 +313,7 @@ class TestStorePaths:
                 # A child may be between mkdir and writing its first marker.
                 if not active or root in self.initialized:
                     if role == "store":
-                        require(store_snapshot(parent), "test store disappeared")
+                        require(store_snapshot(parent)[2], "test store disappeared")
                     else:
                         marker(root, role)
                     self.initialized.add(root)
@@ -515,6 +519,12 @@ def finalize_run(run, run_fd, initial, results, started, runner_error, stop, val
     return 0 if report["status"] == "PASS" else 1
 
 
+def execution_digest(source, names, planned, exclusions, options, tests=None):
+    selection = tests.selection() if tests is not None else [item["package"] for item in planned]
+    return identity_hash({"source": source, "names": names, "plan": planned, "selection": selection,
+                          "exclusions": exclusions, "options": options})
+
+
 def run_build_test(root, home, host, args, overrides, recipes, plan, excluded, host_details):
     require(Path(sys.executable).is_absolute(), "build-test requires the selected absolute Python path")
     options = {"jobs": args.jobs, "link_jobs": args.link_jobs, "diagnostics": args.diagnostics,
@@ -526,8 +536,7 @@ def run_build_test(root, home, host, args, overrides, recipes, plan, excluded, h
     planned_builds = [{"package": name, "version": item["version"]} for name, item in plan.items()]
     exclusions = [{"package": name, "reason": item["disabled"]} for name, item in excluded.items()]
     source_fingerprint = identity_hash(inputs)
-    execution_fingerprint = identity_hash({"source": source_fingerprint, "names": args.names,
-                                           "plan": planned_builds, "exclusions": exclusions, "options": options})
+    execution_fingerprint = execution_digest(source_fingerprint, args.names, planned_builds, exclusions, options)
 
     def compare():
         require(source_inputs(root, plan) == inputs, "test source fingerprint changed during the run")
