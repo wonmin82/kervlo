@@ -87,3 +87,6 @@ jobs:
               ast.parse(path.read_bytes(), filename=str(path), feature_version=(3, 9))
               print(path)
           PY
+      - name: Compare integration source contracts without executing Kervlo
+        if: ${{ !cancelled() }}
+        run: python3 -I -S -B checks/n01.py
