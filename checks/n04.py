@@ -144,7 +144,10 @@ sequence("test_runtime", "start", "self.home.parent.resolve(strict=True)", "'GIT
          "subprocess.Popen(")
 sequence("test_probes_transfer", "git_remote", "GIT_SSH_COMMAND=shlex.quote(str(wrapper))",
          "env['GIT_SSH_COMMAND'] = shlex.quote(str(negative))")
+sequence("test_probes_transfer", "repo_init", "for directory in (client, manifest)", "'--git-dir', directory",
+         "'--is-bare-repository'", "args = [git, '--git-dir', directory]", "verify(client, ref)", "verify(checkout, ref)")
 controls = [
+    ("test_probes_transfer", "repo_init", 'bare.stdout.strip() != b"true"'),
     ("test_runtime", "start", "os.pathsep not in str(ceiling)"),
     ("test_probes_transfer", "git_remote", "shlex.quote(str(negative))"),
     ("test_runtime", "pin_file", "os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW"),

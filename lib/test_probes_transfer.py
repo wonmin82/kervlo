@@ -372,6 +372,11 @@ def repo_init(rt):
         info = directory.lstat()
         guard(directory.resolve(strict=True) == directory and info.st_uid in (0, os.getuid())
               and not info.st_mode & 0o022, "untrusted Repo mirror")
+        bare = rt.run([git, "--git-dir", directory, "rev-parse", "--is-bare-repository"],
+                      env=git_env(prefix, "file"), codes=range(256))
+        if bare.returncode or bare.stdout.strip() != b"true":
+            raise Unavailable("expected a dedicated bare Repo mirror")
+        rt.pinned[directory] = info
     gpg = rt.host("gpg")
     ring = rt.home / ".repoconfig/gnupg"
     tools = rt.work / "tools"
@@ -397,7 +402,7 @@ def repo_init(rt):
         raise Unavailable("expected release key missing")
 
     def verify(directory, ref):
-        args = [git, "-C", directory]
+        args = [git, "--git-dir", directory]
         result = rt.run([*args, "verify-tag", "--raw", ref], env=env)
         check(b"[GNUPG:] VALIDSIG " + signer.encode() + b" " in result.stderr, "wrong release signer")
         head = rt.run([*args, "rev-parse", ref + "^{commit}"], env=env)
@@ -410,8 +415,8 @@ def repo_init(rt):
             "--no-clone-bundle", "-u", manifest.as_uri(), "-b", "main"],
            env={**env, "GIT_TRACE2_EVENT": str(trace)})
     check(trace.is_file() and verified_release(trace, tag), "missing launcher release verification")
-    checkout = rt.work / ".repo/repo"
+    checkout = rt.work / ".repo/repo/.git"
     verify(checkout, ref)
-    final = rt.run([git, "-C", checkout, "rev-parse", "HEAD"], env=env)
+    final = rt.run([git, "--git-dir", checkout, "rev-parse", "HEAD"], env=env)
     check(final.stdout.strip() == commit.encode(), "final Repo checkout differs from release")
     rt.record(managed_git=True, recorded_python=True, verified_tag=tag, commit_match=True, signer_match=True)
