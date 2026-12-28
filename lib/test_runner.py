@@ -278,6 +278,7 @@ class Journal:
         self.run, self.fd, self.events = run, fd, events
         self.expected, self.logs, self.tools = [], {}, []
         self.refs = {}
+        self.errors = []
         self.error = None
         self.stamp = None
         self.directories = {}
@@ -304,6 +305,8 @@ class Journal:
             unchanged(self.directories[package], key + ".log", info)
 
     def fail(self, reason):
+        if reason not in self.errors:
+            self.errors.append(reason)
         self.error = self.error or reason
 
     def emit(self, kind, case=None, **fields):
@@ -415,7 +418,8 @@ class Journal:
             total[item["status"] or "unresolved"] += 1
         passed = sum(group["PASS"] for group in counts.values())
         return {"schema": 1, "level": plan.level, "cases": cases, "counts": counts,
-                "tools": self.tools, "runner_error": self.error, "passed": passed, "planned": len(cases),
+                "tools": self.tools, "runner_error": self.error, "runner_errors": list(self.errors),
+                "passed": passed, "planned": len(cases),
                 "success": not self.error and passed == len(cases) > 0}
 
 
@@ -490,6 +494,7 @@ def run_case(case, installed, tools, permissions, verify, validate, stop):
     started = time.monotonic()
     status, reason, phase = "NOT_RUN", None, "selection"
     active, cleaned = False, True
+    post_audit = "NOT_RUN"
     observations = []
     tool_refs = {name: reference(tools.get(name)) for name in fixture.tools}
     path = journal.run / "tests" / (".case-" + secrets.token_hex(8))
@@ -574,11 +579,18 @@ def run_case(case, installed, tools, permissions, verify, validate, stop):
         if active:
             try:
                 recheck()
-            except (Exception, KeyboardInterrupt):
+                post_audit = "PASS"
+            except KeyboardInterrupt:
+                post_audit = "INTERRUPTED"
+                if stop.signal is None:
+                    journal.fail("unexpected post-test audit interruption")
+                    status, reason = "FAIL", reason or journal.error
+            except Exception:
+                post_audit = "FAIL"
                 journal.fail("post-test integrity check failed")
                 status, reason = "FAIL", reason or journal.error
             if stop.signal is not None:
-                status, reason = "INTERRUPTED", "interrupted during case"
+                status, reason = "INTERRUPTED", reason or "interrupted during case"
         if not cleaned:
             journal.fail("unconfirmed case cleanup")
             if active and status != "INTERRUPTED":
@@ -586,7 +598,8 @@ def run_case(case, installed, tools, permissions, verify, validate, stop):
             reason = reason or "unconfirmed cleanup"
 
     evidence = {"installation": identity, "tools": tool_refs, "reason": reason, "phase": phase,
-                "cleanup": cleaned, "elapsed": round(time.monotonic() - started, 3), "status": status,
+                "cleanup": cleaned, "post_audit": post_audit,
+                "elapsed": round(time.monotonic() - started, 3), "status": status,
                 "fixture": declaration["fixture"], "expected": fixture.checks}
     journal.log(case, {"run_id": journal.run.name, "package": package, "id": key, **evidence,
                        "observations": observations})
@@ -610,7 +623,8 @@ def run_tests(run, run_fd, plan, policy, installed, primary, verify, install_aux
                                   "prefix": row["prefix"], "audit": "recheck incomplete"}
         else:
             journal.refs[name]["missing"] = "installation passed without a verified receipt"
-        journal.fail("missing final installation audit")
+        if stop.signal is None or runner_error:
+            journal.fail("missing final installation audit")
     try:
         # Finish path checks inside the reporting boundary. Only descriptor
         # closure may remain after finalize_run has selected the exit code.
@@ -654,7 +668,8 @@ def dispatch(journal, plan, policy, installed, primary, verify, install_aux, val
         try:
             tools = prepare_tools(plan, primary, installed, install_aux, permissions, validate, stop)
         except KeyboardInterrupt:
-            journal.fail("interrupted during tool preparation")
+            if stop.signal is None:
+                journal.fail("unexpected tool preparation interruption")
         except Exception as error:
             journal.fail("tool preparation error: " + failure(error))
     for case in plan.cases:

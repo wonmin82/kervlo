@@ -239,5 +239,6 @@ def receipt(stream, home, result, package, request):
         require(entry["identity"]["recipe"] == package["digest"], "wrong child recipe")
         if request is not None:
             require(entry["identity"]["engine"] == request.inputs["engine"], "wrong child engine")
-        result.update(cleanup_confirmed=True, build=build, prefix=str(store.prefix(build)), new_builds=count, completed_builds=count)
-        return {"build_id": build[2], **entry["provenance"]}
+        fields = dict(cleanup_confirmed=True, build=build, prefix=str(store.prefix(build)),
+                      new_builds=count, completed_builds=count)
+        return fields, {"build_id": build[2], **entry["provenance"]}

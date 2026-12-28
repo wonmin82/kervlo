@@ -408,8 +408,31 @@ def validate_diagnostics(run, fd):
     require(same_directory(path, fd), f"test diagnostics directory changed: {path}")
 
 
+@contextlib.contextmanager
+def measured(audits, stop, phase):
+    totals = audits.setdefault(phase, dict(attempts=0, completed=0, hashed_bytes=0, elapsed_ns=0))
+    totals["attempts"] += 1
+    started = time.monotonic_ns()
+
+    def checkpoint(location, size):
+        totals["hashed_bytes"] += size
+        if stop.signal is not None:
+            totals["interrupted_at"] = location
+            stop.check()
+
+    token = AUDIT_METER.set(checkpoint)
+    try:
+        audit_checkpoint("start")
+        yield
+        audit_checkpoint("completion")
+        totals["completed"] += 1
+    finally:
+        AUDIT_METER.reset(token)
+        totals["elapsed_ns"] += time.monotonic_ns() - started
+
+
 def attempt(command, env, cwd, run, run_fd, logs_fd, validate, storage, events, result, package, stop, compare,
-            diagnostics_fd, diagnostic_warning, evidence, request=None, authorize=None, *, nodes, fingerprint):
+            diagnostics_fd, diagnostic_warning, evidence, request=None, authorize=None, *, audits, receipt_phase, nodes, fingerprint):
     name = result["package"] + ".log"
     log_path = "logs/" + name
     start_recorded = False
@@ -463,13 +486,20 @@ def attempt(command, env, cwd, run, run_fd, logs_fd, validate, storage, events, 
                 result.update(new_builds=None, completed_builds=None)
                 if result["status"] == "PASS" and not result.get("runner_error"):
                     try:
-                        observed = receipt(parent, run / "home", result, package, request)
+                        with measured(audits, stop, receipt_phase):
+                            fields, observed = receipt(parent, run / "home", result, package, request)
+                        result.update(fields, receipt_status="PASS")
                         if request is None:
                             rust = {k: v for k, v in observed["tools"].items() if k in ("cargo", "rustc")}
                             observed = {k: observed[k] for k in ("build_id", "jobs", "link_jobs")}
                             observed["rust"] = rust
                         result["installed_provenance"] = observed
+                    except KeyboardInterrupt:
+                        result["receipt_status"] = "INTERRUPTED"
+                        if stop.signal is None:
+                            add_runner_error(result, "unexpected receipt interruption")
                     except RUN_ERRORS as error:
+                        result["receipt_status"] = "FAIL"
                         add_runner_error(result, error)
                 elif result["status"] != "PASS":
                     try:
@@ -639,6 +669,7 @@ def run_build_test(root, home, host, args, overrides, recipes, plan, excluded, h
                     "status": "SKIPPED", "child_started": False,
                     "diagnostics": diagnostics_status("not_applicable")} for item in exclusions)
     cwd = Path.cwd()
+    audits = {}
     stop = Interruption()
     started = time.monotonic()
     runner_error = None
@@ -712,6 +743,7 @@ def run_build_test(root, home, host, args, overrides, recipes, plan, excluded, h
                         runner_error = attempt(command, env, cwd, run, run_fd, logs_fd, validate_run, storage, events,
                                                result, plan[name], stop, compare, diagnostics_fd, diagnostic_warning,
                                                evidence, request, request.policy.check if request else None,
+                                               audits=audits, receipt_phase="primary_receipt",
                                                nodes=request.nodes if request else tuple(plan), fingerprint=source_fingerprint)
                         if runner_error or stop.signal is not None:
                             break
@@ -725,7 +757,7 @@ def run_build_test(root, home, host, args, overrides, recipes, plan, excluded, h
                 runner_error = str(error)
             if request is not None:
                 tests = extended(root, home, host, run, run_fd, validate_run, storage, compare, request, results,
-                                 plan, flags, stop, runner_error, diagnostic_dirs, auxiliary_evidence, journals)
+                                 plan, flags, stop, runner_error, diagnostic_dirs, auxiliary_evidence, journals, audits)
                 initial["tests"] = tests
                 runner_error = runner_error or tests.get("runner_error")
             try:
@@ -737,33 +769,14 @@ def run_build_test(root, home, host, args, overrides, recipes, plan, excluded, h
 
 
 def extended(root, home, host, run, run_fd, validate, storage, compare, request, results,
-             plan, flags, stop, runner_error, handles, auxiliary_evidence, journals):
+             plan, flags, stop, runner_error, handles, auxiliary_evidence, journals, audits):
     installed = {}
     prepared = {}
     auxiliary_stores = []
-    audits = {}
 
-    def measured(home, build, phase):
-        totals = audits.setdefault(phase, dict(attempts=0, completed=0, hashed_bytes=0, elapsed_ns=0))
-        totals["attempts"] += 1
-        started = time.monotonic_ns()
-
-        def checkpoint(location, size):
-            totals["hashed_bytes"] += size
-            if stop.signal is not None:
-                totals["interrupted_at"] = location
-                stop.check()
-
-        token = AUDIT_METER.set(checkpoint)
-        try:
-            audit_checkpoint("start")
-            item = read_installation(home, build, host, request)
-            audit_checkpoint("completion")
-            totals["completed"] += 1
-            return item
-        finally:
-            AUDIT_METER.reset(token)
-            totals["elapsed_ns"] += time.monotonic_ns() - started
+    def audited(home, build, phase):
+        with measured(audits, stop, phase):
+            return read_installation(home, build, host, request)
 
     def validate_all():
         validate()
@@ -776,7 +789,7 @@ def extended(root, home, host, run, run_fd, validate, storage, compare, request,
 
     def verify(item, phase):
         validate_all()
-        require(measured(item.home, item.build, phase) == item,
+        require(audited(item.home, item.build, phase) == item,
                 "verified test installation changed")
 
     def install_aux(name, authorize):
@@ -815,13 +828,14 @@ def extended(root, home, host, run, run_fd, validate, storage, compare, request,
             pins.append("results.jsonl", events, b"")
             error = attempt(command, env, Path.cwd(), path, fd, child_fd, check_auxiliary, local, events,
                             result, item, stop, compare, None, None, pins, request, authorize,
+                            audits=audits, receipt_phase="auxiliary_receipt",
                             nodes=request.nodes, fingerprint=identity_hash(request.inputs))
         require(not error, error)
         stop.check()
         validate_all()
         if result["status"] != "PASS":
             return None
-        return measured(path / "home", result["build"], "auxiliary")
+        return audited(path / "home", result["build"], "auxiliary")
 
     try:
         if not runner_error:
@@ -829,9 +843,10 @@ def extended(root, home, host, run, run_fd, validate, storage, compare, request,
                 stop.check()
                 if row["status"] == "PASS" and row["package"] in (*request.tests.targets, *request.tests.tools):
                     validate_all()
-                    installed[row["package"]] = measured(run / "home", row["build"], "attachment")
+                    installed[row["package"]] = audited(run / "home", row["build"], "attachment")
     except KeyboardInterrupt:
-        runner_error = "interrupted while checking test installations"
+        if stop.signal is None:
+            runner_error = "unexpected installation audit interruption"
     except RUN_ERRORS as error:
         runner_error = f"installation recheck failed: {error}"
     report = run_tests(run, run_fd, request.tests, request.policy, installed, tuple(plan), verify,

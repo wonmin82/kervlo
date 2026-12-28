@@ -101,12 +101,12 @@ sequence("test_install", "prepare", "resolve(", "selected =", "test_plan(", "for
 sequence("test_install", "snapshot", "index.source_inputs(nodes)", "engine_digests(root)")
 sequence("build_test", "run_build_test", "execution_digest(", "execution_digest(", "new_run(", "request.selection()",
          "'run.json'", "'results.jsonl'", "attempt(", "extended(", "finalize_run(")
-sequence("build_test", "extended", "name not in plan", "name not in prepared", "attempt(", "measured(", "measured(",
+sequence("build_test", "extended", "name not in plan", "name not in prepared", "attempt(", "audited(", "audited(",
          "run_tests(")
 sequence("build_test", "install_child", "channel.fileno()", "check_paths(active=bool(active))",
          "authorize()", "validate()", "stop.check()", "Popen(")
 sequence("kervlo", "update_packages", "store.locked(True)", "builder.execute(", "apply_selection(", "child.confirm(")
-sequence("test_install", "receipt", "receive(", "ref(", "store.locked(False)", "verify=True", "result.update(")
+sequence("test_install", "receipt", "receive(", "ref(", "store.locked(False)", "verify=True", "fields = dict(", "return (fields,")
 sequence("test_install", "read_installation", "store.locked(False)", "request.audit(", "store.active()",
          "build in store.profile(", "Installation(")
 sequence("test_runner", "run_tests", "dispatch(", "journal.reconcile(")
@@ -246,8 +246,9 @@ sequence("kervlo", "drain_worker", "signal.SIGTERM", "signal.SIGKILL", "worker_s
          "worker_state(child)", "raise RuntimeError")
 sequence("kervlo", "build", "detect_resources(", "parallelism(", "stage_settings(step.name, settings)",
          "KERVLO_JOBS=", "stage=step.name", "self.provenance(", "self.run_stage(")
-sequence("build_test", "extended", "AUDIT_METER.set(", "read_installation(", "audit_checkpoint('completion')",
-         "totals['completed'] += 1", "AUDIT_METER.reset(", "report['integrity_audits']")
+sequence("build_test", "measured", "AUDIT_METER.set(", "yield", "audit_checkpoint('completion')",
+         "totals['completed'] += 1", "AUDIT_METER.reset(")
+sequence("build_test", "extended", "with measured(audits, stop, phase)", "read_installation(", "report['integrity_audits']")
 sequence("test_runtime", "start", "os.pipe()", "pass_fds=(writer,)", "os.close(writer)", "for expected in (b'R', b'')", "os.read(reader, 1)")
 child_source = ast.literal_eval(assignment("test_runtime", "_CHILD"))
 for expression in ("resource.getrlimit(resource.RLIMIT_FSIZE)",
@@ -527,3 +528,43 @@ contract("test_runner", "authorize", "self.check_host(current, phase, checked)",
                           and branch_has(n, "checked >= expires",
                                          "self.block(key, 'authorization expired before use', phase, checked, current)")
                           for n in tree.body))
+
+
+def receipt_boundary(tree):
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Try) or not isinstance(node.body[0], ast.With):
+            continue
+        block = node.body[0]
+        if ast.unparse(block.items[0].context_expr) != "measured(audits, stop, receipt_phase)":
+            continue
+        return (matches_statement(block.body[0], "fields, observed = receipt(parent, run / 'home', result, package, request)")
+                and matches_statement(node.body[1], "result.update(fields, receipt_status='PASS')")
+                and any(ast.unparse(handler.type) == "KeyboardInterrupt"
+                        and matches_statement(handler.body[0], "result['receipt_status'] = 'INTERRUPTED'")
+                        and not any(isinstance(item, (ast.Return, ast.Raise)) for item in ast.walk(handler))
+                        for handler in node.handlers))
+    return False
+
+
+contract("build_test", "attempt", "measured(audits, stop, receipt_phase)", "contextlib.nullcontext()", receipt_boundary)
+contract("build_test", "attempt", "result['receipt_status'] = 'INTERRUPTED'", "return", receipt_boundary)
+contract("build_test", "attempt", "if start_recorded:", "if False:",
+         lambda tree: branch_has(tree, "start_recorded", "record_event(events, run_fd, result, 'finish', evidence, **details)"))
+contract("build_test", "measured", "AUDIT_METER.reset(token)", "pass",
+         lambda tree: any(isinstance(n, ast.Try) and matches_statement(n.finalbody[0], "AUDIT_METER.reset(token)")
+                          and contains(n, "audit_checkpoint('completion')") for n in tree.body))
+for method, phase in (("run_build_test", "primary_receipt"), ("extended", "auxiliary_receipt")):
+    contract("build_test", method, repr(phase), "'attachment'",
+             lambda tree: any(isinstance(n, ast.Call) and ast.unparse(n.func) == "attempt"
+                              and dict((kw.arg, ast.unparse(kw.value)) for kw in n.keywords).items()
+                              >= {"audits": "audits", "receipt_phase": repr(phase)}.items() for n in ast.walk(tree)))
+contract("test_runner", "run_case", "post_audit = 'INTERRUPTED'", "journal.fail('post-test integrity check failed')",
+         lambda tree: any(isinstance(n, ast.Try) and len(n.handlers) == 2
+                          and matches_statement(n.body[0], "recheck()")
+                          and ast.unparse(n.handlers[0].type) == "KeyboardInterrupt"
+                          and matches_statement(n.handlers[0].body[0], "post_audit = 'INTERRUPTED'")
+                          and not contains(n.handlers[0], "journal.fail('post-test integrity check failed')")
+                          and contains(n.handlers[1], "journal.fail('post-test integrity check failed')")
+                          for n in ast.walk(tree)))
+contract("test_runner", "run_tests", "stop.signal is None or runner_error", "True",
+         lambda tree: branch_has(tree, "stop.signal is None or runner_error", "journal.fail('missing final installation audit')"))
