@@ -879,11 +879,11 @@ class Store:
         writable_directory(work)
         # Pin downloads once, before any package starts. The lock scope owns the descriptor.
         path = root / "downloads"
-        self.guard_write()
-        initial = directory(path, True, private=True)
-        require(same_entry(initial, writable_directory(path)), f"cache directory changed: {path}")
-        fd = self._scope.enter_context(opened_directory(path, parent_fd=self._roots[root], expected=initial))
-        self._downloads = (fd, initial)
+        with self.download_boundary(path):
+            initial = directory(path, True, private=True)
+            require(same_entry(initial, writable_directory(path)), f"cache directory changed: {path}")
+            fd = self._scope.enter_context(opened_directory(path, parent_fd=self._roots[root], expected=initial))
+            self._downloads = (fd, initial)
         self.guard_write()
 
     @contextlib.contextmanager
