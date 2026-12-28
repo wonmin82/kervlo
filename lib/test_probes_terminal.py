@@ -23,9 +23,12 @@ def terminal_env(rt, *, wide=True):
         raise Unavailable("invalid terminal name")
     if not wide:
         env = {"TERM": term, "TERMINFO_DIRS": TERMINFO_DIRS}
-        entry = rt.run([rt.host("tput"), "-T", term, "longname"], env=env, codes=range(256))
-        if entry.returncode:
-            raise Unavailable("terminal entry unavailable")
+        query = [rt.host("tput"), "-T", term]
+        cols = rt.run([*query, "cols"], env=env, codes=range(256))
+        cup = rt.run([*query, "cup", "0", "0"], env=env, codes=range(256))
+        if cols.returncode or not re.fullmatch(rb"[1-9][0-9]*", cols.stdout.strip()) or cup.returncode or not cup.stdout:
+            raise Unavailable("terminal columns or cursor addressing unavailable")
+        rt.record(term=term, terminfo=True)
         return env
     name = rt.equipment.get("locale", "en_US.UTF-8")
     if not isinstance(name, str) or not re.fullmatch(pattern, name):

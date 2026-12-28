@@ -147,6 +147,8 @@ def consumer(rt):
         env = transfer_environment(rt)
     if fixture == "curl-https":
         config = rt.command("curl-config")
+        check(config.resolve(strict=True) == config == rt.prefix / "bin/curl-config",
+              "unexpected curl-config provider")
         report = rt.run([config, "--libs"]).stdout
         check(report == f"-L{lib} -lcurl\n".encode(), "unexpected curl-config link report")
         check(rt.run([config, "--vernum"]).stdout == b"081800\n", "unexpected curl-config version")

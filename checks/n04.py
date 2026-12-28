@@ -260,7 +260,7 @@ for expression in ("resource.getrlimit(resource.RLIMIT_FSIZE)",
     check(not contains(ast.parse(altered), expression), "launcher mutation survived")
 sequence("test_native", "consumer", "rt.run([config, '--libs'])", "report ==", "'--vernum'", "flags += [search, library_flag]")
 sequence("test_probes_terminal", "terminal_env", "get('term', 'xterm')", "re.fullmatch(pattern, term)",
-         "if not wide:", "'longname'", "return env", "get('locale'")
+         "if not wide:", "'cols'", "'cup'", "return env", "get('locale'")
 observer_tree = ast.parse(ast.literal_eval(assignment("test_probes_transfer", "VERIFY_OBSERVER")))
 for expression in ("os.path.samefile(provider, git)", "hashlib.sha256(payload + signature).hexdigest()",
                    "subprocess.run([gpg, *args], input=payload)", "os.getppid() != parent"):
@@ -278,6 +278,8 @@ sequence("kervlo", "doctor", "check_worker_support()", "requirements(")
 sequence("kervlo", "abort_pinned_worker", "if child.returncode is not None:", "return", "os.getpgid(",
          "os.killpg(", "child.wait(")
 controls = [
+    ("test_native", "consumer", "config.resolve(strict=True) == config == rt.prefix / 'bin/curl-config'"),
+    ("test_probes_terminal", "terminal_env", "cols.returncode or not re.fullmatch(rb'[1-9][0-9]*', cols.stdout.strip()) or cup.returncode or not cup.stdout"),
     ("kervlo", "spawn", "abort_pinned_worker(child)"),
     ("kervlo", "abort_pinned_worker", "os.getpgid(child.pid) != child.pid"),
     ("kervlo", "check_worker_support", "list(process_snapshot())"),
