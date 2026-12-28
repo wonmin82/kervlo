@@ -7,6 +7,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import stat
 import sys
 import tempfile
@@ -832,6 +833,25 @@ def store_snapshot(parent, *, create=False, allow_empty=False, expected=None):
 
 
 @contextlib.contextmanager
+def defer_download_interrupts():
+    """Deliver one cancellation after publication, only if the operation succeeded."""
+    pending = False
+
+    def request(_signum, _frame):
+        nonlocal pending
+        pending = True
+
+    with contextlib.ExitStack() as restore:
+        for signum in (signal.SIGINT, signal.SIGTERM):
+            # Register restoration before changing either handler, including partial setup.
+            restore.callback(signal.signal, signum, signal.getsignal(signum))
+            signal.signal(signum, request)
+        yield
+    if pending:
+        raise KeyboardInterrupt
+
+
+@contextlib.contextmanager
 def download_stream(handle, path, mode):
     """Close the unbuffered descriptor even on setup failure, preserving any transfer exception."""
     original = None
@@ -957,13 +977,15 @@ class Store:
         temporary = target.with_name(".part-" + uuid.uuid4().hex[:8])
         self.guard_write()
         handle = os.open(temporary.name, os.O_RDWR | os.O_CREAT | os.O_EXCL | flags, 0o600, dir_fd=fd)
-        with download_stream(handle, temporary, "r+b") as stream:
+        with download_stream(handle, temporary, "r+b") as stream, contextlib.ExitStack() as publication:
             with self.download_boundary(temporary):
                 initial = os.fstat(handle)
             try:
                 self.check_download(temporary, stream, initial)
                 yield target, stream
                 verified = self.verify_download(temporary, stream, initial, checksum)
+                # Exit outside both exception handlers, after the last single-link check.
+                publication.enter_context(defer_download_interrupts())
                 self.check_download(temporary, stream, verified, stable=True)
                 os.link(temporary.name, target.name, src_dir_fd=fd, dst_dir_fd=fd, follow_symlinks=False)
             except StoreBoundary:
@@ -985,7 +1007,7 @@ class Store:
             # No failure cleanup or retry may touch the temporary name after publication.
             try:
                 self.finish_download(temporary, target, stream, verified)
-            except (StoreBoundary, KeyboardInterrupt):
+            except (StoreBoundary, OSError, KeyboardInterrupt):
                 with contextlib.suppress(OSError, KeyboardInterrupt):
                     print(f"download publication interrupted, inspect {temporary} and {target}", file=sys.stderr)
                 raise
