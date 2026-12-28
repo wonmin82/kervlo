@@ -245,6 +245,8 @@ class Permissions:
             deny()
         if remaining <= 0:
             raise TimeoutError("case deadline exceeded")
+        # A renewed policy cannot postpone the next running-resource check.
+        remaining = min(remaining, self.host_expires - now)
         event = {"policy": policy.identifier, "phase": phase, "checked": now,
                  "initial": [g.target for g in case[4]],
                  "current": [g.target for g in (current.grants.get((*key, s)) for s in case[3].scopes) if g]}

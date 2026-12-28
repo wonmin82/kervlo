@@ -615,5 +615,10 @@ contract("test_install", "incomplete", "type(progress.cleanup_confirmed) is bool
          lambda tree: branch_has(tree, "not self.sent",
                                  "require(type(progress.cleanup_confirmed) is bool, 'invalid worker cleanup state')"))
 
+contract("test_runner", "authorize", "min(remaining, self.host_expires - now)", "remaining",
+         lambda tree: any(matches_statement(n, "remaining = min(remaining, self.host_expires - now)") for n in tree.body)
+         and contains(tree, "intersect_permissions(case, current.grants, now, remaining, blocked=self.blocked)")
+         and contains(tree, "TestContext.bind(case, *bind, current.grants, now, remaining, blocked=self.blocked)"))
+
 print(f"N04: {len(keys)} registrations, 6 probes, 3 invalid registries, 1 wrong binding, "
       f"{len(controls)} guard mutations and {len(follow_up)} PR follow-up mutations")
