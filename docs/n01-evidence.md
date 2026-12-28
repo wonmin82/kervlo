@@ -2,7 +2,7 @@
 
 ## Scope and reproduction
 
-The current static observations refer to implementation and checks commit 7992b1ccce8642a87a3e51e00709e118dd3557c8, tree a78da25404dd4ab19f45418ccfe1816de97e8660. Resolve the report-bearing revision and its tree with `git log -1 --format='%H %T'`. Only documentation follows the reviewed implementation. See the [source matrix](n01-baseline.md) for the base and platform deltas. Reviewed #10 (open, zero comments), #9 and its English design, especially comments 8127428478, 8127430973, 8127431521, 8127432127 and 8127432602.
+The current static observations refer to implementation and checks commit c6be2b29a0c3cc111c320cf5b0bab234bdc69158, tree 70cedb91c81f370ea8293edf87424216a7d88f27. Resolve the report-bearing revision and its tree with `git log -1 --format='%H %T'`. Only documentation follows the reviewed implementation. See the [source matrix](n01-baseline.md) for the base and platform deltas. Reviewed #10 (open, zero comments), #9 and its English design, especially comments 8127428478, 8127430973, 8127431521, 8127432127 and 8127432602.
 
 This report is the static review log for every row. Local checker host Linux x86_64, Python 3.12.14, ShellCheck 0.11.0. Source targets throughout are macOS arm64/x86_64 and glibc Linux arm64/x86_64. No target executed. Commands from the checkout root follow.
 
@@ -27,7 +27,7 @@ python3 -I -S -B checks/n01.py
 git diff --check
 git diff --cached --check
 git diff --check 94a6654aeff01f17f97f8fc121115badf8df7c9b HEAD
-git diff --check 1a48941d792939b720c1202991aa17a33caf55dd HEAD
+git diff --check a66ccce2397c79bc574305d8d8ed6c1c528d5bfe HEAD
 git status --short
 ```
 
@@ -172,7 +172,7 @@ Implementation and checks commit `7992b1ccce8642a87a3e51e00709e118dd3557c8`, tre
 
 ### Checker controls and source counts
 
-`python3 -I -S -B checks/n01.py` accepted the original source and a leading documentation string. It rejected 13 in-memory AST variants for the expected reasons. Five exercise an extra suppressing context, a wrapped context, a different stream binding, a swallowed primary error and missing pre-link verification. Eight exercise an early return, omitted comparison, missing digest binding, missing rewind, each of two missing raises, an extra executable statement and a second string expression. Only the checker's exact SystemExit reason satisfies a negative case. Product files and functions are never executed by these controls. These checks support specific AST structures and require review when the implementation changes.
+`python3 -I -S -B checks/n01.py` accepted the original source and checked a documented copy with `check_verification` in this earlier round. It rejected 13 in-memory AST variants for the expected reasons. Five exercise an extra suppressing context, a wrapped context, a different stream binding, a swallowed primary error and missing pre-link verification. Eight exercise an early return, omitted comparison, missing digest binding, missing rewind, each of two missing raises, an extra executable statement and a second string expression. Only the checker's exact SystemExit reason satisfies a negative case. Product files and functions are never executed by these controls. These checks support specific AST structures and require review when the implementation changes.
 
 For the same successful all-new single-request assumptions before and after R30, count one pre-build, one stage setup and one pre-publication check per package, one per engine command and one final check. The tmux closure is seven packages including tmux, pkgconf, libevent, ncurses, utf8proc, cmake and openssl. Each emits three commands. The full catalog has eleven single-command workers, two single-command file installs, one two-command Ninja bootstrap and twelve three-command builds. See packages/*.sh declarations, engine.WORKERS, adapters.commands and files, Builder.execute, build, run_stage and update_packages.
 
@@ -188,6 +188,48 @@ These are source counts. Other consumers still obtain independent records. No el
 The reproduction block above gives the exact commands. Linux x86_64 (`uname -sm`), GNU Bash 5.2.37(1)-release (`/bin/bash --version`), ShellCheck 0.11.0 (`shellcheck --version`) and Python 3.12.14 (`python3 -I -S -B --version`). The initial checker draft had a FAIL result for an incorrectly escaped newline. The corrected draft passed before commit. Final S results PASS for 28 Bash syntax and ShellCheck inputs each, 15 isolated Python 3.9 grammar parses, 30 review groups, 14 module declaration checks, 16 tracked engine paths, the 26/10/17/30/2 catalog comparison and Git whitespace checks. No final local FAIL, UNAVAILABLE or INTERRUPTED result. Hosted CI NOT_RUN under main-only filters.
 
 AGENTS.md section 4 leaves #15's 16 F criteria and #16's 11 N criteria NOT_RUN. Repeat applicable scenarios on native macOS and glibc Linux, ARM64 and x86-64, including process status, descriptor cleanup, signal and filesystem races, tool changes and CLI and diagnostic agreement. No product imports, CLI runs, transfers, builds, real store access, signal injection or benchmarks. Source review cannot prove race freedom or confidentiality outside error reporting. Valid URLs remain visible in process arguments and recorded source identities.
+
+## PR 18 final verifier review
+
+R27 at a66ccce2397c79bc574305d8d8ed6c1c528d5bfe (tree fb0fcb2195981e58da1c506df503a2719fe25efc) passed the individual documented verifier check. The full checker still failed when the input file itself contained that docstring. Assigning into the list slice from `executable_body` left the copied function intact. Commit c6be2b29a0c3cc111c320cf5b0bab234bdc69158 (tree 70cedb91c81f370ea8293edf87424216a7d88f27) writes into `changed.body` at the executable offset in checks/n01.py. No product, recipe or workflow changes in this round.
+
+| Full checker input | Before | After |
+|---|---|---|
+| Original via `python3 -I -S -B checks/n01.py` | PASS, exit 0 | PASS, exit 0 |
+| Documented verifier via the command below | FAIL, exit 1 after R25 | PASS, exit 0 |
+
+The reproduced failure was `checker accepted invalid input: Store.verify_download: expected digest inequality against the supplied checksum`. Each corrected run passed all 30 review groups and required 16 exact rejections across the original 13 conditions. Removing the checksum comparison, digest assignment and rewind now exercises both plain and documented bodies. The variant harness confirms interception and unchanged file bytes.
+
+```bash
+python3 -I -S -B - <<'PY'
+from pathlib import Path
+from unittest.mock import patch
+import ast
+import runpy
+
+target = Path("lib/store.py").resolve()
+original = Path.read_bytes
+data = original(target)
+signature = b"    def verify_download(self, path, stream, expected, checksum):\n"
+assert data.count(signature) == 1
+variant = data.replace(signature, signature + b'        """Validate the open stream."""\n', 1)
+ast.parse(variant, feature_version=(3, 9))
+seen = []
+
+def read_source(path):
+    if path.resolve() == target:
+        seen.append(path)
+        return variant
+    return original(path)
+
+with patch.object(Path, "read_bytes", read_source):
+    runpy.run_path("checks/n01.py", run_name="__main__")
+assert seen and original(target) == data
+print("Full checker passed with a leading verifier docstring.")
+PY
+```
+
+The scope and reproduction commands above passed on Linux x86_64 with GNU Bash 5.2.37(1)-release, ShellCheck 0.11.0, Python 3.12.14 and Git 2.56.1. PASS for syntax and lint on 28 scripts, 15 Python 3.9 grammar parses, 26 packages, 10 public roots, 17 direct build-only edges, 30 direct runtime edges, two patches and both Git whitespace ranges. No final local FAIL, INTERRUPTED or UNAVAILABLE result. Hosted CI NOT_RUN under main-only triggers. The 17-row ledger still applies. Product behavior remains NOT_RUN for #15 (16 F) and #16 (11 N), with N/A cells unchanged.
 
 ## Remaining branches
 
