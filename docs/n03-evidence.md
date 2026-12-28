@@ -52,7 +52,7 @@ Both supplemental parsers read these exact examples at the implementation commit
 | checks/examples/llvm.toml | b0e6fe38d9733d1114c6cfce7bd226634e87e1e80db44a73f8e60e80a0abf840 |
 | checks/examples/tmux.toml | 20f8e306cdabae96c1522294a7535a7f972f12955da9990dfce6bf65c7aa40d1 |
 
-`command -v python3.11` and `command -v python3.15` found neither interpreter. The required comparison `python3.15 -I -S -B checks/toml_versions.py --minimum "$(command -v python3.11)"` is UNAVAILABLE locally. The workflow keeps its main-only triggers. Hosted CI NOT_RUN. The cross-version comparison requires the minimum parser to reject the trailing comma and the newer parser to accept it. These intermediate examples cannot qualify the full catalog for deployment.
+`command -v python3.11` and `command -v python3.15` found neither interpreter. The required comparison `python3.15 -I -S -B checks/toml_versions.py --minimum "$(command -v python3.11)"` was UNAVAILABLE at that revision. See the later parser comparison below. The workflow keeps its main-only triggers. Hosted CI NOT_RUN. The cross-version comparison requires the minimum parser to reject the trailing comma and the newer parser to accept it. These intermediate examples cannot qualify the full catalog for deployment.
 
 ## Acceptance ledger
 
@@ -60,8 +60,8 @@ S describes only the static observation here. F is deferred to #15 and N to #16.
 
 | AC | Source review and expected follow-up | S | F | N |
 |---|---|---|---|---|
-| 01 | Catalog.load, decode and structure require UTF-8, integer schema 1, string pins and safe disabled reasons. Check exact status preservation and original bytes on the minimum parser. | UNAVAILABLE for 3.11, other source checks PASS | NOT_RUN | N/A |
-| 02 | Launcher and child isolation, version gate and committed raw-source workflow reviewed. Exercise unsupported Python stderr, zero shell output and zero writes. | UNAVAILABLE for 3.11/3.15, source checks PASS | NOT_RUN | N/A |
+| 01 | Catalog.load, decode and structure require UTF-8, integer schema 1, string pins and safe disabled reasons. Check exact status preservation and original bytes on the minimum parser. | PASS (see parser comparison below) | NOT_RUN | N/A |
+| 02 | Launcher and child isolation, version gate and committed raw-source workflow reviewed. Exercise unsupported Python stderr, zero shell output and zero writes. | PASS (see parser comparison below) | NOT_RUN | N/A |
 | 03 | Generated schema matches registered fields, enum and adapter tables. Engine original type checks reject integral floats that JSON Schema may accept. | PASS | NOT_RUN | N/A |
 | 04 | resolve.visit, recipe.array_sources, providers and decode check both dependency roles, cycles, missing and disabled inputs, tool collisions and capture count. Exercise independent and secondary errors. | PASS | NOT_RUN | N/A |
 | 06 | compose and effective_plan preserve OS-specific wrapper and LLVM options. OpenSSL target table shared with commands. 104 production configurations await #14. | PASS | NOT_RUN | N/A |
@@ -112,3 +112,9 @@ At e6d4fbe68bd3ea2d7900047768204e267c33d346 (tree fe31e0bbe148af2481a54aa29c26dd
 | R12 P2 · AC04/28 | Adding zlib to tmux build dependencies could plan a nonexistent bin/zlib. The installation path expects the dependency's own command. | planner.resolve.visit requires bin/NAME among mandatory artifacts on build edges and reports the originating index. Inspect the guard and compare private Meson and pkgconf with library-only zlib in checks/n03.py. Runtime edges remain unrestricted by this check. |
 | R13 P2 · AC04 | Meson with Cargo and rustc could reach inspection without lipo or readelf, causing a missing-key error. | recipe.effective_plan requires native inspection for either Rust tool. Check the native guard and pairing requirement against engine.shared_tools and the Rust lookup in kervlo.py. |
 | R14 P3 · AC04 | The ledger named an obsolete helper for dependency positions. | Correct the reference to recipe.array_sources and compare it with the existing composition check. |
+
+## Parser comparison and subsequent independent review
+
+After explicit installation authorization, the checks used separate local CPython 3.11.18 and 3.15.2 interpreters. At aa9e645b5b152f50a163a3591210a6bd2d910ab1 (tree 8b40e29174e7730159046ed58e4d8b8112f5dd92), run the reproduction loop with these two absolute interpreter paths, the N02 addition and updated base above. With `minimum` and `latest` set to the respective paths, run `"$latest" -I -S -B checks/toml_versions.py --minimum "$minimum"`. Exit 0, PASS. Both tomllib versions accepted the same three committed sources with the original digests listed above. Only 3.15.2 accepted the trailing comma. Both isolated runs passed 24 ASTs and N01 through N03. Git whitespace and 28 Bash syntax and lint checks passed. Hosted CI, F and N remain NOT_RUN. See PR #19 for repeated results after corrections.
+
+R15 P2 · AC51. The required PCRE2 JIT and MC SFTP cases could remain declared with their features disabled. The fifth review's independent follow-up exposed a gap between test registration and the final configure arguments. recipe.validate_outputs now requires the original positive switches after composition and rejects disabling them, including the analogous tmux utf8proc setting. checks/n03.py checks the guard and matches all three switches against the original declarations. N05 must retain the comparisons against the fixed baseline when replacing the shell catalog.

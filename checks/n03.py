@@ -317,6 +317,14 @@ includes("planner", "artifacts", '"share/kervlo/libcxx.cfg"', 'f"lib/kervlo-cxx/
 includes("recipe", "validate_inputs", 'validate_outputs(name, config["build"])')
 includes("recipe", "validate_outputs", "OUTPUT_DEFINES.get(name, {}).items()", "defines.get(option) is expected",
          '"shared" not in disabled', '"shared" not in configure.get("without", ())', '"static" not in disabled')
+includes("recipe", "validate_outputs", "REQUIRED_FEATURES.get(name)",
+         'feature in configure.get("enable", ()) and feature not in disabled')
+features = literal("recipe", "REQUIRED_FEATURES")
+for name, feature in (("pcre2", "jit"), ("mc", "vfs-sftp"), ("tmux", "utf8proc")):
+    check(features.get(name) == feature, f"R15 missing required {name} feature")
+    original = Path("packages", name + ".sh").read_text()
+    check(f"--enable-{feature}" in original and f"--disable-{feature}" not in original,
+          f"R15 {name} feature baseline")
 outputs = literal("recipe", "OUTPUT_DEFINES")
 check(outputs["expat"]["EXPAT_SHARED_LIBS"] is True and outputs["utf8proc"]["BUILD_SHARED_LIBS"] is True
       and outputs["zstd"]["ZSTD_BUILD_STATIC"] is True and outputs["zstd"]["ZSTD_BUILD_SHARED"] is False,

@@ -312,6 +312,7 @@ OUTPUT_DEFINES = {
     "utf8proc": {"BUILD_SHARED_LIBS": True},
     "zstd": {"ZSTD_BUILD_STATIC": True, "ZSTD_BUILD_SHARED": False},
 }
+REQUIRED_FEATURES = {"pcre2": "jit", "mc": "vfs-sftp", "tmux": "utf8proc"}
 STATIC_LIBRARIES = ("ncurses", "zlib", "pkgconf")
 
 
@@ -321,6 +322,10 @@ def validate_outputs(name, build):
         require(defines.get(option) is expected, f"build.defines.{option}: required value is {expected}")
     configure = build.get("configure", {})
     disabled = configure.get("disable", ())
+    feature = REQUIRED_FEATURES.get(name)
+    if feature:
+        require(feature in configure.get("enable", ()) and feature not in disabled,
+                f"build.configure.enable: {name} requires {feature}")
     if name in SHARED_LIBRARIES:
         require("shared" not in disabled and "shared" not in configure.get("without", ())
                 and defines.get("BUILD_SHARED_LIBS", True) is True,
