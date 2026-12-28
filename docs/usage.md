@@ -657,6 +657,14 @@ kervlo purge -y
 
 `clean --release-rollback` releases every inactive rollback profile. Check the planned scope before removing builds that you may want to reactivate.
 
+### Download cache interruptions
+
+**Epic #9 integration only.** For a request with new builds, preflight pins the private `~/.cache/kervlo/downloads` directory under the store lock. Each source uses that same directory. A verified SHA-256 hit is reused. A damaged existing file stops the request and stays in place.
+
+A new transfer writes an exclusive `.part-XXXXXXXX` file. Kervlo checks the original lock, store generation, cache owner, named directories and open file before publishing. The cache filesystem must support hard links. Linking the verified file to the checksum name preserves any competing destination. Kervlo then checks the exact two names, releases the temporary name and verifies the single remaining link. It never retries deletion of a temporary name after successful publication.
+
+With valid boundaries a failed transfer removes only its own verified temporary entry. Check stderr for the initial failure and any cleanup error. If a marker, lock, directory or file identity fails validation, stop and preserve all reported paths. Do not recreate markers, retry under a replacement lock or manually delete an uncertain entry. A forced exit between linking and releasing the temporary name can leave two names for one file. Normal cache reads, `clean` and `purge` reject such hard links. Preserve that cache and use a separate safe HOME for a fresh installation. For an ordinary single-link leftover in a verified cache, review the full scope of `clean` before using it. It also clears other managed downloads and scratch data.
+
 ### Recover an interrupted installation or removal
 
 Installation publication keeps the image root at `0700` during the same-filesystem move so Linux can update the directory's parent entry. It seals the root only after checking the final inventory. Before changing protection or moving an image in either direction, Kervlo checks the store markers, original exclusive lock and target directory again. On an ordinary publication failure or handled interruption with those checks intact, Kervlo tries to move that exact directory back into marked staging. Removal checks references and inventory first, then temporarily grants owner write permission on the root. If the removal move fails while the boundary is valid, Kervlo restores the root's original protection. After a successful move, cleanup uses the marked staging path.
