@@ -402,7 +402,7 @@ def process_snapshot(target=None):
     for row in table.splitlines():
         uid, pid, parent, group, state = row.split()
         require(all(field.isdigit() for field in (uid, pid, parent, group))
-                and state[:1] in b"DISRTtXZUWIKxP", "malformed process snapshot")
+                and re.fullmatch(rb"[DISRTtXZUWIKxP][+<>ACEJLNOSVWXslc-]*", state), "malformed process snapshot")
         require(int(pid) not in seen, "duplicate process in snapshot")
         seen.add(int(pid))
         if target is not None and (int(pid) != target or int(uid) != os.getuid()):
@@ -432,7 +432,8 @@ def check_worker_support():
     try:
         require(signal.getsignal(signal.SIGCHLD) == signal.SIG_DFL, "cannot pin worker leader")
         require(hasattr(os, "getsid") and os.getsid(0) in live_sessions(), "cannot inspect worker sessions")
-        require(list(process_snapshot(os.getpid())), "missing targeted process snapshot")
+        if not (hasattr(os, "waitid") and hasattr(os, "WNOWAIT")):
+            require(list(process_snapshot(os.getpid())), "missing targeted process snapshot")
         require(any(pid == os.getpid() and group == os.getpgrp()
                     for pid, _, group, _ in list(process_snapshot())), "incomplete process snapshot")
     except (OSError, ValueError, subprocess.SubprocessError) as error:

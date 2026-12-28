@@ -601,5 +601,8 @@ contract("test_probes_terminal", "terminal_env", "expected if consumer else {}",
          lambda tree: contains(tree, "expected if consumer else {}")
          and contains(tree, "terminal_entry(rt, term, wide)"))
 
+contract("kervlo", "process_snapshot", "re.fullmatch(", "re.match(",
+         lambda tree: contains(tree, "re.fullmatch(rb'[DISRTtXZUWIKxP][+<>ACEJLNOSVWXslc-]*', state)"))
+
 print(f"N04: {len(keys)} registrations, 6 probes, 3 invalid registries, 1 wrong binding, "
       f"{len(controls)} guard mutations and {len(follow_up)} PR follow-up mutations")
