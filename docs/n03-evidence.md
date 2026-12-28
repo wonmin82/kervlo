@@ -75,3 +75,20 @@ S describes only the static observation here. F is deferred to #15 and N to #16.
 | 51 | require_cases enforces mandatory behavior per package and level after test additions. Confirm attempted replacements and downgrades fail. | PASS | NOT_RUN | N/A |
 | 74 | merge preserves omission, replacement, and optional-array append. Structural check rejects simultaneous operations. Example command order and counts checked for both systems. | PASS | NOT_RUN | N/A |
 | 76 | Duplicate TOML keys rejected by the available parsers. Merged IDs checked by key with both locations. Engine validates original types before defaults. Verify diagnostics on all targets. | PASS | NOT_RUN | N/A |
+
+## PR 19 first review
+
+Reviewed head 3751693520d7045b662ddfd124ad259888141ff7, tree b339e55086c63b2534e87b114cbf1159ba3e3c1d. All ten changes below are in 70852e9559d91e18330e2affa95b13df95f0ab3f, tree 3cc54d508b6c24b4296308fd793814b942ace6aa. Repeated the reproduction block above and `git diff --check 3751693520d7045b662ddfd124ad259888141ff7 HEAD` there. PASS with exit 0 on the same host and supplemental versions, unchanged original example bytes and counters, with the mutated LLVM controls increased from 16 to 23. Other fixture controls exercise a valid Meson declaration, missing and empty Ninja lists, and unexpected tmux expectations. The remaining checks below inspect source expressions and literal declarations in checks/n03.py. Python 3.11 and 3.15 remain UNAVAILABLE locally. F and N remain NOT_RUN.
+
+| Finding | Failure condition and impact | Change and static control |
+|---|---|---|
+| R01 P1 · AC04/09 | Missing private dependencies or lower interpreter floors let a profile plan impossible operations. | recipe.validate_inputs checks enabled and disabled requirements, including MC's helper, Git's Perl and Rust pair, Meson and Repo Python, Vim embedding and Cppcheck PCRE2. Inspect required literals, floors and the Git to libcurl version guard in planner.visit. |
+| R02 P2 · AC51/76 | A downgraded case could hide the second location for a repeated ID. | test_contracts.require_cases scans IDs first. Check loop order and both locations. |
+| R03 P2 · AC04/74/76 | Self edges lacked a source index. Replacements and appends lost origins and prefix scans repeated work. | recipe.array_sources maps merged array indices to source paths. Check indexed self references and the seen map in structure. |
+| R04 P2 · AC09/27 | Enumerating unrelated patches could stop a run on unrelated changes. | Catalog.source_inputs hashes raw recipes and loads patches for the specified nodes. Pass the same nodes to Catalog.recheck for execution. Check both calls. Unscoped recheck covers every input read during validation. |
+| R05 P2 · AC07/27 | Rejected keys, filenames and raw parser messages could disclose values. | Inspect recipe.structure, planner.offline and checks/toml_versions.py for reflection. Preserve trusted field paths and numeric locations. |
+| R06 P2 · AC51 | A preregistered example could not traverse the TOML path. | Check registry propagation from Catalog(root, example=True) to decode and require_cases. Use test_plan with example=True in isolation only. Neither the CLI nor a TOML value selects this registry. |
+| R07 P2 · AC28 | LLVM plans omitted a requested extra backend. | Check planner.offline forwards only validated choices to engine.plan. describe includes resolved options. |
+| R08 P2 · AC03/50 | The editor accepted incompatible tools, probes or expectations. | Generate case variants from CONTRACTS, TOOLS and EXPECTED. Reject invalid mutations, including the correct output for a different example. |
+| R09 P2 · AC03/06 | Linux planning could overlook a missing macOS parent table in LLVM. | Inspect the complete raw path in recipe.decode. Remove parent tables in schema controls. |
+| R10 P2 · AC28 | Plans omitted expected artifacts for private packages and LLVM. | Check planner.artifacts for private paths, OpenMP library and header and optional llvm-lit. Text and JSON expose conditions only. Native existence and load checks remain separate. |
