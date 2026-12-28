@@ -381,10 +381,14 @@ def validate_identity(identity):
         if host["os"] == "Linux":
             keys.add("gcc_installation")
             gcc = host.get("gcc_installation")
+            machine = "aarch64" if host["arch"] == "arm64" else "x86_64"
+            required = {"libgcc.a", "cc1", "cc1plus", "libstdc++.so", "crtbegin.o", "crtbeginS.o",
+                        "crtend.o", "crtendS.o", "crt1.o", "Scrt1.o", "crti.o", "crtn.o", "vector", "c++config.h"}
             require(isinstance(gcc, dict) and set(gcc) == {"directory", "release", "driver_target", "inputs"}
                     and absolute(gcc["directory"]) and isinstance(gcc["release"], str)
-                    and isinstance(gcc["driver_target"], str) and isinstance(gcc["inputs"], dict)
-                    and gcc["inputs"] and all(isinstance(v, dict) and set(v) == {"path", "resolved", "sha256"}
+                    and re.fullmatch(r"[0-9]+(?:\.[0-9]+){1,2}", gcc["release"])
+                    and gcc["driver_target"] == f"{machine}-unknown-linux-gnu" and isinstance(gcc["inputs"], dict)
+                    and set(gcc["inputs"]) == required and all(isinstance(v, dict) and set(v) == {"path", "resolved", "sha256"}
                     and absolute(v["path"]) and absolute(v["resolved"]) and matches(ID, v["sha256"])
                     for v in gcc["inputs"].values()), "invalid GCC installation")
     else:

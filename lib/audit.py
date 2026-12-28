@@ -10,10 +10,12 @@ import struct
 import subprocess
 import sys
 from collections import Counter
+from dataclasses import dataclass
 from pathlib import Path
 
 from host_tools import PROBE_ENV, SYSTEM_PATH, host_file, optional_host_absent
-from store import BUILD_DIR, NAME, SYSTEM_TOOL_DIRS, UID, CommonError, confined, inside, require, walk
+from llvm_contract import ALIASES, LIBCXX_CONFIG, libcxx_launcher, llvm_commands
+from store import BUILD_DIR, NAME, SYSTEM_TOOL_DIRS, UID, CommonError, checked, confined, inside, lookup, require, walk
 
 
 LINUX_ABI = re.compile(
@@ -92,9 +94,119 @@ def listing(label, values, limit=16):
     return lines + ([f"    [{len(values) - limit} additional entries omitted]"] if len(values) > limit else [])
 
 
-def llvm_target_audit(os_name, arch, package, version):
-    """Whether the scoped LLVM i386 target-object rules apply to a build."""
-    return (os_name, arch, package, version) == ("Linux", "x86_64", "llvm", "23.1.7")
+@dataclass(frozen=True)
+class VerifiedBuild:
+    package: str
+    version: str
+    build_id: str
+    prefix: Path
+
+
+@dataclass(frozen=True)
+class AuditPolicy:
+    llvm: bool
+    i386: bool
+
+
+def audit_policy(package, version, host):
+    key = package, version, host["os"], host["arch"]
+    return AuditPolicy(key[:2] == ("llvm", "23.1.7"),
+                       key == ("llvm", "23.1.7", "Linux", "x86_64"))
+
+
+class Violation(ValueError):
+    def __init__(self, code, message, observed):
+        super().__init__(message)
+        self.code = code
+        self.observed = observed
+
+
+class AuditFailure(ValueError):
+    def __init__(self, inspector, error):
+        super().__init__(str(error))
+        relative, rule = inspector.subject
+        self.details = {
+            "package": inspector.package, "version": inspector.version,
+            "inspection": rule, "rule": getattr(error, "code", rule),
+            "path": relative.as_posix() if relative else None,
+            "expected_architecture": "i386" if rule.startswith("llvm_i386_") else inspector.arch,
+            "host_architecture": inspector.arch, "observed_architecture": None,
+            "observed": getattr(error, "observed", str(error)[:512]), "error": str(error)[:4096],
+        }
+
+
+class CommonAuditFailure(AuditFailure, CommonError):
+    """Keep shared host failures distinct from an individual package's audit."""
+
+
+# Match the complete source so a second assignment cannot hide behind a line break.
+LIT_SETTING = r'(?im)^[ \t]*set\s*\(\s*"?LLVM_DEFAULT_EXTERNAL_LIT\b'
+
+
+def check_lit(config, prefix):
+    source = config.read_text()
+    # This is a fixed generator output, not a general CMake interpreter. Reject
+    # alternate spellings (including bracket arguments) before matching the line.
+    require(source.count("LLVM_DEFAULT_EXTERNAL_LIT") == 1, f"ambiguous lit setting in {config}")
+    settings = list(re.finditer(LIT_SETTING, source))
+    require(len(settings) == 1, f"expected one LLVM_DEFAULT_EXTERNAL_LIT in {config}")
+    line = source[settings[0].start():].splitlines()[0].strip()
+    allowed = ("${LLVM_INSTALL_PREFIX}/bin/llvm-lit", str(prefix / "bin/llvm-lit"))
+    require(any(re.fullmatch(r'(?i:set)\s*\(\s*LLVM_DEFAULT_EXTERNAL_LIT\s+("?)'
+                             + re.escape(value) + r'\1\s*\)', line) for value in allowed),
+            f"unsafe LLVM_DEFAULT_EXTERNAL_LIT in {config}")
+
+
+def check_libcxx(image, system, artifact):
+    root = image / "lib/kervlo-cxx"
+    darwin = system == "Darwin"
+    runtime = "libc++.1.dylib" if darwin else "libc++.so.1"
+    provider = artifact(f"lib/kervlo-cxx/{runtime}", "library")
+    versioned = r"libc\+\+\.1(?:\.[0-9]+)*\.dylib" if darwin else r"libc\+\+\.so\.1(?:\.[0-9]+)*"
+    require(provider.parent == root and re.fullmatch(versioned, provider.name),
+            f"invalid private libc++ provider: {provider}")
+    linker = root / ("libc++.dylib" if darwin else "libc++.so")
+    resolved = artifact(f"lib/kervlo-cxx/{linker.name}", "linker")
+    if resolved == provider:
+        return
+    # Linux libc++ can install a small GNU ld INPUT script in place of a symlink.
+    require(not darwin and resolved == linker and checked(linker, stat.S_ISREG).st_size <= 4096,
+            f"invalid private libc++ linker input: {linker}")
+    script = re.fullmatch(r"\s*INPUT\s*\(\s*libc\+\+\.so\.1(\s+-lc\+\+abi)?(\s+-lunwind)?\s*\)\s*",
+                          linker.read_text())
+    require(script, f"unrecognized private libc++ linker input: {linker}")
+    for flag, name in zip(script.groups(), ("libc++abi", "libunwind")):
+        if flag:
+            selected = artifact(f"lib/kervlo-cxx/{name}.so", "library")
+            require(selected.parent == root and re.fullmatch(re.escape(name) + r"\.so(?:\.[0-9]+)*", selected.name),
+                    f"invalid private linker input: {selected}")
+
+
+class PrivatePrefixes:
+    """Stream bytes, including static archives. Only the managed work directory is in scope."""
+
+    def __init__(self, work_root, workspace):
+        self.root = os.fsencode(work_root) + b"/work-"
+        if workspace is not None:
+            require(workspace.parent == work_root, f"unexpected LLVM workspace: {workspace}")
+        # Scratch names fit one filesystem component. Keep a trailing boundary byte
+        # so bootstrap-10 at a read boundary is not mistaken for bootstrap-1.
+        component = rb"[^/\0]{1,255}"
+        self.pattern = re.compile(re.escape(self.root) + component + rb"/bootstrap-[12](?![a-zA-Z0-9._-])")
+        self.overlap = len(self.root) + 255 + len(b"/bootstrap-1") + 1
+
+    def check(self, file):
+        with file.open("rb") as stream:
+            tail = b""
+            while True:
+                chunk = stream.read(1024 * 1024)
+                block = tail + chunk
+                if self.root in block:
+                    match = self.pattern.search(block)
+                    require(not match or (chunk and match.end() == len(block)), f"private LLVM prefix in {file}")
+                if not chunk:
+                    break
+                tail = block[-self.overlap:]
 
 
 def readelf_query(path, option):
@@ -213,9 +325,12 @@ def readelf(target, options, *, purpose, artifact=None, fd=None):
 
 def check_elf_arch(file, arch, info):
     expected = {"x86_64": "Advanced Micro Devices X86-64", "arm64": "AArch64"}[arch]
-    require(re.search(r"^\s*Machine:\s+" + re.escape(expected) + r"\s*$", info, re.M)
-            and re.search(r"^\s*Class:\s+ELF64\s*$", info, re.M)
-            and "little endian" in info, f"unexpected ELF architecture: {file}")
+    valid = (re.search(r"^\s*Machine:\s+" + re.escape(expected) + r"\s*$", info, re.M)
+             and re.search(r"^\s*Class:\s+ELF64\s*$", info, re.M)
+             and "little endian" in info)
+    if not valid:
+        observed = re.findall(r"^\s*(?:Machine|Class|Data):\s+(.+)$", info, re.M)
+        raise Violation("elf_architecture", f"unexpected ELF architecture: {file}", observed[:3])
 
 
 def check_i386_crt(file, logical, size):
@@ -428,7 +543,7 @@ def check_i386_shared_runtime(file, logical, expected, allowed, image, prefix, p
     duplicates = sorted(name for name, count in counts.items() if count > 1)
     if unexpected or duplicates:
         # Every entry was checked above. The counts come first, so a bounded report still shows the scale.
-        raise ValueError(message([
+        raise Violation("i386_dependency_allowlist", message([
             f"unapproved i386 target ABI dependency in {escaped(str(logical), 512)}",
             f"  Package: {escaped(str(package))} {escaped(prefix.name)}",
             f"  Artifact: {escaped(logical.relative_to(prefix).as_posix(), 512)}",
@@ -442,7 +557,8 @@ def check_i386_shared_runtime(file, logical, expected, allowed, image, prefix, p
             *listing("Duplicate dependency details", [f"{counts[name]} entries: {name}" for name in duplicates]),
             *listing("Allowed dependency details", sorted(allowed)),
             *listing("Actual dependencies in DT_NEEDED order", needed),
-        ]))
+        ]), {"unexpected": [escaped(v, 120) for v in unexpected[:16]],
+              "duplicates": [escaped(v, 120) for v in duplicates[:16]]})
     require(names(14) in ([], [file.name]), f"LLVM target runtime SONAME mismatch: {logical}")
     # The pinned recipe passes this single install RPATH to nested stage-3 CMake builds.
     search = names(15) + names(29)
@@ -463,7 +579,8 @@ def check_i386_shared_runtime(file, logical, expected, allowed, image, prefix, p
 
 
 class Audit:
-    def __init__(self, host, image, prefix, runtime, *, package_root, external=None, package=None, optional=None):
+    def __init__(self, host, image, prefix, runtime, *, package_root, external=None,
+                 package=None, version=None, optional=None, workspace=None):
         self.os = host["os"]
         self.arch = host["arch"]
         self.prefix = prefix
@@ -475,6 +592,10 @@ class Audit:
         self.locations = {prefix: image, **{path: path for path in runtime}}
         self.external = external or {}
         self.package = package
+        self.version = version
+        self.workspace = workspace
+        self.policy = audit_policy(package, version, host)
+        self.binary_types = {}
         self.optional = optional or {}
         self.script_tools = set()
         self.subject = (None, "package_inspection")
@@ -548,12 +669,19 @@ class Audit:
         info = readelf(file, ("-h", "-l", "-d"), purpose="native ELF loader metadata")
         self.elf_arch(file, info)
         interpreters = re.findall(r"Requesting program interpreter: ([^\]]+)\]", info)
-        require(not interpreters or interpreters == [ELF_LOADERS[self.arch]], f"unexpected ELF interpreter: {file}")
+        if interpreters and interpreters != [ELF_LOADERS[self.arch]]:
+            raise Violation("elf_interpreter", f"unexpected ELF interpreter: {file}", interpreters[:2])
+        if self.policy.llvm:
+            kind = re.search(r"^\s*Type:\s+(\w+)", info, re.M)
+            if kind:
+                self.binary_types[file] = {"REL": "object", "EXEC": "executable",
+                                           "DYN": "executable" if interpreters else "library"}.get(kind[1])
         if interpreters:
             interpreter = Path(interpreters[0])
             require(interpreter.resolve(strict=True) == self.system_elf(interpreter.name, file),
                     f"ELF interpreter resolves to a different host library: {file}")
-        require(not re.search(r"\((?:AUDIT|DEPAUDIT|FILTER|AUXILIARY)\)", info), f"unsupported ELF loader hook: {file}")
+        if hook := re.search(r"\((?:AUDIT|DEPAUDIT|FILTER|AUXILIARY)\)", info):
+            raise Violation("elf_loader_hook", f"unsupported ELF loader hook: {file}", hook[0])
         tags = dict(re.findall(r"\((RUNPATH|RPATH)\)[^\n]*\[([^\]]*)\]", info))
         search = []
         for tag, paths in tags.items():
@@ -593,8 +721,19 @@ class Audit:
     def macho(self, file, logical):
         require(self.os == "Darwin", f"Mach-O on a non-macOS host: {file}")
         self.macho_arch(file)
-        executable = bool(re.search(r"\b(?:MH_)?EXECUTE\b",
-                                    output("otool", "-arch", self.arch, "-hv", str(file))))
+        header = output("otool", "-arch", self.arch, "-hv", str(file))
+        # otool prefixes its table with the entire path, which can itself contain EXECUTE.
+        rows = [line.split() for line in header.splitlines()]
+        types = []
+        for columns, values in zip(rows, rows[1:]):
+            if columns[:1] == ["magic"] and "filetype" in columns:
+                index = columns.index("filetype")
+                require(len(values) > index and values[0].startswith("MH_MAGIC"), f"invalid Mach header: {file}")
+                types.append(values[index].removeprefix("MH_"))
+        require(len(types) == 1, f"expected a single native Mach header: {file}")
+        executable = types[0] == "EXECUTE"
+        if self.policy.llvm:
+            self.binary_types[file] = {"EXECUTE": "executable", "DYLIB": "library"}.get(types[0])
         commands = output("otool", "-arch", self.arch, "-l", str(file))
         search = []
         loads = []
@@ -753,8 +892,73 @@ class Audit:
             if reference := self.effective_path(line, forbidden):
                 raise ValueError(f"{reference} in installed integration {self.package}:{relative}:{number}")
 
-    def inspect(self, image, forbidden, exports, *, diagnostics=False):
+    def llvm_outputs(self, image, exports, *, diagnostics):
+        def artifact(name, kind):
+            self.subject = (Path(name), "llvm_artifact")
+            path = confined(image / name, image)
+            info = checked(path, stat.S_ISREG)
+            require(info.st_size > 0, f"empty LLVM artifact: {name}")
+            if kind == "text":
+                with path.open("rb") as stream:
+                    require(b"\x00" not in stream.read(4096), f"expected text file: {name}")
+            elif kind == "script":
+                with path.open("rb") as stream:
+                    require(stream.readline(32) == b"#!/bin/sh\n", f"invalid LLVM launcher: {name}")
+            elif kind != "linker":
+                require(self.binary_types.get(path) == kind, f"expected native {kind}: {name}")
+            return path
+
+        self.subject = (None, "llvm_exports")
+        require(tuple(exports["bin"]) == llvm_commands(self.os)
+                and not any(exports.get(k) for k in ("man", "helpers", "wrappers")), "unexpected LLVM exports")
+        library = "libomp.dylib" if self.os == "Darwin" else "libomp.so"
+        omp = artifact(f"lib/{library}", "library")
+        pattern = r"libomp(?:\.[0-9]+)*\.dylib" if self.os == "Darwin" else r"libomp\.so(?:\.[0-9]+)*"
+        require(omp.parent == image / "lib" and re.fullmatch(pattern, omp.name), f"invalid OpenMP provider: {omp}")
+        for header in ("lib/clang/23/include/omp.h", "include/kervlo-cxx/v1/vector"):
+            path = artifact(header, "text")
+            require(path == image / header and not path.stat().st_mode & 0o111, f"invalid LLVM header: {path}")
+        check_libcxx(image, self.os, artifact)
+        config = artifact("lib/cmake/llvm/LLVMConfig.cmake", "text")
+        check_lit(config, self.prefix)
+        cfg = artifact("share/kervlo/libcxx.cfg", "text")
+        require(cfg.read_bytes() == LIBCXX_CONFIG.encode(), f"invalid private libc++ configuration: {cfg}")
+        if self.os == "Linux":
+            machine = "aarch64" if self.arch == "arm64" else "x86_64"
+            for obj in ("crtbegin", "crtend"):
+                artifact(f"lib/clang/23/lib/linux/clang_rt.{obj}-{machine}.o", "object")
+        for command in exports["bin"]:
+            target = artifact(f"bin/{command}", "script" if command == "kervlo-clang-libc++" else "executable")
+            if command == "kervlo-clang-libc++":
+                require(target.read_bytes() == libcxx_launcher(self.prefix).encode(), f"incorrect launcher: {target}")
+            names = (command, ALIASES.get(command, command))
+            require(target.parent == image / "bin" and any(
+                re.fullmatch(re.escape(name) + r"(?:-23(?:\.1(?:\.7)?)?)?", target.name) for name in names),
+                f"invalid {command} target: {target}")
+        # LLVM_DEFAULT_EXTERNAL_LIT may point at a launcher which upstream never installs.
+        self.subject = (Path("bin/llvm-lit"), "llvm_optional_utility")
+        present = lookup(image / "bin/llvm-lit") is not None
+        if present:
+            path = confined(image / "bin/llvm-lit", image)
+            require(checked(path, stat.S_ISREG).st_mode & 0o100, f"invalid private llvm-lit: {path}")
+        if diagnostics:
+            print(f"LLVM private bin/llvm-lit present: {present}", file=sys.stderr)
         self.subject = (None, "package_inspection")
+
+    def inspect(self, image, forbidden, exports, *, diagnostics=False):
+        try:
+            self.inspect_files(image, forbidden, exports, diagnostics=diagnostics)
+            if self.policy.llvm:
+                self.llvm_outputs(image, exports, diagnostics=diagnostics)
+        except CommonError as error:
+            raise CommonAuditFailure(self, error) from error
+        except (ValueError, RuntimeError, OSError, subprocess.SubprocessError) as error:
+            raise AuditFailure(self, error) from error
+
+    def inspect_files(self, image, forbidden, exports, *, diagnostics):
+        self.subject = (None, "package_inspection")
+        _, work_root = forbidden
+        private = PrivatePrefixes(work_root, self.workspace) if self.policy.llvm else None
         forbidden = [os.fsencode(path) for path in forbidden]
         if diagnostics:
             binary_paths = BinaryPaths(forbidden, self.package_root, self.locations)
@@ -768,9 +972,11 @@ class Audit:
             require(len(commands) == 1 and commands[0][1:2] == [python["file"]["path"]],
                     f"installed Python launcher differs from its recorded interpreter: {launcher}")
         pending = set(self.optional)
-        build = BUILD_DIR.fullmatch(self.prefix.name)
+        if self.os == "Linux" and self.policy.llvm:
+            self.subject = (None, "readelf_requirements")
+            check_readelf(self.policy.i386)
         crt_paths, shared_paths = (), {}
-        if build and llvm_target_audit(self.os, self.arch, self.package, build[1]):
+        if self.policy.i386:
             crt_paths, shared_paths = LLVM_I386_CRT, LLVM_I386_SHARED
         public = set()
         if pending or crt_paths or shared_paths:
@@ -787,6 +993,8 @@ class Audit:
             target_shared = shared_paths.get(relative)
             rule = "llvm_i386_crt" if target_crt else "llvm_i386_shared" if target_shared else "file_inspection"
             self.subject = (relative, rule)
+            if self.policy.llvm and self.os == "Darwin":
+                require(file.name.casefold() != "debugserver", f"unexpected packaged debugserver: {logical}")
             if target_crt or target_shared:
                 label = "LLVM CRT" if target_crt else "LLVM target runtime"
                 require(stat.S_ISREG(info.st_mode) and confined(file, image) == file,
@@ -796,6 +1004,8 @@ class Audit:
             if not stat.S_ISREG(info.st_mode):
                 self.subject = (None, "package_inspection")
                 continue
+            if private:
+                private.check(file)
             if target_shared:
                 check_i386_shared_runtime(file, logical, info, target_shared, image, self.prefix, self.package)
                 magic = b"\x7fELF"

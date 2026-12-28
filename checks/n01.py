@@ -218,9 +218,10 @@ check(contains(build, '(("CC", "clang"), ("CXX", "clang++"))')
           isinstance(n, ast.Assign) and ast.unparse(n.targets[0]) == "compilers[key.lower()]"
           and ast.dump(n.value) == expression("str(invocation)") for n in ast.walk(build)),
       "stage driver invocation must survive validation")
-requires("kervlo.requirements", 'plan.recipe.profile != "llvm-bootstrap" or plan.worker')
+requires("kervlo.requirements", 'plan.recipe.profile != "llvm-bootstrap" or (not plan.worker and plan.stages == LLVM_STAGES)')
 check(contains(function("adapters.commands"), '("CXX_COMPILER", "CXX")'), "missing CMake C++ binding")
-print("R08 compiler names and LLVM worker guard")
+requires("kervlo.run_stage", "not plan.worker and plan.stages == LLVM_STAGES")
+print("R08 compiler names and registered LLVM execution guard")
 
 sequence("engine.plan", "validate_arguments", "Profile.create_plan")
 sequence("adapters.commands", "validate_arguments", "resolve")
