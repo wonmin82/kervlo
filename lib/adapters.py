@@ -50,7 +50,7 @@ def commands(context):
     env = context.environment
     src, out, prefix, dest = paths.source, str(paths.output), str(paths.prefix), str(paths.dest)
     jobs = str(context.resources.jobs)
-    validate_arguments(recipe)
+    generated = validate_arguments(recipe)
     args = tuple(f"{v[0]}={resolve(context, v[1])}" if isinstance(v, tuple) else v for v in recipe.arguments)
 
     def managed(name):
@@ -111,10 +111,8 @@ def commands(context):
                       "no-shared", "no-module", "no-tests", "-fPIC"))
         install = "install_sw"
     elif recipe.system == "autotools":
-        if recipe.profile == "ncurses":
-            args += (f"--with-pkg-config-libdir={prefix}/lib/pkgconfig",
-                     "--with-default-terminfo-dir=/usr/share/terminfo",
-                     "--with-terminfo-dirs=/usr/share/terminfo:/lib/terminfo:/etc/terminfo")
+        args += tuple(f"{key}={paths.prefix / value if isinstance(value, Path) else value}"
+                      for key, value in generated)
         yield Command("configure", src, ("./configure", f"--prefix={prefix}", f"--libdir={prefix}/lib", *args))
     make = env["KERVLO_HOST_MAKE"]
     yield Command("build", src, (make, "-j", jobs))

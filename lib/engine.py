@@ -241,6 +241,16 @@ def plan(recipe, platform, extra_target="", *, worker=False):
 PREFIX_OPTIONS = {"--with-libssl-prefix": "openssl", "--with-libz-prefix": "zlib"}
 
 
+# Paths are relative to the final prefix. Strings are fixed system values, including search lists.
+PROFILE_OPTIONS = MappingProxyType({
+    "ncurses": (
+        ("--with-pkg-config-libdir", Path("lib/pkgconfig")),
+        ("--with-default-terminfo-dir", "/usr/share/terminfo"),
+        ("--with-terminfo-dirs", "/usr/share/terminfo:/lib/terminfo:/etc/terminfo"),
+    ),
+})
+
+
 def autotools_key(value):
     name = value.partition("=")[0]
     if name.startswith("--without-"):
@@ -251,6 +261,8 @@ def autotools_key(value):
 
 
 def validate_arguments(recipe):
+    generated = PROFILE_OPTIONS.get(recipe.profile, ())
+    reserved = {key for key, _ in generated}
     seen = set()
     for arg in recipe.arguments:
         if isinstance(arg, tuple):
@@ -261,9 +273,12 @@ def validate_arguments(recipe):
                     and ref.path == "" and ref.tool is False and ref.name in recipe.declaration["runtime"],
                     f"{recipe.name}: invalid prefix reference for {flag}")
         else:
+            if reserved and isinstance(arg, str):
+                require(autotools_key(arg) not in reserved, f"{recipe.name}: profile owns option {arg}")
             flag = validate_argument(recipe.system, arg)
         require(flag not in seen, f"{recipe.name}: duplicate argument {flag}")
         seen.add(flag)
+    return generated
 
 
 def validate_argument(system, value):
@@ -279,6 +294,8 @@ def validate_argument(system, value):
         key = autotools_key(value)
         require(key not in PREFIX_OPTIONS, f"reserved dependency prefix option: {value}")
         return key
+    if system in ("cmake", "meson"):
+        return value.partition("=")[0]
     return value
 
 
