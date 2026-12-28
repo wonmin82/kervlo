@@ -248,7 +248,12 @@ for expression in ("os.path.samefile(provider, git)", "hashlib.sha256(payload + 
     check(contains(observer_tree, expression), "missing verification observer check")
 sequence("test_probes_transfer", "repo_init", "expected = verify(client, ref)", "run_launcher(",
          "verified_release(", "verify(checkout, ref) == expected", "'HEAD'")
+sequence("audit", "inspection_command", "audit_checkpoint('tool wait')", "child.communicate(", "finally:",
+         "child.poll() is None", "child.kill()", "child.wait(")
+sequence("test_runtime", "start", "while not selector.select(", "if not cleanup:", "self.checkpoint()", "self.check_expiry()")
 controls = [
+    ("audit", "inspection_command", "child.communicate(timeout=0.2)"),
+    ("audit", "inspection_command", "audit_checkpoint('tool wait')"),
     ("test_probes_transfer", "verified_release", "(device, inode, digest_seen) != (repo.st_dev, repo.st_ino, expected)"),
     ("test_probes_transfer", "verified_release", "session != sid or child is not None or exited or '--verify' not in event['argv']"),
     ("test_probes_transfer", "verified_release", "exited or not finished or event['code'] != 0"),

@@ -540,7 +540,7 @@ class Runtime:
                     while not selector.select(.05):
                         guard(time.monotonic() < end, "launcher setup timeout")
                         if not cleanup:
-                            self.remaining()
+                            self.checkpoint()
                             self.check_expiry()
                     guard(os.read(reader, 1) == expected, "launcher setup or exec failed")
         except BaseException:

@@ -13,7 +13,7 @@ from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 
-from source import audit_checkpoint
+from source import AUDIT_METER, audit_checkpoint
 from engine import python_launcher
 from host_tools import PROBE_ENV, SYSTEM_PATH, host_file, optional_host_absent
 from llvm_contract import ALIASES, LIBCXX_CONFIG, libcxx_launcher, llvm_commands
@@ -61,10 +61,37 @@ READELF_DISPLAYS = {
 }
 
 
+def inspection_command(command, *, capture_output=False, **options):
+    if AUDIT_METER.get() is None:
+        return subprocess.run(command, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE if capture_output else None, **options)
+    audit_checkpoint("tool launch")
+    child = subprocess.Popen(command, stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE if capture_output else None, **options)
+    try:
+        while True:
+            audit_checkpoint("tool wait")
+            try:
+                stdout, stderr = child.communicate(timeout=.2)
+                audit_checkpoint("tool completion")
+                return subprocess.CompletedProcess(command, child.returncode, stdout, stderr)
+            except subprocess.TimeoutExpired:
+                continue
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait(timeout=2)
+        for pipe in (child.stdout, child.stderr):
+            if pipe:
+                pipe.close()
+
+
 def output(*command):
     """Return a host tool's output. A tool that cannot be started is a common failure, not one artifact's."""
     try:
-        return subprocess.check_output(command, text=True, encoding="utf-8", errors="replace")
+        result = inspection_command(command, text=True, encoding="utf-8", errors="replace")
+        result.check_returncode()
+        return result.stdout
     except OSError as error:
         raise CommonError(f"cannot run host tool {command[0]}: {error}") from error
 
@@ -307,7 +334,7 @@ def readelf(target, options, *, purpose, artifact=None, fd=None):
             "GNU readelf does not list a required inspection option in --help", *details,
             f"  Missing: {', '.join(missing)}"]))
     try:
-        result = subprocess.run(command, capture_output=True, pass_fds=() if fd is None else (fd,), text=True,
+        result = inspection_command(command, capture_output=True, pass_fds=() if fd is None else (fd,), text=True,
                                 encoding="utf-8", errors="replace", env={**os.environ, "LC_ALL": "C"})
     except OSError as error:
         raise CommonError(message(["cannot run GNU readelf for ELF inspection", *details,
