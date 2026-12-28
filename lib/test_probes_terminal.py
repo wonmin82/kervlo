@@ -9,7 +9,7 @@ import sys
 import tempfile
 import time
 
-from host_tools import host_file, resolve_host_path
+from host_tools import check_host_permissions, host_file, resolve_host_path
 from source import digest
 from test_runtime import Unavailable, Unsafe, check, guard
 from test_probes_transfer import endpoint, required, user_name
@@ -50,39 +50,83 @@ def entry_capabilities(data, wide):
     return values
 
 
+def terminal_stamp(info):
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_gid, info.st_nlink,
+            info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def read_terminal(rt, root, base, entries, observed):
+    path = next(iter(entries.values()))
+    expected = observed[path]
+
+    def validate(fd=None):
+        guard(resolve_host_path(root) == base and all(host_file(alias) == target for alias, target in entries.items()),
+              "terminal database alias changed")
+        for component, stamp in observed.items():
+            guard(terminal_stamp(component.lstat()) == terminal_stamp(stamp), "terminal database path changed")
+        if fd is not None:
+            actual = os.fstat(fd)
+            check_host_permissions(path, actual)
+            guard(terminal_stamp(actual) == terminal_stamp(expected), "terminal database file changed")
+
+    rt.authorize()
+    try:
+        validate()
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except PermissionError as error:
+            validate()
+            raise Unavailable("system terminal entry inaccessible") from error
+        try:
+            validate(fd)
+            data = os.read(fd, 32769)
+            guard(len(data) == min(expected.st_size, 32769), "short terminal database read")
+            validate(fd)
+        finally:
+            os.close(fd)
+        for component, stamp in observed.items():
+            prior = rt.pinned.setdefault(component, stamp)
+            guard(terminal_stamp(prior) == terminal_stamp(stamp), "changed terminal input")
+        rt.boundary()
+        return data
+    except (ValueError, OSError) as error:
+        raise Unsafe("terminal database changed during verification") from error
+
+
 def terminal_entry(rt, term, wide):
     # Inspect the first matching directory entry only. A host curses tool
     # may silently fall through to a different compiled-in database.
+    observed = {}
+
+    def observe(component, info):
+        prior = observed.setdefault(component, info)
+        guard(terminal_stamp(prior) == terminal_stamp(info), "unstable terminal path")
+
     for directory in TERMINFO_DIRS.split(":"):
         root = Path(directory)
         try:
-            host_file(Path(directory + ".db"))
+            host_file(Path(directory + ".db"), observe=observe)
         except FileNotFoundError:
             pass
         else:
             raise Unavailable("hashed terminfo database unsupported")
-        entries = set()
+        entries = {}
         for leaf in (term[0], f"{ord(term[0]):02x}"):
             candidate = root / leaf / term
             try:
-                path = host_file(candidate)
+                path = host_file(candidate, observe=observe)
             except FileNotFoundError:
                 guard(not candidate.is_symlink(), "dangling terminal entry")
                 continue
-            base = resolve_host_path(root)
+            base = resolve_host_path(root, observe=observe)
             guard(base in (root, Path("/usr/lib/terminfo"), Path("/private/etc/terminfo"))
                   and path.is_relative_to(base), "terminal entry escaped system database")
-            entries.add(path)
+            entries[candidate] = path
         if not entries:
             continue
-        if len(entries) != 1:
+        if len({terminal_stamp(observed[path]) for path in entries.values()}) != 1:
             raise Unavailable("ambiguous terminal database layout")
-        path = entries.pop()
-        rt.authorize()
-        with path.open("rb") as stream:
-            rt.pinned[path] = os.fstat(stream.fileno())
-            data = stream.read(65537)
-        rt.boundary()
+        data = read_terminal(rt, root, base, entries, observed)
         values = entry_capabilities(data, wide)
         if values is None:
             raise Unavailable("required system terminal capabilities unavailable")

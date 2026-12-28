@@ -582,7 +582,7 @@ contract("test_runner", "run_tests", "stop.signal is None or runner_error", "Tru
 
 def confined_entry(tree):
     loop = next(n for n in tree.body if isinstance(n, ast.For))
-    return (contains(loop, "host_file(candidate)") and contains(loop, "path.is_relative_to(base)")
+    return (contains(loop, "host_file(candidate, observe=observe)") and contains(loop, "path.is_relative_to(base)")
             and branch_has(loop, "values is None",
                            "raise Unavailable('required system terminal capabilities unavailable')")
             and isinstance(loop.body[-1], ast.Return)
@@ -734,6 +734,31 @@ for field in ("outcome['receipt']", "outcome['interrupted_at'] = 'receipt'", "ou
 contract("test_runner", "prepare_tools", "'available': False", "'available': True",
          lambda tree: contains(tree, "{'name': name, 'installation': reference(None), 'available': False}")
          and branch_has(tree, "tool", "tools[name] = tool"))
+
+def terminal_descriptor(tree):
+    scope = next(n for n in tree.body if isinstance(n, ast.Try))
+    verification = next(n for n in tree.body if isinstance(n, ast.FunctionDef))
+    read = scope.body[2]
+    return (matches_statement(tree.body[3], "rt.authorize()")
+            and matches_statement(scope.body[0], "validate()")
+            and matches_statement(scope.body[1].body[0], "fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)")
+            and contains(verification, "host_file(alias) == target")
+            and contains(verification, "terminal_stamp(component.lstat()) == terminal_stamp(stamp)")
+            and contains(verification, "check_host_permissions(path, actual)")
+            and contains(verification, "terminal_stamp(actual) == terminal_stamp(expected)")
+            and matches_statement(read.body[0], "validate(fd)")
+            and matches_statement(read.body[1], "data = os.read(fd, 32769)")
+            and matches_statement(read.body[-1], "validate(fd)")
+            and matches_statement(read.finalbody[0], "os.close(fd)")
+            and contains(scope.body[3], "rt.pinned.setdefault(component, stamp)")
+            and contains(scope.body[4], "rt.boundary()"))
+
+
+for original, replacement in (("os.O_NOFOLLOW", "0"), ("os.O_NONBLOCK", "0"), ("validate(fd)\n            data", "pass\n            data"),
+                              ("host_file(alias) == target", "True"), ("terminal_stamp(component.lstat())", "terminal_stamp(stamp)"),
+                              ("check_host_permissions(path, actual)", "pass"), ("terminal_stamp(actual)", "terminal_stamp(expected)"),
+                              ("os.close(fd)", "pass"), ("rt.pinned.setdefault(component, stamp)", "stamp")):
+    contract("test_probes_terminal", "read_terminal", original, replacement, terminal_descriptor)
 
 print(f"N04: {len(keys)} registrations, 6 probes, 3 invalid registries, 1 wrong binding, "
       f"{len(controls)} guard mutations and {len(follow_up)} PR follow-up mutations")
