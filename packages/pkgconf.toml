@@ -1,0 +1,32 @@
+schema = 1
+
+[package]
+version = "3.0.11"
+
+[source]
+url = "https://github.com/pkgconf/pkgconf/releases/download/pkgconf-3.0.11/pkgconf-3.0.11.tar.xz"
+sha256 = "d0cd841bc8e55b9da888106c00dc256d05b7d1d8e5a46f4be4eb4c5125bd2dc4"
+provenance = "https://api.github.com/repos/pkgconf/pkgconf/releases/assets/749124097"
+
+[update]
+url = "https://api.github.com/repos/pkgconf/pkgconf/releases/latest"
+pattern = '^pkgconf-([0-9]+\.[0-9]+\.[0-9]+)$'
+
+[build]
+system = "autotools"
+
+[build.configure]
+disable = ["shared"]
+enable = ["static"]
+
+[[tests]]
+id = "lookup"
+level = "functional"
+probe = "cli"
+fixture = "pc-library"
+
+[[tests]]
+id = "resolution"
+level = "acceptance"
+probe = "cli"
+fixture = "pc-deps"

@@ -10,9 +10,7 @@ import sys
 import tomllib
 
 
-# The integration branch has no production TOML until N05.
-ROOT = Path("checks/examples")
-EXAMPLES = {"tmux", "libssh2", "llvm"}
+ROOT = Path("packages")
 
 
 def git(*args):
@@ -32,8 +30,8 @@ def snapshot(commit):
                 or not re.fullmatch(r"[a-z][a-z0-9-]{0,47}\.toml", path.name)):
             raise ValueError("unexpected source entry")
         sources[str(path)] = git("cat-file", "blob", oid.decode("ascii"))
-    if set(sources) != {str(ROOT / f"{name}.toml") for name in EXAMPLES}:
-        raise ValueError("expected the three complete examples from design section 4")
+    if len(sources) != 26:
+        raise ValueError("expected the complete 26-package catalog")
     return dict(sorted(sources.items()))
 
 

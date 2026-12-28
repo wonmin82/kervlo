@@ -1,0 +1,56 @@
+schema = 1
+
+[package]
+version = "1.25.0"
+
+[source]
+url = "https://ftp.gnu.org/gnu/wget/wget-1.25.0.tar.gz"
+sha256 = "766e48423e79359ea31e41db9e5c289675947a7fcf2efdcedb726ac9d0da3784"
+provenance = "https://www.mail-archive.com/info-gnu%40gnu.org/msg03333.html"
+
+[update]
+url = "https://ftp.gnu.org/gnu/wget/"
+pattern = 'wget-([0-9]+\.[0-9]+(?:\.[0-9]+)?)\.tar\.gz"'
+
+[dependencies]
+host = ["perl", "pod2man"]
+build = ["pkgconf"]
+runtime = ["openssl", "zlib", "pcre2"]
+
+[build]
+system = "autotools"
+
+[build.configure]
+with.ssl = "openssl"
+with.libssl-prefix = { dependency = "openssl" }
+with.included-regex = true
+without = ["libpsl", "metalink", "libuuid"]
+disable = ["iri", "nls"]
+
+[exports]
+bin = ["wget"]
+man = ["share/man/man1/wget.1"]
+
+[[tests]]
+id = "download"
+level = "functional"
+probe = "transfer"
+fixture = "wget-http"
+
+[[tests]]
+id = "tls"
+level = "acceptance"
+probe = "transfer"
+fixture = "wget-https"
+
+[[tests]]
+id = "ftp"
+level = "acceptance"
+probe = "transfer"
+fixture = "wget-ftp"
+
+[[tests]]
+id = "archive"
+level = "acceptance"
+probe = "transfer"
+fixture = "wget-warc"

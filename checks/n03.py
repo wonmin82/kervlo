@@ -173,6 +173,13 @@ def accepts(value, spec):
         accepts(value, child) for child in spec.get("allOf", ()))
 
 
+catalog = {}
+for path in sorted(Path("packages").glob("*.toml")):
+    check(path.is_file() and not path.is_symlink(), f"unsafe recipe: {path}")
+    catalog[path.stem] = tomllib.loads(path.read_bytes().decode("utf-8"))
+    check(accepts(catalog[path.stem], editor), f"invalid declaration: {path}")
+check(set(catalog) == {row[0] for row in contracts.values()}, "catalog and test registry disagree")
+
 examples = {p.stem: tomllib.loads(p.read_text()) for p in Path("checks/examples").glob("*.toml")}
 check(set(examples) == {"libssh2", "tmux", "llvm"}, "missing design examples")
 for package, data in examples.items():
@@ -324,8 +331,8 @@ includes("recipe", "validate_outputs", "REQUIRED_FEATURES.get(name)",
 features = literal("recipe", "REQUIRED_FEATURES")
 for name, feature in (("pcre2", "jit"), ("mc", "vfs-sftp"), ("tmux", "utf8proc")):
     check(features.get(name) == feature, f"R15 missing required {name} feature")
-    original = Path("packages", name + ".sh").read_text()
-    check(f"--enable-{feature}" in original and f"--disable-{feature}" not in original,
+    options = catalog[name]["build"]["configure"]
+    check(feature in options["enable"] and feature not in options.get("disable", []),
           f"R15 {name} feature baseline")
 includes("recipe", "validate_outputs", "REQUIRED_WITH.get(name, ())",
          'option in configure.get("with", {}) and option not in configure.get("without", ())')
@@ -351,4 +358,4 @@ for module in ("planner", "recipe"):
                 "run", "Popen", "exec", "eval", "system", "Store", "catalog", "current_plan", "metadata",
                 "write_text", "write_bytes", "mkdir", "host_platform", "openssl_directory",
             }, f"unexpected side effect in {module}")
-print(f"N03: editor schema, {len(contracts)} contracts, {len(examples)} examples, {len(controls)} negative controls")
+print(f"N03: editor schema, {len(catalog)} recipes, {len(contracts)} contracts, {len(examples)} examples, {len(controls)} negative controls")

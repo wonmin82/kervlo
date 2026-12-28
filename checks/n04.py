@@ -92,6 +92,9 @@ def sequence(module, name, *tokens):
 sequence("kervlo", "arguments", "'--all'", "add_mutually_exclusive_group", "'--functional'",
          "'--acceptance'", "new.startswith(option)", "parser.parse_args()", "args.all and args.names")
 sequence("kervlo", "main", "arguments()", "Policy.load()", "host_platform()", "prepare(", "run_build_test(")
+sequence("build_test", "run_build_test", "if request is None:", "snapshot(root, recipes.index, plan)",
+         "recipes.index.recheck()", "source_fingerprint = identity_hash(inputs)", "new_run(",
+         "if request is not None:", "request.selection()", "if request is not None:", "tests = extended(")
 sequence("test_install", "prepare", "resolve(", "selected =", "test_plan(", "for name in tests.tools",
          "if name not in primary", "snapshot(", "request.compare(")
 sequence("test_install", "snapshot", "index.source_inputs(nodes)", "engine_digests(root)")
@@ -195,6 +198,13 @@ sequence("test_runner", "run_tests", "for name in plan.targets", "os.dup(package
 sequence("test_runner", "log", "self.validate_directories()", "self.directories[package]", "save_file(")
 sequence("test_runner", "check_log", "self.validate_directories()", "self.directories[package]", "regular_file(")
 controls = [
+    ("kervlo", "main", 'Policy.load() if command == "build-test" and args.level else None'),
+    ("build_test", "run_build_test", "snapshot(root, Catalog(root), plan) == inputs"),
+    ("build_test", "run_build_test", "request.nodes if request else tuple(plan)"),
+    ("build_test", "attempt", "delivery(nodes, fingerprint)"),
+    ("test_install", "delivery", "[nodes, fingerprint]"),
+    ("test_contracts", "require_cases", '{case["level"] for case in cases} == set(LEVELS)'),
+    ("test_contracts", "require_cases", 'declared.get(key) == (fixture, level)'),
     ("test_runner", "validate_directories", "os.path.samestat(info, os.fstat(fd))"),
     ("test_runner", "validate_directories", "not root.st_mode & 0o7077"),
     ("test_runtime", "boundary", "private_root(self.fd)"),

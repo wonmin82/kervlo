@@ -1,0 +1,49 @@
+schema = 1
+
+[package]
+version = "9.2.1514"
+
+[source]
+url = "https://github.com/vim/vim/archive/refs/tags/v9.2.1514.tar.gz"
+sha256 = "64e9ac6cd9e3901dd52580ea813cb6e3ff4ae4ecb8eec02a291425777fac0a6b"
+provenance = "https://github.com/Homebrew/homebrew-core/blob/875183f3fc353f8490960ce84e6544f005b7bb38/Formula/v/vim.rb"
+
+[update]
+url = "https://api.github.com/repos/vim/vim/tags"
+pattern = '(?m)^v([0-9]+\.[0-9]+\.[0-9]+)$'
+
+[dependencies]
+host = ["perl"]
+build = ["pkgconf"]
+runtime = ["ncurses", "lua"]
+external = ["python-embed"]
+
+[[requirements.optional_interpreters]]
+script = "share/vim/vim92/tools/vim132"
+interpreter = "/bin/csh"
+
+[build]
+system = "autotools"
+profile = "vim"
+
+[exports]
+bin = ["vim", "vimdiff"]
+man = ["share/man/man1/vim.1", "share/man/man1/vimdiff.1"]
+
+[[tests]]
+id = "edit"
+level = "functional"
+probe = "cli"
+fixture = "vim-batch"
+
+[[tests]]
+id = "embed"
+level = "acceptance"
+probe = "cli"
+fixture = "vim-embed"
+
+[[tests]]
+id = "diff"
+level = "acceptance"
+probe = "cli"
+fixture = "vim-diff"

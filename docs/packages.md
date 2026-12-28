@@ -1,6 +1,6 @@
 # Packages and source pins
 
-**Epic #9 integration branch.** Existing stores are rejected. Preserve them unchanged and use a separate safe HOME for fresh installations. The Bash catalog remains in use. See the [N01 contracts and static evidence](n01-evidence.md) before using the baseline examples below.
+**Epic #9 integration branch.** All 26 packages use TOML. See the [static evidence](n05-evidence.md) and [package comparison](n05-parity.md). Qualification remains pending. Use Python 3.11+ and a separate private HOME for a fresh store. Leave older stores with their original checkout and interpreter.
 
 Recipe declarations under [packages](../packages/) are the inventory of versions, SHA-256 values, dependencies and exports. Installations require reviewed pins and checksum every source, including previously cached archives. Review the release and archive type before changing a pin. Keep the release URL, digest and exact version references together in the same change.
 
@@ -14,7 +14,7 @@ Kervlo checks pinned SHA-256 digests at installation and on cache reuse. Maintai
 
 ### Verify the Android Repo release pin
 
-The [official 2.65 release](https://gerrit.googlesource.com/git-repo/+/refs/tags/v2.65) identifies the version. The exact [launcher](https://storage.googleapis.com/git-repo-downloads/repo-2.65) and [detached signature](https://storage.googleapis.com/git-repo-downloads/repo-2.65.asc) are published by Google. The current pin in [repo.sh](../packages/repo.sh) comes from a [fixed /e/OS image revision](https://gitlab.e.foundation/e/os/docker-lineage-cicd/-/blob/d7edbf2cdc98be2acfadcaec53759dc7ab5513ba/Dockerfile.community). This records the expected checksum for the exact URL. Maintainer OpenPGP verification of the exact launcher bytes passed on 2026-12-15. See the [Repo 2.65 maintainer verification record](#repo-265-maintainer-verification-record).
+The [official 2.65 release](https://gerrit.googlesource.com/git-repo/+/refs/tags/v2.65) identifies the version. The exact [launcher](https://storage.googleapis.com/git-repo-downloads/repo-2.65) and [detached signature](https://storage.googleapis.com/git-repo-downloads/repo-2.65.asc) are published by Google. The current pin in [repo.toml](../packages/repo.toml) comes from a [fixed /e/OS image revision](https://gitlab.e.foundation/e/os/docker-lineage-cicd/-/blob/d7edbf2cdc98be2acfadcaec53759dc7ab5513ba/Dockerfile.community). This records the expected checksum for the exact URL. Maintainer OpenPGP verification of the exact launcher bytes passed on 2026-12-15. See the [Repo 2.65 maintainer verification record](#repo-265-maintainer-verification-record).
 
 When approving a new pin, confirm the signed release and full trusted fingerprint in Google's [AOSP signing instructions](https://source.android.com/docs/setup/start/requirements). Use that published fingerprint as the trust anchor when obtaining the public key. A keyserver is a delivery mechanism. Stop and investigate any disagreement in version, fingerprint, signature or digest.
 
@@ -25,7 +25,11 @@ Run this procedure as a maintainer with existing tools in a separate, authorized
     set -eu
     umask 077
     expected_signer=8BB9AD793E8E6153AF0F9A4416530D5E920F5C65
-    expected_sha=$(sed -n 's/^sha256=//p' packages/repo.sh)
+    expected_sha=$("${KERVLO_PYTHON:-python3}" -I -S -B -c '
+import tomllib
+with open("packages/repo.toml", "rb") as stream:
+    print(tomllib.load(stream)["source"]["sha256"])
+')
     verify_dir=$(mktemp -d)
     mkdir "$verify_dir/gnupg"
     gpg --homedir "$verify_dir/gnupg" --batch --recv-keys "$expected_signer"
@@ -72,7 +76,7 @@ The values below come from the maintainer verification that the user ran and rep
 | RSA | `A34A13BE8E76BFF46A0C022DA2E75A824AAB9624` | SHA-512 |
 | EdDSA | `E1F9040D7A3F6DAFAC897CD3D3B95DA243E48A39` | SHA-512 |
 
-All three signatures chain to the trusted primary key. The DSA signing key is the primary key itself, and the RSA and EdDSA signing keys are bound to that primary key. The isolated keyring reported `TRUST_UNDEFINED`. That status reflects the keyring's trust database rather than the signature check. The primary fingerprint matched the one published in Google's AOSP instructions, which is the trust anchor for this procedure, so the warning is not a verification failure. The SHA-256 of the downloaded launcher equals the pin in [repo.sh](../packages/repo.sh).
+All three signatures chain to the trusted primary key. The DSA signing key is the primary key itself, and the RSA and EdDSA signing keys are bound to that primary key. The isolated keyring reported `TRUST_UNDEFINED`. That status reflects the keyring's trust database rather than the signature check. The primary fingerprint matched the one published in Google's AOSP instructions, which is the trust anchor for this procedure, so the warning is not a verification failure. The SHA-256 of the downloaded launcher equals the pin in [repo.toml](../packages/repo.toml).
 
 This record satisfies the R70 maintainer signature evidence for the Repo 2.65 pin under approved decision C01. The recipe version, URL, SHA-256, runtime dependencies, metadata schema, historical `signature` identity field and verification logic are unchanged. Installation still checks only the pinned SHA-256 and does not require GnuPG. Repo installation and execution, and the client's own verification during initialization and updates, are separate runtime acceptance items that remain pending.
 
@@ -178,11 +182,13 @@ The pinned OpenMP build and driver sources define the runtime and header directo
 
 ## Add or update a recipe
 
-Create a trusted Bash file named after the package in `packages/`. Set `version`, `url`, `sha256`, `provenance`, `adapter`, `upstream` and a regular expression `tag_pattern` with a single version capture. Declare package names in `build` and `runtime`, additional system executables in `host`, and public entries in `bin`, `man` and optional `helpers`. A build-only tool must provide `bin/NAME` and is linked into the worker PATH after verification. A `wrappers` entry may select a binary export that needs an exec wrapper. The wrapper preserves arguments and invokes that exact build and command name. Private recipes leave the export arrays empty. A recipe can declare the minimum host Python version with `python_min`.
+Use one non-executable UTF-8 TOML 1.0 file in `packages/NAME.toml`. Names must match `[a-z][a-z0-9-]{0,47}` in full. Start with integer `schema = 1`. See [tmux](../packages/tmux.toml), [libssh2](../packages/libssh2.toml) and [LLVM](../packages/llvm.toml). Match the [editor schema](../schemas/recipe-v1.schema.json) and the stricter semantic checks. Keep the package version as a string. Record the exact HTTPS source, lowercase SHA-256, provenance and update URL with a single-capture version pattern. A disabled package needs a specific single-line reason and may omit an unknown digest. Declare ordered patch basenames under `source.patches` and track the files under `patches/NAME/VERSION/`.
 
-Use `external=(python)` for a generated `bin/NAME` launcher which execs the selected host Python, `external=(python-embed)` for a required shared Vim-style CPython ABI, or `external=(perl)` with `perl_min` for Git's system Perl helpers. A tool needed during both build and runtime can have a build declaration in addition to its external runtime declaration. Keep managed runtime dependencies in `runtime` and leave build-only tools in `build`. [Git's Perl requirements](https://github.com/git/git/blob/v2.56.1/INSTALL).
+Declare host commands, managed build tools providing `bin/NAME`, managed runtime dependencies and external interpreter requirements separately. Git needs host Perl and external Perl with `requirements.perl_min`. Meson and Repo use external Python, Vim uses `python-embed`. Reserve public bin, manual, wrapper and helper entries for intended exports. The engine supplies prefixes, staging paths, tool selection and command arguments through registered systems and profiles. Only supported positive configure options can reference a direct runtime prefix. Never add executable code or command strings to a recipe.
 
-Use common Make, Autotools and CMake adapters where their supported options apply. `recipe_prepare` can set adapter arguments, `recipe_build` implements bootstrap, custom and script adapters, and `recipe_finish` can arrange selected resources in the staged image. The engine supplies the source location, final prefix, DESTDIR and staging image. Put tracked patch files under `patches/NAME/VERSION/` and declare their basenames in patch order. Before extraction, the engine validates the archive namespace, case and Unicode collisions, types, modes, and final link targets. It creates directories and regular files first. Tar hard links resolve from the archive root and copy a verified regular payload. Symbolic links resolve relative to their parent and are created last. Dangling, cyclic and escaping links, entries below links, and device or other special files are rejected.
+Apply common values, then OS and then architecture overrides. An omitted array inherits its value, an explicit array replaces it and permitted `append_` fields extend it. Platform cases use only `append_tests`. Declare unique IDs and registered probes, fixtures, outcomes and test tools at both functional and acceptance levels. New behaviors require engine and static checker review. Check `kervlo recipe validate --all` and `kervlo plan NAME --json` offline in a separately authorized environment. Review the complete source inventory on Python 3.11 and the latest Python before release as described in [N05](n05-evidence.md). Update pinned comparisons explicitly when approving later catalog changes.
+
+Before extraction, the engine validates the archive namespace, case and Unicode collisions, types, modes, and final link targets. It creates directories and regular files first. Tar hard links resolve from the archive root and copy a verified regular payload. Symbolic links resolve relative to their parent and are created last. Dangling, cyclic and escaping links, entries below links, and device or other special files are rejected.
 
 Recheck the entire affected dependency graph when a pin changes. Upstream state read by `check` is metadata. It cannot change the committed pin or execute a recipe update.
 
@@ -201,18 +207,18 @@ The field is empty by default. Use canonical, portable file paths and one colon 
 | ID | Implementation or evidence |
 | --- | --- |
 | P2-01 | Bash entry point, native host detection, `doctor`, bootstrap and host requirements in `bin/kervlo`, `lib/kervlo.py`, and [usage](usage.md) |
-| P2-02 | Bash package declarations and worker in `packages/` and `lib/build.sh` |
+| P2-02 | TOML declarations in `packages/` and validation in `lib/recipe.py` |
 | P2-03 | HTTPS, cache verification, archive rules, source pins and patch handling in `lib/source.py`, `lib/kervlo.py` and the source provenance section above. |
 | P2-04 | Exact DAG, build identities, persisted build and runtime edges in `lib/kervlo.py` and `lib/store.py` |
-| P2-05 | Build environment, tool PATH, CMake and pkg-config controls in `lib/kervlo.py`, `lib/build.sh` and recipe flags |
-| P2-06 | Make, Autotools, CMake, bootstrap and package-specific adapters in `lib/build.sh` and `packages/` |
+| P2-05 | Build environment, tool PATH, CMake and pkg-config controls in `lib/kervlo.py`, `lib/adapters.py` and recipe flags |
+| P2-06 | Make, Autotools, CMake, bootstrap and package-specific adapters in `lib/adapters.py` and `lib/build_profiles.py` |
 | P2-07 | Owned store, identity and inventory verification, staged publication in `lib/store.py` and `lib/kervlo.py` |
 | P2-08 | Native binary architecture, loader and temporary path inspection in `lib/audit.py`, declared host runtime verification in `lib/host_tools.py` |
-| P2-09 | Export and conflict checks, profile switch and MC helper in `lib/store.py` and `packages/mc.sh` |
+| P2-09 | Export and conflict checks, profile switch and MC helper in `lib/store.py` and `packages/mc.toml` |
 | P2-10 | Lifecycle, lock, recovery and rollback retention in `lib/kervlo.py` and `lib/store.py` |
 | P2-11 | CLI argument handling, installation and command contracts in `bin/kervlo`, `lib/kervlo.py` and [usage](usage.md). The `shellenv` interface from Issue #3 uses `lib/kervlo.py` and `lib/store.py`; see its [design record](implementation-plan.md#shell-environment-interface-issue-3). |
 | P2-12 | CMake, Ninja and private dependency recipes in `packages/` |
-| P2-13 | LLVM's three-stage recipe in `packages/llvm.sh` |
+| P2-13 | LLVM's three-stage recipe in `packages/llvm.toml` |
 | P2-14 | Tool recipes in `packages/`. PCRE2 rules, Vim scripting, tmux UTF-8 support and selected LLVM features are restored. |
 | P2-15 | Ownership, links, deletion boundaries, interruption handling and recovery across the engine libraries |
 | P2-16 | [README](../README.md), [usage](usage.md), and this guide |

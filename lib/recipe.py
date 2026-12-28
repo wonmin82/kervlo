@@ -231,6 +231,16 @@ def effective_plan(name, data, target, digest, patches, extra_target="", registr
             and build["env"].get("CFLAGS") == ["-fPIC"], "build.env: unsupported flag scope")
     require("make_dir" not in build or name == "gettext", "build.make_dir: unsupported directory")
     require("source_dir" not in build or name in ("zstd", "llvm"), "build.source_dir: unsupported directory")
+    if name in ("zlib", "ncurses"):
+        require("env" in build, "build.env.CFLAGS: PIC declaration required")
+    if name in ("vim", "zlib"):
+        require("configure" not in build, "build.configure: owned by profile")
+    if name == "vim":
+        require(optional, "requirements.optional_interpreters: missing private csh script")
+    if name == "gettext":
+        require("make_dir" in build, "build.make_dir: missing runtime subdirectory")
+    if name == "zstd":
+        require("source_dir" in build, "build.source_dir: missing CMake directory")
     if name == "llvm":
         options = build.get("options", {})
         require(build.get("source_dir") == "llvm" and options.get("projects") == ENUMS["project"]
@@ -311,7 +321,7 @@ OUTPUT_DEFINES = {
     "cppcheck": {"HAVE_RULES": True, "BUILD_CLI": True},
     "expat": {"EXPAT_SHARED_LIBS": True},
     "utf8proc": {"BUILD_SHARED_LIBS": True},
-    "zstd": {"ZSTD_BUILD_STATIC": True, "ZSTD_BUILD_SHARED": False},
+    "zstd": {"ZSTD_BUILD_STATIC": True, "ZSTD_BUILD_SHARED": False, "CMAKE_POSITION_INDEPENDENT_CODE": True},
 }
 # Values and direct dependency references are constrained by the typed with table.
 REQUIRED_WITH = {
@@ -351,8 +361,16 @@ def validate_inputs(name, config):
     for role, names in INPUTS.get(name, {}).items():
         for item in names:
             require(item in deps[role], f"dependencies.{role}: missing {item}")
+    patch = {"git": "cargo-worker.patch", "ninja": "bootstrap-jobs.patch"}.get(name)
+    if patch:
+        require(patch in config["source"].get("patches", ()), f"source.patches: missing {patch}")
+    if name == "git":
+        require(config["exports"]["man"], "exports.man: Git manuals required")
     if name == "git" and config["exports"]["man"]:
         require(config["source"].get("extra"), "source.extra[0]: Git manuals require an auxiliary archive")
+        require(len(config["source"]["extra"]) == 1, "source.extra: expected one Git manual archive")
+    else:
+        require(not config["source"].get("extra"), "source.extra: unsupported auxiliary archive")
     if name == "mc":
         require("kervlo-mc-wrapper-path" in config["exports"]["helpers"], "exports.helpers: missing MC helper")
     requirements = config["requirements"]

@@ -81,12 +81,12 @@ def prepare(root, host, args, policy, extra_target, audit):
 
 
 @contextlib.contextmanager
-def delivery(request):
+def delivery(nodes, fingerprint):
     """One anonymous socket per child. No filesystem name, shared log or global mailbox."""
     parent, child = socket.socketpair()
     with parent, child:
         parent.settimeout(2)
-        message = [request.nodes, identity_hash(request.inputs)] if request else None
+        message = [nodes, fingerprint]
         parent.sendall(json.dumps(message).encode("ascii"))
         parent.shutdown(socket.SHUT_WR)
         yield parent, child
@@ -116,9 +116,6 @@ class Child:
         message = receive(channel, 65536)
         self.sent = False
         self.integrity_failed = False
-        self.nodes = None
-        if message is None:
-            return  # Installation-only request, count builds without a test plan.
         require(isinstance(message, list) and len(message) == 2, "invalid test request")
         self.nodes, self.digest = message
         require(isinstance(self.nodes, list) and name in self.nodes, "unexpected test child")
@@ -126,8 +123,6 @@ class Child:
             token(NAME, item, "test input")
 
     def compare(self):
-        if self.nodes is None:
-            return
         require(not self.integrity_failed, "test input integrity already lost")
         try:
             current = snapshot(self.root, Catalog(self.root), self.nodes)

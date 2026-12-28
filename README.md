@@ -1,6 +1,6 @@
 # Kervlo
 
-**Epic #9 integration branch.** Existing stores are rejected. Preserve them unchanged and use a separate safe HOME for fresh installations. The Bash catalog remains in use. See the [N01 contracts and static evidence](docs/n01-evidence.md) before using the baseline examples below.
+**Epic #9 integration branch.** All 26 packages use TOML. See the [static evidence](docs/n05-evidence.md) and [package comparison](docs/n05-parity.md). Qualification remains pending. Use Python 3.11+ and a separate private HOME for a fresh store. Leave older stores with their original checkout and interpreter.
 
 Kervlo builds reviewed source releases as an ordinary user, installs them into independent prefixes, and exposes selected commands through a local activation profile. It uses the host compiler, SDK, linker and system ABI. A single recipe catalog supplies dependency versions, and each installed build records its exact dependency build IDs.
 

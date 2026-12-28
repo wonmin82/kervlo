@@ -1,0 +1,48 @@
+schema = 1
+
+[package]
+version = "2.90.2"
+
+[source]
+url = "https://download.gnome.org/sources/glib/2.90/glib-2.90.2.tar.xz"
+sha256 = "edf473b4f5ee70a31d2410622ee605dc4a2c8c46dbc0ec53c9abbaf3960232fd"
+provenance = "https://download.gnome.org/sources/glib/2.90/glib-2.90.2.sha256sum"
+
+[update]
+url = "https://gitlab.gnome.org/api/v4/projects/GNOME%2Fglib/repository/tags?per_page=30"
+pattern = '(?m)^([0-9]+\.[0-9]*[02468]\.[0-9]+)$'
+
+[dependencies]
+build = ["meson", "ninja", "pkgconf"]
+runtime = ["pcre2", "libffi", "zlib", "gettext"]
+
+[build]
+system = "meson"
+generator = "ninja"
+buildtype = "release"
+default_library = "shared"
+
+[build.options]
+tests = false
+nls = "disabled"
+documentation = false
+man-pages = "disabled"
+introspection = "disabled"
+selinux = "disabled"
+libmount = "disabled"
+libelf = "disabled"
+dtrace = "disabled"
+systemtap = "disabled"
+sysprof = "disabled"
+
+[[tests]]
+id = "hash"
+level = "functional"
+probe = "consumer"
+fixture = "glib-hash"
+
+[[tests]]
+id = "events"
+level = "acceptance"
+probe = "consumer"
+fixture = "glib-signals"

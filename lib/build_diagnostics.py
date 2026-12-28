@@ -26,8 +26,6 @@ MAX_BYTES = 16 * 1024 * 1024
 MAX_ENTRIES = 150_000
 MAX_DEPTH = 24
 MAX_METADATA = 128 * 1024
-CHECKPOINT_DIR = ".kervlo-diagnostics"
-CHECKPOINT_LIMIT = 32
 CHECKPOINT_BYTES = 24 * 1024
 CONFIG_FILES = {"config.log", "CMakeCache.txt", "CMakeConfigureLog.yaml", "CMakeError.log", "CMakeOutput.log",
                 "meson-log.txt", "intro-buildoptions.json"}
@@ -242,7 +240,7 @@ class WorkEvidence:
                     self.warn(error)
             if len(self.files) < MAX_FILES and self.bytes < MAX_BYTES:
                 self.scan(fd, Path("work"), [MAX_ENTRIES],
-                          skip=(*roots, "home", "tmp", "tools", "bootstrap-1", "bootstrap-2", CHECKPOINT_DIR))
+                          skip=(*roots, "home", "tmp", "tools", "bootstrap-1", "bootstrap-2"))
             require(same_directory(work, fd), f"diagnostic workspace changed: {work}")
 
 
@@ -284,6 +282,7 @@ class FailureDiagnostics:
         self.build = None
         self.phase = None
         self.environment = None
+        self.last_command = None
         self.identity = {}
         self.audit_info = None
         self.captured = False
@@ -322,6 +321,7 @@ class FailureDiagnostics:
         if build is not UNCHANGED:
             if build != self.build or build is None:
                 self.environment = None
+                self.last_command = None
                 self.identity = {}
                 self.audit_info = None
                 self.search_roots = ()
@@ -344,16 +344,17 @@ class FailureDiagnostics:
                     "compile_applies": settings.jobs_source != "not applicable",
                     "link_applies": settings.link_source != "not applicable", "warnings": settings.warnings}
 
-    def prepare_worker(self, work, env):
+    def checkpoint(self, operation, output, environment):
         if self.fd is None:
             return
+        self.last_command = None
         try:
-            with opened_scratch(work, "work") as (_, fd, _, _):
-                with child_directory(fd, CHECKPOINT_DIR, create=True, private=True):
-                    pass
-            env["KERVLO_BUILD_CHECKPOINT"] = "1"
+            value = {"phase": operation, "build_directory": str(output),
+                     "environment": {key: environment[key][:2048] for key in WORKER_KEYS if key in environment}}
+            require(len(json_payload(value)) <= CHECKPOINT_BYTES, "worker checkpoint exceeds size limit")
+            self.last_command = value
         except ERRORS as error:
-            self.warnings.append(f"worker checkpoints unavailable: {error}")
+            self.warnings.append(f"worker checkpoint unavailable: {error}")
 
     def note_audit(self, inspector, image, error):
         if self.fd is None:
@@ -414,12 +415,7 @@ class FailureDiagnostics:
         with child_directory(self.fd, self.request[0], create=True, private=True) as fd:
             evidence = WorkEvidence(fd, self.warnings)
             interrupted = isinstance(error, KeyboardInterrupt)
-            checkpoint = None
             if expected is not None and not interrupted:
-                try:
-                    checkpoint = last_checkpoint(work, expected)
-                except ERRORS as problem:
-                    evidence.warn(f"worker checkpoint unavailable: {problem}")
                 try:
                     evidence.collect(work, expected, self.search_roots)
                 except ERRORS as problem:
@@ -443,7 +439,7 @@ class FailureDiagnostics:
                         "failed_build": None if isinstance(error, CommonError) else self.build,
                         "returncode": getattr(error, "returncode", 130 if interrupted else 1),
                         "error": str(error)[:4096] or "interrupted", "build_context": self.identity,
-                        "worker_launch_environment": self.environment, "worker_checkpoint": checkpoint}
+                        "worker_launch_environment": self.environment, "worker_checkpoint": self.last_command}
             payload = json_payload(metadata)
             require(len(payload) <= MAX_METADATA, "diagnostic metadata exceeds size limit")
             self.validate(self.fd)
@@ -498,48 +494,3 @@ def diagnostic_result(fd, name, *, interrupted=False):
         result.update(status="partial" if interrupted and result["directory"] else "failed",
                       warnings=[redact(str(error))[:1024]])
     return result
-
-
-def last_checkpoint(work, expected):
-    with opened_scratch(work, "work", expected) as (_, fd, _, _):
-        try:
-            os.stat(CHECKPOINT_DIR, follow_symlinks=False, dir_fd=fd)
-        except FileNotFoundError:
-            return None
-        with child_directory(fd, CHECKPOINT_DIR, private=True) as checkpoints:
-            for number in range(CHECKPOINT_LIMIT, 0, -1):
-                try:
-                    with regular_file(checkpoints, f"{number}.json") as stream:
-                        data = stream.read(CHECKPOINT_BYTES + 1)
-                except FileNotFoundError:
-                    continue
-                require(len(data) <= CHECKPOINT_BYTES, "worker checkpoint exceeds size limit")
-                value = json.loads(data)
-                require(isinstance(value, dict) and value.get("phase") in
-                        ("prepare", "configure", "build", "install", "recipe", "finish")
-                        and isinstance(value.get("environment"), dict), "invalid worker checkpoint")
-                return {"phase": value["phase"], "build_directory": value.get("build_directory"),
-                        "environment": {key: value["environment"][key] for key in WORKER_KEYS
-                                        if isinstance(value["environment"].get(key), str)}}
-    return None
-
-
-def write_checkpoint(number, phase, output):
-    if not number.isascii() or not number.isdecimal() or len(number) > 2 or not 1 <= int(number) <= CHECKPOINT_LIMIT:
-        return
-    work = Path(os.environ["KERVLO_WORK"])
-    require(work.is_absolute(), "invalid worker checkpoint workspace")
-    environment = {key: os.environ[key][:2048] for key in WORKER_KEYS if key in os.environ}
-    payload = json_payload({"phase": phase, "build_directory": output, "environment": environment})
-    require(len(payload) <= CHECKPOINT_BYTES, "worker checkpoint exceeds size limit")
-    with opened_scratch(work, "work") as (_, fd, _, _):
-        with child_directory(fd, CHECKPOINT_DIR, private=True) as checkpoints:
-            save_file(checkpoints, f"{number}.json", payload)
-
-
-if __name__ == "__main__":
-    try:
-        write_checkpoint(*sys.argv[1:])
-    except (KeyError, *ERRORS) as error:
-        print_diagnostic_error(str(error))
-        sys.exit(1)

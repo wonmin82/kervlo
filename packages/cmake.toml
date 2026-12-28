@@ -1,0 +1,42 @@
+schema = 1
+
+[package]
+version = "4.5.1"
+
+[source]
+url = "https://github.com/Kitware/CMake/releases/download/v4.5.1/cmake-4.5.1.tar.gz"
+sha256 = "a79bf33cbe05686fdf79c2bbbcfe5e8e62ad16d3d540fa737cbedfeed41fb69e"
+provenance = "https://github.com/Kitware/CMake/releases/download/v4.5.1/cmake-4.5.1-SHA-256.txt"
+
+[update]
+url = "https://api.github.com/repos/Kitware/CMake/releases/latest"
+pattern = '^v([0-9]+\.[0-9]+\.[0-9]+)$'
+
+[dependencies]
+host = ["make"]
+runtime = ["openssl"]
+
+[build]
+system = "bootstrap"
+profile = "cmake-bootstrap"
+
+[exports]
+bin = ["cmake", "ctest", "cpack"]
+
+[[tests]]
+id = "build"
+level = "functional"
+probe = "project"
+fixture = "cmake-c"
+
+[[tests]]
+id = "package"
+level = "acceptance"
+probe = "project"
+fixture = "cmake-tools"
+
+[[tests]]
+id = "https"
+level = "acceptance"
+probe = "transfer"
+fixture = "cmake-https"

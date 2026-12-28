@@ -1,0 +1,32 @@
+schema = 1
+
+[package]
+version = "10.49"
+
+[source]
+url = "https://github.com/PCRE2Project/pcre2/releases/download/pcre2-10.49/pcre2-10.49.tar.gz"
+sha256 = "929f0b20e62879252a15886b06c89f1edef61a363cbd5826fb041080a5e557ae"
+provenance = "https://api.github.com/repos/PCRE2Project/pcre2/releases/assets/595404214"
+
+[update]
+url = "https://api.github.com/repos/PCRE2Project/pcre2/releases/latest"
+pattern = '^pcre2-([0-9]+\.[0-9]+)$'
+
+[build]
+system = "autotools"
+
+[build.configure]
+enable = ["jit", "shared"]
+disable = ["pcre2grep-libz", "pcre2grep-libbz2", "pcre2test-libreadline", "pcre2test-libedit"]
+
+[[tests]]
+id = "match"
+level = "functional"
+probe = "consumer"
+fixture = "pcre2-match"
+
+[[tests]]
+id = "jit"
+level = "acceptance"
+probe = "consumer"
+fixture = "pcre2-jit"
