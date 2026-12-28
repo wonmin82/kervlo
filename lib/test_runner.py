@@ -511,7 +511,9 @@ def execute(runtime, declaration):
 def failure(error):
     # Report only registered diagnostics. Avoid copying command output,
     # policy values, paths from OSError, or arbitrary parser exceptions.
-    if type(error) in (Mismatch, Unavailable, TimeoutError, Unsafe, Denied):
+    if type(error) is TimeoutError and error.args == ("case deadline exceeded",):
+        return "case deadline exceeded"
+    if type(error) in (Mismatch, Unavailable, Unsafe, Denied):
         return redact(str(error))[:256] or type(error).__name__
     return type(error).__name__
 

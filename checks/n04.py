@@ -703,12 +703,37 @@ contract("test_runner", "remember_failure", "reason not in errors", "True",
          and matches_statement(tree.body[-1], "return errors[0]"))
 contract("test_runner", "fail", "remember_failure(self.errors, reason)", "reason",
          lambda tree: matches_statement(tree.body[0], "self.error = remember_failure(self.errors, reason)"))
-contract("build_test", "extended", "remember_failure(report['runner_errors'], reason)", "str(error)",
-         lambda tree: any(isinstance(n, ast.Try) and matches_statement(n.body[0], "validate_all()")
-                          and matches_statement(n.handlers[0].body[0], "report['success'] = False")
-                          and matches_statement(n.handlers[0].body[-1],
-                                                "report['runner_error'] = remember_failure(report['runner_errors'], reason)")
-                          for n in tree.body))
+contract("build_test", "validation_failure", "remember_failure(report['runner_errors'], reason)", "str(error)",
+         lambda tree: matches_statement(tree.body[0], "report['success'] = False")
+         and matches_statement(tree.body[-1], "report['runner_error'] = remember_failure(report['runner_errors'], reason)"))
+for owner, report, validator in (("extended", "report", "validate_all()"), ("run_build_test", "tests", "validate_run()")):
+    call = f"validation_failure({report}, error)"
+    contract("build_test", owner, call, "pass",
+             lambda tree: any(isinstance(n, ast.Try) and matches_statement(n.body[0], validator)
+                              and any(ast.unparse(h.type) == "RUN_ERRORS" and contains(h, call)
+                                      for h in n.handlers) for n in ast.walk(tree)))
+
+contract("test_runner", "failure", "error.args == ('case deadline exceeded',)", "True",
+         lambda tree: branch_has(tree, "type(error) is TimeoutError and error.args == ('case deadline exceeded',)",
+                                 "return 'case deadline exceeded'")
+         and matches_statement(tree.body[-1], "return type(error).__name__"))
+
+def auxiliary_outcome(tree):
+    fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "install_aux")
+    return (branch_has(fn, "result.get('receipt_status') == 'PASS'",
+                       "outcome['receipt'] = dict(build_id=result['build'][2], version=result['version'], prefix=result['prefix'])")
+            and branch_has(fn, "result.get('receipt_status') == 'INTERRUPTED'", "outcome['interrupted_at'] = 'receipt'")
+            and any(isinstance(n, ast.Try) and contains(n, "audited(path / 'home', result['build'], 'auxiliary')")
+                    and ast.unparse(n.handlers[0].type) == "KeyboardInterrupt"
+                    and matches_statement(n.handlers[0].body[0], "outcome['interrupted_at'] = 'audit'")
+                    and isinstance(n.handlers[0].body[-1], ast.Raise) for n in fn.body))
+
+
+for field in ("outcome['receipt']", "outcome['interrupted_at'] = 'receipt'", "outcome['interrupted_at'] = 'audit'"):
+    contract("build_test", "extended", field, "ignored", auxiliary_outcome)
+contract("test_runner", "prepare_tools", "'available': False", "'available': True",
+         lambda tree: contains(tree, "{'name': name, 'installation': reference(None), 'available': False}")
+         and branch_has(tree, "tool", "tools[name] = tool"))
 
 print(f"N04: {len(keys)} registrations, 6 probes, 3 invalid registries, 1 wrong binding, "
       f"{len(controls)} guard mutations and {len(follow_up)} PR follow-up mutations")

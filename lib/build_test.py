@@ -763,9 +763,19 @@ def run_build_test(root, home, host, args, overrides, recipes, plan, excluded, h
             try:
                 validate_run()
             except RUN_ERRORS as error:
-                runner_error = runner_error or str(error)
+                if request is not None:
+                    validation_failure(tests, error)
+                    runner_error = runner_error or tests["runner_error"]
+                else:
+                    runner_error = runner_error or str(error)
             return finalize_run(run, run_fd, initial, results, started, runner_error, stop,
                                 validate if runner_error else validate_run)
+
+
+def validation_failure(report, error):
+    report["success"] = False
+    reason = "final test validation failed: " + type(error).__name__
+    report["runner_error"] = remember_failure(report["runner_errors"], reason)
 
 
 def extended(root, home, host, run, run_fd, validate, storage, compare, request, results,
@@ -870,7 +880,5 @@ def extended(root, home, host, run, run_fd, validate, storage, compare, request,
     try:
         validate_all()
     except RUN_ERRORS as error:
-        report["success"] = False
-        reason = "final test validation failed: " + type(error).__name__
-        report["runner_error"] = remember_failure(report["runner_errors"], reason)
+        validation_failure(report, error)
     return report
