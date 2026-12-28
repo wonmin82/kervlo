@@ -359,17 +359,7 @@ class FailureDiagnostics:
         if self.fd is None:
             return
         relative, rule = inspector.subject
-        message = str(error)[:4096]
-        failed_check = next((name for prefix, name in (
-            ("unexpected ELF architecture:", "elf_architecture"),
-            ("unexpected ELF interpreter:", "elf_interpreter"),
-            ("unsupported ELF loader hook:", "elf_loader_hook"),
-            ("unapproved i386 target ABI dependency", "i386_dependency_allowlist"),
-        ) if message.startswith(prefix)), rule)
-        details = {"rule": failed_check, "inspection": rule, "path": relative.as_posix() if relative else None,
-                   "error": message, "host_architecture": inspector.arch, "observed_architecture": None}
-        if rule in {"llvm_i386_crt", "llvm_i386_shared", "elf", "mach_o"}:
-            details["expected_architecture"] = "i386" if rule.startswith("llvm_i386_") else inspector.arch
+        details = dict(error.details)
         self.audit_info = details
         if relative is None or rule not in {"elf", "mach_o", "llvm_i386_crt", "llvm_i386_shared"}:
             return

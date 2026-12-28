@@ -15,9 +15,10 @@ import sysconfig
 import tarfile
 from pathlib import Path
 
+from apple_server import select_server
 from adapters import Command, before_command, check_openssl_directory, commands
-from engine import BuildContext, BuildIdentity, Paths, Profile, current_plan, current_recipe, freeze, providers
-from audit import (LLVM_TARGET_READELF, READELF_REQUIRED, Audit, check_readelf, llvm_target_audit, output,
+from engine import LLVM_STAGES, BuildContext, BuildIdentity, Paths, Profile, current_plan, current_recipe, freeze, providers
+from audit import (LLVM_TARGET_READELF, READELF_REQUIRED, Audit, VerifiedBuild, audit_policy, check_readelf, output,
                    readelf_common, readelf_missing, readelf_tool)
 from build_diagnostics import ERRORS as DIAGNOSTIC_ERRORS, UNCHANGED, FailureDiagnostics, redact
 from build_test import run_build_test
@@ -26,6 +27,7 @@ from host_tools import (SYSTEM_PATH, capture_runtime, check_fingerprint, checked
                         host_directory, host_file,
                         openssl_directory, perl_version, probe, python_library,
                         runtime_context, verify_external)
+from llvm_profile import driver_configs, finish_stage
 from removal import PRIVATE_NOTICE, clean, exact_build, release_history, remove_installations, select_exact
 from resources import DEFAULT_LINK_JOBS, MAX_JOBS, detect_resources, parallelism, print_parallelism
 from rust_tools import RUST_TOOLS, check_cargo_config, rust_toolchain
@@ -619,6 +621,7 @@ class Builder:
         self.headers = {}
         self.plan = {}
         self.verified = set()
+        self.servers = {}
 
     def plan_roots(self, roots):
         """Plan exact identities for every root and dependency in one graph, dependencies first."""
@@ -763,6 +766,9 @@ class Builder:
             try:
                 self.progress.step("build_prerequisite", build, identity)
                 prepared[build] = requirements(build[0], package, self.host, self.plans[build[0]])
+                if self.plans[build[0]].host_rule == "apple-debugserver":
+                    self.servers[build] = select_server(identity["host"])
+                    print(self.servers[build].report(), file=sys.stderr)
                 for dependency in identity["build_only"]:
                     tool_build = ref(dependency)
                     if tool_build not in pending:
@@ -874,9 +880,15 @@ class Builder:
             self.progress.completed.append(build)
         self.progress.current = None
 
+    def check_server(self, build, host):
+        if self.plans[build[0]].host_rule == "apple-debugserver":
+            require(select_server(host) == self.servers.get(build),
+                    "Apple developer tools or debugserver changed after preflight")
+
     def install(self, build, tools, rust):
         identity, package = self.plan[build[0]].record(), self.plans[build[0]].recipe.declaration
         self.progress.step("runtime_requirements", build, identity)
+        self.check_server(build, identity["host"])
         verify_external(identity["external"], self.host)
         direct = [ref(list(item)) for item in identity["runtime"]]
         used = direct + [ref(list(item)) for item in identity["build_only"]]
@@ -921,19 +933,19 @@ class Builder:
         unpack.mkdir()
         source = inputs[0] if package["adapter"] == "script" else extract(inputs[0], unpack)
         plan = self.plans[build[0]]
-        self.failure.search_roots = tuple(step.output if step.final else step.name for step in plan.stages)
+        self.failure.search_roots = tuple(step.output for step in plan.stages)
         completed = {}
         dependencies = freeze({item[0]: self.store.prefix(item)
                                for item in identity["runtime"] + identity["build_only"]})
         for step in plan.stages:
             self.progress.step(f"{build[0]}/{plan.recipe.profile or plan.recipe.system}/{step.name}/setup {work}")
             self.check_inputs()
-            location = work if step.final else work / step.name
+            location = work if step.final else work / f"worker-{step.name}"
             if not step.final:
                 location.mkdir(mode=0o700)
-            logical = prefix if step.final else location / "prefix"
+            logical = prefix if step.final else work / step.private_prefix
             src = confined(source / step.source, source) if step.source else source
-            paths = Paths(location, src, location / step.output, logical, dest if step.final else location,
+            paths = Paths(location, src, work / step.output, logical, dest if step.final else location,
                           image if step.final else logical)
             compilers = {}
             if step.toolchain:
@@ -948,7 +960,9 @@ class Builder:
                             f"invalid stage compiler: {invocation}")
                     # Clang selects the C++ driver using the invocation name.
                     compilers[key.lower()] = str(invocation)
-            env = self.environment(identity, logical, runtime, location, tools, compilers)
+            env = self.environment(identity, logical, runtime, location, tools, compilers, work)
+            if step.toolchain:
+                env["LDFLAGS"] += f" -fuse-ld={env['LD']}"
             if rust:
                 env.update(CARGO_HOME=str(location / "home" / ".cargo"), CARGO_NET_OFFLINE="true",
                            RUSTC=tools["rustc"])
@@ -1006,9 +1020,11 @@ class Builder:
                 content = path.read_bytes()
                 require(not any(os.fsencode(root) in content for root in forbidden_build_roots(self.store)),
                         f"temporary path in {path}")
+        if plan.recipe.profile == "llvm-bootstrap":
+            driver_configs(context, image, verify=True)
         self.progress.step("staging_audit")
         audit = Audit(self.host, image, prefix, runtime, package_root=self.store.packages, external=identity["external"],
-                      package=build[0], optional=identity["optional_interpreters"])
+                      package=build[0], version=build[1], optional=identity["optional_interpreters"], workspace=work)
         inspect_build(audit, image, self.store, declared, failure=self.progress)
         self.progress.step("publication")
         self.store.structure()
@@ -1021,6 +1037,7 @@ class Builder:
         self.store.guard_write()
         (image / RECORD).chmod(0o400)
         check_openssl_directory(plan, identity["host"])
+        self.check_server(build, identity["host"])
         self.store.publish(image, build)
 
     def run_stage(self, context):
@@ -1033,12 +1050,25 @@ class Builder:
             operations = commands(context)
         label = f"{recipe.name}/{recipe.profile or recipe.system}/{context.stage.name}"
         self.progress.step(f"{label}/prepare {context.paths.work}")
+        bootstrap = recipe.profile == "llvm-bootstrap"
+        if bootstrap:
+            require(not plan.worker and plan.stages == LLVM_STAGES, "unregistered LLVM bootstrap")
+            context.paths.output.mkdir()
+            driver_configs(context, context.paths.output)
         for command in operations:
             self.progress.step(f"{label}/{command.operation} cwd={command.cwd} output={context.paths.output}")
             self.check_inputs()
             self.check_development_inputs(context.identity.record())
+            if bootstrap:
+                driver_configs(context, context.paths.output, verify=True)
+                if context.stage.toolchain:
+                    driver_configs(context, Path(context.environment["CC"]).parent.parent, verify=True)
+                self.check_server(context.identity.build, context.identity.record()["host"])
             before_command(context, command)
             spawn(command.argv, {**context.environment, **dict(command.environment)}, command.cwd)
+        if bootstrap:
+            self.progress.step(f"{label}/postprocess {context.paths.image}")
+            finish_stage(context)
 
     def provenance(self, identity, paths, settings, rust):
         host = identity["host"]
@@ -1077,7 +1107,7 @@ class Builder:
         sdk = {"path": host["sdk"], "version": host["sdk_version"]} if host.get("sdk") else None
         return {"tools": tools, "sdk": sdk, "jobs": settings.jobs, "link_jobs": settings.link_jobs}
 
-    def environment(self, identity, prefix, runtime, work, paths, compilers):
+    def environment(self, identity, prefix, runtime, work, paths, compilers, workspace):
         home, temporary, tools = (work / name for name in ("home", "tmp", "tools"))
         for path in (home, temporary, tools):
             path.mkdir()
@@ -1116,7 +1146,7 @@ class Builder:
             pc_dirs.append(str(dependency / "share/pkgconfig"))
         env["KERVLO_INSTALL_RPATH"] = ";".join(map(str, lib_dirs))
         ldflags = [flag for path in lib_dirs for flag in (f"-L{path}", f"-Wl,-rpath,{path}")]
-        cflags = ["-O2", f"-ffile-prefix-map={work}=.", *include]
+        cflags = ["-O2", f"-ffile-prefix-map={workspace}=.", *include]
         pkgconf = env.get("KERVLO_DEP_PKGCONF") if any(dep[0] == "pkgconf" for dep in identity["build_only"]) else None
         env.update(PATH=str(tools), LC_ALL="C",
                    HOME=str(home), TMPDIR=str(temporary), PYTHONNOUSERSITE="1",
@@ -1162,12 +1192,13 @@ def verify_builds(store, builds, host, verified=None, *, diagnostics=False, fail
     """Verify builds and their exact runtime closures, adding each success to verified.
 
     records may supply the closure that store.dependencies() already read under the same lock. Each build's
-    record and inventory are still verified again from the store.
+    record and inventory are still verified again from the store. Return references for fresh audits only.
     """
     if verified is None:
         verified = set()
     dependencies = records if records is not None else \
         store.dependencies(build for build in builds if build not in verified)
+    references = {}
     for build, record in dependencies.items():
         if build in verified:
             continue
@@ -1200,15 +1231,17 @@ def verify_builds(store, builds, host, verified=None, *, diagnostics=False, fail
                 "If multiple active packages are affected, pass all affected active package names "
                 "to one 'kervlo deactivate' command before reinstalling."
             ) from error
-        store.record(build, verify=True)
+        require(store.record(build, verify=True) == record, f"installation changed during verification: {prefix}")
         direct = [ref(item) for item in identity["runtime"]]
         runtime = [store.prefix(item) for item in store.dependencies(direct, known=dependencies)]
         if failure is not None:
             failure.step("installed_audit")
         audit = Audit(host, prefix, prefix, runtime, package_root=store.packages, external=identity.get("external"),
-                      package=build[0], optional=identity.get("optional_interpreters"))
+                      package=build[0], version=build[1], optional=identity.get("optional_interpreters"))
         inspect_build(audit, prefix, store, record["exports"], diagnostics=diagnostics, failure=failure)
         verified.add(build)
+        references[build] = VerifiedBuild(*build, prefix)
+    return references
 
 
 def active_builds(store, active):
@@ -1261,8 +1294,9 @@ def needs_native(package):
 
 def requirements(name, package, host, plan=None):
     plan = plan or current_plan(name, package, host)
-    require(plan.recipe.profile != "llvm-bootstrap" or plan.worker,
-            "LLVM stage operations require the dedicated profile in #11")
+    require(plan.recipe.profile != "llvm-bootstrap" or (not plan.worker and plan.stages == LLVM_STAGES),
+            "LLVM requires the registered three-stage plan")
+    require(plan.recipe.name == name, "mismatched prerequisite plan")
     if plan.host_rule == "linux-certificate-directory":
         openssl_directory()
     if "python_min" in package:
@@ -1296,7 +1330,7 @@ def requirements(name, package, host, plan=None):
             raise ValueError(f"{name} requires a host tool: {error}") from error
     if needs_native(package) and host["os"] == "Linux":
         # Find a missing audit capability before a long build. Each audit checks the tool again.
-        check_readelf(llvm_target_audit(host["os"], host["arch"], name, package["version"]))
+        check_readelf(audit_policy(name, package["version"], host).i386)
     if tools & RUST_TOOLS:
         require(RUST_TOOLS <= tools, f"{name} must declare Cargo and rustc together")
         check_cargo_config()
@@ -1439,6 +1473,13 @@ def doctor(host, names, overrides):
             print(f"Native adapter prerequisite: {error}", file=sys.stderr)
             fail("native adapter prerequisite", native)
         else:
+            for name, plan in package_plans.items():
+                if plan.host_rule == "apple-debugserver":
+                    try:
+                        print(select_server(current).report())
+                    except ValueError as error:
+                        print(f"{name}: {error}", file=sys.stderr)
+                        fail("Apple debugserver prerequisite", needing(name))
             if gcc_packages:
                 try:
                     gcc = gcc_development(current, system_tool("readelf"))
@@ -1453,8 +1494,7 @@ def doctor(host, names, overrides):
                     print(error, file=sys.stderr)
                     fail("LLVM native GCC prerequisite", needing(gcc_packages[0]))
     if host["os"] == "Linux" and any(needs_native(item) for item in selected.values()):
-        target_audit = any(llvm_target_audit(host["os"], host["arch"], name, selected[name]["version"])
-                           for name in gcc_packages)
+        target_audit = [name for name, item in selected.items() if audit_policy(name, item["version"], host).i386]
         print("Native ELF inspection")
         try:
             path, version, supported = readelf_tool()
@@ -1474,7 +1514,7 @@ def doctor(host, names, overrides):
             if missing:
                 fail("native ELF inspection options", native)
             if target:
-                fail("LLVM ELF inspection options", needing(gcc_packages[0]))
+                fail("LLVM ELF inspection options", needing(target_audit[0]))
             # Listed options do not establish that every artifact inspection will pass.
             print("  Status: " + ("required options missing" if missing or target else "options available"
                                   + ("" if "-wN" in supported else " (compatibility mode)")))

@@ -39,7 +39,11 @@ def development_input(value, name, *, readelf=None, arch=None, executable=False)
             require(re.search(rb"\b(?:GROUP|INPUT)\s*\(", header),
                     f"expected a native library or GNU linker script for {name}: {path}")
         else:
-            check_elf_arch(path, arch, probe(readelf, "-W", "-h", str(resolved)))
+            info = probe(readelf, "-W", "-h", str(resolved))
+            check_elf_arch(path, arch, info)
+            expected = "REL" if name.endswith(".o") else "DYN" if name.endswith(".so") else "(?:EXEC|DYN)"
+            require(re.search(r"^\s*Type:\s+" + expected + r"\b", info, re.M),
+                    f"unexpected GCC input type for {name}: {path}")
     return {"path": str(path), "resolved": str(resolved), "sha256": digest(resolved)}
 
 
@@ -114,6 +118,7 @@ def gcc_development(native, readelf):
         for driver, name in zip((cc, cxx), FRONTENDS):
             inputs[name] = development_input(probe(driver, f"-print-prog-name={name}"), name,
                                              readelf=readelf, arch=arch, executable=True)
+            require(Path(inputs[name]["path"]).name == name, f"unexpected GCC frontend for {name}")
         for name in ("libstdc++.so", "crtbegin.o", "crtbeginS.o", "crtend.o", "crtendS.o"):
             inputs[name] = development_input(probe(cxx, f"-print-file-name={name}"), name,
                                              readelf=readelf, arch=arch)

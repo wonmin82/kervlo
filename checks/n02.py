@@ -1,0 +1,185 @@
+"""Offline source review of the LLVM integration. Never import product code."""
+
+import ast
+from pathlib import Path
+
+
+def check(ok, label):
+    if not ok:
+        raise SystemExit(label)
+
+
+def syntax(source):
+    return ast.parse(source, feature_version=(3, 9))
+
+
+def structure(node):
+    return ast.dump(node, include_attributes=False)
+
+
+def function(tree, name):
+    found = [n for group in [tree, *(v for v in tree.body if isinstance(v, ast.ClassDef))]
+             for n in group.body if isinstance(n, ast.FunctionDef) and n.name == name]
+    check(len(found) == 1, f"expected one definition of {name}")
+    return found[0]
+
+
+def binding(tree, name):
+    return next(n.value for n in tree.body if isinstance(n, ast.Assign)
+                and any(isinstance(v, ast.Name) and v.id == name for v in n.targets))
+
+
+def contains(tree, expr):
+    expected = structure(syntax(expr).body[0].value)
+    return any(structure(n) == expected for n in ast.walk(tree) if isinstance(n, ast.expr))
+
+
+def calls(node, name):
+    return sorted((n.lineno, n.col_offset) for n in ast.walk(node) if isinstance(n, ast.Call) and ast.unparse(n.func) == name)
+
+
+def ordered(tree, name, *steps):
+    method = function(tree, name)
+    previous = (0, 0)
+    for step in steps:
+        line = next((i for i in calls(method, step) if i > previous), None)
+        check(line is not None, f"{name}: missing or misplaced {step}")
+        previous = line
+
+
+def section(tree, name, condition):
+    test = structure(syntax(condition).body[0].value)
+    matches = [n for n in ast.walk(function(tree, name)) if isinstance(n, ast.If) and structure(n.test) == test]
+    check(len(matches) == 1, f"{name}: expected branch {condition}")
+    return matches[0]
+
+
+def review(sources):
+    trees = {key: syntax(data) for key, data in sources.items()}
+    engine, cli, audit = (trees[key] for key in ("engine", "kervlo", "audit"))
+    llvm, contract, apple = (trees[key] for key in ("llvm_profile", "llvm_contract", "apple_server"))
+    stages = syntax("""(
+        BuildStage("stage-1", "stage-1", False, source="llvm", private_prefix="bootstrap-1"),
+        BuildStage("stage-2", "stage-2", False, StageToolchain("stage-1"), "llvm", "bootstrap-2"),
+        BuildStage("stage-3", "stage-3", True, StageToolchain("stage-2"), "llvm"),
+    )""").body[0].value
+    check(structure(binding(engine, "LLVM_STAGES")) == structure(stages), "stage order")
+    check(contains(function(engine, "create_plan"), 'validate_llvm(recipe, inputs["os"])')
+          and contains(function(engine, "plan"), 'not worker')
+          and contains(function(cli, "run_stage"), "not plan.worker and plan.stages == LLVM_STAGES"),
+          "registered plan")
+    ordered(cli, "build", "self.environment", "parallelism", "self.run_stage", "inventory",
+            "self.store.export_targets", "inspect_build", "self.store.publish")
+    ordered(cli, "run_stage", "driver_configs", "self.check_development_inputs", "driver_configs",
+            "self.check_server", "spawn", "finish_stage")
+    check(contains(function(llvm, "finish_stage"), "driver_configs(context, paths.image)")
+          and contains(function(llvm, "driver_configs"), 'targets.append("x86_64-pc-linux-gnu")')
+          and contains(function(llvm, "write_new"), 'path.open("x", encoding="utf-8")'), "exclusive driver configs")
+    gcc = function(trees["gcc_tools"], "gcc_development")
+    check(contains(gcc, 'probe(cc, "-dumpfullversion") == release')
+          and contains(gcc, 'probe(cxx, "-dumpmachine") == probe(cc, "-dumpmachine") == target')
+          and contains(gcc, '("crt1.o", "Scrt1.o", "crti.o", "crtn.o")') and calls(gcc, "cxx_headers"),
+          "GCC identity")
+    commands = function(trees["adapters"], "commands")
+    check(contains(commands, 'managed("ninja")') and contains(commands, 'managed("cmake")')
+          and contains(commands, '(cmake, "--build", out, "--parallel", jobs)')
+          and contains(commands, 'cmake_arguments(context)') and contains(cli, '''f" -fuse-ld={env['LD']}"''')
+          and contains(cli, 'str(settings.nested_jobs)'), "tools and pools")
+    check(ast.literal_eval(binding(llvm, "PROJECTS")) == ("clang", "clang-tools-extra", "lld", "polly", "lldb")
+          and ast.literal_eval(binding(llvm, "RUNTIMES")) == ("compiler-rt", "libunwind", "libcxxabi", "libcxx", "openmp")
+          and ast.literal_eval(binding(llvm, "LLDB_DISABLED")) ==
+          ("SWIG", "PYTHON", "LUA", "LIBEDIT", "CURSES", "LZMA", "LIBXML2", "TREESITTER", "PROTOCOL_SERVERS"),
+          "full projects and scripting")
+    args = function(llvm, "cmake_arguments")
+    first = section(llvm, "cmake_arguments", "context.stage.toolchain is None")
+    check(isinstance(first.body[0], ast.Return) and contains(first, '"-DLLVM_ENABLE_PROJECTS=clang;lld"')
+          and contains(first, '"-DLLVM_ENABLE_RUNTIMES=compiler-rt"')
+          and all(contains(first, f'"-DCOMPILER_RT_BUILD_{key}=OFF"') for key in ("SANITIZERS", "XRAY", "LIBFUZZER"))
+          and not any(isinstance(n, ast.Constant) and "LLDB" in str(n.value) and n.lineno <= first.end_lineno
+                      for n in ast.walk(args)), "minimal stage")
+    for guard, option in (("context.stage.final", "-DLLVM_INSTALL_UTILS=ON"),
+                          ('options.get("use_system_debugserver")', "-DLLDB_USE_SYSTEM_DEBUGSERVER=ON")):
+        branch = section(llvm, "cmake_arguments", guard)
+        check(branch.lineno > first.end_lineno and contains(branch, repr(option))
+              and sum(isinstance(n, ast.Constant) and n.value == option for n in ast.walk(args)) == 1, option)
+    check(contains(args, 'f"-DLLDB_ENABLE_{feature}=OFF"') and contains(args, 'f"-DLLVM_PARALLEL_LINK_JOBS={context.resources.link_jobs}"')
+          and contains(args, 'f"-DLLVM_PARALLEL_COMPILE_JOBS={context.resources.jobs}"')
+          and contains(args, 'f"-DRUNTIMES_CMAKE_ARGS=-DCMAKE_LINKER={linker}"')
+          and contains(args, 'baseline + full + (runtime,)'), "full stage flags")
+    base = ast.literal_eval(binding(contract, "COMMANDS"))
+    matrix = Path("docs/n01-baseline.md").read_text()
+    row = next(line for line in matrix.splitlines() if line.startswith("| [llvm]("))
+    check(base == (*row.split("|")[6].split(), "lldb") and len(base) == len(set(base)) == 27
+          and contains(contract, 'COMMANDS + (("lldb-server",) if system == "Linux" else ()) + ("kervlo-clang-libc++",)')
+          and contains(function(llvm, "validate_llvm"), 'data.get("bin") == llvm_commands(system)')
+          and contains(function(audit, "llvm_outputs"), 'tuple(exports["bin"]) == llvm_commands(self.os)'),
+          "ordered export contract")
+    ordered(apple, "select_server", "selection", "candidate", "probe", "probe", "checked_tool_digest",
+            "selection", "candidate")
+    check(contains(apple, '''probe("/usr/bin/codesign", "--verify", "--strict", "--all-architectures",
+          '-R=anchor apple and identifier "com.apple.debugserver"', str(path))''')
+          and contains(apple, "arch in slices") and contains(apple, 'host_file(path, executable=True)')
+          and contains(apple, "inside(resolved, root)") and contains(apple, "inside(sdk, developer)"),
+          "Apple provenance")
+    check(contains(apple, 'candidate_path(developer.parent, "SharedFrameworks" / suffix)')
+          and contains(apple, 'candidate_path(developer, "Library/PrivateFrameworks" / suffix)')
+          and sources["apple_server"].index('"SharedFrameworks"') < sources["apple_server"].index('"Library/PrivateFrameworks"'),
+          "Apple precedence")
+    ordered(cli, "preflight", "requirements", "select_server", "self.store.prepare_cache")
+    check(calls(function(cli, "doctor"), "select_server") and not any(
+          calls(function(cli, f), "select_server") or calls(function(cli, f), "self.check_server")
+          for f in ("plan_build", "resolve", "verify_builds", "apply_selection")), "server scope")
+    check(contains(function(audit, "audit_policy"), 'key == ("llvm", "23.1.7", "Linux", "x86_64")')
+          and contains(function(audit, "audit_policy"), '(package, version, host["os"], host["arch"])')
+          and not calls(audit, "BUILD_DIR.fullmatch") and "llvm_profile" not in sources["audit"], "exact audit key")
+    crt = binding(audit, "LLVM_I386_CRT")
+    shared = binding(audit, "LLVM_I386_SHARED")
+    check(contains(audit, 'Path("lib/clang/23/lib/linux")')
+          and contains(crt, '("clang_rt.crtbegin-i386.o", "clang_rt.crtend-i386.o")')
+          and [n.right.value for n in shared.keys] == [f"libclang_rt.{name}-i386.so"
+              for name in ("asan", "ubsan_standalone", "ubsan_minimal", "scudo_standalone")]
+          and [ast.unparse(n) for n in shared.values] == [
+              "I386_SANITIZER_ABI | {'libm.so.6'}", "I386_SANITIZER_ABI | {'libm.so.6'}", "I386_C_ABI",
+              "I386_C_ABI | {'libpthread.so.0', 'libdl.so.2', 'libm.so.6'}"], "six exact exceptions")
+    ordered(audit, "inspect_files", "check_readelf", "walk", "private.check", "check_i386_shared_runtime",
+            "check_i386_crt", "self.elf")
+    check(contains(audit, "(info.st_dev, info.st_ino) not in public") and contains(audit, "relative in crt_paths")
+          and contains(audit, "shared_paths.get(relative)") and contains(audit, "same_file(file.lstat())")
+          and contains(audit, '("-t", "-S", "-L", "--dyn-syms")'), "i386 scope")
+    check(contains(audit, 'artifact("lib/clang/23/include/omp.h", "text")')
+          and contains(audit, 'artifact(f"lib/{library}", "library")')
+          and contains(audit, 'self.binary_types.get(path) == kind') and contains(audit, 'file.name.casefold() != "debugserver"')
+          and contains(audit, "block[-self.overlap:]"), "mandatory artifacts")
+    ordered(cli, "verify_builds", "store.record", "inspect_build", "verified.add", "VerifiedBuild")
+    for name in ("build", "verify_builds"):
+        node = function(cli, name)
+        invocation = next(n for n in ast.walk(node) if isinstance(n, ast.Call) and ast.unparse(n.func) == "Audit")
+        check({k.arg: ast.unparse(k.value) for k in invocation.keywords if k.arg in ("package", "version")}
+              == {"package": "build[0]", "version": "build[1]"}, "audit record inputs")
+
+
+sources = {key: Path("lib", key + ".py").read_text() for key in
+           ("llvm_contract", "llvm_profile", "apple_server", "engine", "adapters", "audit", "gcc_tools", "kervlo")}
+review(sources)
+controls = (
+    ("engine", 'StageToolchain("stage-2")', 'StageToolchain("stage-3")', "stage order"),
+    ("llvm_profile", "x86_64-pc-linux-gnu", "i386-pc-linux-gnu", "exclusive driver configs"),
+    ("llvm_profile", '"SWIG", "PYTHON"', '"SWIG", "PERL"', "full projects and scripting"),
+    ("llvm_profile", "-DLLVM_ENABLE_PROJECTS=clang;lld", "-DLLVM_ENABLE_PROJECTS=clang;lld;lldb", "minimal stage"),
+    ("llvm_profile", "-DLLDB_USE_SYSTEM_DEBUGSERVER=ON", "-DLLDB_USE_SYSTEM_DEBUGSERVER=OFF", "-DLLDB_USE_SYSTEM_DEBUGSERVER=ON"),
+    ("llvm_contract", '("lldb-server",)', '("debugserver",)', "ordered export contract"),
+    ("apple_server", "anchor apple and", "anchor trusted and", "Apple provenance"),
+    ("audit", '"23.1.7", "Linux", "x86_64"', '"23.1.8", "Linux", "x86_64"', "exact audit key"),
+    ("audit", "libclang_rt.ubsan_minimal-i386.so", "libclang_rt.ubsan_minimal-*.so", "six exact exceptions"),
+    ("audit", "lib/clang/23/include/omp.h", "lib/clang/23/include/other.h", "mandatory artifacts"),
+    ("kervlo", "version=build[1], optional=identity[", "version=build[0], optional=identity[", "audit record inputs"),
+)
+for key, old, new, reason in controls:
+    check(sources[key].count(old) == 1, f"ambiguous mutation: {old}")
+    try:
+        review({**sources, key: sources[key].replace(old, new)})
+    except SystemExit as error:
+        check(error.code == reason, f"wrong rejection for {old}: {error.code}")
+    else:
+        raise SystemExit(f"missed mutation: {old}")
+print(f"N02 source contracts passed, {len(controls)} specific mutations rejected")

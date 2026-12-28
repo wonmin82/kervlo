@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from pathlib import Path
 import stat
 
+from llvm_profile import cmake_arguments
 from engine import DependencyPrefix, relative, validate_arguments
 from host_tools import openssl_directory
 from store import checked, confined, directory, require
@@ -57,6 +58,8 @@ def commands(context):
         return resolve(context, DependencyPrefix(name, f"bin/{name}", True))
 
     if recipe.system == "cmake":
+        if recipe.profile == "llvm-bootstrap":
+            args = cmake_arguments(context)
         cmake = managed("cmake")
         ninja = recipe.generator == "ninja"
         generator = "Ninja" if ninja else "Unix Makefiles"
