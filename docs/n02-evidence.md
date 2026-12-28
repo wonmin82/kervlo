@@ -68,6 +68,6 @@ These checks inspect source and modified copies in memory. They cannot prove act
 
 ## PR 20 review follow-up
 
-The original 11 controls refer to 2547cfe. Review of 26c2297 added R01–R07 at 574636f (18 controls). The second review found a remaining R03 multiline override, R08 unrelated OpenMP aliases and R09 missing unversioned private libc++ linker inputs. The current checker rejects 21 mutations, including a first-line-only lit scan, a wrong OpenMP parent and a bypassed libc++ linker check. R10 distinguishes these counts by revision. Use the commands above and the pinned PR ledger for exact results.
+The original 11 controls refer to 2547cfe. Review of 26c2297 added R01–R07 at 574636f (18 controls). The second review found a remaining R03 multiline override, R08 unrelated OpenMP aliases and R09 missing unversioned private libc++ linker inputs. The checker at 6345c07 rejects 21 mutations, including a first-line-only lit scan, a wrong OpenMP parent and a bypassed libc++ linker check. R10 distinguishes these counts by revision. R11 routes the unversioned linker through artifact inspection so failures identify its own path. The additional mutation brings the total to 22. Use the commands above and the pinned PR ledger for exact results.
 
 The GCC preflight supports native ELF libstdc++.so inputs. For the private LLVM libc++ provider, the audit accepts a direct link to the ABI library or a Linux INPUT script selecting libc++.so.1 with optional private -lc++abi and -lunwind. N07 must verify these layouts and the upstream CMake setting on actual hosts.

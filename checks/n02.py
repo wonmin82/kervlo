@@ -174,9 +174,10 @@ def review(sources):
     check(contains(audit, 'omp.parent == image / "lib"') and contains(audit, 're.fullmatch(pattern, omp.name)'),
           "OpenMP provider")
     check(contains(audit, 'check_libcxx(image, self.os, artifact)')
-          and contains(audit, 'confined(linker, image) == provider')
+          and contains(audit, 'resolved == provider')
           and contains(audit, '("libc++abi", "libunwind")') and contains(audit, 'selected.parent == root'),
           "libc++ linker")
+    check(contains(audit, 'artifact(f"lib/kervlo-cxx/{linker.name}", "linker")'), "linker subject")
     check(contains(audit, "len(settings) == 1") and contains(audit, "re.escape(value)")
           and any(isinstance(n, ast.Constant) and n.value == r'\1\s*\)' for n in ast.walk(audit)), "full lit path")
     check(contains(audit, 'columns.index("filetype")') and contains(audit, 'len(types) == 1')
@@ -200,9 +201,10 @@ sources = {key: Path("lib", key + ".py").read_text() for key in
            ("llvm_contract", "llvm_profile", "apple_server", "engine", "adapters", "audit", "gcc_tools", "kervlo")}
 review(sources)
 controls = (
+    ("audit", 'artifact(f"lib/kervlo-cxx/{linker.name}", "linker")', 'confined(linker, image)', "linker subject"),
     ("audit", "re.finditer(LIT_SETTING, source)", "re.finditer(LIT_SETTING, source.splitlines()[0])", "multiline override"),
     ("audit", 'omp.parent == image / "lib"', 'omp.parent == image / "lib/kervlo-cxx"', "OpenMP provider"),
-    ("audit", 'confined(linker, image) == provider', 'True', "libc++ linker"),
+    ("audit", 'resolved == provider', 'True', "libc++ linker"),
     ("audit", 'os.fsencode(work_root)', 'os.fsencode(workspace)', "same private roots"),
     ("llvm_contract", '"clang++": "clang"', '"clang++": "opt"', "driver targets"),
     ("audit", 'len(settings) == 1', 'len(settings) >= 1', "full lit path"),

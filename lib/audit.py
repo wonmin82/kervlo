@@ -163,10 +163,11 @@ def check_libcxx(image, system, artifact):
     require(provider.parent == root and re.fullmatch(versioned, provider.name),
             f"invalid private libc++ provider: {provider}")
     linker = root / ("libc++.dylib" if darwin else "libc++.so")
-    if confined(linker, image) == provider:
+    resolved = artifact(f"lib/kervlo-cxx/{linker.name}", "linker")
+    if resolved == provider:
         return
     # Linux libc++ can install a small GNU ld INPUT script in place of a symlink.
-    require(not darwin and confined(linker, image) == linker and checked(linker, stat.S_ISREG).st_size <= 4096,
+    require(not darwin and resolved == linker and checked(linker, stat.S_ISREG).st_size <= 4096,
             f"invalid private libc++ linker input: {linker}")
     script = re.fullmatch(r"\s*INPUT\s*\(\s*libc\+\+\.so\.1(\s+-lc\+\+abi)?(\s+-lunwind)?\s*\)\s*",
                           linker.read_text())
@@ -900,7 +901,7 @@ class Audit:
             elif kind == "script":
                 with path.open("rb") as stream:
                     require(stream.readline(32) == b"#!/bin/sh\n", f"invalid LLVM launcher: {name}")
-            else:
+            elif kind != "linker":
                 require(self.binary_types.get(path) == kind, f"expected native {kind}: {name}")
             return path
 
