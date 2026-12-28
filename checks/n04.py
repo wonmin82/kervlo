@@ -167,7 +167,10 @@ sequence("test_install", "child_channel", "child.compare()", "yield child", "chi
 sequence("kervlo", "check_inputs", "self.test_child.compare()", "self.test_child.integrity_failed = True", "raise")
 sequence("build_test", "attempt", "failed_counts(", "if result['integrity_failed']:", "add_runner_error(")
 sequence("test_runtime", "pty", "self.authorize()", "os.write(master, reply)")
+sequence("build_test", "publish_reports", "os.link(", "remove_own_file(", "validate()", "for name, writer in published",
+         "regular_file(fd, name, os.fstat(writer.fileno()))", "expected = files[name]", "reader.read(", "checkpoint()")
 controls = [
+    ("build_test", "publish_reports", "reader.read(len(expected) + 1) == expected"),
     ("test_runtime", "start", "self.check_expiry()"),
     ("test_runner", "authorize", "phase == 'use'"),
     ("test_install", "failed_counts", "type(message['integrity_failed']) is bool"),

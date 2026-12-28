@@ -126,6 +126,11 @@ def publish_reports(fd, files, validate, checkpoint):
                 remove_own_file(fd, temporary, stream)
                 file_info(fd, name, stream)
             validate()
+            for name, writer in published:
+                with regular_file(fd, name, os.fstat(writer.fileno())) as reader:
+                    file_info(fd, name, reader)
+                    expected = files[name]
+                    require(reader.read(len(expected) + 1) == expected, f"published report changed: {name}")
             # This last interruption check is the report completion boundary.
             checkpoint()
         except ATTEMPT_ERRORS as error:
