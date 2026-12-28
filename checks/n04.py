@@ -1,6 +1,7 @@
 """Check test registration and safety gates from source only. No Kervlo imports."""
 
 import ast
+from copy import deepcopy
 import re
 from collections import Counter
 from hashlib import sha256
@@ -453,6 +454,300 @@ for module, method, expression in controls:
     target = ast.unparse(ast.parse(expression, mode="eval").body)
     mutated = ast.parse(original.replace(target, "False"))
     check(not contains(mutated, expression), f"mutation undetected: {expression}")
+
+
+# Match statement lists within their actual owner. An ellipsis allows
+# intervening work, never a jump over a direct exit from that suite.
+def structure(actual, expected):
+    if isinstance(expected, list):
+        remaining = iter(actual)
+        gap = False
+        for item in expected:
+            if isinstance(item, ast.Expr) and isinstance(item.value, ast.Constant) and item.value.value is ...:
+                gap = True
+                continue
+            for node in remaining:
+                if structure(node, item):
+                    break
+                if not gap or isinstance(node, (ast.Return, ast.Raise, ast.Break, ast.Continue)):
+                    return False
+            else:
+                return False
+            gap = False
+        return gap or not list(remaining)
+    if isinstance(expected, ast.AST):
+        return type(actual) is type(expected) and all(
+            structure(getattr(actual, key), value) for key, value in ast.iter_fields(expected))
+    return type(actual) is type(expected) and actual == expected
+
+
+def suite(tree, source):
+    return structure(tree.body, ast.parse(source).body)
+
+
+def normalized(tree):
+    result = deepcopy(tree)
+    for node in ast.walk(result):
+        for field, body in ast.iter_fields(node):
+            if field in ("body", "orelse", "finalbody") and isinstance(body, list):
+                body[:] = [s for s in body if not isinstance(s, ast.Pass) and not (
+                    isinstance(s, ast.Expr) and isinstance(s.value, ast.Constant) and isinstance(s.value.value, str))]
+    return result
+
+
+def calls_to(tree, name):
+    return [n for n in ast.walk(tree) if isinstance(n, ast.Call)
+            and isinstance(n.func, ast.Name) and n.func.id == name]
+
+
+def case_boundaries(tree):
+    return (len(calls_to(tree, "recheck")) == 2 and len(calls_to(tree, "validate")) == 2
+            and len(calls_to(tree, "verify")) == 2 and suite(tree, """
+...
+installation = installed.get(package)
+...
+active, cleaned = False, True
+...
+def recheck():
+    boundary = "after" if active else "before"
+    if installation:
+        guard(installation.build[0] == package, "wrong test installation")
+        verify(installation, boundary)
+    else:
+        validate()
+    for name in fixture.tools:
+        if name in tools:
+            verify(tools[name], boundary)
+def before_use(left):
+    try:
+        validate()
+    except (OSError, ValueError, RuntimeError) as error:
+        raise Unsafe("test inputs changed before resource use") from error
+    return permissions.authorize(case, "use", left)
+try:
+    if stop.signal is not None:
+        reason = "interrupted before case"
+    elif journal.error:
+        reason = "runner stopped"
+    elif not installation:
+        reason = "target installation failed"
+    elif case[:2] in permissions.blocked:
+        reason = permissions.reasons[case[:2]]
+    elif any(name not in tools for name in fixture.tools):
+        reason = "required managed tool not installed"
+    else:
+        phase = "integrity"
+        recheck()
+        stop.check()
+        ...
+        context = permissions.authorize(case, phase, deadline - time.monotonic(), bind=(installation.build, programs, path))
+        ...
+        active, cleaned = True, False
+        with workspace(journal.fd, path) as (fd, anchors, inputs):
+            runtime = Runtime(context, installation, declaration["fixture"], equipment, fd, anchors, inputs, deadline, before_use, stop)
+            ...
+            try:
+                ...
+                runtime.authorize()
+                ...
+                execute(runtime, declaration)
+                status = "PASS"
+            except Denied as error:
+                ...
+            except Unavailable as error:
+                ...
+            except Unsafe as error:
+                ...
+            except Exception as error:
+                ...
+            finally:
+                runtime.close()
+        cleaned = True
+except Denied as error:
+    ...
+except KeyboardInterrupt:
+    ...
+except Exception as error:
+    ...
+finally:
+    if active:
+        try:
+            recheck()
+            post_audit = "PASS"
+        except KeyboardInterrupt:
+            post_audit = "INTERRUPTED"
+            if stop.signal is None:
+                journal.fail("unexpected post-test audit interruption")
+                ...
+        except Exception:
+            post_audit = "FAIL"
+            journal.fail("post-test integrity check failed")
+            ...
+        if stop.signal is not None:
+            status, reason = "INTERRUPTED", reason or "interrupted during case"
+    if not cleaned:
+        journal.fail("unconfirmed case cleanup")
+        ...
+...
+"""))
+
+
+def extended_checks(tree):
+    return len(calls_to(tree, "run_tests")) == 1 and suite(tree, """
+...
+def audited(home, build, phase):
+    with measured(audits, stop, phase):
+        return read_installation(home, build, host, request)
+def validate_all(*, final_report=None):
+    stage = "run evidence"
+    try:
+        validate()
+        stage = "installation store"
+        storage.validate()
+        stage = "source inputs"
+        compare()
+        stage = "auxiliary store"
+        for path, fd, auxiliary in auxiliary_stores:
+            directory(path, private=True)
+            require(same_directory(path, fd), "auxiliary workspace changed")
+            auxiliary.validate()
+    except RUN_ERRORS as error:
+        if final_report is None:
+            raise
+        validation_failure(final_report, stage, error)
+def verify(item, phase):
+    validate_all()
+    require(audited(item.home, item.build, phase) == item, "verified test installation changed")
+...
+try:
+    if not runner_error:
+        for row in results:
+            stop.check()
+            if row["status"] == "PASS" and row["package"] in (*request.tests.targets, *request.tests.tools):
+                validate_all()
+                installed[row["package"]] = audited(run / "home", row["build"], "attachment")
+except KeyboardInterrupt:
+    ...
+except RUN_ERRORS as error:
+    ...
+report = run_tests(run, run_fd, request.tests, request.policy, installed, tuple(plan), verify,
+                   install_aux, validate_all, stop, runner_error, results, handles, journals)
+report["integrity_audits"] = audits
+report["auxiliary_installs"] = prepared
+validate_all(final_report=report)
+return report
+""")
+
+
+def forwarded(tree):
+    return suite(tree, """
+...
+try:
+    ...
+    try:
+        with exclusive_file(fd, "events.jsonl") as events:
+            ...
+            dispatch(journal, plan, policy, installed, primary, verify, install_aux, validate, stop, runner_error)
+    except (Exception, KeyboardInterrupt):
+        ...
+    ...
+except (Exception, KeyboardInterrupt):
+    ...
+return journal.summary(plan, {})
+""")
+
+
+def dispatched(tree):
+    return suite(tree, """
+...
+for case in plan.cases:
+    try:
+        run_case(case, installed, tools, permissions, verify, validate, stop)
+        permissions.pending.pop(case[:2])
+    except (Exception, KeyboardInterrupt):
+        journal.fail("test evidence publication failed")
+""")
+
+
+def nested(tree, name):
+    child, = (n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == name)
+    return child
+
+
+def substitute(tree, before, after):
+    # Select one complete statement or expression, including its context.
+    target, = ast.parse(before).body
+    replacement, = ast.parse(after).body
+    if isinstance(target, ast.Expr) and isinstance(replacement, ast.Expr):
+        target, replacement = target.value, replacement.value
+    matches = [n for n in ast.walk(tree) if type(n) is type(target) and structure(n, target)]
+    check(len(matches) == 1, f"{before}: expected one mutation site, got {len(matches)}")
+
+    class Replace(ast.NodeTransformer):
+        def visit(self, node):
+            return replacement if node is matches[0] else super().visit(node)
+
+    Replace().visit(tree)
+
+
+def reject(original, predicate, change, label):
+    altered = deepcopy(original)
+    change(altered)
+    check(ast.dump(original) != ast.dump(altered), f"ineffective mutation: {label}")
+    # Require a syntactically valid round trip. Never count an exception as rejection.
+    parsed, = ast.parse(ast.unparse(altered), feature_version=(3, 11)).body
+    check(not predicate(normalized(parsed)), f"accepted mutation: {label}")
+
+
+def case_call(tree, post):
+    outer, = (n for n in tree.body if isinstance(n, ast.Try))
+    scope = outer.finalbody if post else outer.body
+    call, = calls_to(ast.Module(body=scope, type_ignores=[]), "recheck")
+    call.func.id = "omitted"
+
+
+boundaries = [
+    ("test_runner", "run_case", case_boundaries, (
+        lambda t: nested(t, "recheck").body.insert(0, ast.parse("validate()").body[0]),
+        lambda t: substitute(nested(t, "recheck"), "validate()", "pass"),
+        lambda t: substitute(nested(t, "recheck"), "verify(installation, boundary)", "pass"),
+        lambda t: substitute(nested(t, "recheck"), "verify(tools[name], boundary)", "pass"),
+        lambda t: substitute(nested(t, "before_use"), "validate()", "pass"),
+        lambda t: case_call(t, False),
+        lambda t: case_call(t, True),
+        lambda t: substitute(t, "not installation", "False"),
+        lambda t: substitute(t, "installation.build[0] == package", "True"),
+    )),
+    ("build_test", "extended", extended_checks, (
+        lambda t: substitute(nested(t, "verify"), "validate_all()", "pass"),
+        lambda t: substitute(nested(t, "verify"), "audited(item.home, item.build, phase)", "item"),
+        lambda t: substitute(nested(t, "validate_all"), "compare()", "pass"),
+        lambda t: setattr(calls_to(t, "run_tests")[0].args[8], "id", "validate"),
+    )),
+    ("test_runner", "run_tests", forwarded, (
+        lambda t: substitute(t, "dispatch(journal, plan, policy, installed, primary, verify, install_aux, validate, stop, runner_error)", "pass"),
+    )),
+    ("test_runner", "dispatch", dispatched, (
+        lambda t: substitute(t, "run_case(case, installed, tools, permissions, verify, validate, stop)", "pass"),
+    )),
+]
+for method, parameters in (
+    ("run_tests", "run run_fd plan policy installed primary verify install_aux validate stop runner_error results handles journals"),
+    ("dispatch", "journal plan policy installed primary verify install_aux validate stop runner_error"),
+    ("run_case", "case installed tools permissions verify validate stop"),
+):
+    args = function("test_runner", method).args
+    check([a.arg for a in args.posonlyargs + args.args] == parameters.split(), f"miswired {method}")
+
+
+boundary_count = 0
+for module, method, predicate, changes in boundaries:
+    original = function(module, method)
+    check(predicate(normalized(original)), f"invalid boundary: {method}")
+    for change in changes:
+        reject(original, predicate, change, method)
+        boundary_count += 1
+print(f"N04: {boundary_count} case boundary mutations")
 
 
 # PR 23 follow-up. Check actual statement ownership, including negative

@@ -533,10 +533,11 @@ def run_case(case, installed, tools, permissions, verify, validate, stop):
 
     def recheck():
         boundary = "after" if active else "before"
-        validate()
         if installation:
             guard(installation.build[0] == package, "wrong test installation")
             verify(installation, boundary)
+        else:
+            validate()
         for name in fixture.tools:
             if name in tools:
                 verify(tools[name], boundary)
