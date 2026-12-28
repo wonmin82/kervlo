@@ -140,7 +140,13 @@ sequence("test_probes_transfer", "ssh_config", "required(rt, 'key')", "rt.pin_fi
 sequence("test_probes_transfer", "git_remote", "ssh_config(", "count(marker)", "str(negative)", "count(wrong_marker)")
 sequence("test_probes_terminal", "mc", "rt.pin_file(identity", "rt.pin_file(directory / 'known_hosts'")
 sequence("test_runtime", "host", "'gpg' in self.equipment", "checked_tool_digest(", "self.pinned[path]", "return path")
+sequence("test_runtime", "start", "self.home.parent.resolve(strict=True)", "'GIT_CEILING_DIRECTORIES': str(ceiling)",
+         "subprocess.Popen(")
+sequence("test_probes_transfer", "git_remote", "GIT_SSH_COMMAND=shlex.quote(str(wrapper))",
+         "env['GIT_SSH_COMMAND'] = shlex.quote(str(negative))")
 controls = [
+    ("test_runtime", "start", "os.pathsep not in str(ceiling)"),
+    ("test_probes_transfer", "git_remote", "shlex.quote(str(negative))"),
     ("test_runtime", "pin_file", "os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW"),
     ("test_runtime", "host", "Path(location).is_absolute()"),
     ("test_runtime", "boundary", "self.pinned.items()"),

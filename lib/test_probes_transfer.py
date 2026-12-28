@@ -292,7 +292,7 @@ def git_remote(rt):
     expected = required(rt, "tree" if ssh else "commit", r"[0-9a-f]{40}")
     if ssh:
         (wrapper, marker), (negative, wrong_marker) = ssh_config(rt, host, port)
-        env.update(GIT_SSH=str(wrapper), GIT_SSH_VARIANT="ssh")
+        env.update(GIT_SSH_COMMAND=shlex.quote(str(wrapper)), GIT_SSH_VARIANT="ssh")
     else:
         env["GIT_SSL_CAINFO"] = required(rt, "ca")
     clone = rt.run([command, "clone", "--no-checkout", url, "copy"], env=env)
@@ -303,7 +303,7 @@ def git_remote(rt):
     if ssh:
         check(clone.stderr.splitlines().count(marker) == 1, "specified SSH client not selected")
         rt.record(pinned_identity_match=True, tree_match=True)
-        env["GIT_SSH"] = str(negative)
+        env["GIT_SSH_COMMAND"] = shlex.quote(str(negative))
         result = rt.run([command, "ls-remote", url, "HEAD"], env=env, codes=(128,))
         check(result.stderr.splitlines().count(wrong_marker) == 1 and b"REMOTE HOST IDENTIFICATION HAS CHANGED" in result.stderr
               and b"Host key verification failed" in result.stderr, "expected host key mismatch not proven")

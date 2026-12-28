@@ -475,9 +475,15 @@ class Runtime:
         directory = Path(cwd or self.work).resolve(strict=True)
         guard(directory.is_relative_to(self.home.parent) and Path(argv[0]).is_absolute(),
               "unconfined cwd or relative executable")
+        # Descendants (including a launcher invoking Git) must never discover
+        # an enclosing checkout and inherit its transport or hook settings.
+        ceiling = self.home.parent.resolve(strict=True)
+        guard(ceiling == self.home.parent and os.pathsep not in str(ceiling) and directory != ceiling,
+              "ambiguous repository discovery boundary")
         values = {"PATH": SYSTEM_PATH, "LANG": "C", "SHELL": "/bin/sh", "PYTHONNOUSERSITE": "1",
                   "PYTHONDONTWRITEBYTECODE": "1", "GIT_CONFIG_NOSYSTEM": "1", "GIT_TERMINAL_PROMPT": "0",
-                  **(env or {}), "HOME": str(self.home), "TMPDIR": str(self.tmp)}
+                  **(env or {}), "GIT_CEILING_DIRECTORIES": str(ceiling),
+                  "HOME": str(self.home), "TMPDIR": str(self.tmp)}
         if cleanup:
             self.boundary()
         else:
