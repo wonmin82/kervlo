@@ -156,6 +156,7 @@ def marker(path, role, *, fd=None):
             require(same_entry(opened, checked(flag, stat.S_ISREG, fd=fd)), f"directory marker changed: {flag}")
     require(content == f"kervlo 1 {role}\n".encode(),
             f"unrecognized directory marker: {path}")
+    return info
 
 
 def mark(path, role):
@@ -728,8 +729,9 @@ def generation(root, fd):
         require(same_entry(info, os.fstat(stream.fileno())) and stream.read(64) == FORMAT
                 and same_entry(info, checked(flag, stat.S_ISREG, private=True, fd=fd)),
                 f"unknown, corrupt or replaced store generation: {flag}")
-    marker(root, "store", fd=fd)
-    return info
+    owner = marker(root, "store", fd=fd)
+    # Directories change during normal use. Neither marker should ever be rewritten.
+    return tuple((observed_entry(item), item.st_ctime_ns, item.st_mtime_ns) for item in (info, owner))
 
 
 def initialize_store(root, parent_fd, fd):
@@ -824,8 +826,8 @@ def store_snapshot(parent, *, create=False, allow_empty=False, expected=None):
                 stamp = generation(root, fd)
                 require(same_directory(parent, parent_fd) and same_directory(root, fd), "store path replaced")
                 if expected is not None and expected[2] is not None:
-                    require(expected[2] == observed_entry(stamp), "generation marker replaced")
-                return (parent_id, observed_entry(info), observed_entry(stamp))
+                    require(expected[2] == stamp, "generation marker replaced")
+                return (parent_id, observed_entry(info), stamp)
 
 
 class Store:
@@ -1201,6 +1203,7 @@ class Store:
             links, helpers, dirs = self.profile_entries(builds)
             with self.scratch(self.state / "staging", "stage") as scratch:
                 path = scratch / "profile"
+                self.guard_write()
                 path.mkdir()
                 for relative in sorted(dirs):
                     (path / relative).mkdir()
