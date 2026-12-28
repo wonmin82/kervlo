@@ -875,13 +875,17 @@ print("R25 single cache context, bound stream and exception propagation")
 changed = deepcopy(verify)
 changed.body.insert(0, ast.Return(value=None))
 expect_rejection(check_verification, changed, "Store.verify_download: return before successful verification")
+plain = deepcopy(verify)
+plain.body = executable_body(plain)
 for index, replacement, reason in (
         (4, ast.Pass(), "expected digest inequality against the supplied checksum"),
         (2, ast.Pass(), "expected simple file and digest bindings"),
         (1, ast.Pass(), "expected stable file checks around the open-stream digest")):
-    changed = deepcopy(verify)
-    executable_body(changed)[index] = replacement
-    expect_rejection(check_verification, changed, "Store.verify_download: " + reason)
+    for source in (plain, documented):
+        changed = deepcopy(source)
+        offset = int(ast.get_docstring(changed, clean=False) is not None)
+        changed.body[offset + index] = replacement
+        expect_rejection(check_verification, changed, "Store.verify_download: " + reason)
 for cached_case in (True, False):
     changed = deepcopy(verify)
     exits = executable_body(changed)[4].body
