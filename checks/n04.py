@@ -109,7 +109,12 @@ sequence("test_install", "receipt", "receive(", "ref(", "store.locked(False)", "
 sequence("test_install", "read_installation", "store.locked(False)", "request.audit(", "store.active()",
          "build in store.profile(", "Installation(")
 sequence("test_runner", "run_tests", "dispatch(", "journal.reconcile(")
-sequence("test_runner", "dispatch", "Permissions(", "prepare_tools(", "for case in plan.cases", "run_case(")
+sequence("test_install", "prepare", "test_plan(", "policy.watch(tests)", "Request(policy, tests")
+sequence("test_runner", "watch", "self.permissions = Permissions(plan, self)")
+sequence("build_test", "run_build_test", "request.policy.check")
+sequence("test_runner", "check", "self.load()", "history.observe(current, phase)", "return current")
+sequence("test_runner", "observe", "self.pending.items()", "intersect_permissions(", "self.block(")
+sequence("test_runner", "dispatch", "permissions = policy.permissions", "prepare_tools(", "for case in plan.cases", "run_case(", "permissions.pending.pop(")
 sequence("test_runner", "prepare_tools", "for name in plan.tools", "if name in primary", "installed.get(name)",
          "permissions.authorize(", "install_aux(name, authorize)")
 sequence("test_runner", "run_case", "recheck()", "permissions.authorize(", "workspace(", "execute(",
@@ -207,6 +212,10 @@ sequence("test_runner", "run_tests", "for name in plan.targets", "os.dup(package
 sequence("test_runner", "log", "self.validate_directories()", "self.directories[package]", "save_file(")
 sequence("test_runner", "check_log", "self.validate_directories()", "self.directories[package]", "regular_file(")
 controls = [
+    ("test_runner", "check", "history.observe(current, phase)"),
+    ("test_runner", "observe", "self.pending.items()"),
+    ("test_runner", "authorize", "policy.check(phase)"),
+    ("test_runner", "run_case", "permissions.first.get(case[:2])"),
     ("kervlo", "main", 'Policy.load() if command == "build-test" and args.level else None'),
     ("build_test", "run_build_test", "compare_inputs(root, inputs)"),
     ("build_test", "run_build_test", "request.nodes if request else tuple(plan)"),
@@ -270,7 +279,7 @@ controls = [
     ("test_install", "read_installation", "identity['patches'] == expected"),
     ("test_install", "receipt", 'entry["identity"]["recipe"] == package["digest"]'),
     ("test_runner", "authorize", "key not in self.blocked"),
-    ("test_runner", "authorize", "current.equipment.get(key, {}) == policy.equipment.get(key, {})"),
+    ("test_runner", "observe", "current.equipment.get(key, {}) == policy.equipment.get(key, {})"),
     ("test_runner", "reconcile", "item['run_id'] == self.run.name"),
     ("test_runner", "reconcile", "key not in rows"),
     ("test_runner", "summary", "passed == len(cases) > 0"),

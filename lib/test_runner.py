@@ -81,10 +81,22 @@ class Policy:
     def now(self):
         return max(time.time(), self.wall + (time.monotonic() - self.started))
 
-    def check(self):
-        current = self.load()
-        require(current.identifier == self.identifier and self.now() < min(self.expires, current.expires),
-                "dedicated test authorization changed or expired")
+    def watch(self, plan):
+        self.permissions = Permissions(plan, self)
+
+    def check(self, phase="installation"):
+        history = self.permissions
+        require(not history.lost, "dedicated host permission lost")
+        try:
+            current = self.load()
+            require(current.identifier == self.identifier and self.now() < min(self.expires, current.expires),
+                    "dedicated test authorization changed or expired")
+        except ValueError:
+            history.lost = True
+            for key in history.pending:
+                history.block(key, "dedicated host permission lost", phase, self.now())
+            raise
+        history.observe(current, phase)
         return current
 
     def selection(self, plan):
@@ -168,23 +180,37 @@ def reference(installation):
 
 
 class Permissions:
-    def __init__(self, plan, policy, journal):
-        self.policy, self.journal = policy, journal
-        self.blocked, self.reasons = set(), {}
-        for case in plan.cases:
-            if not all(g.granted for g in case[4]):
-                self.blocked.add(case[:2])
-                self.reasons[case[:2]] = "missing or expired initial authorization"
+    def __init__(self, plan, policy):
+        self.policy, self.journal = policy, None
+        self.pending = {case[:2]: case for case in plan.cases}
+        self.blocked, self.reasons, self.first = set(), {}, {}
+        self.lost = False
+        self.observe(policy, "planning")
+
+    def block(self, key, reason, phase, now):
+        self.blocked.add(key)
+        self.reasons.setdefault(key, reason)
+        self.first.setdefault(key, dict(reason=reason, phase=phase, checked=now))
+
+    def observe(self, current, phase):
+        policy = self.policy
+        now = policy.now()
+        for key, case in self.pending.items():
+            if key in self.blocked:
+                continue
+            try:
+                require(current.equipment.get(key, {}) == policy.equipment.get(key, {}), "equipment changed")
+                intersect_permissions(case, current.grants, now, LIMITS["seconds"], blocked=self.blocked)
+            except ValueError as error:
+                self.block(key, str(error), phase, now)
 
     def authorize(self, case, phase, remaining, *, bind=None):
         key = case[:2]
         policy = self.policy
         try:
-            current = policy.check()
+            current = policy.check(phase)
         except ValueError as error:
-            self.blocked.add(key)
-            self.reasons.setdefault(key, "dedicated host permission lost")
-            self.journal.fail(self.reasons[key])
+            self.journal.fail("dedicated host permission lost")
             self.journal.emit("authorization", case, policy=policy.identifier, phase=phase, checked=policy.now(),
                               granted=False, reason=self.reasons[key])
             raise Denied(self.reasons[key]) from error
@@ -194,14 +220,13 @@ class Permissions:
                  "current": [g.target for g in (current.grants.get((*key, s)) for s in case[3].scopes) if g]}
         try:
             require(key not in self.blocked, "authorization already blocked")
-            require(current.equipment.get(key, {}) == policy.equipment.get(key, {}), "equipment changed")
             if bind:
                 result = TestContext.bind(case, *bind, current.grants, now, remaining, blocked=self.blocked)
             else:
                 result = intersect_permissions(case, current.grants, now, remaining, blocked=self.blocked)
         except ValueError as error:
-            self.blocked.add(key)
-            reason = self.reasons.setdefault(key, str(error))
+            self.block(key, str(error), phase, now)
+            reason = self.reasons[key]
             self.journal.emit("authorization", case, **event, granted=False, reason=reason)
             raise Denied(reason) from error
         self.journal.emit("authorization", case, **event, granted=True)
@@ -210,8 +235,8 @@ class Permissions:
 
         def check_expiry():
             if policy.now() >= expires:
-                self.blocked.add(key)
-                reason = self.reasons.setdefault(key, "authorization expired before use")
+                self.block(key, "authorization expired before use", phase, policy.now())
+                reason = self.reasons[key]
                 self.journal.emit("authorization", case, **{**event, "checked": policy.now()},
                                   granted=False, reason=reason)
                 raise Denied(reason)
@@ -540,7 +565,7 @@ def run_case(case, installed, tools, permissions, verify, validate, stop):
                        "observations": observations})
     if active:
         journal.emit("cleanup", case, confirmed=cleaned)
-    journal.emit("terminal", case, **evidence, log=f"tests/{package}/{key}.log")
+    journal.emit("terminal", case, **evidence, first_denial=permissions.first.get(case[:2]), log=f"tests/{package}/{key}.log")
 
 
 def run_tests(run, run_fd, plan, policy, installed, primary, verify, install_aux, validate, stop, runner_error,
@@ -590,9 +615,11 @@ def run_tests(run, run_fd, plan, policy, installed, primary, verify, install_aux
 def dispatch(journal, plan, policy, installed, primary, verify, install_aux, validate, stop, runner_error):
     if runner_error:
         journal.fail("stopped during installation")
-    permissions = Permissions(plan, policy, journal)
+    permissions = policy.permissions
+    permissions.journal = journal
     for case in plan.cases:
-        reason = permissions.reasons.get(case[:2])
+        loss = permissions.first.get(case[:2])
+        reason = loss["reason"] if loss and loss["phase"] == "planning" else None
         journal.emit("authorization", case, phase="planning", policy=policy.identifier, checked=policy.wall,
                      granted=not reason, reason=reason, initial=[g.target for g in case[4]])
     tools = {}
@@ -606,6 +633,7 @@ def dispatch(journal, plan, policy, installed, primary, verify, install_aux, val
     for case in plan.cases:
         try:
             run_case(case, installed, tools, permissions, verify, validate, stop)
+            permissions.pending.pop(case[:2])
         except (Exception, KeyboardInterrupt):
             journal.fail("test evidence publication failed")
 

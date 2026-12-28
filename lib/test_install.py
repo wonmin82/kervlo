@@ -61,6 +61,7 @@ def prepare(root, host, args, policy, extra_target, audit):
     selected = [name for name in primary if name in roots]
     require(selected, "build-test has no executable targets")
     tests = test_plan(selected, args.level, {name: primary[name]["tests"] for name in selected}, policy.grants)
+    policy.watch(tests)
     auxiliary = {}
 
     def include(name):
