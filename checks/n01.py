@@ -416,7 +416,6 @@ check(contains(hit, 'checked(target, stat.S_ISREG, private=True, fd=fd)')
       and not calls(hit, "os.unlink") and isinstance(hit.body[-1], ast.Return), "verify and preserve cache hits")
 check(statements(download, "self.guard_write()",
                  "handle = os.open(temporary.name, os.O_RDWR | os.O_CREAT | os.O_EXCL | flags, 0o600, dir_fd=fd)")
-      and contains(download, 'target.with_name(".part-" + uuid.uuid4().hex[:8])')
       and contains(download, "os.O_NOFOLLOW | os.O_NONBLOCK")
       and contains(function("store.download_stream"), "os.close(handle)"), "exclusive scoped temporary file")
 sequence("store.verify_download", "self.check_download", "stream.seek", "stream_digest", "self.check_download")
@@ -429,8 +428,11 @@ check(contains(function("store.check_download"), "self.download_boundary(path)")
       and statements(function("store.download_boundary"), "self.reject()", "raise"),
       "descriptor and current entry must share the write boundary")
 transfer = next(n for n in ast.walk(download) if isinstance(n, ast.Try) and calls(n, "os.link"))
-check(statements(transfer, "verified = self.verify_download(temporary, stream, initial, checksum)",
-                 "self.check_download(temporary, stream, verified, stable=True)",
+receipt = next(n for n in transfer.body if isinstance(n, ast.Assign) and calls(n, "self.verify_download"))
+receipt_name = ast.unparse(receipt.targets[0])
+check(statements(transfer, f"{receipt_name} = self.verify_download(temporary, stream, initial, checksum)",
+                 "publication.enter_context(defer_download_interrupts())",
+                 f"self.check_download(temporary, stream, {receipt_name}, stable=True)",
                  "os.link(temporary.name, target.name, src_dir_fd=fd, dst_dir_fd=fd, follow_symlinks=False)")
       and not transfer.finalbody and not calls(transfer, "self.finish_download")
       and calls(download, "self.finish_download")[0].lineno > transfer.end_lineno,
@@ -464,3 +466,161 @@ for system in ("cmake", "meson"):
     check(contains(configure.args[0], '"configure"') and ast.unparse(configure.args[2].elts[-1]) == "*args",
           f"{system} must emit the original argument elements")
 print("R19 CMake and Meson variable keys and original argv")
+
+
+# Inspect the lifetime of the deferred signal handlers, not just the order of calls.
+defer = function("store.defer_download_interrupts")
+request = function("store.request")
+restore = next(n for n in defer.body if isinstance(n, ast.With))
+signals = next(n for n in restore.body if isinstance(n, ast.For))
+check(contains(restore.items[0], "contextlib.ExitStack()")
+      and ast.dump(signals.iter) == expression("(signal.SIGINT, signal.SIGTERM)")
+      and statements(signals, "restore.callback(signal.signal, signum, signal.getsignal(signum))",
+                     "signal.signal(signum, request)")
+      and statements(request, "nonlocal pending", "pending = True") and len(request.body) == 2
+      and isinstance(restore.body[-1].value, ast.Yield)
+      and defer.body[-1] is branch(defer, "pending")
+      and statements(defer.body[-1], "raise KeyboardInterrupt"), "restore before successful cancellation delivery")
+publication = next(n for n in ast.walk(download) if isinstance(n, ast.With) and transfer in n.body)
+finish = publication.body[-1]
+check(isinstance(finish, ast.Try) and publication.body[-2] is transfer
+      and any(contains(i, "contextlib.ExitStack()") and ast.unparse(i.optional_vars) == "publication"
+              for i in publication.items)
+      and isinstance(transfer.body[-1], ast.Expr) and calls(transfer.body[-1], "os.link")
+      and not transfer.orelse and len(calls(download, "publication.enter_context")) == 1
+      and len(finish.body) == 1 and isinstance(finish.body[0], ast.Expr)
+      and ast.dump(finish.body[0].value) == expression(
+          f"self.finish_download(temporary, target, stream, {receipt_name})")
+      and not calls(finish, "os.unlink") and all(isinstance(h.body[-1], ast.Raise) for h in finish.handlers)
+      and not finish.finalbody, "keep link and finalization in one scope outside repeated cleanup")
+print("R20 deferred publication cancellation and restoration")
+
+paths = next(n for n in modules["build_test"].body if isinstance(n, ast.ClassDef) and n.name == "TestStorePaths")
+observe_paths = next(n for n in paths.body if isinstance(n, ast.FunctionDef) and n.name == "validate")
+grace = branch(observe_paths, "active and root not in self.markers")
+check(statements(paths, "self.markers = {}")
+      and statements(grace, 'flag = lookup(root / (GENERATION if role == "store" else MARKER))')
+      and isinstance(branch(grace, "flag is None or flag.st_size == 0").body[0], ast.Continue)
+      and statements(observe_paths, 'snapshot = store_snapshot(parent) if role == "store" else cache_snapshot(root)')
+      and statements(observe_paths, "stamp = snapshot[2]")
+      and any(contains(c.args[0], "stamp is not None and self.markers.setdefault(root, stamp) == stamp")
+              for c in calls(observe_paths, "require"))
+      and contains(observe_paths, "snapshot[:2] == (self.directories[parent], self.directories[root])")
+      and not any(isinstance(n, ast.Subscript) and isinstance(n.ctx, ast.Store) and contains(n, "self.markers")
+                  for n in ast.walk(paths)), "pin both marker snapshots at first observation")
+child = function("build_test.install_child")
+spawn_scope = next(n for n in child.body if isinstance(n, ast.With))
+spawn_index = next(i for i, n in enumerate(spawn_scope.body) if calls(n, "subprocess.Popen"))
+attempt = function("build_test.attempt")
+runner = function("build_test.run_build_test")
+check(contains(spawn_scope.body[spawn_index - 2], "validate()")
+      and contains(spawn_scope.body[spawn_index - 1], "stop.check()")
+      and contains(branch(child, "now >= next_validation"), "validate(active=normal_exit is None)")
+      and contains(attempt, "storage.validate(active=active)")
+      and ast.unparse(calls(attempt, "install_child")[0].args[5]) == "check_paths"
+      and contains(branch(attempt, 'result["child_started"]'), "(check_paths, compare)")
+      and len(calls(runner, "TestStorePaths")) == 1
+      and ast.unparse(calls(runner, "attempt")[0].args[7]) == "storage"
+      and isinstance(branch(runner, "runner_error or stop.signal is not None").body[0], ast.Break),
+      "reuse a single run baseline through pre-spawn, polling and completion")
+print("R21 isolated marker continuity and child gate")
+
+doctor = function("kervlo.doctor")
+planning = next(n for n in doctor.body if isinstance(n, ast.For) and calls(n, "current_plan"))
+check(ast.dump(planning.iter) == expression("selected.items()") and contains(doctor, "selected.update(graph)")
+      and len(calls(doctor, "current_plan")) == 1 and not calls(doctor, "current_recipe")
+      and len(calls(function("engine.current_plan"), "current_recipe")) == 1
+      and statements(planning, "plan = current_plan(name, item, host)")
+      and statements(planning, "plan_errors[name] = str(error)", "continue")
+      and statements(planning, "package_plans[name] = plan", "groups.setdefault(plan.policy, []).append(name)")
+      and contains(doctor, '[name for name, plan in package_plans.items() if plan.host_rule == "linux-gcc"]')
+      and statements(doctor, "plan = package_plans[item_name]",
+                     "_, rust = requirements(item_name, item, host, plan=plan)")
+      and statements(branch(doctor, "item_name in plan_errors"), "raise ValueError(plan_errors[item_name])")
+      and contains(doctor, 'fail(f"build prerequisite of {item_name}", needing(item_name))')
+      and contains(doctor, "[root for root, graph in root_graphs.items() if item_name in graph]")
+      and contains(branch(doctor, "plan.worker"), "plan.recipe.system"),
+      "one request-local plan or failure per selected package with root attribution")
+print("R22 doctor plan reuse and worker distinction")
+
+https = function("source.https")
+parse = next(n for n in https.body if isinstance(n, ast.Try))
+errors = [n for n in ast.walk(https) if isinstance(n, ast.Raise)]
+reasons = [n.value for n in ast.walk(https) if isinstance(n, ast.Assign) and ast.unparse(n.targets[0]) == "reason"]
+check(statements(parse, "parts = urlsplit(url)", "host = parts.hostname", "port = parts.port")
+      and len(parse.handlers) == 1 and ast.unparse(parse.handlers[0].type) == "ValueError"
+      and parse.handlers[0].name is None and not any(isinstance(n, ast.Raise) for n in ast.walk(parse))
+      and all(isinstance(v, ast.Constant) and isinstance(v.value, str) for v in reasons) and len(reasons) >= 3
+      and len(errors) == 2 and isinstance(https.body[-1], ast.Raise)
+      and all(e.cause is None and isinstance(e.exc, ast.Call) and ast.unparse(e.exc.func) == "ValueError"
+              and isinstance(e.exc.args[0], ast.JoinedStr) and len(e.exc.args) == 1
+              and all(ast.unparse(v.value) in ("field", "reason") for v in ast.walk(e.exc)
+                      if isinstance(v, ast.FormattedValue)) for e in errors)
+      and contains(parse, "parts.username is not None") and contains(parse, "port not in (443, None)")
+      and contains(parse, 'parts.scheme != "https"') and statements(parse, "return url"),
+      "URL rejection must use safe labels and fixed reasons outside parser errors")
+recipe_reader = function("kervlo.recipe")
+check(contains(recipe_reader, '("url", "upstream", "provenance")')
+      and contains(recipe_reader, 'https(result[field], f"{name}.{field}")')
+      and statements(recipe_reader, 'field = f"{name}.extra[{index}]"')
+      and contains(recipe_reader, "https(url, field)")
+      and statements(function("store.validate_identity"), 'field = f"{name}.source[{index}]"')
+      and contains(function("store.validate_identity"), "https(source[0], field)")
+      and contains(function("source.curl"), "https(url)"), "use field labels for recipe and record URL errors")
+print("R23 URL parser errors and field-only validation diagnostics")
+
+# Trace the open stream, digest result and caller-supplied pin through both success paths.
+verify = function("store.verify_download")
+_, path_arg, stream_arg, expected_arg, pin_arg = [a.arg for a in verify.args.args]
+before, rewind, hashed, stable, mismatch, success = verify.body
+check(all(isinstance(n, ast.Assign) and len(n.targets) == 1 and isinstance(n.targets[0], ast.Name)
+          for n in (before, hashed, stable)), "expected straight-line download verification")
+before_name, actual_name, stable_name = [n.targets[0].id for n in (before, hashed, stable)]
+check(ast.dump(before.value) == expression(f"self.check_download({path_arg}, {stream_arg}, {expected_arg})")
+      and ast.dump(rewind.value) == expression(f"{stream_arg}.seek(0)")
+      and ast.dump(hashed.value) == expression(f"stream_digest({stream_arg})")
+      and ast.dump(stable.value) == expression(
+          f"self.check_download({path_arg}, {stream_arg}, {before_name}, stable=True)")
+      and len({actual_name, pin_arg, stable_name}) == 3
+      and mismatch is branch(verify, f"{actual_name} != {pin_arg}")
+      and len(mismatch.body) == 2 and not mismatch.orelse
+      and mismatch.body[0] is branch(mismatch, f"{path_arg}.name == {pin_arg}")
+      and all(isinstance(n, ast.Raise) and isinstance(n.exc, ast.Call) and ast.unparse(n.exc.func) == "ValueError"
+              for n in (mismatch.body[0].body[0], mismatch.body[-1]))
+      and isinstance(success, ast.Return) and ast.dump(success.value) == expression(stable_name)
+      and sum(isinstance(n, ast.Return) for n in ast.walk(verify)) == 1,
+      "reject the actual open-stream digest mismatch before the only verified return")
+hit_open, hit_stream, hit_yield, hit_end = hit.body
+check(hit in download.body and isinstance(hit_open, ast.With)
+      and statements(hit_open, "handle = os.open(target.name, os.O_RDONLY | flags, dir_fd=fd)")
+      and isinstance(hit_stream, ast.With) and contains(hit_stream.items[0], 'download_stream(handle, target, "rb")')
+      and len(hit_stream.body) == 1 and isinstance(hit_stream.body[0], ast.Expr)
+      and ast.dump(hit_stream.body[0].value) == expression("self.verify_download(target, stream, expected, checksum)")
+      and isinstance(hit_yield.value, ast.Yield) and ast.dump(hit_yield.value.value) == expression("(target, None)")
+      and isinstance(hit_end, ast.Return)
+      and all(not calls(hit, op) for op in ("os.link", "os.rename", "os.replace", "os.unlink"))
+      and len(calls(download, "os.link")) == 1 and len(calls(download, "self.verify_download")) == 2
+      and contains(publication.items[0], 'download_stream(handle, temporary, "r+b")')
+      and statements(transfer, "yield target, stream", ast.unparse(receipt))
+      and isinstance(transfer.handlers[-1].body[-1], ast.Raise),
+      "verified hit before yield and verified transfer before the sole publication")
+pair = function("store.finish_download")
+pair_check = next(n for n in ast.walk(pair) if isinstance(n, ast.For))
+check(ast.dump(pair_check.iter) == expression("(target, temporary)") and contains(pair_check, "lookup(path, fd)")
+      and contains(pair_check, "named.st_nlink == 2") and contains(pair_check, "same_entry(current, named)")
+      and statements(pair, "os.unlink(temporary.name, dir_fd=fd)")
+      and contains(pair.body[-1], "self.check_download(target, stream, verified)")
+      and contains(branch(function("store.entry_policy"), "kind is stat.S_ISREG"), "info.st_nlink == 1"),
+      "the exact verified pair must return to a single final link")
+# Match the declared suffix width and alphabet to the cleanup pattern without evaluating a generator.
+part = calls(download, "target.with_name")[0].args[0]
+cleanup = branch(function("removal.cleanup_plan"), "not managed")
+managed = next(n for n in ast.walk(function("removal.cleanup_plan")) if isinstance(n, ast.Assign)
+               and ast.unparse(n.targets[0]) == "managed" and calls(n, "matches"))
+check(isinstance(part, ast.BinOp) and isinstance(part.op, ast.Add) and part.left.value == ".part-"
+      and isinstance(part.right, ast.Subscript) and isinstance(part.right.slice, ast.Slice)
+      and part.right.slice.lower is None and part.right.slice.step is None and part.right.value.attr == "hex"
+      and part.right.slice.upper.value == 8
+      and ast.dump(managed.value) == expression(r'matches(ID, item.name) or re.fullmatch(r"\.part-[a-z0-9_]{8}", item.name)')
+      and statements(cleanup, "preserved.append(item)", "continue"), "temporary names must match cleanup policy")
+print("R24 open-stream checksum rejection, publication gates and cleanup names")
