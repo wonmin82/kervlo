@@ -515,7 +515,7 @@ def opened_scratch(path, role, expected=None):
             yield parent_fd, fd, info, scratch_marker(fd, path, role, info.st_dev)
 
 
-def scratch_contents(fd, path, device, *, planned=None, root=False):
+def scratch_contents(fd, path, device, *, planned=None, store=None, root=False):
     """Inspect or remove the same entries through verified directory descriptors."""
     names = set(os.listdir(fd))
     if root:
@@ -523,6 +523,7 @@ def scratch_contents(fd, path, device, *, planned=None, root=False):
     if planned is not None:
         require(names == planned.keys(), f"scratch contents changed during cleanup: {path}")
         if stat.S_IMODE(os.fstat(fd).st_mode) != MOVABLE_ROOT:
+            store.guard_write()
             os.fchmod(fd, MOVABLE_ROOT)
     entries = {}
     for name in sorted(names):
@@ -531,15 +532,17 @@ def scratch_contents(fd, path, device, *, planned=None, root=False):
         info = scratch_entry(fd, child, device, expected)
         if stat.S_ISDIR(info.st_mode):
             with opened_directory(child, parent_fd=fd, expected=info) as child_fd:
-                children = scratch_contents(child_fd, child, device, planned=subtree)
+                children = scratch_contents(child_fd, child, device, planned=subtree, store=store)
                 if planned is not None:
                     scratch_entry(fd, child, device, os.fstat(child_fd))
+                    store.guard_write()
                     os.rmdir(name, dir_fd=fd)
         else:
             require(any(kind(info.st_mode) for kind in (stat.S_ISREG, stat.S_ISLNK, stat.S_ISFIFO, stat.S_ISSOCK)),
                     f"unsupported scratch entry type: {child}")
             children = None
             if planned is not None:
+                store.guard_write()
                 os.unlink(name, dir_fd=fd)
         if planned is None:
             entries[name] = (info, children)
@@ -553,19 +556,24 @@ def inspect_scratch(path, role):
         return info
 
 
-def purge(path, role, expected):
+def purge(store, path, role, expected):
     """Remove an inspected scratch tree without following its links."""
     try:
         with opened_scratch(path, role, expected) as (parent_fd, fd, info, flag):
             entries = scratch_contents(fd, path, info.st_dev, root=True)
             scratch_entry(parent_fd, path, info.st_dev, info)
-            scratch_contents(fd, path, info.st_dev, planned=entries, root=True)
+            store.guard_write()
+            scratch_contents(fd, path, info.st_dev, planned=entries, store=store, root=True)
             scratch_entry(parent_fd, path, info.st_dev, os.fstat(fd))
             scratch_entry(fd, path / MARKER, info.st_dev, flag)
             # The marker remains until all payload has been removed.
             require(set(os.listdir(fd)) == {MARKER}, f"scratch payload remains: {path}")
+            store.guard_write()
             os.unlink(MARKER, dir_fd=fd)
+            store.guard_write()
             os.rmdir(path.name, dir_fd=parent_fd)
+    except StoreBoundary:
+        raise
     except KeyboardInterrupt:
         print(f"scratch cleanup interrupted at {path}; see usage.md for recovery", file=sys.stderr)
         raise
@@ -706,7 +714,9 @@ class StoreBoundary(ValueError):
 def boundary(root):
     try:
         yield
-    except (OSError, ValueError) as error:
+    except StoreBoundary:
+        raise
+    except (OSError, ValueError, RuntimeError) as error:
         raise StoreBoundary(f"store rejected at {root}: {error}. Preserve it unchanged and install afresh "
                             "in a separate empty root under a different safe HOME.") from error
 
@@ -821,6 +831,7 @@ def store_snapshot(parent, *, create=False, allow_empty=False, expected=None):
 class Store:
     def __init__(self, home, *, create=False, cache=False, expected=None):
         self.home = home
+        self._held = None
         self.root = home / ".local" / "kervlo"
         self.snapshot = store_snapshot(self.root.parent, create=create, expected=expected)
         self.cache = managed_root(home / ".cache", False, "cache") if cache else None
@@ -832,13 +843,28 @@ class Store:
         return (self.state, self.packages, self.profiles, self.state / "staging")
 
     def structure(self):
-        require(self.snapshot[2] and store_snapshot(self.root.parent) == self.snapshot, "store generation changed")
-        for path in self.required_paths():
-            try:
-                directory(path, private=True)
-            except FileNotFoundError as error:
-                raise ValueError(f"incomplete or damaged store: missing {path}; Kervlo does not recreate managed "
-                                 "store paths, see usage.md for store recovery") from error
+        """Check the original lock, even after a blocking prompt. Never reopen it."""
+        try:
+            with boundary(self.root):
+                require(self.snapshot[2] and store_snapshot(self.root.parent) == self.snapshot,
+                        "store generation changed")
+                entries = tuple(observed_entry(directory(path, private=True)) for path in self.required_paths())
+                if self._held is not None:
+                    fd, expected, initial, _ = self._held
+                    current = os.fstat(fd)
+                    named = checked(self.state / "lock", stat.S_ISREG, private=True)
+                    require(initial == entries and current.st_nlink == 1 and same_entry(expected, current)
+                            and same_entry(current, named), "store directory or held lock replaced")
+                return entries
+        except StoreBoundary:
+            # A later cleanup must not resume even if someone puts the old path back.
+            self._held = None
+            raise
+
+    def guard_write(self):
+        with boundary(self.root):
+            require(self._held is not None and self._held[3], "no valid exclusive store lock")
+            self.structure()
 
     @contextlib.contextmanager
     def locked(self, write):
@@ -852,7 +878,7 @@ class Store:
             yield False
             return
         with boundary(self.root):
-            self.structure()
+            initial = self.structure()
             lock = self.state / "lock"
             expected = checked(lock, stat.S_ISREG, private=True)
             require(stat.S_IMODE(expected.st_mode) == 0o600, "unsafe lock mode")
@@ -866,11 +892,12 @@ class Store:
                 fcntl.flock(stream, (fcntl.LOCK_EX if write else fcntl.LOCK_SH) | fcntl.LOCK_NB)
             except BlockingIOError as error:
                 raise ValueError("store is busy; retry after the other command exits") from error
-            with boundary(self.root):
+            self._held = (fd, expected, initial, write)
+            try:
                 self.structure()
-                require(same_entry(expected, info) and same_entry(info, checked(lock, stat.S_ISREG)),
-                        "store lock replaced")
-            yield True
+                yield True
+            finally:
+                self._held = None
 
     def prefix(self, build):
         name, version, build_id = ref(list(build))
@@ -937,6 +964,7 @@ class Store:
     def publish(self, image, build):
         prefix = self.prefix(build)
         directory(prefix.parent, private=True)
+        self.guard_write()
         with opened_directory(image) as fd:
             os.fchmod(fd, MOVABLE_ROOT)
             self._read_installation(image, build, verify=False)
@@ -967,13 +995,16 @@ class Store:
             info = os.fstat(fd)
             require(stat.S_IMODE(info.st_mode) == SEALED_ROOT and os.path.samestat(info, expected),
                     f"installation root changed after removal planning: {prefix}")
+            self.guard_write()
             try:
                 os.fchmod(fd, MOVABLE_ROOT)
                 require(same_directory(prefix, fd), f"installation directory changed before removal: {prefix}")
+                self.guard_write()
                 prefix.rename(scratch / "removed")
             finally:
-                if same_directory(prefix, fd) and stat.S_IMODE(os.fstat(fd).st_mode) != SEALED_ROOT:
+                if self._held and same_directory(prefix, fd) and stat.S_IMODE(os.fstat(fd).st_mode) != SEALED_ROOT:
                     try:
+                        self.guard_write()
                         os.fchmod(fd, SEALED_ROOT)
                     except OSError as error:
                         raise ValueError(f"could not restore installation protection: {prefix}: {error}; "
@@ -1123,8 +1154,10 @@ class Store:
                 or (role == "work" and self.cache is not None and parent == self.cache / "work"),
                 f"unexpected scratch parent: {parent}")
         writable_directory(parent)
+        self.guard_write()
         path = Path(tempfile.mkdtemp(prefix=f"{role}-", dir=parent))
         expected = directory(path, private=True)
+        self.guard_write()
         mark(path, role)
         original = None
         try:
@@ -1134,7 +1167,8 @@ class Store:
             raise
         finally:
             try:
-                purge(path, role, expected)
+                self.guard_write()
+                purge(self, path, role, expected)
             except (KeyboardInterrupt, OSError, ValueError) as error:
                 if original is None:
                     raise
@@ -1183,8 +1217,10 @@ class Store:
                 (scratch / "next").symlink_to(f"profiles/{profile_id}")
                 require(self.active() == previous, "active profile changed while building")
                 stage = "publishing"
+                self.guard_write()
                 path.rename(self.profiles / profile_id)
                 stage = "published, not switched"
+                self.guard_write()
                 os.replace(scratch / "next", self.root / "active")
                 stage = "switched"
         except (OSError, ValueError, RuntimeError, KeyboardInterrupt):
