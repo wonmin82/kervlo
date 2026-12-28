@@ -236,7 +236,7 @@ def verify_external(requirements, host):
 
 
 def openssl_directory():
-    """Select before identification and repeat the same safety checks before Configure."""
+    """Select before identification and repeat the same safety checks before Configure and publication."""
     preferred = Path("/etc/pki/tls")
     try:
         info = preferred.stat()

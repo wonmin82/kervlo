@@ -60,7 +60,8 @@ ordered("engine", "providers", "previous[0] == provider", "dependencies.host", "
 ordered("kervlo", "build", "for step in plan.stages", "detect_resources(", "parallelism(", "run_stage(",
         "completed[step.name]", "inspect_build(", "self.store.publish(")
 ordered("kervlo", "run_stage", "self.check_inputs()", "before_command(", "spawn(")
-ordered("adapters", "before_command", "openssl_directory()", '["openssldir"]')
+ordered("adapters", "before_command", 'command.operation == "Configure"', "check_openssl_directory(")
+ordered("adapters", "check_openssl_directory", "openssl_directory()", '["openssldir"]')
 ordered("build_diagnostics", "capture", "self.save(", "print_diagnostic_error(", "raise")
 ordered("source", "engine_digests", "lstat()", "S_ISLNK", "collect(child)", "sorted(files.items())")
 ordered("build_test", "source_inputs", "engine_digests(")

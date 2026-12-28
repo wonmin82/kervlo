@@ -120,10 +120,15 @@ def commands(context):
     yield Command("install", src, (make, f"DESTDIR={dest}", install))
 
 
+def check_openssl_directory(plan, host):
+    if plan.host_rule == "linux-certificate-directory":
+        require(openssl_directory() == host["openssldir"],
+                "OpenSSL configuration directory changed after planning")
+
+
 def before_command(context, command):
-    if command.operation == "Configure" and context.plan.platform["os"] == "Linux":
-        require(openssl_directory() == context.identity.record()["host"]["openssldir"],
-                "OpenSSL configuration directory changed before Configure")
+    if command.operation == "Configure":
+        check_openssl_directory(context.plan, context.identity.record()["host"])
 
 
 def files(context):

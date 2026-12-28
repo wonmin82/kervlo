@@ -15,7 +15,7 @@ import sysconfig
 import tarfile
 from pathlib import Path
 
-from adapters import Command, before_command, commands
+from adapters import Command, before_command, check_openssl_directory, commands
 from engine import BuildContext, BuildIdentity, Paths, Profile, current_plan, current_recipe, freeze, providers
 from audit import (LLVM_TARGET_READELF, READELF_REQUIRED, Audit, check_readelf, llvm_target_audit, output,
                    readelf_common, readelf_missing, readelf_tool)
@@ -981,9 +981,11 @@ class Builder:
         self.progress.step("publication")
         self.store.structure()
         self.check_inputs()
+        check_openssl_directory(plan, identity["host"])
         write_data(image / RECORD, {"schema": 2, "build": build, "identity": identity,
                                     "exports": declared, "files": files, "provenance": provenance})
         (image / RECORD).chmod(0o400)
+        check_openssl_directory(plan, identity["host"])
         self.store.publish(image, build)
 
     def run_stage(self, context):
