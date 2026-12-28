@@ -221,6 +221,11 @@ sequence("kervlo", "drain_worker", "signal.SIGTERM", "signal.SIGKILL", "worker_s
 sequence("kervlo", "build", "detect_resources(", "parallelism(", "stage_settings(step.name, settings)",
          "KERVLO_JOBS=", "stage=step.name", "self.provenance(", "self.run_stage(")
 controls = [
+    ("recipe", "validate_inputs", "source.get('kind') != 'file' or not source.get('patches')"),
+    ("recipe", "validate_inputs", "python_launcher(name, config['build'].get('profile', 'default'))"),
+    ("engine", "python_launcher", "system == 'files' and registered in ('python-app', 'python-launcher') and (profile is None or profile == registered)"),
+    ("host_tools", "capture_runtime", "python_launcher(name, package['config']['build']['profile'])"),
+    ("audit", "inspect_files", "python['launcher'] == python_launcher(self.package)"),
     ("build_diagnostics", "step", "self.identity.setdefault('stages', []).append(stage_settings(stage, settings))"),
     ("kervlo", "build", "stage_settings(step.name, settings)"),
     ("kervlo", "worker_state", "int(parent) == os.getpid() and int(group) == child.pid"),

@@ -13,6 +13,7 @@ from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 
+from engine import python_launcher
 from host_tools import PROBE_ENV, SYSTEM_PATH, host_file, optional_host_absent
 from llvm_contract import ALIASES, LIBCXX_CONFIG, libcxx_launcher, llvm_commands
 from store import BUILD_DIR, NAME, SYSTEM_TOOL_DIRS, UID, CommonError, checked, confined, inside, lookup, require, walk
@@ -965,6 +966,7 @@ class Audit:
         if exports["helpers"] or exports.get("wrappers"):
             host_file(Path("/bin/sh"), executable=True)
         if python := self.external.get("python"):
+            require(python["launcher"] == python_launcher(self.package), "wrong Python launcher provider")
             launcher = confined(image / python["launcher"], image)
             require(launcher.is_file() and os.access(launcher, os.X_OK), f"invalid installed launcher: {launcher}")
             commands = [shlex.split(line) for line in launcher.read_text().splitlines()

@@ -794,7 +794,21 @@
       "required": [
         "url",
         "provenance"
-      ]
+      ],
+      "not": {
+        "required": [
+          "kind",
+          "patches"
+        ],
+        "properties": {
+          "kind": {
+            "const": "file"
+          },
+          "patches": {
+            "minItems": 1
+          }
+        }
+      }
     },
     "extra": {
       "type": "object",

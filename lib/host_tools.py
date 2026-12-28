@@ -12,6 +12,7 @@ from collections import deque
 from contextlib import contextmanager
 from pathlib import Path
 
+from engine import python_launcher
 from source import digest, stream_digest
 from store import SYSTEM_TOOL_DIRS, require
 
@@ -228,7 +229,7 @@ def capture_runtime(name, package, host, embed=None):
                 spec.update(abi=sysconfig.get_config_var("SOABI"), prefix=sys.prefix)
                 require(spec["abi"] and spec["library"], "Vim requires an identifiable shared CPython ABI")
             else:
-                spec["launcher"] = f"bin/{name}"
+                spec["launcher"] = python_launcher(name, package["config"]["build"]["profile"])
             external[kind] = spec
     return external
 

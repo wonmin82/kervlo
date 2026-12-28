@@ -86,6 +86,10 @@ def schema():
     for key, fields in tables.items():
         if key != "recipe":
             definitions[key] = table(fields)
+    definitions["source"]["not"] = {
+        "required": ["kind", "patches"],
+        "properties": {"kind": {"const": "file"}, "patches": {"minItems": 1}},
+    }
     definitions["expect"]["minProperties"] = 1
     definitions["case"]["oneOf"] = list(case_variants())
     for name in ("dependencies", "exports", "llvm", "configure"):
@@ -162,6 +166,8 @@ def accepts(value, spec):
             return False
         if not all(accepts(v, fields[k]) for k, v in value.items() if k in fields):
             return False
+    if isinstance(value, list) and len(value) < spec.get("minItems", 0):
+        return False
     if isinstance(value, list) and "items" in spec:
         if any(not accepts(v, spec["items"]) or v in value[:i] for i, v in enumerate(value)):
             return False
@@ -179,6 +185,12 @@ for path in sorted(Path("packages").glob("*.toml")):
     catalog[path.stem] = tomllib.loads(path.read_bytes().decode("utf-8"))
     check(accepts(catalog[path.stem], editor), f"invalid declaration: {path}")
 check(set(catalog) == {row[0] for row in contracts.values()}, "catalog and test registry disagree")
+
+single = deepcopy(catalog["repo"])
+single["source"]["patches"] = []
+check(accepts(single, editor), "empty file patch list")
+single["source"]["patches"].append("valid.patch")
+check(not accepts(single, editor), "patches on single-file inputs")
 
 examples = {p.stem: tomllib.loads(p.read_text()) for p in Path("checks/examples").glob("*.toml")}
 check(set(examples) == {"libssh2", "tmux", "llvm"}, "missing design examples")

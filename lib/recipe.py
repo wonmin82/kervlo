@@ -5,7 +5,7 @@ import re
 import tomllib
 import unicodedata
 
-from engine import DependencyPrefix, Recipe, plan, providers, reserved_commands, shared_tools
+from engine import DependencyPrefix, Recipe, plan, python_launcher, providers, reserved_commands, shared_tools
 from recipe_fields import ADAPTER_FIELDS, ENUMS, PATTERNS, TABLES
 from source import https
 from store import claim_exports, export_destinations, exports, optional_interpreters, require
@@ -331,12 +331,17 @@ def validate_outputs(name, build):
 
 
 def validate_inputs(name, config):
+    source = config["source"]
+    require(source.get("kind") != "file" or not source.get("patches"),
+            "source.patches: single-file sources cannot be patched")
     validate_outputs(name, config["build"])
     deps = config["dependencies"]
     for role, names in INPUTS.get(name, {}).items():
         for item in names:
             require(item in deps[role], f"dependencies.{role}: missing {item}")
     requirements = config["requirements"]
+    if "python" in deps["external"]:
+        python_launcher(name, config["build"].get("profile", "default"))
     if "perl" in deps["external"]:
         require("perl_min" in requirements, "requirements.perl_min missing")
         minimum = tuple(map(int, requirements["perl_min"].split(".")))
