@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from pathlib import Path
 import stat
 
-from engine import DependencyPrefix, relative, validate_arguments
+from engine import OPENSSL_TARGETS, DependencyPrefix, relative, validate_arguments
 from host_tools import openssl_directory
 from store import checked, confined, directory, require
 
@@ -102,11 +102,9 @@ def commands(context):
                       "-DCMAKE_USE_OPENSSL=ON", f"-DOPENSSL_ROOT_DIR={ssl}", "-DOPENSSL_USE_STATIC_LIBS=ON",
                       "-DCURL_CA_FALLBACK=ON", "-DCMAKE_DISABLE_FIND_PACKAGE_Libidn2=TRUE"))
     elif recipe.profile == "openssl":
-        target = {("Darwin", "arm64"): "darwin64-arm64-cc", ("Darwin", "x86_64"): "darwin64-x86_64-cc",
-                  ("Linux", "arm64"): "linux-aarch64", ("Linux", "x86_64"): "linux-x86_64"}
         host = context.identity.record()["host"]
         cert = host["openssldir"] if host["os"] == "Linux" else "/etc/ssl"
-        yield Command("Configure", src, (env["KERVLO_HOST_PERL"], "./Configure", target[host["os"], host["arch"]],
+        yield Command("Configure", src, (env["KERVLO_HOST_PERL"], "./Configure", OPENSSL_TARGETS[host["os"], host["arch"]],
                       f"--prefix={prefix}", f"--openssldir={cert}", "--libdir=lib",
                       "no-shared", "no-module", "no-tests", "-fPIC"))
         install = "install_sw"

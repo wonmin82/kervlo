@@ -1,5 +1,11 @@
 """Kervlo command dispatch and build planning."""
 
+# Both the shell launcher and build-test children arrive here with -E -s -S -B.
+import sys
+
+if sys.version_info[0] != 3 or sys.version_info[:2] < (3, 11):
+    sys.exit("kervlo: Python 3.11+ required. Set KERVLO_PYTHON to the absolute path of a prepared interpreter.")
+
 import argparse
 import contextlib
 import json
@@ -10,12 +16,13 @@ import shutil
 import signal
 import stat
 import subprocess
-import sys
 import sysconfig
 import tarfile
 from pathlib import Path
 
 from adapters import Command, before_command, check_openssl_directory, commands
+from planner import offline
+from engine import PYTHON_COMMANDS, shared_tools, reserved_commands
 from engine import BuildContext, BuildIdentity, Paths, Profile, current_plan, current_recipe, freeze, providers
 from audit import (LLVM_TARGET_READELF, READELF_REQUIRED, Audit, check_readelf, llvm_target_audit, output,
                    readelf_common, readelf_missing, readelf_tool)
@@ -38,13 +45,6 @@ from store import (
 
 
 ROOT = Path(__file__).resolve().parent.parent
-INSTALL_TOOLS = {"bash", "cat", "chmod", "cp", "install", "mkdir", "sh"}
-NATIVE_BUILD_TOOLS = set("""
-awk basename bzip2 cksum cmp comm cut date dd diff dirname echo env expr false
-file find getconf grep gzip head hostname id ln ls mktemp mv od paste printf pwd
-readlink rm rmdir sed sleep sort stat strip tail tar tee test touch tr true uname uniq wc whoami xargs
-""".split())
-PYTHON_COMMANDS = ("python", "python3")
 EXPORT_FIELDS = ("bin", "man", "helpers", "wrappers")
 # Commands that take package targets, and the commands among them that select every target with --all.
 TARGET_COMMANDS = ("install", "upgrade", "activate", "deactivate", "rollback", "remove", "verify", "doctor")
@@ -1270,18 +1270,11 @@ def requirements(name, package, host, plan=None):
         require(sys.version_info[:2] >= minimum, f"{name} requires Python {package['python_min']}+; set KERVLO_PYTHON")
     # Every build of this kind needs the shared tools, so their failure stays common. A tool that the recipe,
     # its adapter or its patches add affects only this package.
-    shared = set(INSTALL_TOOLS)
-    if needs_native(package):
-        shared |= NATIVE_BUILD_TOOLS | {"ar", "as", "ld", "nm", "ranlib"}
-        if host["os"] == "Darwin":
-            shared |= {"xcrun", "libtool", "lipo"}
-            for tool in ("lipo", "otool"):
-                system_tool(tool)
-        else:
-            shared.add("readelf")
-    if package["patch"]:
-        shared.add("patch")
-    reserved = PYTHON_COMMANDS + (("cc", "c++") if needs_native(package) else ())
+    shared = shared_tools(needs_native(package), host["os"], bool(package["patch"]))
+    reserved = reserved_commands(needs_native(package))
+    if needs_native(package) and host["os"] == "Darwin":
+        for tool in ("lipo", "otool"):
+            system_tool(tool)
     tools = providers(plan, shared, reserved)
     if package["patch"]:
         shared.discard("patch")  # A missing patch tool affects only the declaring package.
@@ -1564,7 +1557,14 @@ def arguments():
                "Exit 0 on success, 1 on an operation failure, 2 on invalid usage, 130 on interruption.",
     )
     commands = parser.add_subparsers(dest="command", required=True)
-    children = {}
+    recipe_parser = commands.add_parser("recipe", help="validate TOML recipes offline", allow_abbrev=False)
+    validate = recipe_parser.add_subparsers(required=True).add_parser("validate", allow_abbrev=False)
+    validate.add_argument("--all", action="store_true")
+    validate.add_argument("names", metavar="NAME", nargs="*")
+    static = commands.add_parser("plan", help="show the static installation plan", allow_abbrev=False)
+    static.add_argument("--json", action="store_true")
+    static.add_argument("names", metavar="NAME", nargs="+")
+    children = {"recipe": validate, "plan": static}
     usage = {
         "install": "%(prog)s NAME [NAME ...] [options]\n       %(prog)s --all [options]",
         "upgrade": "%(prog)s NAME [NAME ...] [options]\n       %(prog)s --all [options]",
@@ -1641,23 +1641,26 @@ def arguments():
     args = parser.parse_args()
     if args.command in TARGET_COMMANDS:
         validate_targets(children[args.command], args)
-    if args.command == "build-test":
+    if args.command == "recipe" and bool(args.names) == args.all:
+        validate.error("specify names or --all")
+    if args.command in ("recipe", "plan", "build-test"):
         seen = set()
         for name in args.names:
             if not matches(NAME, name):
-                children["build-test"].error(f"invalid name: {name!r}")
+                children[args.command].error(f"invalid name: {name!r}")
             if name in seen:
-                children["build-test"].error(f"duplicate package name: {name!r}")
+                children[args.command].error(f"duplicate package name: {name!r}")
             seen.add(name)
     return args
 
 
 def main():
     require(os.geteuid() != 0 and os.geteuid() == os.getuid(), "run as an ordinary user")
-    require(sys.version_info[0] == 3 and sys.version_info[:2] >= (3, 9),
-            "Python 3.9 or a newer Python 3 release is required")
     args = arguments()
     command = args.command
+    if command in ("recipe", "plan"):
+        write_stdout(offline(ROOT, args).encode("utf-8"))
+        return 0
     if command == "shellenv":
         # Validate and build the complete code before writing it, without host, Store or toolchain probes.
         write_stdout(shellenv(mode_safe_home()).encode("ascii"))

@@ -4,13 +4,15 @@
 
 | Scope | Requirements |
 | --- | --- |
-| Core | Bash 3.2+, Python 3 (3.9 or newer) with the standard library, and curl for source downloads or upstream version checks |
+| Core | Bash 3.2+, Python 3 (3.11 or newer) with the standard library, and curl for source downloads or upstream version checks |
 | Native build adapters | Native Apple Clang and an Apple SDK on macOS, or GCC/G++ and glibc development files on Linux. Selected adapters use GNU Make, the host linker and basic Unix tools including `dd`, `id`, `sleep` and `whoami`, or exact managed CMake, Ninja and Meson builds. The Linux worker includes GNU `readelf`. |
 | Native artifact inspection | `otool` and `lipo` on macOS, or GNU `readelf` with the [required inspection options](#loader-policy) and glibc on Linux |
 | Selected packages | Perl for libcurl, Git, Midnight Commander, OpenSSL, Vim and Wget, `pod2man` for Wget, GNU Bison for tmux, Python 3.10+ for Meson and GLib consumers, and Python development files for Vim. A recipe with patches requires `patch`. |
 | External runtime tools | The selected native CPython for Meson and Android Repo, a shared CPython ABI for Vim, and system Perl 5.26+ with required core modules for Git helpers |
 
 Use ARM64 tools in an ARM64 shell on Apple Silicon. Kervlo targets native macOS and glibc Linux on ARM64 and x86-64. It rejects Rosetta and non-native compiler targets. Read-only listing and update checks do not probe compilers or SDKs. Planning a native build still identifies the native compiler and SDK for exact reuse. The build-tool prerequisites are checked only for planned builds that need to run.
+
+The CLI requires Python 3.11+ even for `shellenv`. Both the launcher and direct build-test children check the version before loading the engine. On an older system, use a prepared interpreter with an absolute path, for example `KERVLO_PYTHON=/opt/python/bin/python3.11 bin/kervlo --help`. Kervlo installs no interpreter and edits no shell configuration. Changing the selected path or version can change Build IDs. Keep existing installations with their original checkout and interpreter. See [N03 evidence](n03-evidence.md) for integration status and the separate parser requirements for deployment.
 
 Kervlo selects `python3` from the system tool path by default. Use an absolute `KERVLO_PYTHON` path to select another Python 3 interpreter. The host's unversioned `python` has no role in that selection. In the isolated worker, `python` and `python3` both name the selected interpreter, including through `/usr/bin/env`. These aliases exist only during the build. Python 2 is unsupported. Recipes with a persistent Python reference require native CPython 3.9 or later, with any higher recipe minimum listed above. The executable path must be stable and use only ASCII letters, digits, slashes, dots, underscores, plus or hyphen. The resolved interpreter, its runtime files and both paths' ancestors follow the [host permission rules](#host-tool-and-runtime-permissions).
 
@@ -52,6 +54,8 @@ The optional `install-cli` command creates a symlink from `~/.local/bin/kervlo` 
 
 | Command | Behavior | Writes managed state |
 | --- | --- | --- |
+| `recipe validate NAME [NAME ...]` or `recipe validate --all` | Check TOML declarations, patches and test tools on four targets offline. Reports the local Python parser version | No |
+| `plan NAME [NAME ...] [--json]` | Describe the static installation order on this OS and architecture without probing tools, directories for OpenSSL, or the store | No |
 | `list` | Print recipe pins, unavailable recipes, installed build IDs and active builds | No |
 | `doctor [NAME ...] [-j N] [--link-jobs N]` | Inspect prerequisites and preview CPU-based job limits for the catalog or the named dependency graphs | No |
 | `check` | Read upstream release metadata and report newer candidates or failed lookups | No |
@@ -76,6 +80,8 @@ The optional `install-cli` command creates a symlink from `~/.local/bin/kervlo` 
 | `install-cli` | Create the optional CLI link described above | Yes |
 | `shellenv [sh\|bash\|zsh]` | Check the existing public path structure and print shell code that adds the active executable and manual paths when absent. See [Shell environment](#shell-environment) | No |
 | `--help` | Display the command list. Use `COMMAND --help` for arguments | No |
+
+During integration, the two new offline commands accept only TOML. They reject the old shell catalog still present until the coordinated switch in #14. Existing operations retain their pre-switch paths until then. Validation checks the requested dependency and test-tool closure or the entire catalog with `--all`. A named disabled declaration can be inspected. An installation plan cannot select it. JSON planning writes one schema-1 object and a newline only after successful validation. These commands cannot establish tool readiness, exact build IDs or reuse.
 
 Select an exact build with `NAME:BUILD-ID` and the full lowercase 64-character build ID from `list`. See [Package selectors](#package-selectors). Private build and library recipes install without activating any commands. Installing or upgrading to the build already active is an idempotent request. `install` and `upgrade` resolve the current reviewed build identity, including native compiler, linker and SDK where selected, even when the result is reusable. `activate` by exact build and `verify` use installed records and the tools required to inspect them. Those commands work without a build SDK or compiler.
 
@@ -367,7 +373,7 @@ Without an observed change, unsafe ownership or permissions, an invalid marker, 
 
 ### Read-only operation and scope
 
-`shellenv` uses the existing launcher and its isolated environment, keeps the rootless and Python 3.9 checks, and returns before host detection. It creates no store, cache, state, lock or scratch path and writes no file. It does not install, activate or remove packages, scan the catalog or installations, detect CPUs or cgroups, probe compilers, SDKs, linkers or Rust, access the network, run package managers or edit startup files. It keeps no cache or validation marker. Python startup cost remains, and startup timing awaits approved measurement. A host where `shellenv` can produce code is not thereby supported for native package builds.
+`shellenv` uses the existing launcher and its isolated environment, keeps the rootless and Python 3.11 checks, and returns before host detection. It creates no store, cache, state, lock or scratch path and writes no file. It does not install, activate or remove packages, scan the catalog or installations, detect CPUs or cgroups, probe compilers, SDKs, linkers or Rust, access the network, run package managers or edit startup files. It keeps no cache or validation marker. Python startup cost remains, and startup timing awaits approved measurement. A host where `shellenv` can produce code is not thereby supported for native package builds.
 
 Build identity covers the whole engine. Adding `shellenv` can give a later `install` or `upgrade` a new build ID even when recipes are unchanged, including a full LLVM rebuild. `shellenv` itself computes no build ID, rebuilds nothing and leaves installation records, metadata and profiles unchanged. Existing builds keep their exact IDs and schemas, and verify, activation, rollback and removal behave as before. Use `activate NAME:BUILD-ID` to keep using a verified existing build.
 

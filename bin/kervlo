@@ -25,8 +25,8 @@ for ((hop = 0; hop < 40; hop++)); do
 done
 [[ -f $entry && ! -L $entry && ${directory##*/} == bin ]] || exit 1
 python=${KERVLO_PYTHON:-$(command -v python3)}
-if [[ $python != /* || ! -x $python ]]; then
-    printf '%s\n' 'kervlo: provision Python 3.9+ on the system PATH first' >&2
+if [[ $python != /* || ! -f $python || ! -x $python ]]; then
+    printf '%s\n' 'kervlo: Python 3.11+ required. Set KERVLO_PYTHON to an absolute executable path' >&2
     exit 1
 fi
 rust_environment=("KERVLO_RUST_PATH=$caller_path")

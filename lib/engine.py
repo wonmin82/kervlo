@@ -161,12 +161,26 @@ PROFILES = {
     "meson": ("files", "", "meson"),
     "repo": ("files", "", "repo"),
 }
+# N05 will retire the old bindings with the shell worker. Keep its
+# translation separate from the closed TOML profile registry until then.
+TOML_PROFILES = {
+    **PROFILES,
+    "meson": ("files", "", "python-app"), "repo": ("files", "", "python-launcher"),
+    "zlib": ("autotools", "", "zlib"), "cppcheck": ("cmake", "make", "cppcheck"),
+    "lua": ("make", "", "lua"), "git": ("make", "", "git"),
+    "libcurl": ("autotools", "", "libcurl"), "mc": ("autotools", "", "mc"),
+    "vim": ("autotools", "", "vim"),
+}
 # Explicit integration bindings for the trusted pre-cutover worker. No retry on planning errors.
 WORKERS = {"git": "make", "gettext": "make", "lua": "make", "libcurl": "autotools",
            "mc": "autotools", "vim": "autotools", "wget": "autotools", "cppcheck": "cmake",
            "zlib": "make", "llvm": "cmake", "zstd": "cmake"}
 PROFILE_HOST = {"openssl": ("perl",), "cmake-bootstrap": ("make",)}
-PROFILE_RUNTIME = {"cmake-bootstrap": ("openssl",), "repo": ("git",)}
+PROFILE_RUNTIME = {"cmake-bootstrap": ("openssl",), "repo": ("git",), "python-launcher": ("git",)}
+OPENSSL_TARGETS = {
+    ("Darwin", "arm64"): "darwin64-arm64-cc", ("Darwin", "x86_64"): "darwin64-x86_64-cc",
+    ("Linux", "arm64"): "linux-aarch64", ("Linux", "x86_64"): "linux-x86_64",
+}
 LLVM = ResourcePolicy(True, True, True)
 
 
@@ -211,11 +225,13 @@ def plan(recipe, platform, extra_target="", *, worker=False):
     if recipe.system == "cmake" and not recipe.generator:
         recipe = replace(recipe, generator="make")
     combo = (recipe.system, recipe.generator, recipe.profile)
-    require(combo[:2] in ADAPTERS and combo == PROFILES.get(name, (*combo[:2], "")),
+    registry = TOML_PROFILES if "schema" in recipe.declaration else PROFILES
+    require(combo[:2] in ADAPTERS and combo == registry.get(name, (*combo[:2], "")),
             f"{name}: unsupported system/generator/profile {combo}")
     require(recipe.system not in ("bootstrap", "files") or recipe.profile, f"{name}: missing profile")
     require(recipe.native is (recipe.system != "files") and recipe.source_kind ==
-            ("file" if recipe.profile == "repo" else "archive"), f"{name}: incompatible native or source capability")
+            ("file" if recipe.profile in ("repo", "python-launcher") else "archive"),
+            f"{name}: incompatible native or source capability")
     data = recipe.declaration
     for field in ("host", "build", "runtime"):
         values = data[field]
@@ -223,9 +239,18 @@ def plan(recipe, platform, extra_target="", *, worker=False):
         for item in values:
             token(NAME, item, field)
     require(not set(data["build"]) & set(data["runtime"]), f"{name}: overlapping dependency roles")
-    require(not data.get("options") or recipe.profile == "llvm-bootstrap" and
-            set(data["options"]) == {"extra_target"} and data["options"]["extra_target"] == extra_target,
-            f"{name}: unsupported options")
+    if recipe.profile == "llvm-bootstrap" and "schema" in data:
+        options = data["options"]
+        disabled = ("assertions", "examples", "benchmarks", "lto", "tests")
+        required = {*disabled, "projects", "runtimes"}
+        if platform["os"] == "Darwin":
+            required.add("use_system_debugserver")
+        require(set(options) == required and all(options[k] is False for k in disabled)
+                and options.get("use_system_debugserver", True) is True, "invalid LLVM options")
+    else:
+        require(not data.get("options") or recipe.profile == "llvm-bootstrap" and
+                set(data["options"]) == {"extra_target"} and data["options"]["extra_target"] == extra_target,
+                f"{name}: unsupported options")
     require(not set(data["build"]) & {"python", "python3"} and not set(data["host"]) & {"python", "python3"},
             f"{name}: Python commands are reserved by the engine")
     require(name not in data["build"] + data["runtime"], f"{name}: self dependency")
@@ -292,8 +317,11 @@ def validate_arguments(recipe):
 def validate_argument(system, value):
     # Only reviewed feature switches can enter argv. No free-form cache variables or make expressions.
     switches = {
-        "autotools": r"--(?:enable|disable|without)-[a-z0-9-]+|--with-(?:crypto=openssl|libz|normal)",
-        "cmake": r"-D(?:EXPAT_[A-Z_]+|BUILD_SHARED_LIBS|UTF8PROC_ENABLE_TESTING)=(?:ON|OFF)",
+        "autotools": r"--(?:enable|disable|without)-[a-z0-9-]+|"
+                     r"--with-(?:crypto=openssl|libz|normal|ssl=openssl|included-regex|screen=ncursesw|search-engine=glib)",
+        "cmake": r"-D(?:EXPAT_[A-Z_]+|BUILD_SHARED_LIBS|UTF8PROC_ENABLE_TESTING|"
+                 r"ZSTD_BUILD_(?:SHARED|STATIC|PROGRAMS|TESTS)|CMAKE_POSITION_INDEPENDENT_CODE|"
+                 r"HAVE_RULES|BUILD_(?:CLI|GUI|TESTS|MANPAGE)|USE_BUNDLED_TINYXML2)=(?:ON|OFF)",
         "meson": r"-D(?:tests|nls|documentation|man-pages|introspection|selinux|libmount|libelf|dtrace|systemtap|sysprof)=(?:false|disabled)",
     }
     require(system in switches and isinstance(value, str) and re.fullmatch(switches[system], value),
@@ -323,6 +351,29 @@ def current_recipe(name, data):
 
 def current_plan(name, data, platform, extra_target=""):
     return plan(current_recipe(name, data), platform, extra_target, worker=name in WORKERS)
+
+
+INSTALL_TOOLS = {"bash", "cat", "chmod", "cp", "install", "mkdir", "sh"}
+NATIVE_BUILD_TOOLS = set("""
+awk basename bzip2 cksum cmp comm cut date dd diff dirname echo env expr false
+file find getconf grep gzip head hostname id ln ls mktemp mv od paste printf pwd
+readlink rm rmdir sed sleep sort stat strip tail tar tee test touch tr true uname uniq wc whoami xargs
+""".split())
+PYTHON_COMMANDS = ("python", "python3")
+
+
+def shared_tools(native, os_name, patches):
+    result = set(INSTALL_TOOLS)
+    if native:
+        result |= NATIVE_BUILD_TOOLS | {"ar", "as", "ld", "nm", "ranlib"}
+        result |= {"xcrun", "libtool", "lipo"} if os_name == "Darwin" else {"readelf"}
+    if patches:
+        result.add("patch")
+    return result
+
+
+def reserved_commands(native):
+    return PYTHON_COMMANDS + (("cc", "c++") if native else ())
 
 
 def providers(build_plan, shared, reserved):

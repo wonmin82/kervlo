@@ -114,4 +114,5 @@ jobs:
         run: |
           for python in "$MINIMUM" python3; do
             "$python" -I -S -B checks/n01.py
+            "$python" -I -S -B checks/n03.py
           done

@@ -1,0 +1,242 @@
+"""Generate the editor schema from literal declarations and check N03 source contracts.
+
+No imports, evaluation or execution of the product. With --schema, emit JSON
+to stdout for redirection. Without arguments compare the committed artifact.
+"""
+
+import ast
+from collections import Counter
+from copy import deepcopy
+import json
+from pathlib import Path
+import re
+import sys
+import tomllib
+
+
+def check(condition, reason):
+    if not condition:
+        raise SystemExit(reason)
+
+
+def tree(name):
+    return ast.parse(Path(f"lib/{name}.py").read_bytes(), feature_version=(3, 9 if name == "kervlo" else 11))
+
+
+def literal(module, name):
+    node, = (item for item in tree(module).body if isinstance(item, ast.Assign)
+             and ast.unparse(item.targets[0]) == name)
+    return ast.literal_eval(node.value)
+
+
+tables, patterns, enums, adapters = (literal("recipe_fields", key)
+                                    for key in ("TABLES", "PATTERNS", "ENUMS", "ADAPTER_FIELDS"))
+contracts = literal("test_contracts", "CONTRACTS")
+enums["fixture"] = list(contracts)
+
+
+def reference(kind):
+    if kind.endswith("[]"):
+        return {"type": "array", "items": reference(kind[:-2]), "uniqueItems": True}
+    return {"$ref": "#/$defs/" + kind}
+
+
+def table(fields, *, append=False):
+    properties = {key.rstrip("!"): reference(kind) for key, kind in fields.items()}
+    result = {"type": "object", "additionalProperties": False, "properties": properties}
+    required = [key[:-1] for key in fields if key.endswith("!")]
+    if required:
+        result["required"] = required
+    if append:
+        for key, kind in fields.items():
+            if kind.endswith("[]"):
+                properties["append_" + key] = reference(kind)
+                result.setdefault("allOf", []).append({"not": {"required": [key, "append_" + key]}})
+    return result
+
+
+def schema():
+    definitions = {
+        "string": {"type": "string"}, "boolean": {"type": "boolean"},
+        "true": {"type": "boolean", "const": True}, "false": {"type": "boolean", "const": False},
+        "version1": {"type": "integer", "const": 1}, "zero": {"type": "integer", "const": 0},
+    }
+    for key, values in enums.items():
+        definitions[key] = {"type": "string", "enum": values}
+    for key, pattern in patterns.items():
+        definitions[key] = {"type": "string", "pattern": "^" + pattern + "$"}
+    for key, fields in tables.items():
+        if key != "recipe":
+            definitions[key] = table(fields)
+    definitions["expect"]["minProperties"] = 1
+    for name in ("dependencies", "exports", "llvm", "configure"):
+        definitions["child_" + name] = table(tables[name], append=True)
+    definitions["mac_options"] = table({**tables["llvm"], "use_system_debugserver!": "true"}, append=True)
+    root = table(tables["recipe"])
+    # Keep build and platform tied to the same adapter in each alternative.
+    root["properties"].update(build={}, platform={})
+    root["oneOf"] = []
+    for adapter, (generator, profiles, settings) in adapters.items():
+        fields = {"system!": "string", "profile" + ("!" if "default" not in profiles else ""): "string", **settings}
+        if generator:
+            fields["generator" + ("!" if generator == "ninja" else "")] = generator
+        build = table(fields)
+        build["properties"]["system"] = {"const": "cmake" if adapter == "llvm" else adapter}
+        build["properties"]["profile"] = {"type": "string", "enum": profiles}
+        child = {k: "child_" + v if "child_" + v in definitions else v for k, v in settings.items()}
+        definitions[adapter + "_child"] = table(child)
+        common = {"build": adapter + "_child", "dependencies": "child_dependencies",
+                  "exports": "child_exports", "append_tests": "case[]"}
+        definitions[adapter + "_arch"] = table(common)
+        values = {**common, "arm64": adapter + "_arch", "x86_64": adapter + "_arch"}
+        definitions[adapter + "_os"] = table(values)
+        platform = table({"linux": adapter + "_os", "macos": adapter + "_os"})
+        if adapter == "llvm":
+            definitions["mac_build"] = table({**child, "options": "mac_options"})
+            platform["properties"]["macos"] = table({**values, "build!": "mac_build"})
+            definitions["mac_build"]["required"] = ["options"]
+            platform["required"] = ["macos"]
+        branch = {"properties": {"build": build, "platform": platform}}
+        if adapter == "llvm":
+            branch["required"] = ["platform"]
+        root["oneOf"].append(branch)
+    root["if"] = {"properties": {"package": {"required": ["disabled"]}}}
+    root["else"] = {"properties": {"source": {"required": ["sha256"]}}}
+    return {"$schema": "https://json-schema.org/draft/2020-12/schema", **root, "$defs": definitions}
+
+
+editor = schema()
+if sys.argv[1:] == ["--schema"]:
+    print(json.dumps(editor, indent=2))
+    raise SystemExit(0)
+
+check(json.loads(Path("schemas/recipe-v1.schema.json").read_bytes()) == editor, "editor schema drift")
+check(len(contracts) == 65 and len({row[:2] for row in contracts.values()}) == 65
+      and len({row[0] for row in contracts.values()}) == 26
+      and Counter(row[2] for row in contracts.values()) == {"functional": 27, "acceptance": 38}
+      and Counter(row[3] for row in contracts.values()) == {
+          "consumer": 22, "cli": 13, "project": 12, "terminal": 5, "transfer": 11, "debugger": 2},
+      "case registration differs from section 9")
+check(tuple(enums["probe"]) == literal("test_contracts", "PROBES")
+      and tuple(enums["level"]) == literal("test_contracts", "LEVELS"), "probe or level drift")
+
+
+def accepts(value, spec):
+    """Structural subset used by these checks. Use exact TOML integer types."""
+    if "$ref" in spec:
+        return accepts(value, editor["$defs"][spec["$ref"].split("/")[-1]])
+    if "type" in spec and type(value) is not {
+        "object": dict, "array": list, "boolean": bool, "integer": int, "string": str,
+    }[spec["type"]]:
+        return False
+    if "enum" in spec and value not in spec["enum"] or "const" in spec and value != spec["const"]:
+        return False
+    if "pattern" in spec and not re.fullmatch(spec["pattern"], value):
+        return False
+    if isinstance(value, dict):
+        fields = spec.get("properties", {})
+        if not set(spec.get("required", [])) <= value.keys() or len(value) < spec.get("minProperties", 0):
+            return False
+        if not spec.get("additionalProperties", True) and value.keys() - fields.keys():
+            return False
+        if not all(accepts(v, fields[k]) for k, v in value.items() if k in fields):
+            return False
+    if isinstance(value, list) and "items" in spec:
+        if any(not accepts(v, spec["items"]) or v in value[:i] for i, v in enumerate(value)):
+            return False
+    if "oneOf" in spec and sum(accepts(value, x) for x in spec["oneOf"]) != 1:
+        return False
+    if "if" in spec and not accepts(value, spec["if"]) and not accepts(value, spec["else"]):
+        return False
+    return ("not" not in spec or not accepts(value, spec["not"])) and all(
+        accepts(value, child) for child in spec.get("allOf", ()))
+
+
+examples = {p.stem: tomllib.loads(p.read_text()) for p in Path("checks/examples").glob("*.toml")}
+check(set(examples) == {"libssh2", "tmux", "llvm"}, "missing design examples")
+for package, data in examples.items():
+    check(accepts(data, editor), f"valid example rejected: {package}")
+    for case in data["tests"]:
+        check(contracts[case["fixture"]][:4] == (package, case["id"], case["level"], case["probe"]),
+              f"{package}: wrong registered contract")
+
+for malformed in ("schema = 1\nschema = 1", "[build]\n[build]"):
+    try:
+        tomllib.loads(malformed)
+    except tomllib.TOMLDecodeError:
+        continue
+    raise SystemExit("parser accepted duplicate declaration")
+
+base = deepcopy(examples["libssh2"])
+base["platform"] = {"linux": {"exports": {"append_bin": ["foo"]}}}
+check(accepts(base, editor), "append without inherited exports must be legal")
+del base["source"]["sha256"]
+check(not accepts(base, editor), "enabled source needs a hash")
+base["package"]["disabled"] = "검토 보류"
+check(accepts(base, editor), "disabled entry can await a primary hash")
+base["source"]["sha256"] = "invalid"
+check(not accepts(base, editor), "supplied hash must be valid on disabled entries")
+
+llvm = examples["llvm"]
+for system, count in (("macos", 28), ("linux", 29)):
+    commands = llvm["exports"]["bin"] + llvm["platform"][system]["exports"]["append_bin"]
+    check(len(set(commands)) == count and commands[-1] == "kervlo-clang-libc++"
+          and ("lldb-server" in commands) == (system == "linux"), "LLVM example exports")
+
+controls = [
+    (["schema"], True), (["schema"], 1.0), (["schema"], 2), (["package", "version"], 23),
+    (["tests", 0, "expect", "exit_code"], 0.0), (["tests", 0, "expect", "exit_code"], False),
+    (["tests", 0, "level"], "skip"), (["tests", 0, "fixture"], "../test"),
+    (["tests", 0, "run"], "command"), (["build", "system"], "custom"),
+    (["build", "options", "use_system_debugserver"], True),
+    (["platform", "macos", "build", "options", "use_system_debugserver"], False),
+    (["platform", "linux", "tests"], []), (["platform", "linux", "exports", "bin"], []),
+    (["build", "defines"], {"CMAKE_TOOLCHAIN_FILE": "a"}), (["build", "env"], {"PATH": "b"}),
+]
+for path, bad in controls:
+    copy = deepcopy(llvm)
+    table_value = copy
+    for key in path[:-1]:
+        table_value = table_value[key]
+    table_value[path[-1]] = bad
+    check(not accepts(copy, editor), f"missed invalid declaration: {path}")
+
+
+def includes(module, method, *expressions):
+    function, = (node for node in ast.walk(tree(module)) if isinstance(node, ast.FunctionDef) and node.name == method)
+    parts = {ast.dump(n) for n in ast.walk(function)}
+    for expression in expressions:
+        check(ast.dump(ast.parse(expression, mode="eval").body) in parts, f"{method}: missing {expression}")
+
+
+entry = tree("kervlo")
+check(ast.unparse(entry.body[1]) == "import sys" and isinstance(entry.body[2], ast.If)
+      and "sys.version_info[:2] < (3, 11)" in ast.unparse(entry.body[2].test)
+      and "sys.exit(" in ast.unparse(entry.body[2]) and "KERVLO_PYTHON" in ast.unparse(entry.body[2]),
+      "version gate must precede all new imports")
+check('"$python" -E -s -S -B "$directory/../lib/kervlo.py"' in Path("bin/kervlo").read_text()
+      and 'sys.executable, "-E", "-s", "-S", "-B", str(root / "lib/kervlo.py")'
+      in Path("lib/build_test.py").read_text(), "isolated CLI or child command changed")
+includes("recipe", "structure", "type(value) is int", "type(value) is bool", "key[7:] not in value")
+includes("recipe", "decode", 'tomllib.loads(raw.decode("utf-8"))', 'reason.strip() not in ("", "available")',
+         'unicodedata.category(c) in ("Cc", "Zl", "Zp")', "pattern.groups == 1")
+includes("recipe", "merge", "destination.setdefault(key[7:], []).extend(deepcopy(value))")
+includes("recipe", "arguments", 'DependencyPrefix(value["dependency"])')
+includes("planner", "read_input", "os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK",
+         "os.path.samestat(before, opened)", "before.st_ctime_ns == final.st_ctime_ns")
+includes("planner", "load", "decode(raw)", "sha256(raw).hexdigest()", 'names == [name + ".toml"]')
+includes("planner", "visit", 'declaration["dependency_locations"][field][i]',
+         'case.get("tools", ())', 'name in active', 'direct and validate')
+includes("planner", "add", 'data["build"] + data["runtime"]')
+includes("planner", "resolve", "ordered(roots)", "ordered(tools)", "name in active", "name in completed")
+includes("planner", "describe", '{"if_directory": "/etc/pki/tls", "otherwise": "/etc/ssl"}')
+includes("kervlo", "main", 'write_stdout(offline(ROOT, args).encode("utf-8"))')
+includes("test_contracts", "require_cases", "key not in actual", "declared.get(key) == (fixture, level)")
+for module in ("planner", "recipe"):
+    for node in ast.walk(tree(module)):
+        if isinstance(node, ast.Call):
+            check(ast.unparse(node.func).split(".")[-1] not in {
+                "run", "Popen", "exec", "eval", "system", "Store", "catalog", "current_plan", "metadata",
+                "write_text", "write_bytes", "mkdir", "host_platform", "openssl_directory",
+            }, f"unexpected side effect in {module}")
+print(f"N03: editor schema, {len(contracts)} contracts, {len(examples)} examples, {len(controls)} negative controls")

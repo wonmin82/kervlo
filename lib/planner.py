@@ -1,0 +1,265 @@
+"""Read one local catalog snapshot. No store access, worker or tool probes."""
+
+from dataclasses import dataclass
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import stat
+import sys
+from types import MappingProxyType
+
+from engine import OPENSSL_TARGETS
+from recipe import TARGETS, decode, effective_plan
+from store import NAME, claim_exports, export_destinations, matches, require
+
+
+def safe_entry(path, directory=False):
+    info = path.lstat()
+    require((stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode)
+             and info.st_nlink == 1 and not info.st_mode & 0o111)
+            and info.st_uid in (0, os.getuid()) and not info.st_mode & 0o022,
+            f"unsafe input: {path.name}")
+    return info
+
+
+def read_input(root, relative):
+    path = root
+    for part in relative.parts[:-1]:
+        path /= part
+        safe_entry(path, directory=True)
+    path /= relative.name
+    before = safe_entry(path)
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+        opened = os.fstat(stream.fileno())
+        require(os.path.samestat(before, opened) and path.resolve(strict=True) == path, f"replaced {relative}")
+        raw = stream.read()
+        final = safe_entry(path)
+        require(os.path.samestat(opened, final) and before.st_ctime_ns == final.st_ctime_ns
+                and len(raw) == before.st_size and path.resolve(strict=True) == path, f"changed {relative}")
+    return raw
+
+
+class Catalog:
+    """List names once. Read only the selected closure, including separate test inputs."""
+
+    def __init__(self, root):
+        require(root.resolve(strict=True) == root, "noncanonical catalog root")
+        self.root = root
+        safe_entry(root, directory=True)
+        safe_entry(root / "packages", directory=True)
+        self.entries = {}
+        for path in sorted((root / "packages").iterdir()):
+            self.entries.setdefault(path.stem.casefold(), []).append(path.name)
+        self.inputs = {}
+        self.recipes = {}
+        self.failures = {}
+
+    def names(self):
+        return tuple(name for name in self.entries if matches(NAME, name))
+
+    def read(self, path):
+        if path not in self.inputs:
+            self.inputs[path] = read_input(self.root, path)
+        return self.inputs[path]
+
+    def load(self, name):
+        require(matches(NAME, name), "invalid recipe name")
+        if name in self.failures:
+            raise ValueError(f"secondary: {self.failures[name]}")
+        if name not in self.recipes:
+            try:
+                names = self.entries.get(name)
+                require(names, "missing TOML file")
+                require(names == [name + ".toml"], "unsupported format, duplicate or case collision")
+                raw = self.read(Path("packages", name + ".toml"))
+                data = decode(raw)
+                patches = {}
+                for item in data["source"].get("patches", ()):
+                    relative = Path("patches", name, data["package"]["version"], item)
+                    patches[item] = sha256(self.read(relative)).hexdigest()
+                self.recipes[name] = data, sha256(raw).hexdigest(), patches
+            except (ValueError, OSError, RuntimeError) as error:
+                self.failures[name] = str(error)
+                raise
+        return self.recipes[name]
+
+    def recheck(self):
+        current = Catalog(self.root)
+        require(current.entries == self.entries, "catalog inventory changed")
+        for relative, raw in self.inputs.items():
+            require(current.read(relative) == raw, f"changed input: {relative}")
+
+    def inventory(self):
+        return {str(path): sha256(raw).hexdigest() for path, raw in sorted(self.inputs.items())}
+
+    def source_inputs(self, nodes):
+        """Full recipe snapshot with patches restricted to the actual execution graph."""
+        recipes, patches = {}, {}
+        for name in self.names():
+            recipes[name] = self.load(name)[1]
+        require(len(recipes) == len(self.entries), "invalid file in catalog")
+        for name in nodes:
+            data, _, hashes = self.load(name)
+            for patch, digest in hashes.items():
+                patches[f"patches/{name}/{data['package']['version']}/{patch}"] = digest
+        return recipes, patches
+
+
+@dataclass(frozen=True)
+class Resolution:
+    primary: object
+    auxiliary: object
+    disabled: object
+
+
+def resolve(catalog, target, roots, *, validate=False):
+    nodes, failed, disabled, completed = {}, set(), {}, set()
+    errors, active = [], []
+    owners = {}
+
+    def visit(name, via, direct=False):
+        path = " -> ".join([*active, name])
+        where = f"{'/'.join(target)} {path} ({via} → packages/{name}.toml)"
+        if name in active:
+            errors.append(f"{where}: dependency cycle")
+            return False
+        if name in failed:
+            errors.append(f"{where}: secondary failure")
+            return False
+        if name not in nodes:
+            try:
+                data, digest, patches = catalog.load(name)
+                node = effective_plan(name, data, target, digest, patches)
+                if "disabled" not in node.recipe.declaration:
+                    claim_exports(owners, name, export_destinations(node.recipe.declaration))
+                nodes[name] = node
+            except (ValueError, OSError, RuntimeError) as error:
+                errors.append(f"{where}: {error}")
+                failed.add(name)
+                return False
+        declaration = nodes[name].recipe.declaration
+        if "disabled" in declaration:
+            if not (direct and validate):
+                errors.append(f"{where}: package.disabled: {declaration['disabled']}")
+                return False
+            disabled[name] = declaration["disabled"]
+        if name in completed:
+            return True
+        active.append(name)
+        valid = True
+        for field in ("build", "runtime"):
+            for i, dependency in enumerate(declaration[field]):
+                location = declaration["dependency_locations"][field][i]
+                if not visit(dependency, f"{name}.{location}"):
+                    valid = False
+        for location, case in zip(declaration["test_locations"], declaration["tests"], strict=True):
+            for i, tool in enumerate(case.get("tools", ())):
+                if not visit(tool, f"{name}/{case['id']} {location}.tools[{i}]"):
+                    valid = False
+        active.pop()
+        (completed if valid else failed).add(name)
+        return valid
+
+    for name in roots:
+        visit(name, "request", True)
+    require(not errors, "\n".join(errors))
+
+    def ordered(names):
+        result = {}
+
+        def add(name):
+            if name in result or name in disabled:
+                return
+            data = nodes[name].recipe.declaration
+            for item in data["build"] + data["runtime"]:
+                add(item)
+            result[name] = nodes[name]
+
+        for name in names:
+            add(name)
+        return MappingProxyType(result)
+
+    primary = ordered(roots)
+    tools = (tool for node in primary.values() for case in node.recipe.declaration["tests"]
+             for tool in case.get("tools", ()))
+    return Resolution(primary, ordered(tools), MappingProxyType(disabled))
+
+
+def as_dict(value):
+    if isinstance(value, MappingProxyType):
+        return {k: as_dict(v) for k, v in value.items()}
+    return value
+
+
+def describe(node):
+    recipe = node.recipe
+    data = recipe.declaration
+    build = data["config"]["build"]
+    options = {k: as_dict(v) for k, v in build.items() if k not in ("system", "generator", "profile", "options")}
+    options.update(as_dict(build.get("options", MappingProxyType({}))))
+    if recipe.profile == "openssl":
+        options["target"] = OPENSSL_TARGETS[node.platform["os"], node.platform["arch"]]
+    if node.host_rule == "linux-certificate-directory":
+        options["openssldir_rule"] = {"if_directory": "/etc/pki/tls", "otherwise": "/etc/ssl"}
+    return {
+        "name": recipe.name, "version": data["version"], "system": recipe.system,
+        "generator": recipe.generator or None, "profile": recipe.profile or "default",
+        "dependencies": as_dict(data["config"]["dependencies"]), "options": options,
+        "stages": [{"name": stage.name, "toolchain": stage.toolchain.stage if stage.toolchain else "host",
+                    "destination": "final" if stage.final else "private"} for stage in node.stages],
+        "exports": as_dict(data["config"]["exports"]),
+    }
+
+
+def render(roots, target, primary, machine):
+    packages = [describe(item) for item in primary.values()]
+    if machine:
+        return json.dumps({"schema": 1, "kind": "static", "platform": {"os": target[0], "arch": target[1]},
+                           "roots": roots, "order": list(primary), "packages": packages}) + "\n"
+    lines = [f"PLAN  {' '.join(roots)}  static  {'/'.join(target)}", "ORDER  " + " → ".join(primary)]
+    for item in packages:
+        name, options = item["name"], item["options"]
+        lines.append(f"PACKAGE  {name} {item['version']}  {item['system']}  profile={item['profile']}  "
+                     f"generator={item['generator'] or '-'}")
+        if "openssldir_rule" in options:
+            lines.append("RULE  openssl  --openssldir  /etc/pki/tls if directory, otherwise /etc/ssl")
+        for key, values in item["dependencies"].items():
+            lines.append(f"{key.upper()}  {' '.join(values)}")
+        lines.append("OPTIONS  " + json.dumps(options))
+        lines.append("STAGES  " + json.dumps(item["stages"]))
+        lines.append("EXPORT  " + "  ".join(export_destinations(item["exports"])))
+    return "\n".join(lines) + "\n"
+
+
+def offline(root, args):
+    if args.command == "plan":
+        host = os.uname()
+        target = ({"Darwin": "macos", "Linux": "linux"}.get(host.sysname),
+                  "arm64" if host.machine == "aarch64" else host.machine)
+        require(target in TARGETS, "unsupported OS or architecture")
+        catalog = Catalog(root)
+        result = resolve(catalog, target, args.names)
+        catalog.recheck()
+        return render(args.names, target, result.primary, args.json)
+    parser = f"Python {sys.version.split()[0]} tomllib"
+    try:
+        catalog = Catalog(root)
+        roots = catalog.names() if args.all else args.names
+        errors, disabled = [], {}
+        if args.all:
+            for name, entries in catalog.entries.items():
+                if not matches(NAME, name):
+                    errors.append(f"invalid catalog filename: {ascii(entries[0])}")
+        require(roots, "\n".join(errors) or "no TOML recipes in packages/")
+        for target in TARGETS:
+            try:
+                disabled.update(resolve(catalog, target, roots, validate=True).disabled)
+            except ValueError as error:
+                errors.append(str(error))
+        require(not errors, "\n".join(errors))
+        catalog.recheck()
+    except (OSError, RuntimeError, ValueError) as error:
+        raise ValueError(f"{parser} FAIL: {error}") from error
+    return f"{parser} PASS ({len(roots)} roots, {len(TARGETS)} targets)\n" + "".join(
+        f"{name} disabled: {reason}\n" for name, reason in disabled.items())
