@@ -462,7 +462,7 @@ Use an optional per-case `equipment` object containing strings and integers only
 
 | Cases | Equipment fields and requirements |
 |---|---|
-| Terminal and translation | A working `locale` and, for terminal cases, `term`. Defaults are en_US.UTF-8 and xterm. |
+| Terminal and translation | Terminal cases use the authorized `term` (default xterm). The ncurses terminal-db query needs only a system entry. Wide-screen and interactive probes also need a working UTF-8 `locale` (default en_US.UTF-8). Translation needs its own locale. |
 | Wget HTTP and WARC | Single-use internal loopback listener. No external server. |
 | HTTPS, FTP and SSH services | Literal IPv4 `host` and integer `port`. Supply `ca` for HTTPS. Wget and CMake expect the `sha256` of /fixture, libcurl the digest of /. Wget TLS also needs `wrong_ca`. Use `redirect_blocked = 1` only with enforced filtering for FTP, CMake HTTPS and Repo client initialization. |
 | Git HTTPS and SSH | Serve /fixture.git. Supply the expected `commit` for HTTPS or the expected `tree`, `user`, `key`, `known_hosts` and `wrong_hosts` for SSH. Use two distinct dedicated Ed25519 pins. |

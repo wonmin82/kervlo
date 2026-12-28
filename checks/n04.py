@@ -246,6 +246,8 @@ observer_tree = ast.parse(ast.literal_eval(assignment("test_probes_transfer", "V
 for expression in ("os.path.samefile(provider, git)", "hashlib.sha256(payload + signature).hexdigest()",
                    "subprocess.run([gpg, *args], input=payload)", "os.getppid() != parent"):
     check(contains(observer_tree, expression), "missing verification observer check")
+    altered = ast.unparse(observer_tree).replace(ast.unparse(ast.parse(expression, mode="eval")), "False")
+    check(not contains(ast.parse(altered), expression), "observer mutation survived")
 sequence("test_probes_transfer", "repo_init", "expected = verify(client, ref)", "run_launcher(",
          "verified_release(", "verify(checkout, ref) == expected", "'HEAD'")
 sequence("audit", "inspection_command", "audit_checkpoint('tool wait')", "child.communicate(", "finally:",
@@ -255,8 +257,11 @@ controls = [
     ("audit", "inspection_command", "child.communicate(timeout=0.2)"),
     ("audit", "inspection_command", "audit_checkpoint('tool wait')"),
     ("test_probes_transfer", "verified_release", "(device, inode, digest_seen) != (repo.st_dev, repo.st_ino, expected)"),
-    ("test_probes_transfer", "verified_release", "session != sid or child is not None or exited or '--verify' not in event['argv']"),
-    ("test_probes_transfer", "verified_release", "exited or not finished or event['code'] != 0"),
+    ("test_probes_transfer", "verified_release", "event['argv'][0] != str(observer)"),
+    ("test_probes_transfer", "verified_release", "event['child_id'] != child or event['pid'] != child_pid"),
+    ("test_probes_transfer", "verified_release", "order in (required, required + ['atexit'])"),
+    ("test_probes_transfer", "evidence_bytes", "os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK"),
+    ("test_probes_terminal", "terminal_env", "{'TERM': term, 'TERMINFO_DIRS': TERMINFO_DIRS}"),
     ("test_probes_transfer", "repo_init", "verify(checkout, ref) == expected"),
     ("test_native", "consumer", """report == f'-L{lib} -lcurl\\n'.encode()"""),
     ("test_native", "consumer", """rt.run([config, '--vernum']).stdout == b'081800\\n'"""),

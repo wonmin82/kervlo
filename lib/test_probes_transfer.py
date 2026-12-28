@@ -10,6 +10,7 @@ import re
 import secrets
 import shlex
 import socket
+import stat
 import threading
 import uuid
 
@@ -370,45 +371,62 @@ result = subprocess.run([gpg, *args], input=payload)
 if result.returncode or os.getppid() != parent:
     sys.exit(2)
 with open(proof, "x") as stream:
-    json.dump([parent, repo.st_dev, repo.st_ino, hashlib.sha256(payload + signature).hexdigest()], stream)
+    json.dump([parent, os.getpid(), repo.st_dev, repo.st_ino, hashlib.sha256(payload + signature).hexdigest()], stream)
 """
 
 
+def evidence_bytes(path, limit):
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+        info = os.fstat(stream.fileno())
+        guard(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_uid == os.getuid()
+              and info.st_size <= limit, "unsafe verification evidence")
+        data = stream.read(limit + 1)
+        guard(len(data) == info.st_size and os.path.samestat(info, path.lstat())
+              and os.fstat(stream.fileno()).st_ctime_ns == info.st_ctime_ns, "changed verification evidence")
+        return data
+
+
 def verified_release(trace, tag, proof, checkout, expected, observer):
-    """Require one successful verification and reject contradictory sessions."""
-    pid, device, inode, digest_seen = json.loads(proof.read_bytes())
+    """Match one complete verifier session, including events preceding start."""
+    pid, child_pid, device, inode, digest_seen = json.loads(evidence_bytes(proof, 4096))
     repo = checkout.stat()
     if (device, inode, digest_seen) != (repo.st_dev, repo.st_ino, expected):
         return False
-    session = child = None
-    finished = exited = False
-    with trace.open("rb") as events:
-        for line in events:
-            event = json.loads(line)
-            sid, kind = event["sid"], event["event"]
-            if kind == "start":
-                args = event["argv"][1:]
-                if "verify-tag" in args or ("tag" in args and ("-v" in args or "--verify" in args)):
-                    if (session is not None or not sid.endswith(f"-P{pid:08x}")
-                            or args[-1] not in (tag, "refs/tags/" + tag)
-                            or args[:-1] not in (["tag", "-v"], ["verify-tag"], ["verify-tag", "--raw"])):
-                        return False
-                    session = sid
-            if kind == "child_start" and str(observer) in event["argv"]:
-                if session != sid or child is not None or exited or "--verify" not in event["argv"]:
+    session = None
+    events = []
+    for line in evidence_bytes(trace, 16 << 20).splitlines():
+        event = json.loads(line)
+        sid, kind = event["sid"], event["event"]
+        if kind == "start":
+            args = event["argv"][1:]
+            if "verify-tag" in args or ("tag" in args and ("-v" in args or "--verify" in args)):
+                if (session is not None or not sid.endswith(f"-P{pid:08x}")
+                        or args[-1] not in (tag, "refs/tags/" + tag)
+                        or args[:-1] not in (["tag", "-v"], ["verify-tag"], ["verify-tag", "--raw"])):
                     return False
-                child = event["child_id"]
-            if sid != session:
-                continue
-            if kind == "child_exit" and event["child_id"] == child:
-                if finished or event["code"] != 0:
-                    return False
-                finished = True
-            if kind == "exit":
-                if exited or not finished or event["code"] != 0:
-                    return False
-                exited = True
-    return exited
+                session = sid
+        if sid.endswith(f"-P{pid:08x}") or (kind == "child_start" and str(observer) in event["argv"]):
+            events.append(event)
+    if not session:
+        return False
+    order = []
+    child = None
+    for event in events:
+        kind = event["event"]
+        if event["sid"] != session:
+            return False
+        if kind == "child_start":
+            if event["argv"][0] != str(observer) or "--verify" not in event["argv"]:
+                return False
+            child = event["child_id"]
+        if kind == "child_exit" and (event["child_id"] != child or event["pid"] != child_pid):
+            return False
+        if kind in ("child_exit", "exit", "atexit") and event["code"] != 0:
+            return False
+        if kind in ("start", "child_start", "child_exit", "exit", "atexit"):
+            order.append(kind)
+    required = ["start", "child_start", "child_exit", "exit"]
+    return order in (required, required + ["atexit"])
 
 
 def run_launcher(rt, argv, *, cwd=None, **options):
@@ -504,8 +522,7 @@ def repo_init(rt):
            env={**env, "GIT_CONFIG_VALUE_3": str(observer), "GIT_TRACE2_EVENT": str(trace)})
     checkout = rt.work / ".repo/repo/.git"
     guard(checkout.resolve(strict=True) == checkout and checkout.is_dir(), "unsafe Repo checkout")
-    check(trace.is_file() and proof.is_file()
-          and verified_release(trace, tag, proof, checkout, expected, observer),
+    check(verified_release(trace, tag, proof, checkout, expected, observer),
           "missing or inconsistent launcher release verification")
     check(verify(checkout, ref) == expected, "signed release object changed")
     final = rt.run([git, "--git-dir", checkout, "rev-parse", "HEAD"], env=env)

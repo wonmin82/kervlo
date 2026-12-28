@@ -137,7 +137,7 @@ def consumer(rt):
         flags += ["-I", inc / "glib-2.0", "-I", lib / "glib-2.0/include"]
     if include.startswith("ncursesw/"):
         flags += ["-I", inc / "ncursesw", "-D_XOPEN_SOURCE_EXTENDED=1"]
-        from test_probes_terminal import terminal_env
+        from test_probes_terminal import TERMINFO_DIRS, terminal_env
         env = terminal_env(rt, wide=fixture == "ncurses-wide")
     if fixture == "lua-embed":
         root = rt.prefix / "share/lua/5.5"
@@ -158,7 +158,7 @@ def consumer(rt):
     for path in libraries:
         native_path(rt, path)
     if fixture in ("terminfo-lookup", "ncurses-wide"):
-        search = "/usr/share/terminfo:/lib/terminfo:/etc/terminfo"
+        search = TERMINFO_DIRS
         check(search.encode() + b"\0" in libraries[0].read_bytes(), "wrong terminfo search order")
         rt.record(terminfo_search=search, term=env["TERM"])
     if fixture != "curl-https":
@@ -200,8 +200,7 @@ def consumer(rt):
 
             rt.defer(confirm_unlink)
         result = rt.run([program], env=env, codes=codes)
-        if result.returncode == 77:
-            check(False, "setupterm rejected available system entry")
+        check(result.returncode != 77, "setupterm rejected available system entry")
         if fixture == "curl-https":
             digest = hashlib.sha256(result.stdout).hexdigest()
             check(digest == rt.equipment["sha256"], "wrong HTTPS body")

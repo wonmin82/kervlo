@@ -13,13 +13,16 @@ from test_runtime import Unavailable, Unsafe, check, guard
 from test_probes_transfer import endpoint, required, user_name
 
 
+TERMINFO_DIRS = "/usr/share/terminfo:/lib/terminfo:/etc/terminfo"
+
+
 def terminal_env(rt, *, wide=True):
     term = rt.equipment.get("term", "xterm")
     pattern = r"[A-Za-z0-9][A-Za-z0-9_.+-]{0,63}"
     if not isinstance(term, str) or not re.fullmatch(pattern, term):
         raise Unavailable("invalid terminal name")
     if not wide:
-        env = {"TERM": term}
+        env = {"TERM": term, "TERMINFO_DIRS": TERMINFO_DIRS}
         entry = rt.run([rt.host("tput"), "-T", term, "longname"], env=env, codes=range(256))
         if entry.returncode:
             raise Unavailable("terminal entry unavailable")
@@ -27,7 +30,7 @@ def terminal_env(rt, *, wide=True):
     name = rt.equipment.get("locale", "en_US.UTF-8")
     if not isinstance(name, str) or not re.fullmatch(pattern, name):
         raise Unavailable("invalid locale name")
-    env = {"LANG": name, "LC_CTYPE": name, "TERM": term}
+    env = {"LANG": name, "LC_CTYPE": name, "TERM": term, "TERMINFO_DIRS": TERMINFO_DIRS}
     command = [sys.executable, "-ISB", "-c",
                "import locale, sys; print(locale.setlocale(locale.LC_CTYPE, sys.argv[1])); "
                "print(locale.getencoding())", name]
