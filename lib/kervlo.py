@@ -32,7 +32,7 @@ from rust_tools import RUST_TOOLS, check_cargo_config, rust_toolchain
 from source import archive, digest, engine_digests, extract, https, metadata, patch_path
 from store import (
     ID, NAME, RECORD, VERSION, CommonError, Store, store_snapshot, checked, claim_exports, confined, directory, exists,
-    export_destinations, exports, external_requirements, inventory, lookup, managed_root, matches,
+    export_destinations, exports, external_requirements, inventory, lookup, matches,
     mode_safe_home, optional_interpreters, public, public_paths, ref, require, token, writable_directory, write_data,
 )
 
@@ -800,8 +800,9 @@ class Builder:
             self.progress.common("cache_setup")
             system_tool("curl")
             # The cache is created only after every other check passed.
-            self.store.cache = managed_root(self.store.home / ".cache", True, "cache")
+            self.store.prepare_cache()
             for path in (self.store.cache / "work", self.store.cache / "downloads"):
+                self.store.guard_write()
                 directory(path, True, private=True)
                 writable_directory(path)
         return prepared

@@ -107,10 +107,11 @@ def release_history(store, active, profiles=None, *, report=False):
 
 
 def cleanup_plan(store):
+    store.structure()
     targets = []
     preserved = []
     scopes = [(store.state / "staging", "stage")]
-    if store.cache is not None and exists(store.cache):
+    if store.cache_state is not None and store.cache_state[1] is not None:
         preserved.extend(path for path in sorted(store.cache.iterdir())
                          if path.name not in (MARKER, "downloads", "work"))
         scopes += [(store.cache / "downloads", None), (store.cache / "work", "work")]

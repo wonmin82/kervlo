@@ -155,7 +155,7 @@ check(len(configure) == 1 and sum(contains(v, 'f"--openssldir={cert}"') for v in
       "Configure needs one pinned certificate argument")
 print("R02 Configure and publication gates")
 
-sequence("kervlo.preflight", "requirements", "self.check_development_inputs", "managed_root")
+sequence("kervlo.preflight", "requirements", "self.check_development_inputs", "self.store.prepare_cache")
 sequence("kervlo.run_stage", "self.check_inputs", "self.check_development_inputs", "before_command", "spawn")
 sequence("kervlo.check_development_inputs", "check_gcc_inputs", "check_fingerprint", "verify_external")
 requires("kervlo.check_development_inputs", 'item["sha256"] == host["python_embed"][key]')

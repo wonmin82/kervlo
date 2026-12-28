@@ -164,38 +164,37 @@ def mark(path, role):
         stream.write(f"kervlo 1 {role}\n")
 
 
-def managed_root(parent, create, role):
-    return claim_root(parent, create, role)[0]
+def marker_stamp(info):
+    return observed_entry(info), info.st_ctime_ns, info.st_mtime_ns
 
 
-def claim_root(parent, create, role):
-    """Return the managed root and whether this call created it.
-
-    Only a missing entry counts as absent. Permission and other lookup errors propagate. A root that another
-    process created concurrently is validated as existing state and never adopted as this call's creation.
-    """
-    require(role != "store", "store requires generation validation")
-    root = parent / "kervlo"
-    if lookup(parent) is None and not create:
-        return root, False
-    directory(parent, create)
-    created = False
-    if create and lookup(root) is None:
-        try:
-            root.mkdir(mode=0o700)
-        except FileExistsError:
-            pass
-        else:
-            created = True
-            mark(root, role)
-    if lookup(root) is not None:
-        directory(root, private=True)
-        try:
-            marker(root, role)
-        except FileNotFoundError as error:
-            raise ValueError(f"missing {role} marker in {root}: initialization is incomplete or the directory "
-                             "is not managed; see usage.md for recovery") from error
-    return root, created
+def cache_snapshot(root, *, create=False):
+    """Only pending installations may initialize a missing cache. Absence is a pinned state."""
+    parent = root.parent
+    with boundary(root):
+        if lookup(parent) is None and not create:
+            return None, None, None
+        parent_info = directory(parent, create)
+        with opened_directory(parent, expected=parent_info) as parent_fd:
+            initial = lookup(root, parent_fd)
+            if initial is None and not create:
+                require(same_directory(parent, parent_fd), "cache parent changed")
+                return observed_entry(parent_info), None, None
+            if initial is None:
+                require(same_directory(parent, parent_fd), "cache parent changed before creation")
+                os.mkdir(root.name, 0o700, dir_fd=parent_fd)
+            info = checked(root, stat.S_ISDIR, private=True, fd=parent_fd)
+            require(initial is None or same_entry(initial, info), "cache root changed")
+            with opened_directory(root, parent_fd=parent_fd, expected=info) as fd:
+                if initial is None:
+                    require(same_directory(parent, parent_fd) and same_directory(root, fd) and not os.listdir(fd),
+                            "new cache changed before marking")
+                    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+                    with os.fdopen(os.open(MARKER, flags, 0o600, dir_fd=fd), "wb") as stream:
+                        stream.write(b"kervlo 1 cache\n")
+                owner = marker(root, "cache", fd=fd)
+                require(same_directory(parent, parent_fd) and same_directory(root, fd), "cache path changed")
+                return observed_entry(parent_info), observed_entry(info), marker_stamp(owner)
 
 
 def unique_pairs(pairs):
@@ -696,7 +695,7 @@ def public_paths(home):
     """Return the stable public paths after a lock-free, point-in-time check of existing managed state."""
     link = home / ".local" / "kervlo" / "active"
     paths = (link / "bin", link / "share" / "man")
-    # Every attempt applies the shared managed_root policy, then repeats it through descriptors from HOME.
+    # Every attempt applies the store generation policy, then repeats it through descriptors from HOME.
     for _ in range(3):
         snapshot = store_snapshot(home / ".local")
         with boundary(link.parent):
@@ -731,7 +730,7 @@ def generation(root, fd):
                 f"unknown, corrupt or replaced store generation: {flag}")
     owner = marker(root, "store", fd=fd)
     # Directories change during normal use. Neither marker should ever be rewritten.
-    return tuple((observed_entry(item), item.st_ctime_ns, item.st_mtime_ns) for item in (info, owner))
+    return tuple(marker_stamp(item) for item in (info, owner))
 
 
 def initialize_store(root, parent_fd, fd):
@@ -836,10 +835,26 @@ class Store:
         self._held = None
         self.root = home / ".local" / "kervlo"
         self.snapshot = store_snapshot(self.root.parent, create=create, expected=expected)
-        self.cache = managed_root(home / ".cache", False, "cache") if cache else None
+        self.cache = home / ".cache" / "kervlo" if cache else None
+        self.cache_state = cache_snapshot(self.cache) if cache else None
         self.state = self.root / "state"
         self.packages = self.root / "packages"
         self.profiles = self.root / "profiles"
+
+    def prepare_cache(self):
+        self.guard_write()
+        require(self.cache is None, "cache already registered")
+        root = self.home / ".cache" / "kervlo"
+        self.cache_state = cache_snapshot(root, create=True)
+        self.cache = root
+        self.guard_write()
+
+    def check_cache(self):
+        if self.cache is not None:
+            parent, root, owner = cache_snapshot(self.cache)
+            require(parent == self.cache_state[0], "cache parent changed")
+            require(root == self.cache_state[1], "cache root appeared, disappeared or changed")
+            require(owner == self.cache_state[2], "cache owner marker replaced or rewritten")
 
     def required_paths(self):
         return (self.state, self.packages, self.profiles, self.state / "staging")
@@ -857,6 +872,7 @@ class Store:
                     named = checked(self.state / "lock", stat.S_ISREG, private=True)
                     require(initial == entries and current.st_nlink == 1 and same_entry(expected, current)
                             and same_entry(current, named), "store directory or held lock replaced")
+                self.check_cache()
                 return entries
         except StoreBoundary:
             # A later cleanup must not resume even if someone puts the old path back.
