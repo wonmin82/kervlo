@@ -625,12 +625,14 @@ def scoped_snapshot(tree):
                            "raise ChildProcessError('unexpected worker identity')")
             and branch_has(loop.body[5], "int(uid) != os.getuid()", "continue")
             and matches_statement(loop.body[6], "pattern = DARWIN_STATE if sys.platform == 'darwin' else LINUX_STATE")
-            and contains(loop.body[7], "re.fullmatch(pattern, state)")
+            and matches_statement(loop.body[7], "require(re.fullmatch(pattern, state), 'invalid process state')")
             and branch_has(loop.body[8], "target is not None",
                            "require(not state.startswith(b'?'), 'unknown targeted process state')"))
 
 
-for original, mutation in (("re.fullmatch(", "re.match("), ("continue", "pass"), ("int(pid) != target", "False"),
+for original, mutation in (("re.fullmatch(", "re.match("),
+                           ("require(re.fullmatch(pattern, state), 'invalid process state')", "re.fullmatch(pattern, state)"),
+                           ("continue", "pass"), ("int(pid) != target", "False"),
                            ("int(pid) not in seen", "True"), ("not state.startswith(b'?')", "True")):
     contract("kervlo", "process_snapshot", original, mutation, scoped_snapshot)
 contract("kervlo", "worker_state", "not state.startswith(b'?')", "True",
