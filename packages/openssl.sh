@@ -18,8 +18,13 @@ recipe_build() {
         Linux:x86_64) target=linux-x86_64 ;;
         *) return 1 ;;
     esac
-    if [[ -d /etc/pki/tls && $KERVLO_OS == Linux ]]; then
-        cert_root=/etc/pki/tls
+    if [[ $KERVLO_OS == Linux ]]; then
+        cert_root=${KERVLO_OPENSSLDIR:?missing fixed OpenSSL directory}
+        if [[ -d /etc/pki/tls ]]; then
+            [[ $cert_root == /etc/pki/tls ]] || return 1
+        else
+            [[ $cert_root == /etc/ssl ]] || return 1
+        fi
     fi
     "$KERVLO_HOST_PERL" ./Configure "$target" "--prefix=$KERVLO_PREFIX" "--openssldir=$cert_root" --libdir=lib \
         no-shared no-module no-tests -fPIC

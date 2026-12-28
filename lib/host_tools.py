@@ -1,5 +1,6 @@
 """Pin the selected host runtime files and recheck them without executing launchers."""
 
+import ast
 import os
 import platform
 import re
@@ -11,7 +12,7 @@ from collections import deque
 from contextlib import contextmanager
 from pathlib import Path
 
-from source import digest
+from source import digest, stream_digest
 from store import SYSTEM_TOOL_DIRS, require
 
 
@@ -123,6 +124,28 @@ def host_file(path, *, executable=False):
     return resolved
 
 
+def checked_tool_digest(path, cache):
+    """Reuse bytes only for a stable file during one input check. Validate every alias."""
+    def key(info):
+        return (info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_gid, info.st_nlink,
+                info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+    resolved = host_file(path, executable=True)
+    expected = key(resolved.lstat())
+    fd = os.open(resolved, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(fd)
+        check_host_permissions(resolved, info, selected=path)
+        require(key(info) == expected, f"tool replaced before hashing: {path}")
+        actual = cache.get(expected)
+        if actual is None:
+            actual = stream_digest(stream)
+        require(host_file(path, executable=True) == resolved and key(os.fstat(fd)) == expected
+                and key(resolved.lstat()) == expected, f"tool changed during input check: {path}")
+        cache[expected] = actual
+        return actual
+
+
 def host_directory(path):
     resolved = resolve_host_path(path)
     check_host_directory(resolved, resolved.lstat(), selected=path)
@@ -210,6 +233,67 @@ def capture_runtime(name, package, host, embed=None):
     return external
 
 
+def embedding_abi(spec):
+    """Use the pinned standard library without importing its code or launching a recorded executable."""
+    prefix = host_directory(Path(spec["prefix"]))
+    marker = Path(spec["stdlib"]["path"])
+    require(marker.parts[-2:] == ("encodings", "__init__.py"), "invalid Python standard library marker")
+    if (os.path.samefile(sys.executable, spec["file"]["resolved"])
+            and os.path.samefile(sys.prefix, prefix)
+            and os.path.samefile(sysconfig.get_path("stdlib"), marker.parent.parent)):
+        require(platform.python_version() == spec["version"], "pinned CPython version changed")
+        return sysconfig.get_config_var("SOABI")
+
+    # Only aliases of one configuration file within this pinned standard library are admissible.
+    stdlib = host_directory(marker.parent.parent)
+    require(stdlib == Path(spec["stdlib"]["resolved"]).parent.parent, "ambiguous pinned standard library")
+    version = ".".join(spec["version"].split(".")[:2])
+    candidates = {}
+    for path in stdlib.iterdir():
+        if not path.match("_sysconfigdata_*.py"):
+            continue
+        resolved = host_file(path)
+        require(stdlib in resolved.parents, f"Python configuration escapes the pinned library: {path}")
+        info = resolved.lstat()
+        candidates[(info.st_dev, info.st_ino)] = resolved
+    require(len(candidates) == 1, f"missing or ambiguous pinned CPython configuration under {stdlib}")
+    expected, resolved = candidates.popitem()
+    with os.fdopen(os.open(resolved, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+        info = os.fstat(stream.fileno())
+        check_host_permissions(resolved, info)
+        require(expected == (info.st_dev, info.st_ino), "Python configuration replaced")
+        data = stream.read(1024 * 1024 + 1)
+        require(len(data) <= 1024 * 1024, "oversized Python configuration")
+        current = host_file(resolved).lstat()
+        require(os.path.samestat(info, current) and info.st_ctime_ns == current.st_ctime_ns
+                and info.st_mtime_ns == current.st_mtime_ns, "Python configuration changed")
+    return literal_abi(data, version)
+
+
+def literal_abi(data, version):
+    """Accept one assignment to a literal mapping, with no later code or ambiguous keys."""
+    try:
+        statements = ast.parse(data).body
+    except (SyntaxError, RecursionError) as error:
+        raise ValueError("invalid Python configuration") from error
+    require(len(statements) == 1, "expected only one Python configuration assignment")
+    node = statements[0]
+    require(isinstance(node, ast.Assign) and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name) and node.targets[0].id == "build_time_vars"
+            and isinstance(node.value, ast.Dict), "expected a literal build_time_vars dictionary")
+    fields = {}
+    for key, value in zip(node.value.keys, node.value.values):
+        require(isinstance(key, ast.Constant) and isinstance(key.value, str),
+                "dynamic or unpacked Python configuration key")
+        require(key.value not in fields, f"duplicate Python configuration key: {key.value!r}")
+        require(isinstance(value, ast.Constant), "nonliteral Python configuration value")
+        fields[key.value] = value.value
+    require(fields.get("VERSION") == version, "missing or mismatched pinned Python VERSION")
+    abi = fields.get("SOABI")
+    require(isinstance(abi, str) and abi, "missing or invalid pinned Python SOABI")
+    return abi
+
+
 def verify_external(requirements, host):
     def version(text):
         return tuple(map(int, text.split(".")))
@@ -229,4 +313,21 @@ def verify_external(requirements, host):
                 if spec["library"] is not None:
                     check_fingerprint(spec["library"])
                 if kind == "python-embed":
-                    host_directory(Path(spec["prefix"]))
+                    require(embedding_abi(spec) == spec["abi"], "pinned CPython embedding ABI changed")
+
+
+def openssl_directory():
+    """Select before identification and repeat the same safety checks before Configure and publication."""
+    preferred = Path("/etc/pki/tls")
+    try:
+        info = preferred.stat()
+    except FileNotFoundError:
+        if preferred.is_symlink() or (preferred.parent.is_symlink() and not preferred.parent.exists()):
+            raise ValueError(f"broken certificate directory link: {preferred}")
+    else:
+        if stat.S_ISDIR(info.st_mode):
+            host_directory(preferred)
+            return str(preferred)
+    fallback = Path("/etc/ssl")
+    host_directory(fallback)
+    return str(fallback)

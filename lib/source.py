@@ -4,40 +4,93 @@ import hashlib
 import os
 import re
 import shutil
+import stat
 import subprocess
 import tarfile
 import tempfile
 import unicodedata
-from pathlib import Path
 from urllib.parse import urlsplit
 
 
 def digest(path):
-    sha = hashlib.sha256()
     with path.open("rb") as stream:
-        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-            sha.update(chunk)
+        return stream_digest(stream)
+
+
+def stream_digest(stream):
+    sha = hashlib.sha256()
+    for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+        sha.update(chunk)
     return sha.hexdigest()
 
 
+def valid_input_path(key):
+    return (isinstance(key, str) and all(part not in (".", "..") and re.fullmatch(r"[A-Za-z0-9_+.-]+", part)
+                                         for part in key.split("/")))
+
+
 def engine_digests(root):
-    paths = sorted([root / "bin/kervlo", *root.glob("lib/*.py"), root / "lib/build.sh"])
-    return {path.relative_to(root).as_posix(): digest(path) for path in paths}
+    """Hash the complete executable tree, including unused policies and fixture data."""
+    if root.resolve(strict=True) != root:
+        raise ValueError(f"noncanonical engine root: {root}")
+    files = {}
+
+    def collect(path):
+        info = path.lstat()
+        relative = path.relative_to(root).as_posix()
+        if stat.S_ISLNK(info.st_mode) or not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode)):
+            raise ValueError(f"unsafe engine input: {path}")
+        if path.name in ("__pycache__", ".pytest_cache", ".mypy_cache", ".DS_Store", "docs", ".vscode") or (
+                path.name.endswith((".pyc", ".pyo", "~", ".swp", ".tmp", ".md", ".rst", ".schema.json"))):
+            return
+        if not valid_input_path(relative):
+            raise ValueError(f"invalid engine input path: {relative!r}")
+        if stat.S_ISDIR(info.st_mode):
+            for child in path.iterdir():
+                collect(child)
+        else:
+            if path.resolve(strict=True) != path or info.st_nlink != 1:
+                raise ValueError(f"unsafe engine file: {path}")
+            files[relative] = digest(path)
+            if not os.path.samestat(info, path.lstat()):
+                raise ValueError(f"engine file replaced: {path}")
+
+    for name in ("bin", "lib", "fixtures"):
+        path = root / name
+        if name != "fixtures" or os.path.lexists(path):
+            collect(path)
+    if not {"bin/kervlo", "lib/kervlo.py", "lib/build.sh"} <= files.keys():
+        raise ValueError("missing engine entry point or worker")
+    return dict(sorted(files.items()))
 
 
 def patch_path(root, name, version, patch):
     path = root / "patches" / name / version / patch
-    if not path.is_file() or path.is_symlink() or root not in path.resolve(strict=True).parents:
+    if not path.is_file() or path.is_symlink() or path.resolve(strict=True) != path or root not in path.parents:
         raise ValueError(f"missing or unsafe patch: {path}")
     return path
 
 
-def https(url):
-    parts = urlsplit(url)
-    if (parts.scheme != "https" or not parts.hostname or parts.username or parts.password
-            or parts.port not in (443, None) or parts.fragment or re.search(r"\s", url)):
-        raise ValueError(f"expected an official HTTPS URL, got {url!r}")
-    return url
+def https(url, field="source"):
+    """Report only a trusted field label, even when urllib includes input in a parse error."""
+    if not isinstance(url, str) or re.search(r"[\s\x00-\x1f\x7f]", url):
+        raise ValueError(f"{field}: invalid URL text")
+    try:
+        parts = urlsplit(url)
+        host = parts.hostname
+        port = parts.port
+    except ValueError:
+        # Raise outside the handler so no parser exception is attached to the public error.
+        reason = "invalid URL authority or port"
+    else:
+        if parts.username is not None or parts.password is not None:
+            reason = "URL credentials are not permitted"
+        elif (parts.scheme != "https" or not host or port not in (443, None)
+              or parts.netloc.endswith(":") or parts.fragment):
+            reason = "expected an official HTTPS URL on port 443 without a fragment"
+        else:
+            return url
+    raise ValueError(f"{field}: {reason}")
 
 
 def curl(url, *args):
@@ -46,36 +99,39 @@ def curl(url, *args):
             "--max-redirs", "5", "--connect-timeout", "20", *args, "--", https(url)]
 
 
-def metadata(url):
-    args = curl(url, "--max-time", "40", "--max-filesize", "1048576")
+def transfer(url, output, operation, *limits):
+    """Only the caller's package and field label may reach logs, never curl's argv or stderr."""
+    command = curl(url, *limits)
+    try:
+        status = subprocess.run(command, stdout=output, stderr=subprocess.DEVNULL, check=False).returncode
+    except (OSError, ValueError, subprocess.SubprocessError):
+        # Discard any launch exception before constructing a public error.
+        pass
+    else:
+        if status:
+            raise subprocess.CalledProcessError(status, f"curl {operation}")
+        return
+    raise OSError(f"could not run curl for {operation}")
+
+
+def metadata(url, name):
     with tempfile.TemporaryFile() as output:
-        subprocess.run(args, stdout=output, check=True)
+        transfer(url, output, f"metadata {name}.upstream", "--max-time", "40", "--max-filesize", "1048576")
         output.seek(0)
         data = output.read(1048577)
     if len(data) > 1048576:
         raise ValueError("upstream metadata exceeds 1 MiB")
-    return data.decode("utf-8")
-
-
-def archive(cache, url, checksum, regular):
-    target = cache / checksum
-    if os.path.lexists(target):
-        regular(target)
-        if digest(target) == checksum:
-            return target
-        raise ValueError(f"cache checksum mismatch: {target}. Run kervlo clean and retry.")
-    fd, temporary = tempfile.mkstemp(prefix=".part-", dir=cache)
     try:
-        with os.fdopen(fd, "wb") as stream:
-            subprocess.run(curl(url, "--max-time", "3600"), stdout=stream, check=True)
-        if digest(Path(temporary)) != checksum:
-            raise ValueError(f"download checksum mismatch: {url}")
-        if os.path.lexists(target):
-            raise ValueError(f"cache entry appeared while downloading: {target}")
-        os.rename(temporary, target)
-    finally:
-        if os.path.lexists(temporary):
-            os.unlink(temporary)
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        pass
+    raise ValueError(f"{name}.upstream: invalid UTF-8 metadata")
+
+
+def archive(store, url, checksum, field):
+    with store.download(checksum) as (target, stream):
+        if stream is not None:
+            transfer(url, stream, f"download {field}", "--max-time", "3600")
     return target
 
 

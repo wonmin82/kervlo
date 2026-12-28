@@ -1,5 +1,7 @@
 # Packages and source pins
 
+**Epic #9 integration branch.** Existing stores are rejected. Preserve them unchanged and use a separate safe HOME for fresh installations. The Bash catalog remains in use. See the [N01 contracts and static evidence](n01-evidence.md) before using the baseline examples below.
+
 Recipe declarations under [packages](../packages/) are the inventory of versions, SHA-256 values, dependencies and exports. Installations require reviewed pins and checksum every source, including previously cached archives. Review the release and archive type before changing a pin. Keep the release URL, digest and exact version references together in the same change.
 
 ## Source provenance

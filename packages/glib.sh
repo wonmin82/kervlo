@@ -10,14 +10,18 @@ adapter=custom
 build=(meson ninja pkgconf)
 runtime=(pcre2 libffi zlib gettext)
 
+meson_args=(
+        -Dtests=false -Dnls=disabled -Ddocumentation=false -Dman-pages=disabled
+        -Dintrospection=disabled -Dselinux=disabled -Dlibmount=disabled
+        -Dlibelf=disabled -Ddtrace=disabled -Dsystemtap=disabled -Dsysprof=disabled
+)
+
 recipe_build() {
     local meson="$KERVLO_DEP_MESON/bin/meson"
     export NINJA="$KERVLO_DEP_NINJA/bin/ninja"
     "$meson" setup "$KERVLO_WORK/build" "$KERVLO_SOURCE" "--prefix=$KERVLO_PREFIX" --libdir=lib \
         --wrap-mode=nofallback --buildtype=release --default-library=shared \
-        -Dtests=false -Dnls=disabled -Ddocumentation=false -Dman-pages=disabled \
-        -Dintrospection=disabled -Dselinux=disabled -Dlibmount=disabled \
-        -Dlibelf=disabled -Ddtrace=disabled -Dsystemtap=disabled -Dsysprof=disabled
+        "${meson_args[@]}"
     "$meson" compile -C "$KERVLO_WORK/build" -j "$KERVLO_JOBS"
     "$meson" install -C "$KERVLO_WORK/build" --no-rebuild "--destdir=$KERVLO_DESTDIR"
 }
