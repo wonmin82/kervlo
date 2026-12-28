@@ -289,6 +289,8 @@ includes("recipe", "effective_plan", "validate_inputs(name, config)", "name in d
          "positions[role][deps[role].index(name)]")
 includes("recipe", "validate_inputs", "item in deps[role]", "minimum >= (5, 26, 0)", "minimum >= floor",
          '"kervlo-mc-wrapper-path" in config["exports"]["helpers"]')
+includes("recipe", "validate_inputs", 'name == "git" and config["exports"]["man"]',
+         'require(config["source"].get("extra"), "source.extra[0]: Git manuals require an auxiliary archive")')
 cases, = (n for n in tree("test_contracts").body if isinstance(n, ast.FunctionDef) and n.name == "require_cases")
 loops = [n for n in cases.body if isinstance(n, ast.For)]
 check("actual[key] = location" in ast.unparse(loops[0]) and "validate_case" not in ast.unparse(loops[0])

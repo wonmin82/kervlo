@@ -351,6 +351,8 @@ def validate_inputs(name, config):
     for role, names in INPUTS.get(name, {}).items():
         for item in names:
             require(item in deps[role], f"dependencies.{role}: missing {item}")
+    if name == "git" and config["exports"]["man"]:
+        require(config["source"].get("extra"), "source.extra[0]: Git manuals require an auxiliary archive")
     if name == "mc":
         require("kervlo-mc-wrapper-path" in config["exports"]["helpers"], "exports.helpers: missing MC helper")
     requirements = config["requirements"]
