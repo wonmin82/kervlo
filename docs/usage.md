@@ -769,28 +769,12 @@ Run `kervlo doctor NAME` to see the selected tool, common options and any missin
 
 ### Recover a damaged activation profile
 
-1. Run `kervlo list` and note the diagnostic and installed build IDs. A damaged active profile produces status 1 with installed rows and no active designation. `kervlo verify NAME` can inspect installed builds independently of the active profile. Inspect which export, wrapper, installation or record is missing or changed before moving anything.
-2. Stop other Kervlo operations and suspend shell integration that uses the active profile. Inspect `~/.local/kervlo`, `profiles` and `state` without following unexpected symlinks. The store and those subdirectories must be owned private directories. The store's owned regular `.kervlo-owner` file must contain exactly the line `kervlo 1 store`. Confirm that `state/lock` is an owned, single-link regular file with mode 0600. Obtain the existing lock exclusively with a nonblocking `fcntl.flock` on its open descriptor using `O_NOFOLLOW`. Hold the descriptor open through step 4. A busy or unsafe lock is a stop condition. Leave the lock file in place.
+1. Stop on any store rejection, unknown generation or incomplete initialization. Preserve the original store and checkout. A failed command alone cannot establish profile damage. Run `kervlo list` and note the diagnostic and installed build IDs. A damaged active profile produces status 1 with installed rows and no active designation. `kervlo verify NAME` can inspect installed builds independently of the active profile. Inspect which export, wrapper, installation or record is missing or changed before moving anything.
+2. Stop other Kervlo operations and suspend shell integration that uses the active profile. Inspect `~/.local/kervlo`, `profiles` and `state` without following unexpected symlinks. The store and those subdirectories must be owned private directories. The store's owned regular `.kervlo-owner` file must contain exactly the line `kervlo 1 store`. Require a private owned regular `.kervlo-generation` containing exactly `kervlo store 1\n` (one LF). Both markers must be single-link files. Confirm that `state/lock` is an owned, single-link regular file with mode 0600. Obtain the existing lock exclusively with a nonblocking `fcntl.flock` on its open descriptor using `O_NOFOLLOW`. Recheck the directory identities, both marker files and lock identity under the lock and before every move or removal. Stop on any change. Hold the descriptor open through step 4. A busy or unsafe lock is a stop condition. Leave the lock file in place.
 3. Inspect `active` as a link. Its owner must be you and its literal target must be `profiles/` followed by a 32-character lowercase hexadecimal ID. Inspect the target without following unexpected links. A profile directory and its regular `.kervlo.json` must be owned by you, with schema 1 and a matching `id`. Inspect the recorded `previous` and `builds` fields and retain a copy of each known-good package and build ID you want to restore. Stop if you find an unowned path, an unrecognized marker, an unsafe target or unexpected user data. Have the entry reviewed before moving it.
 4. When the link is recognized as managed, rename the broken `active` symlink itself to a fresh private quarantine directory outside the managed store and on the same filesystem. Leave a missing target alone. If a damaged profile directory blocks history or removal, preserve it by renaming it to the same quarantine only after confirming its ownership, record and expected entry paths. If its record is unreadable or the directory contents cannot be accounted for, keep it in place and stop there. Leave all installation prefixes and valid profiles intact.
 5. Release the lock. Run `verify NAME:BUILD-ID` for the selected installed builds and restore verified selections with `activate NAME:BUILD-ID [NAME:BUILD-ID ...]`. Check `list` again. When restoring from an absent active link the new profile starts a new rollback chain. Valid older profiles remain on disk and continue to protect their builds until explicitly released. Retain the quarantined data and stop if the same diagnostic reappears.
 
-After inspecting the store paths in step 2, you can hold the lock in one terminal with the host's Python and carry out the inspection and quarantine in another. Press Enter in the first terminal when done.
-
-```sh
-python3 -I -S -c '
-import fcntl, os, stat, sys
-fd = os.open(sys.argv[1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-try:
-    info = os.fstat(fd)
-    if not (stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
-            and info.st_nlink == 1 and stat.S_IMODE(info.st_mode) == 0o600):
-        raise SystemExit("Unsafe Kervlo lock")
-    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    input("Kervlo lock held. Press Enter after the inspection and quarantine. ")
-finally:
-    os.close(fd)
-' "$HOME/.local/kervlo/state/lock"
-```
+Keep the inspection and all manual operations within the verified lock lifetime. If you cannot establish the current generation and keep the original lock held, leave everything in place. Never run a second Kervlo command under that lock.
 
 See the [package guide](packages.md) for recipe authoring, legacy feature decisions and native verification follow-ups.

@@ -295,9 +295,25 @@ check(set(inputs["git"]["host"]) == {"cargo", "rustc", "perl"}
 includes("recipe", "effective_plan", "validate_inputs(name, config)", "name in deps[role]",
          "positions[role][deps[role].index(name)]")
 includes("recipe", "validate_inputs", "item in deps[role]", "minimum >= (5, 26, 0)", "minimum >= floor",
-         '"kervlo-mc-wrapper-path" in config["exports"]["helpers"]')
-includes("recipe", "validate_inputs", 'name == "git" and config["exports"]["man"]',
+         "PYTHON_FLOORS.get(name, (3, 9))")
+includes("recipe", "mc_helper", '"kervlo-mc-wrapper-path" in config["exports"]["helpers"]')
+includes("recipe", "git_manuals", 'require(config["exports"]["man"], "exports.man: Git manuals required")',
          'require(config["source"].get("extra"), "source.extra[0]: Git manuals require an auxiliary archive")')
+includes("recipe", "effective_plan", "validate_registered(name, config, system)")
+includes("recipe", "validate_registered", "validator(config, system)", "VALIDATORS.get(name)",
+         "build.get(field) == expected.get(field)", 'patch in config["source"].get("patches", ())',
+         'config["requirements"].get("optional_interpreters", []) == PRIVATE_SCRIPTS.get(name, [])')
+validators, = (n.value for n in tree("recipe").body if isinstance(n, ast.Assign)
+               and ast.unparse(n.targets[0]) == "VALIDATORS")
+check({k.value: v.id for k, v in zip(validators.keys, validators.values, strict=True)}
+      == dict(git="git_manuals", mc="mc_helper", cppcheck="cppcheck_wrapper",
+              llvm="llvm_settings", glib="glib_settings"), "missing profile validation")
+for function in tree("recipe").body:
+    if isinstance(function, ast.FunctionDef) and function.name in ("effective_plan", "validate_inputs", "validate_registered"):
+        for node in ast.walk(function):
+            if isinstance(node, ast.Compare) and ast.unparse(node.left) == "name":
+                check(not any(isinstance(item, ast.Constant) and item.value in catalog for item in ast.walk(node)),
+                      "package-name branch in common planning")
 cases, = (n for n in tree("test_contracts").body if isinstance(n, ast.FunctionDef) and n.name == "require_cases")
 loops = [n for n in cases.body if isinstance(n, ast.For)]
 check("actual[key] = location" in ast.unparse(loops[0]) and "validate_case" not in ast.unparse(loops[0])

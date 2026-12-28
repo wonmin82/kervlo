@@ -194,13 +194,15 @@ Recheck the entire affected dependency graph when a pin changes. Upstream state 
 
 ### Optional interpreter declarations
 
-Declare only a known private executable script and its exact absolute host shebang target.
+Vim requires the following declaration. Only this private script may use this exception. The interpreter may be absent on the host. Omit the table for other packages.
 
-```bash
-optional_interpreters=('share/vim/vim92/tools/vim132:/bin/csh')
+```toml
+[[requirements.optional_interpreters]]
+script = "share/vim/vim92/tools/vim132"
+interpreter = "/bin/csh"
 ```
 
-The field is empty by default. Use canonical, portable file paths and one colon per entry. Paths are literal and unique, including case. The interpreter and its resolved executable must be within the standard tool directories `/usr/bin`, `/bin`, `/usr/sbin` or `/sbin`. An entry cannot name `env`, a managed or required external interpreter, a public executable or its resolved target. Every entry must match an installed regular executable script with the exact shebang path. A declaration for a missing, renamed or linked script fails the audit. For a missing host executable, the audit checks each existing path component and fails on broken links or unsafe types, ownership and permissions. Only a genuinely missing leaf yields a warning. See [the operator policy](usage.md#optional-host-interpreters) for verification and reuse behavior.
+Paths are literal and unique, including case. The interpreter and its resolved executable must be within the standard tool directories `/usr/bin`, `/bin`, `/usr/sbin` or `/sbin`. An entry cannot name `env`, a managed or required external interpreter, a public executable or its resolved target. Every entry must match an installed regular executable script with the exact shebang path. A declaration for a missing, renamed or linked script fails the audit. For a missing host executable, the audit checks each existing path component and fails on broken links or unsafe types, ownership and permissions. Only a genuinely missing leaf yields a warning. See [the operator policy](usage.md#optional-host-interpreters) for verification and reuse behavior.
 
 ## Phase 2 traceability
 
@@ -223,7 +225,7 @@ The field is empty by default. Use canonical, portable file paths and one colon 
 | P2-15 | Ownership, links, deletion boundaries, interruption handling and recovery across the engine libraries |
 | P2-16 | [README](../README.md), [usage](usage.md), and this guide |
 | P2-17 | Local static verification results are recorded on the implementation PR at its checked revision. |
-| P2-18 | Git whitespace, Bash syntax, ShellCheck and Python syntax-only CI in [static-checks.yml](../.github/workflows/static-checks.yml). |
+| P2-18 | Git whitespace, Bash syntax, ShellCheck and isolated Python syntax, raw TOML and source contract checks in [static-checks.yml](../.github/workflows/static-checks.yml). |
 | P2-19 | Single implementation PR for [Kervlo #1](https://github.com/wonmin82/kervlo/issues/1), with [Dotfiles #47](https://github.com/wonmin82/dotfiles/issues/47) referenced. Final review, evidence consolidation and the remaining completion conditions follow the [Phase 4 completion policy](implementation-plan.md#phase-4-completion-policy-c01c12). |
 
 ## Full-catalog build milestone

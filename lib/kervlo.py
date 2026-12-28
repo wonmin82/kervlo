@@ -22,7 +22,7 @@ from pathlib import Path
 
 from apple_server import select_server
 from build_profiles import finish_install
-from adapters import before_command, check_openssl_directory, commands
+from adapters import before_command, check_openssl_directory, commands, operation_path
 from planner import Catalog, offline, resolve
 from engine import PYTHON_COMMANDS, shared_tools, reserved_commands
 from engine import LLVM_STAGES, BuildContext, BuildIdentity, Paths, freeze, providers
@@ -999,7 +999,8 @@ class Builder:
             context.paths.output.mkdir()
             driver_configs(context, context.paths.output)
         for command in operations:
-            self.progress.step(f"{label}/{command.operation} cwd={command.cwd} output={context.paths.output}")
+            location = operation_path(context, command)
+            self.progress.step(f"{label}/{command.operation} cwd={command.cwd} output={location}")
             self.check_inputs()
             self.check_development_inputs(context.identity.record())
             if bootstrap:
@@ -1009,7 +1010,7 @@ class Builder:
                 self.check_server(context.identity.build, context.identity.record()["host"])
             before_command(context, command)
             environment = {**context.environment, **dict(command.environment)}
-            self.failure.checkpoint(command.operation, context.paths.output, environment)
+            self.failure.checkpoint(command.operation, location, environment)
             spawn(command.argv, environment, command.cwd)
         self.progress.step(f"{label}/postprocess {context.paths.image}")
         self.check_inputs()

@@ -142,10 +142,19 @@ sequence("test_install", "child_channel", "yield child", "child.incomplete(progr
 sequence("build_test", "attempt", "new_builds=None", "receipt(", "failed_counts(")
 sequence("test_runner", "emit", "self.inspect_files()", "self.events.write(", "self.stamp = current")
 sequence("build_test", "run_build_test", "journal.inspect_files()", "extended(", "validate_run()", "finalize_run(")
-request_class, = (n for n in modules["test_install"].body if isinstance(n, ast.ClassDef) and n.name == "Request")
-check("index.source_inputs(())" in ast.unparse(request_class)
-      and "sha256(index.read(Path(path))).hexdigest() == digest" in ast.unparse(request_class),
-      "rehash original inputs and pinned patches without repeated decoding")
+sequence("test_install", "compare_inputs", "index.source_inputs(())", "engine_digests(root)",
+         "sha256(index.read(Path(path))).hexdigest() == digest")
+for kind, expressions in {
+    "Request": ("compare_inputs(root, self.inputs)",),
+    "Child": ("if self.inputs is None:", "snapshot(self.root, Catalog(self.root), self.nodes)",
+              "identity_hash(current) == self.digest", "self.inputs = current", "compare_inputs(self.root, self.inputs)"),
+}.items():
+    cls, = (n for n in modules["test_install"].body if isinstance(n, ast.ClassDef) and n.name == kind)
+    method, = (n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "compare")
+    remaining = ast.unparse(method)
+    for expression in expressions:
+        check(expression in remaining, "missing fingerprint gate " + expression)
+        remaining = remaining.split(expression, 1)[1]
 
 sequence("test_runner", "run_tests", "with child_directory(", "os.dup(original)", "handles.callback(os.close, fd)",
          "journals.append(journal)", "dispatch(", "journal.reconcile(plan)")
@@ -199,7 +208,7 @@ sequence("test_runner", "log", "self.validate_directories()", "self.directories[
 sequence("test_runner", "check_log", "self.validate_directories()", "self.directories[package]", "regular_file(")
 controls = [
     ("kervlo", "main", 'Policy.load() if command == "build-test" and args.level else None'),
-    ("build_test", "run_build_test", "snapshot(root, Catalog(root), plan) == inputs"),
+    ("build_test", "run_build_test", "compare_inputs(root, inputs)"),
     ("build_test", "run_build_test", "request.nodes if request else tuple(plan)"),
     ("build_test", "attempt", "delivery(nodes, fingerprint)"),
     ("test_install", "delivery", "[nodes, fingerprint]"),

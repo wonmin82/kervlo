@@ -17,9 +17,8 @@ from pathlib import Path
 
 from build_diagnostics import FD_KEY, diagnostic_result, exclusive_file, file_info, json_payload, redact, regular_file, save_file
 from host_tools import SYSTEM_PATH
-from test_install import CHANNEL, delivery, failed_counts, read_installation, receipt, snapshot
+from test_install import CHANNEL, compare_inputs, delivery, failed_counts, read_installation, receipt, snapshot
 from test_runner import describe, run_tests
-from planner import Catalog
 from store import (GENERATION, MARKER, cache_snapshot, directory, identity_hash, lookup, observed_entry,
                    opened_directory, require, same_directory, store_snapshot)
 
@@ -622,7 +621,7 @@ def run_build_test(root, home, host, args, overrides, recipes, plan, excluded, h
         if request is not None:
             request.compare(root)
         else:
-            require(snapshot(root, Catalog(root), plan) == inputs, "test source fingerprint changed during the run")
+            compare_inputs(root, inputs)
 
     flags = []
     for key, value in (("--jobs", args.jobs), ("--link-jobs", args.link_jobs)):

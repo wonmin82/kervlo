@@ -39,14 +39,17 @@ class Request:
                                  for name in self.tests.tools}}
 
     def compare(self, root):
-        # The original snapshot already validated the declarations. Rehash
-        # every raw blob and selected patch without reparsing identical TOML.
-        index = Catalog(root)
-        recipes, _ = index.source_inputs(())
-        require(recipes == self.inputs["recipes"] and engine_digests(root) == self.inputs["engine"],
-                "build-test inputs changed")
-        for path, digest in self.inputs["patches"].items():
-            require(sha256(index.read(Path(path))).hexdigest() == digest, "build-test patch changed")
+        compare_inputs(root, self.inputs)
+
+
+def compare_inputs(root, inputs):
+    """Rehash the full index, engine and pinned patches without repeating TOML validation."""
+    index = Catalog(root)
+    recipes, _ = index.source_inputs(())
+    require(recipes == inputs["recipes"] and engine_digests(root) == inputs["engine"],
+            "build-test inputs changed")
+    for path, digest in inputs["patches"].items():
+        require(sha256(index.read(Path(path))).hexdigest() == digest, "build-test patch changed")
 
 
 def prepare(root, host, args, policy, extra_target, audit):
@@ -116,6 +119,7 @@ class Child:
         message = receive(channel, 65536)
         self.sent = False
         self.integrity_failed = False
+        self.inputs = None
         require(isinstance(message, list) and len(message) == 2, "invalid test request")
         self.nodes, self.digest = message
         require(isinstance(self.nodes, list) and name in self.nodes, "unexpected test child")
@@ -125,8 +129,12 @@ class Child:
     def compare(self):
         require(not self.integrity_failed, "test input integrity already lost")
         try:
-            current = snapshot(self.root, Catalog(self.root), self.nodes)
-            require(identity_hash(current) == self.digest, "child source fingerprint changed")
+            if self.inputs is None:
+                current = snapshot(self.root, Catalog(self.root), self.nodes)
+                require(identity_hash(current) == self.digest, "child source fingerprint changed")
+                self.inputs = current
+            else:
+                compare_inputs(self.root, self.inputs)
         except (OSError, ValueError, RuntimeError):
             self.integrity_failed = True
             raise

@@ -170,6 +170,17 @@ def check_openssl_directory(plan, host):
                 "OpenSSL configuration directory changed after planning")
 
 
+def operation_path(context, command):
+    """Locate the real build directory or staging image for diagnostics."""
+    if command.operation == "install":
+        return context.paths.image
+    if context.plan.recipe.system in ("cmake", "meson"):
+        return context.paths.output
+    if command.argv[1:2] == ("-C",):
+        return command.cwd / command.argv[2]
+    return command.cwd
+
+
 def before_command(context, command):
     if command.operation == "Configure":
         check_openssl_directory(context.plan, context.identity.record()["host"])

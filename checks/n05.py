@@ -136,8 +136,9 @@ def configure_flags(build):
 
 def build_contract(name, build, system, adapter, text):
     default = {"gettext": "autotools", "glib": "meson", "zstd": "cmake"}.get(name, adapter)
+    profile = build.get("profile", "default")
     combo = (build["system"], build.get("generator", "make" if build["system"] == "cmake" else ""),
-             build.get("profile", ""))
+             "" if profile == "default" else profile)
     generator = {"cmake": "make", "meson": "ninja"}.get(default, "")
     check(combo == profiles.get(name, (default, generator, "")), f"{name}: build registration")
     if name == "openssl":
@@ -317,5 +318,27 @@ reject("ncurses", ("build", "env", "CFLAGS"), [], "compiler flags")
 reject("pcre2", ("build", "configure", "enable"), ["shared"], "configure flags")
 reject("repo", ("tests",), raw["repo"]["tests"][:1], "fixture coverage")
 reject("vim", ("tests", 1, "id"), "edit", "case binding")
+explicit = deepcopy(raw)
+explicit["expat"]["build"]["profile"] = "default"
+review(explicit, "linux", "arm64")
+guide = Path("docs/packages.md").read_text().split("### Optional interpreter declarations")[1].split("\n##")[0]
+check("optional_interpreters=(" not in guide and tomllib.loads(guide.split("```toml")[1].split("```")[0])
+      == {"requirements": raw["vim"]["requirements"]}, "Vim optional interpreter example")
+recovery = Path("docs/usage.md").read_text().split("### Recover a damaged activation profile")[1]
+check(".kervlo-generation" in recovery and "kervlo store 1\\n" in recovery and
+      "under the lock and before every move" in recovery, "recovery must verify the generation")
+evidence = ast.parse(Path("checks/toml_versions.py").read_bytes())
+calls = [node for node in ast.walk(evidence) if isinstance(node, ast.Call)
+         and ast.unparse(node.func) == "subprocess.check_output"]
+check(len(calls) == 1 and ast.unparse(calls[0].args[0]) == "['git', '--no-replace-objects', *args]",
+      "parser evidence must read original Git objects")
+for module, method, tokens in (
+    ("adapters", "operation_path", ("context.paths.image", "('cmake', 'meson')", "context.paths.output",
+                                    "command.cwd / command.argv[2]", "return command.cwd")),
+    ("kervlo", "run_stage", ("location = operation_path(context, command)", "output={location}",
+                             "self.failure.checkpoint(command.operation, location, environment)")),
+):
+    func, = (n for n in ast.walk(tree(module)) if isinstance(n, ast.FunctionDef) and n.name == method)
+    check(all(token in ast.unparse(func) for token in tokens), f"{method}: incorrect diagnostic path")
 check_cutover()
 print("N05 source comparisons and catalog mutations passed")
