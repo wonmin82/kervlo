@@ -836,16 +836,15 @@ class Builder:
         tool_cache = {}
         require(self.engine == engine_digests(ROOT), "engine changed after planning")
         for value in self.plan.values():
-            build, identity = value.build, value.record()
+            build = value.build
             path = ROOT / "packages" / f"{build[0]}.sh"
-            require(path.resolve(strict=True) == path and digest(path) == identity["recipe"],
+            require(path.resolve(strict=True) == path and digest(path) == value.recipe_digest,
                     f"recipe changed after planning: {path}")
-            for patch, expected in identity["patches"].items():
+            for patch, expected in value.patch_digests:
                 path = patch_path(ROOT, build[0], build[1], patch)
                 require(digest(path) == expected, f"patch changed after planning: {path}")
-            host = identity["host"]
-            for tool, checksum in host.get("tool_digests", {}).items():
-                require(checked_tool_digest(Path(host["tools"][tool]), tool_cache) == checksum,
+            for tool, selected, checksum in value.tool_digests:
+                require(checked_tool_digest(Path(selected), tool_cache) == checksum,
                         f"compiler tool changed after planning: {tool}")
 
     def execute(self, pending, prepared):
@@ -1789,8 +1788,14 @@ def update_packages(args, home, host, recipes, roots, overrides, failure, progre
         print(f"Plan: {len(builder.plan)} identities | {len(required)} required | {len(reusable)} reusable "
               f"| {len(pending)} new", file=sys.stderr)
         # Only requested public packages are activated. Dependencies and private packages stay inactive.
-        changes = {name: builder.plan[name].build for name in roots if public(builder.plan[name].record()["exports"])}
-        declarations = [(name, builder.plan[name].record()["exports"]) for name in changes]
+        changes = {}
+        declarations = []
+        for name in roots:
+            planned = builder.plan[name]
+            exports = planned.record()["exports"]
+            if public(exports):
+                changes[name] = planned.build
+                declarations.append((name, exports))
         declarations += [(name, store.record(build)["exports"]) for name, build in selected.items()
                          if name not in changes]
         prepared = builder.preflight(pending, declarations)

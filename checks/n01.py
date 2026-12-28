@@ -233,7 +233,7 @@ print("R09 direct runtime roots")
 
 inputs = function("kervlo.check_inputs")
 check(ast.dump(inputs.body[0]) == ast.dump(ast.parse("tool_cache = {}").body[0]), "cache must be per check")
-requires("kervlo.check_inputs", 'checked_tool_digest(Path(host["tools"][tool]), tool_cache) == checksum')
+requires("kervlo.check_inputs", 'checked_tool_digest(Path(selected), tool_cache) == checksum')
 sequence("host_tools.checked_tool_digest", "host_file", "os.open", "os.fstat", "check_host_permissions",
          "cache.get", "stream_digest", "host_file", "os.fstat", "resolved.lstat")
 requires("host_tools.checked_tool_digest", "key(os.fstat(fd)) == expected", "key(resolved.lstat()) == expected")
@@ -700,3 +700,31 @@ check(len(launch.handlers) == 1 and ast.dump(launch.handlers[0].type) ==
       and contains(save, 'getattr(error, "returncode", 130 if interrupted else 1)'),
       "R26 safe failure identifiers, detached launch errors and actual curl status")
 print("R26 shared transport and safe failure reporting")
+
+identity_type = next(n for n in modules["engine"].body if isinstance(n, ast.ClassDef) and n.name == "BuildIdentity")
+capture = function("engine.capture")
+check(contains(identity_type.decorator_list[0], "dataclass(frozen=True)")
+      and statements(capture, 'host = value["host"]',
+                     'tools = tuple((name, host["tools"][name], checksum) for name, checksum in '
+                     'host.get("tool_digests", {}).items())',
+                     'return cls((value["name"], value["version"], identity_hash(value)), json.dumps(value).encode(), '
+                     'value["recipe"], tuple(value["patches"].items()), tools)')
+      and statements(function("engine.record"), "return json.loads(self.payload)")
+      and statements(function("kervlo.plan_build"), "self.plan[name] = BuildIdentity.capture(identity)"),
+      "R30 derive immutable pins and independent records from the same identity")
+check(not any(isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr in ("record", "loads")
+              for n in ast.walk(inputs))
+      and [ast.unparse(n.iter) for n in ast.walk(inputs) if isinstance(n, ast.For)] ==
+      ["self.plan.values()", "value.patch_digests", "value.tool_digests"]
+      and contains(inputs, "patch_path(ROOT, build[0], build[1], patch)")
+      and contains(inputs, "path.resolve(strict=True) == path")
+      and contains(inputs, "digest(path) == value.recipe_digest") and contains(inputs, "digest(path) == expected")
+      and contains(inputs, "self.engine == engine_digests(ROOT)")
+      and any(isinstance(n, ast.For) and ast.dump(n.iter) == expression('identity["patches"].items()')
+              and contains(n, "digest(path) == expected") for n in ast.walk(build))
+      and len(calls(build, "self.check_inputs")) == 2
+      and statements(branch(function("kervlo.update_packages"), "public(exports)"),
+                     "changes[name] = planned.build", "declarations.append((name, exports))")
+      and len(calls(function("kervlo.update_packages"), "planned.record")) == 1,
+      "R30 check every live input against captured expectations and share each root export read")
+print("R30 immutable planned pins and live input checks")

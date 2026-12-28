@@ -25,10 +25,18 @@ def freeze(value):
 class BuildIdentity:
     build: tuple
     payload: bytes
+    recipe_digest: str
+    patch_digests: tuple[tuple[str, str], ...]
+    tool_digests: tuple[tuple[str, str, str], ...]
 
     @classmethod
     def capture(cls, value):
-        return cls((value["name"], value["version"], identity_hash(value)), json.dumps(value).encode())
+        # Copy only ordered string pins for repeated checks. Keep the record encoding unchanged.
+        host = value["host"]
+        tools = tuple((name, host["tools"][name], checksum)
+                      for name, checksum in host.get("tool_digests", {}).items())
+        return cls((value["name"], value["version"], identity_hash(value)), json.dumps(value).encode(),
+                   value["recipe"], tuple(value["patches"].items()), tools)
 
     def record(self):
         # Consumers that write JSON or call existing record validators get independent copies.
