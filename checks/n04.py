@@ -1,0 +1,134 @@
+"""Check test registration and safety gates from source only. No Kervlo imports."""
+
+import ast
+from collections import Counter
+from hashlib import sha256
+import json
+from pathlib import Path
+
+
+def check(value, message):
+    if not value:
+        raise SystemExit(message)
+
+
+modules = {p.stem: ast.parse(p.read_bytes(), filename=str(p), feature_version=(3, 11))
+           for p in Path("lib").glob("*.py")}
+
+
+def assignment(module, key):
+    node, = (n for n in modules[module].body if isinstance(n, ast.Assign)
+             and ast.unparse(n.targets[0]) == key)
+    return node.value
+
+
+# Digest of sorted [package, id, level, probe, fixture] tuples from §9.3.
+contracts = ast.literal_eval(assignment("test_contracts", "CONTRACTS"))
+rows = sorted([p, i, level, probe, f] for f, (p, i, level, probe, _) in contracts.items())
+check(sha256(json.dumps(rows).encode()).hexdigest() ==
+      "e5bca52a4b268dc96e7c92ba9426ca310c35df2c6d98d70e1e99fa03b17955c5", "case contract drift")
+check(Counter(r[2] for r in rows) == {"functional": 27, "acceptance": 38}, "level totals")
+check(Counter(r[3] for r in rows) == {"consumer": 22, "cli": 13, "project": 12, "terminal": 5,
+                                     "transfer": 11, "debugger": 2}, "probe totals")
+check(ast.literal_eval(assignment("test_contracts", "TOOLS")) == {"meson-ninja": ("ninja",)},
+      "test-only dependency changed")
+
+
+def registrations(module):
+    handlers = assignment(module, "HANDLERS")
+    functions = {n.name for n in modules[module].body if isinstance(n, ast.FunctionDef)}
+    for node in modules[module].body:
+        if isinstance(node, ast.ImportFrom) and node.module in modules:
+            functions.update(alias.name for alias in node.names)
+    for key, value in zip(handlers.keys, handlers.values, strict=True):
+        if key is None:
+            check(isinstance(value, ast.Call) and ast.unparse(value.func) == "dict.fromkeys"
+                  and len(value.args) == 2 and not value.keywords and value.args[1].id in functions,
+                  "unexpected controller spread")
+            table = assignment(module, value.args[0].id)
+            yield from (ast.literal_eval(item) for item in table.keys)
+            continue
+        check(isinstance(value, ast.Name) and value.id in functions, f"unregistered controller in {module}")
+        yield ast.literal_eval(key)
+
+
+def registry_valid(keys):
+    return Counter(keys) == Counter(contracts.keys())
+
+
+keys = [*registrations("test_probes"), *registrations("test_native")]
+check(registry_valid(keys), "missing, duplicate or unregistered handler")
+for malformed in (keys[1:], [*keys, keys[0]], [*keys[1:], "unregistered"]):
+    check(not registry_valid(malformed), "registry mutation accepted")
+
+
+def function(module, name):
+    scopes = [modules[module], *(n for n in modules[module].body if isinstance(n, ast.ClassDef))]
+    node, = (n for scope in scopes for n in scope.body if isinstance(n, ast.FunctionDef) and n.name == name
+             and (module != "test_runtime" or name != "command" or scope == modules[module]))
+    return node
+
+
+def sequence(module, name, *tokens):
+    text = ast.unparse(function(module, name))
+    for token in tokens:
+        position = text.find(token)
+        check(position >= 0, f"{module}.{name} missing or out of order: {token}")
+        text = text[position + len(token):]
+
+
+sequence("kervlo", "arguments", "'--all'", "add_mutually_exclusive_group", "'--functional'",
+         "'--acceptance'", "new.startswith(option)", "parser.parse_args()", "args.all and args.names")
+sequence("kervlo", "main", "arguments()", "Policy.load()", "host_platform()", "prepare(", "run_build_test(")
+sequence("test_install", "prepare", "resolve(", "selected =", "test_plan(", "for name in tests.tools",
+         "if name not in primary", "snapshot(", "request.compare(")
+sequence("test_install", "snapshot", "index.source_inputs(nodes)", "engine_digests(root)")
+sequence("build_test", "run_build_test", "execution_digest(", "execution_digest(", "new_run(", "request.selection()",
+         "'run.json'", "'results.jsonl'", "attempt(", "extended(", "finalize_run(")
+sequence("build_test", "extended", "name not in plan", "name not in prepared", "attempt(", "read_installation(",
+         "run_tests(")
+sequence("build_test", "install_child", "channel.fileno()", "authorize()", "validate()", "stop.check()", "Popen(")
+sequence("kervlo", "update_packages", "store.locked(True)", "builder.execute(", "apply_selection(", "child.confirm(")
+sequence("test_install", "receipt", "receive(", "ref(", "store.locked(False)", "verify=True", "result.update(")
+sequence("test_install", "read_installation", "store.locked(False)", "request.audit(", "store.active()",
+         "build in store.profile(", "Installation(")
+sequence("test_runner", "run_tests", "dispatch(", "journal.reconcile(")
+sequence("test_runner", "dispatch", "Permissions(", "prepare_tools(", "for case in plan.cases", "run_case(")
+sequence("test_runner", "prepare_tools", "for name in plan.tools", "if name in primary", "installed.get(name)",
+         "permissions.authorize(", "install_aux(name, authorize)")
+sequence("test_runner", "run_case", "recheck()", "permissions.authorize(", "workspace(", "execute(",
+         "runtime.close()", "recheck()", "journal.log(", "'terminal'")
+sequence("test_runtime", "start", "self.checkpoint(force=True)", "subprocess.Popen(", "start_new_session=True")
+sequence("test_probes_terminal", "socket_length", "os.fsencode(path)", "104 if system == 'Darwin' else 108")
+sequence("test_runtime", "close", "reversed(self.callbacks)", "release(child)", "guard(not failures")
+sequence("test_runner", "summary", "for case in plan.cases", "['planned'] += 1", "rows.get(",
+         "'unresolved'", "passed == len(cases) > 0")
+
+# Remove each critical expression from an AST copy, then repeat the same predicate.
+def contains(tree, expression):
+    expected = ast.dump(ast.parse(expression, mode="eval").body)
+    return any(ast.dump(n) == expected for n in ast.walk(tree) if isinstance(n, ast.expr))
+
+
+controls = [
+    ("test_install", "prepare", "name not in primary"),
+    ("test_install", "read_installation", "identity['patches'] == expected"),
+    ("test_install", "receipt", 'entry["identity"]["recipe"] == package["digest"]'),
+    ("test_runner", "authorize", "key not in self.blocked"),
+    ("test_runner", "authorize", "current.equipment.get(key, {}) == policy.equipment.get(key, {})"),
+    ("test_runner", "reconcile", "item['run_id'] == self.run.name"),
+    ("test_runner", "reconcile", "key not in rows"),
+    ("test_runner", "summary", "passed == len(cases) > 0"),
+    ("test_runtime", "command", "target.is_relative_to(installation.prefix)"),
+    ("test_runtime", "boundary", "same_directory(self.home.parent, self.fd)"),
+    ("test_runtime", "checkpoint", "usage(self.fd) <= LIMITS['disk']"),
+    ("test_runtime", "collect", "self.output <= LIMITS['output']"),
+]
+for module, method, expression in controls:
+    tree = function(module, method)
+    check(contains(tree, expression), f"missing {module}.{method} guard: {expression}")
+    original = ast.unparse(tree)
+    target = ast.unparse(ast.parse(expression, mode="eval").body)
+    mutated = ast.parse(original.replace(target, "False"))
+    check(not contains(mutated, expression), f"mutation undetected: {expression}")
+print(f"N04: {len(keys)} registrations, 6 probes, 3 invalid registries and {len(controls)} guard mutations")

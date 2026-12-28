@@ -180,6 +180,8 @@ def contract(name, package, level, probe, outcome):
     scopes = ("case",)
     if probe in ("terminal", "transfer", "debugger"):
         scopes += (probe,)
+    if name in ("mc-sftp", "terminfo-lookup"):
+        scopes += ("terminal",)
     if name == "gettext-catalog":
         scopes += ("locale",)
     return Fixture(probe, (package,), level, (name,), ("evidence",), (outcome,),

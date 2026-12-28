@@ -16,6 +16,8 @@ from pathlib import Path
 
 from build_diagnostics import FD_KEY, diagnostic_result, exclusive_file, file_info, json_payload, redact, save_file
 from host_tools import SYSTEM_PATH
+from test_install import CHANNEL, delivery, read_installation, receipt
+from test_runner import describe, run_tests
 from source import digest, engine_digests, patch_path
 from store import (GENERATION, MARKER, Store, cache_snapshot, directory, identity_hash, lookup, observed_entry,
                    opened_directory, require, same_directory, store_snapshot)
@@ -218,13 +220,19 @@ def add_runner_error(result, error):
         result["runner_error"] = f"{previous}; {error}" if previous else str(error)
 
 
-def install_child(command, env, cwd, log, stop, validate, result, started, diagnostics_fd):
+def install_child(command, env, cwd, log, stop, validate, result, started, diagnostics_fd,
+                  channel=None, authorize=None):
     with selectors.DefaultSelector() as selector:
         stop.check()
         pass_fds = ()
         if diagnostics_fd is not None:
             env = {**env, FD_KEY: str(diagnostics_fd)}
             pass_fds = (diagnostics_fd,)
+        if channel is not None:
+            env = {**env, CHANNEL: str(channel.fileno())}
+            pass_fds += (channel.fileno(),)
+        if authorize:
+            authorize()
         validate()
         stop.check()
         child = subprocess.Popen(command, cwd=cwd, env=env, stdin=subprocess.DEVNULL, pass_fds=pass_fds,
@@ -367,7 +375,7 @@ def validate_diagnostics(run, fd):
 
 
 def attempt(command, env, cwd, run, run_fd, logs_fd, validate, storage, events, result, package, stop, compare,
-            diagnostics_fd, diagnostic_warning):
+            diagnostics_fd, diagnostic_warning, request=None, authorize=None):
     name = result["package"] + ".log"
     log_path = "logs/" + name
     start_recorded = False
@@ -376,7 +384,7 @@ def attempt(command, env, cwd, run, run_fd, logs_fd, validate, storage, events, 
         validate()
         storage.validate()
         compare()
-        with exclusive_file(logs_fd, name) as log:
+        with exclusive_file(logs_fd, name) as log, delivery(request) as (parent, child):
             result.update(command=command, log=log_path)
             print(f"\n==> {result['package']} {result['version']} | {run / log_path}", flush=True)
             log.write(json_line({"package": result["package"], "version": result["version"], "command": command}))
@@ -404,7 +412,10 @@ def attempt(command, env, cwd, run, run_fd, logs_fd, validate, storage, events, 
                     except RUN_ERRORS as error:
                         diagnostic_warning = redact(str(error))[:1024]
                         diagnostics_fd = None
-                install_child(command, env, cwd, log, stop, check_paths, result, started, diagnostics_fd)
+                install_child(command, env, cwd, log, stop, check_paths, result, started, diagnostics_fd,
+                              child, authorize)
+                if child is not None:
+                    child.close()
             except ATTEMPT_ERRORS as error:
                 add_runner_error(result, error)
 
@@ -414,9 +425,13 @@ def attempt(command, env, cwd, run, run_fd, logs_fd, validate, storage, events, 
                         check()
                     except RUN_ERRORS as error:
                         add_runner_error(result, error)
-            if result["status"] == "PASS" and not result.get("runner_error") and stop.signal is None:
+            if result["status"] == "PASS" and not result.get("runner_error") and (
+                    request is not None or stop.signal is None):
                 try:
-                    result["installed_provenance"] = installed_observation(run / "home", result["package"], package)
+                    if request is None:
+                        result["installed_provenance"] = installed_observation(run / "home", result["package"], package)
+                    else:
+                        result["installed_provenance"] = receipt(parent, run / "home", result, package, request)
                 except RUN_ERRORS as error:
                     add_runner_error(result, error)
 
@@ -454,6 +469,9 @@ def report_model(initial, results, started, runner_error, signum):
         counts["PASS"] + counts["SKIPPED"] != len(results)
     ) else "PASS"
     reason = runner_error or (f"received signal {interruption}" if interruption else None)
+    if "tests" in initial and not initial["tests"].get("success") and status == "PASS":
+        status = "FAIL"
+        reason = "required test evidence incomplete"
     return {**initial, "status": status, "reason": reason, "runner_error": runner_error,
             "interruption": interruption,
             "finished_at": timestamp(), "duration_seconds": elapsed(started), "counts": counts,
@@ -486,6 +504,8 @@ def describe_report(report):
             location = f" | {evidence['directory']}" if evidence["directory"] else ""
             phase = f" | {evidence['failure_phase']}" if evidence["failure_phase"] else ""
             rows.append(f"  Diagnostics {evidence['status']}{location}{phase}")
+    if "tests" in report:
+        rows.extend(describe(report["tests"]))
     return "\n".join(rows) + "\n"
 
 
@@ -534,21 +554,31 @@ def execution_digest(source, names, planned, exclusions, options, tests=None):
     return identity_hash(inputs)
 
 
-def run_build_test(root, home, host, args, overrides, recipes, plan, excluded, host_details):
+def run_build_test(root, home, host, args, overrides, recipes, plan, excluded, host_details, request=None):
     require(Path(sys.executable).is_absolute(), "build-test requires the selected absolute Python path")
     options = {"jobs": args.jobs, "link_jobs": args.link_jobs, "diagnostics": args.diagnostics,
                "requested_limits": dict(zip(("jobs", "link_jobs"), overrides)),
                "llvm_extra_target": os.environ.get("KERVLO_LLVM_EXTRA_TARGET", "")}
-    inputs = source_inputs(root, plan)
-    require(inputs["recipes"] == {name: item["digest"] for name, item in recipes.items()},
-            "recipe catalog changed while planning the build test")
+    if request is None:
+        inputs = source_inputs(root, plan)
+        require(inputs["recipes"] == {name: item["digest"] for name, item in recipes.items()},
+                "recipe catalog changed while planning the build test")
+    else:
+        inputs = request.inputs
     planned_builds = [{"package": name, "version": item["version"]} for name, item in plan.items()]
     exclusions = [{"package": name, "reason": item["disabled"]} for name, item in excluded.items()]
     source_fingerprint = identity_hash(inputs)
-    execution_fingerprint = execution_digest(source_fingerprint, args.names, planned_builds, exclusions, options)
+    if request is None:
+        execution_fingerprint = execution_digest(source_fingerprint, args.names, planned_builds, exclusions, options)
+    else:
+        execution_fingerprint = execution_digest(source_fingerprint, args.names, planned_builds, exclusions, options,
+                                                 request)
 
     def compare():
-        require(source_inputs(root, plan) == inputs, "test source fingerprint changed during the run")
+        if request is not None:
+            request.compare(root)
+        else:
+            require(source_inputs(root, plan) == inputs, "test source fingerprint changed during the run")
 
     flags = []
     for key, value in (("--jobs", args.jobs), ("--link-jobs", args.link_jobs)):
@@ -581,6 +611,8 @@ def run_build_test(root, home, host, args, overrides, recipes, plan, excluded, h
                        "execution_fingerprint": execution_fingerprint, "options": options,
                        "requested_names": args.names, "planned_builds": planned_builds, "policy_exclusions": exclusions,
                        "available_bytes": available}
+            if request is not None:
+                initial["tests"] = request.selection()
             env = test_environment(home, run / "home")
             storage = TestStorePaths(run / "home")
             try:
@@ -617,13 +649,108 @@ def run_build_test(root, home, host, args, overrides, recipes, plan, excluded, h
                         command = [sys.executable, "-E", "-s", "-S", "-B", str(root / "lib/kervlo.py"),
                                    "install", name, *flags]
                         runner_error = attempt(command, env, cwd, run, run_fd, logs_fd, validate, storage, events,
-                                               result, plan[name], stop, compare, diagnostics_fd, diagnostic_warning)
+                                               result, plan[name], stop, compare, diagnostics_fd, diagnostic_warning,
+                                               request, request.policy.check if request else None)
                         if runner_error or stop.signal is not None:
                             break
                 if not runner_error:
                     storage.validate()
+                    compare()
             except KeyboardInterrupt:
                 pass
             except RUN_ERRORS as error:
                 runner_error = str(error)
+            if request is not None:
+                tests = extended(root, home, host, run, run_fd, validate, storage, compare, request, results,
+                                 plan, flags, stop, runner_error)
+                initial["tests"] = tests
+                runner_error = runner_error or tests.get("runner_error")
             return finalize_run(run, run_fd, initial, results, started, runner_error, stop, validate)
+
+
+def extended(root, home, host, run, run_fd, validate, storage, compare, request, results,
+             plan, flags, stop, runner_error):
+    installed = {}
+    prepared = {}
+    with contextlib.ExitStack() as stack:
+        auxiliary_stores = []
+
+        def validate_all():
+            validate()
+            storage.validate()
+            compare()
+            for path, fd, auxiliary in auxiliary_stores:
+                directory(path, private=True)
+                require(same_directory(path, fd), "auxiliary workspace changed")
+                auxiliary.validate()
+
+        def verify(item):
+            validate_all()
+            require(read_installation(item.home, item.build, host, request) == item,
+                    "verified test installation changed")
+
+        def install_aux(name, authorize):
+            require(name not in plan and name in request.tests.tools and name not in prepared,
+                    "unplanned or repeated auxiliary installation")
+            item = request.auxiliary[name]
+            result = {"package": name, "version": item["version"], "status": "NOT_RUN", "child_started": False,
+                      "diagnostics": diagnostics_status("not_applicable")}
+            result["inputs"] = {key: request.inputs[key] for key in ("recipes", "patches")}
+            prepared[name] = result
+            stop.check()
+            validate_all()
+            path = run / ("auxiliary-" + name)
+            os.mkdir(path.name, 0o700, dir_fd=run_fd)
+            fd = stack.enter_context(opened_directory(path, parent_fd=run_fd, expected=directory(path, private=True)))
+            local = TestStorePaths(path / "home")
+            for child in ("home", "logs"):
+                os.mkdir(child, 0o700, dir_fd=fd)
+                child_fd = stack.enter_context(opened_directory(path / child, parent_fd=fd,
+                                                                expected=directory(path / child, private=True)))
+                auxiliary_stores.append((path / child, child_fd, local))
+            auxiliary_stores.append((path, fd, local))
+
+            def check_auxiliary():
+                validate()
+                storage.validate()
+                for current, handle, _ in auxiliary_stores:
+                    require(same_directory(current, handle), "auxiliary directory replaced")
+
+            command = [sys.executable, "-E", "-s", "-S", "-B", str(root / "lib/kervlo.py"), "install", name, *flags]
+            env = test_environment(home, path / "home")
+            with exclusive_file(fd, "results.jsonl") as events:
+                error = attempt(command, env, Path.cwd(), path, fd, child_fd, check_auxiliary, local, events,
+                                result, item, stop, compare, None, None, request, authorize)
+            stop.check()
+            validate_all()
+            require(not error, error)
+            if result["status"] != "PASS":
+                return None
+            return read_installation(path / "home", result["build"], host, request)
+
+        try:
+            if not runner_error:
+                for row in results:
+                    stop.check()
+                    if row["status"] == "PASS" and row["package"] in (*request.tests.targets, *request.tests.tools):
+                        validate_all()
+                        installed[row["package"]] = read_installation(run / "home", row["build"], host, request)
+        except KeyboardInterrupt:
+            runner_error = "interrupted while checking test installations"
+        except RUN_ERRORS as error:
+            runner_error = f"installation recheck failed: {error}"
+        try:
+            report = run_tests(run, run_fd, request.tests, request.policy, installed, tuple(plan), verify,
+                               install_aux, validate_all, stop, runner_error, results)
+            report["auxiliary_installs"] = prepared
+        except ATTEMPT_ERRORS as error:
+            # A failed publication or cleanup cannot establish terminal records.
+            detail = str(error) or "interrupted during test reporting"
+            return {"schema": 1, "success": False, "runner_error": detail, "cases": [],
+                    "planned": len(request.tests.cases), "auxiliary_installs": prepared}
+        try:
+            validate_all()
+        except RUN_ERRORS as error:
+            report["success"] = False
+            report["runner_error"] = report.get("runner_error") or str(error)
+        return report

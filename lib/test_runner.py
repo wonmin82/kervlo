@@ -1,0 +1,518 @@
+"""Bind a fixed test plan to audited installation receipts and reconcile the run."""
+
+import json
+import os
+import re
+import secrets
+import stat
+import sys
+import time
+from pathlib import Path
+
+from build_diagnostics import child_directory, exclusive_file, file_info, redact, regular_file, save_file
+from host_tools import host_file
+from store import NAME, UID, require, same_directory, unique_pairs
+from test_contracts import (FIXTURES, Authorization, TestContext, intersect_permissions,
+                            valid_grant, validate_case)
+from test_runtime import LIMITS, Mismatch, Runtime, Unavailable, Unsafe, check, command, guard, workspace
+
+
+POLICY = Path("/private/etc" if sys.platform == "darwin" else "/etc") / "kervlo/build-test.json"
+PUBLIC_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.+-]{0,127}")
+STATES = ("PASS", "FAIL", "NOT_RUN", "UNAVAILABLE", "INTERRUPTED")
+
+
+class Denied(Exception):
+    """Propagate through the installation callback without simulating a tool failure."""
+
+
+def policy_bytes():
+    for directory in reversed(POLICY.parents):
+        info = directory.lstat()
+        require(stat.S_ISDIR(info.st_mode) and info.st_uid == 0 and not info.st_mode & 0o022,
+                "untrusted test policy directory")
+    with os.fdopen(os.open(POLICY, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+        info = os.fstat(stream.fileno())
+        require(stat.S_ISREG(info.st_mode) and info.st_uid == 0 and not info.st_mode & 0o7022
+                and info.st_nlink == 1 and info.st_size <= 1 << 20, "untrusted test policy")
+        content = stream.read(info.st_size + 1)
+        latest = POLICY.lstat()
+        require(os.path.samestat(info, latest) and latest.st_ctime_ns == info.st_ctime_ns
+                and len(content) == info.st_size, "test policy changed while reading")
+        return content
+
+
+class Policy:
+    @classmethod
+    def load(cls):
+        try:
+            return cls(json.loads(policy_bytes().decode("utf-8"), object_pairs_hook=unique_pairs))
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+            raise ValueError("dedicated test environment not authorized by trusted host policy") from None
+
+    def __init__(self, data):
+        require(set(data) == {"schema", "uid", "id", "dedicated", "expires", "cases"}
+                and type(data["schema"]) is int and data["schema"] == 1
+                and type(data["uid"]) is int and data["uid"] == UID == os.geteuid() != 0
+                and data["dedicated"] is True and PUBLIC_ID.fullmatch(data["id"])
+                and type(data["expires"]) is int and time.time() < data["expires"] < 2**63,
+                "invalid test policy")
+        self.identifier = data["id"]
+        self.expires = data["expires"]
+        self.started = time.monotonic()
+        self.wall = time.time()
+        self.grants, self.equipment = {}, {}
+        for label, item in data["cases"].items():
+            package, key = label.split("/")
+            require(NAME.fullmatch(package) and NAME.fullmatch(key)
+                    and {"scopes", "expires"} <= set(item) <= {"scopes", "expires", "equipment"}
+                    and type(item["expires"]) is int and item["expires"] >= 0, "invalid test case policy")
+            expires = min(self.expires, item["expires"])
+            for scope, target in item["scopes"].items():
+                grant = Authorization(scope, target, expires, expires > self.wall)
+                require(re.fullmatch(NAME, scope) and valid_grant(grant, scope), "invalid grant")
+                self.grants[package, key, scope] = grant
+            equipment = item.get("equipment", {})
+            require(all(re.fullmatch("[a-z][a-z0-9_]*", name) and type(value) in (str, int)
+                        for name, value in equipment.items()), "invalid equipment")
+            self.equipment[package, key] = equipment
+
+    def now(self):
+        return max(time.time(), self.wall + (time.monotonic() - self.started))
+
+    def check(self):
+        current = self.load()
+        require(current.identifier == self.identifier and self.now() < min(self.expires, current.expires),
+                "dedicated test authorization changed or expired")
+        return current
+
+    def selection(self, plan):
+        handlers = registry()
+        require(all(case["fixture"] in handlers and validate_case(name, case) == fixture
+                    for name, _, case, fixture, _ in plan.cases), "unsupported test handler")
+        return {"schema": 1, **plan.selection(), "policy": self.identifier,
+                "uid": UID, "expires": self.expires, "limits": dict(LIMITS)}
+
+
+def registry():
+    from test_native import HANDLERS as native
+    from test_probes import HANDLERS as other
+    require(not native.keys() & other.keys() and native.keys() | other.keys() == FIXTURES.keys(),
+            "incomplete or ambiguous fixture registry")
+    return {**native, **other}
+
+
+def check_equipment(equipment):
+    for name in ("ca", "wrong_ca", "key", "known_hosts", "wrong_hosts", "release_keys"):
+        if name not in equipment:
+            continue
+        try:
+            path = Path(equipment[name])
+            info = path.lstat() if path.is_absolute() else None
+            guard(info and stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+                  and not info.st_mode & 0o7022 and host_file(path) == path
+                  and (name != "key" or (info.st_uid == UID and stat.S_IMODE(info.st_mode) == 0o600)),
+                  "unsafe test equipment file")
+        except (FileNotFoundError, PermissionError) as error:
+            raise Unavailable("inaccessible test equipment file") from error
+        except (ValueError, TypeError) as error:
+            raise Unsafe("untrusted test equipment path") from error
+
+
+def line(value):
+    return (json.dumps(value, ensure_ascii=True, sort_keys=True) + "\n").encode("ascii")
+
+
+def reference(installation):
+    if installation is None:
+        return {"build_id": None, "missing": "no verified successful installation"}
+    _, version, build_id = installation.build
+    return {"build_id": build_id, "version": version, "prefix": str(installation.prefix)}
+
+
+class Permissions:
+    def __init__(self, plan, policy, journal):
+        self.policy, self.journal = policy, journal
+        self.blocked, self.reasons = set(), {}
+        for case in plan.cases:
+            if not all(g.granted for g in case[4]):
+                self.blocked.add(case[:2])
+                self.reasons[case[:2]] = "missing or expired initial authorization"
+
+    def authorize(self, case, phase, remaining, *, bind=None):
+        key = case[:2]
+        policy = self.policy
+        try:
+            current = policy.check()
+        except ValueError as error:
+            self.blocked.add(key)
+            self.reasons.setdefault(key, "dedicated host permission lost")
+            self.journal.fail(self.reasons[key])
+            self.journal.emit("authorization", case, policy=policy.identifier, phase=phase, checked=policy.now(),
+                              granted=False, reason=self.reasons[key])
+            raise Denied(self.reasons[key]) from error
+        now = policy.now()
+        event = {"policy": policy.identifier, "phase": phase, "checked": now,
+                 "initial": [g.target for g in case[4]],
+                 "current": [g.target for g in (current.grants.get((*key, s)) for s in case[3].scopes) if g]}
+        try:
+            require(key not in self.blocked, "authorization already blocked")
+            require(current.equipment.get(key, {}) == policy.equipment.get(key, {}), "equipment changed")
+            if bind:
+                result = TestContext.bind(case, *bind, current.grants, now, remaining, blocked=self.blocked)
+            else:
+                result = intersect_permissions(case, current.grants, now, remaining, blocked=self.blocked)
+        except ValueError as error:
+            self.blocked.add(key)
+            reason = self.reasons.setdefault(key, str(error))
+            self.journal.emit("authorization", case, **event, granted=False, reason=reason)
+            raise Denied(reason) from error
+        self.journal.emit("authorization", case, **event, granted=True)
+        return result
+
+
+class Journal:
+    def __init__(self, run, fd, events):
+        self.run, self.fd, self.events = run, fd, events
+        self.expected, self.logs, self.tools = [], {}, []
+        self.refs = {}
+        self.error = None
+
+    def fail(self, reason):
+        self.error = self.error or reason
+
+    def emit(self, kind, case=None, **fields):
+        event = {"schema": 1, "run_id": self.run.name, "event": kind, "time": time.time(), **fields}
+        if case:
+            event.update(package=case[0], id=case[1], level=case[2]["level"])
+        try:
+            guard(same_directory(self.run / "tests", self.fd), "test journal replaced")
+            file_info(self.fd, "events.jsonl", self.events)
+            data = line(event)
+            guard(len(data) <= LIMITS["log"], "oversized journal entry")
+            self.events.write(data)
+            self.events.flush()
+            self.expected.append(data)
+        except (OSError, ValueError, Unsafe) as error:
+            self.fail("cannot publish test event")
+            raise Unsafe(self.error) from error
+
+    def log(self, case, evidence):
+        package, key = case[:2]
+        data = line(evidence)
+        guard(len(data) <= LIMITS["log"], "case log exceeded limit")
+        with child_directory(self.fd, package, private=True) as fd:
+            save_file(fd, key + ".log", data)
+            info = os.stat(key + ".log", dir_fd=fd, follow_symlinks=False)
+            self.logs[package, key] = info, data
+
+    def check_log(self, package, key):
+        with child_directory(self.fd, package, private=True) as fd:
+            info, data = self.logs[package, key]
+            with regular_file(fd, key + ".log", info) as stream:
+                file_info(fd, key + ".log", stream)
+                guard(data == stream.read(LIMITS["log"] + 1), "invalid case evidence")
+
+    def reconcile(self, plan):
+        """Count only unique, matching terminal records read after writer close."""
+        expected = {case[:2]: case[2]["level"] for case in plan.cases}
+        rows, invalid, starts, cleanups = {}, set(), {}, {}
+        written = set(self.expected)
+        guard(same_directory(self.run / "tests", self.fd), "test journal replaced")
+        with regular_file(self.fd, "events.jsonl", self.stamp) as source:
+            file_info(self.fd, "events.jsonl", source)
+            for index in range(len(self.expected) + 1):
+                encoded = source.readline(LIMITS["log"] + 1)
+                if not encoded:
+                    break
+                if index >= len(self.expected) or encoded != self.expected[index]:
+                    self.fail("test event stream changed")
+                key = None
+                try:
+                    item = json.loads(encoded, object_pairs_hook=unique_pairs)
+                    guard(isinstance(item, dict) and item["run_id"] == self.run.name and item["schema"] == 1,
+                          "foreign event")
+                    kind = item["event"]
+                    if kind == "tool":
+                        guard(encoded in written, "unknown tool record")
+                        continue
+                    pair = item["package"], item["id"]
+                    guard(expected.get(pair) == item["level"] and pair in expected, "unplanned event")
+                    key = pair
+                    guard(encoded in written and key not in rows, "unknown or duplicate event")
+                    if kind == "start":
+                        guard(key not in starts and item["installation"] == self.refs[key[0]], "invalid start")
+                        starts[key] = index
+                    elif kind == "cleanup":
+                        guard(key in starts and key not in cleanups, "invalid cleanup")
+                        cleanups[key] = item["confirmed"]
+                    elif kind == "terminal":
+                        guard(item["installation"] == self.refs[key[0]] and item["status"] in STATES,
+                              "invalid terminal record")
+                        if item["status"] == "PASS":
+                            guard(key in starts and cleanups.get(key) and item["cleanup"]
+                                  and item["installation"]["build_id"], "unconfirmed pass")
+                        else:
+                            guard(item["reason"], "missing diagnostic")
+                        if key in starts and not cleanups.get(key):
+                            self.fail("unconfirmed cleanup")
+                        self.check_log(*key)
+                        rows[key] = item
+                    else:
+                        guard(kind == "authorization", "unknown test event")
+                except (KeyError, ValueError, TypeError, OSError, Unsafe, RecursionError):
+                    self.fail("invalid test evidence")
+                    if key is not None:
+                        invalid.add(key)
+            if source.tell() != sum(map(len, self.expected)) or source.read(1):
+                self.fail("incomplete event stream")
+        return self.summary(plan, {k: v for k, v in rows.items() if k not in invalid})
+
+    def summary(self, plan, rows):
+        cases, counts = [], {}
+        for case in plan.cases:
+            package, key, declaration = case[:3]
+            level = declaration["level"]
+            total = counts.setdefault(level, {**dict.fromkeys(STATES, 0), "unresolved": 0, "planned": 0})
+            total["planned"] += 1
+            item = rows.get((package, key))
+            if item is None:
+                self.fail("missing or unverified terminal record")
+                item = {"package": package, "id": key, "level": level, "run_id": self.run.name,
+                        "status": None, "reason": "unresolved test result"}
+            cases.append(item)
+            total[item["status"] or "unresolved"] += 1
+        passed = sum(group["PASS"] for group in counts.values())
+        return {"schema": 1, "level": plan.level, "cases": cases, "counts": counts,
+                "tools": self.tools, "runner_error": self.error, "passed": passed, "planned": len(cases),
+                "success": not self.error and passed == len(cases) > 0}
+
+
+def prepare_tools(plan, primary, installed, install_aux, permissions, validate, stop):
+    tools = {}
+    journal = permissions.journal
+    for name in plan.tools:
+        stop.check()
+        if journal.error:
+            break
+        validate()
+        if name in primary:
+            tool = installed.get(name)
+            reason = "verified primary installation" if tool else "primary installation failed"
+        else:
+            def authorize():
+                stop.check()
+                for case in plan.cases:
+                    if name in case[3].tools and case[0] in installed:
+                        try:
+                            permissions.authorize(case, "preparation", LIMITS["seconds"])
+                            return
+                        except Denied:
+                            if journal.error:
+                                raise
+                            continue
+                raise Denied("no authorized installed consumer")
+
+            try:
+                authorize()
+                tool = install_aux(name, authorize)
+                reason = "verified auxiliary installation" if tool else "auxiliary installation failed"
+            except Denied as error:
+                tool, reason = None, str(error)
+        result = {"name": name, "reason": reason, "installation": reference(tool)}
+        if tool:
+            guard(tool.build[0] == name, "wrong managed test tool")
+            tools[name] = tool
+            inputs = tool.record["identity"]
+            result.update(source=inputs["source"], patches=inputs["patches"])
+        journal.emit("tool", **result)
+        journal.tools.append(result)
+    return tools
+
+
+def execute(runtime, declaration):
+    registry()[runtime.fixture](runtime)
+    expected = declaration.get("expect")
+    if expected:
+        result = runtime.last
+        check(result is not None and result.returncode == expected.get("exit_code", 0),
+              "additional exit condition not satisfied")
+        if "stdout" in expected:
+            check(result.stdout == expected["stdout"].encode(), "additional stdout condition not satisfied")
+        runtime.record(expectation_matched=True)
+    runtime.checkpoint(force=True)
+
+
+def failure(error):
+    # Report only registered diagnostics. Avoid copying command output,
+    # policy values, paths from OSError, or arbitrary parser exceptions.
+    if type(error) in (Mismatch, Unavailable, TimeoutError, Unsafe, Denied):
+        return redact(str(error))[:256] or type(error).__name__
+    return type(error).__name__
+
+
+def run_case(case, installed, tools, permissions, verify, validate, stop):
+    journal = permissions.journal
+    package, key, declaration, fixture, _ = case
+    installation = installed.get(package)
+    identity = journal.refs[package]
+    started = time.monotonic()
+    status, reason, phase = "NOT_RUN", None, "selection"
+    active, cleaned = False, True
+    observations = []
+    tool_refs = {name: reference(tools.get(name)) for name in fixture.tools}
+    path = journal.run / "tests" / (".case-" + secrets.token_hex(8))
+
+    def recheck():
+        validate()
+        if installation:
+            guard(installation.build[0] == package, "wrong test installation")
+            verify(installation)
+        for name in fixture.tools:
+            if name in tools:
+                verify(tools[name])
+
+    try:
+        if stop.signal is not None:
+            reason = "interrupted before case"
+        elif journal.error:
+            reason = "runner stopped"
+        elif not installation:
+            reason = "target installation failed"
+        elif case[:2] in permissions.blocked:
+            reason = permissions.reasons[case[:2]]
+        elif any(name not in tools for name in fixture.tools):
+            reason = "required managed tool not installed"
+        else:
+            phase = "integrity"
+            recheck()
+            stop.check()
+            programs = {name: command(tools[name], name) for name in fixture.tools}
+            deadline = time.monotonic() + LIMITS["seconds"]
+            phase = "authorization"
+            context = permissions.authorize(case, phase, deadline - time.monotonic(),
+                                            bind=(installation.build, programs, path))
+            equipment = permissions.policy.equipment.get(case[:2], {})
+            phase = "setup"
+            journal.emit("start", case, installation=identity, tools=tool_refs, fixture=declaration["fixture"])
+            active, cleaned = True, False
+            with workspace(journal.fd, path) as fd:
+                runtime = Runtime(context, installation, declaration["fixture"], equipment, fd, deadline,
+                                  lambda left: permissions.authorize(case, "use", left), stop)
+                observations = runtime.observations
+                try:
+                    phase = "prerequisites"
+                    runtime.authorize()
+                    check_equipment(equipment)
+                    runtime.record(platform=runtime.system, arch=runtime.arch, workspace=path)
+                    phase = "execution"
+                    execute(runtime, declaration)
+                    status = "PASS"
+                except Denied as error:
+                    status, reason = "NOT_RUN", failure(error)
+                except Unavailable as error:
+                    status, reason = "UNAVAILABLE", failure(error)
+                except Unsafe as error:
+                    status, reason = "FAIL", failure(error)
+                    journal.fail(reason)
+                except Exception as error:
+                    status, reason = "FAIL", failure(error)
+                finally:
+                    runtime.close()
+            cleaned = True
+    except Denied as error:
+        reason = failure(error)
+    except KeyboardInterrupt:
+        reason = "interrupted"
+        cleaned = not active or not path.exists()
+    except Exception as error:
+        reason = failure(error)
+        journal.fail(f"{phase} or cleanup failure: {reason}")
+        status = "FAIL" if active else "NOT_RUN"
+    finally:
+        if active:
+            try:
+                recheck()
+            except (Exception, KeyboardInterrupt):
+                journal.fail("post-test integrity check failed")
+                status, reason = "FAIL", reason or journal.error
+            if stop.signal is not None:
+                status, reason = "INTERRUPTED", "interrupted during case"
+        if not cleaned:
+            journal.fail("unconfirmed case cleanup")
+            if active and status != "INTERRUPTED":
+                status = "FAIL"
+            reason = reason or "unconfirmed cleanup"
+
+    evidence = {"installation": identity, "tools": tool_refs, "reason": reason, "phase": phase,
+                "cleanup": cleaned, "elapsed": round(time.monotonic() - started, 3), "status": status,
+                "fixture": declaration["fixture"], "expected": fixture.checks}
+    journal.log(case, {"run_id": journal.run.name, "package": package, "id": key, **evidence,
+                       "observations": observations})
+    if active:
+        journal.emit("cleanup", case, confirmed=cleaned)
+    journal.emit("terminal", case, **evidence, log=f"tests/{package}/{key}.log")
+
+
+def run_tests(run, run_fd, plan, policy, installed, primary, verify, install_aux, validate, stop, runner_error,
+              results=()):
+    with child_directory(run_fd, "tests", create=True, private=True) as fd:
+        with exclusive_file(fd, "events.jsonl") as events:
+            journal = Journal(run, fd, events)
+            journal.stamp = os.fstat(events.fileno())
+            dispatch(journal, plan, policy, installed, primary, verify, install_aux, validate, stop, runner_error, results)
+        try:
+            return journal.reconcile(plan)
+        except (Exception, KeyboardInterrupt):
+            journal.fail("cannot reconcile test evidence")
+            return journal.summary(plan, {})
+
+
+def dispatch(journal, plan, policy, installed, primary, verify, install_aux, validate, stop, runner_error, results):
+    fd = journal.fd
+    journal.refs = {name: reference(installed.get(name)) for name in plan.targets}
+    # Receipts were validated at child exit. On a global stop, retain them
+    # even if the subsequent profile audit could not be repeated.
+    for row in results:
+        name = row["package"]
+        if name not in journal.refs or name in installed or row["status"] != "PASS":
+            continue
+        if row.get("build") and row.get("prefix"):
+            journal.refs[name] = {"build_id": row["build"][2], "version": row["build"][1],
+                                  "prefix": row["prefix"], "audit": "recheck incomplete"}
+        else:
+            journal.refs[name]["missing"] = "installation passed without a verified receipt"
+        journal.fail("missing final installation audit")
+    if runner_error:
+        journal.fail("stopped during installation")
+    for name in plan.targets:
+        os.mkdir(name, 0o700, dir_fd=fd)
+    permissions = Permissions(plan, policy, journal)
+    for case in plan.cases:
+        reason = permissions.reasons.get(case[:2])
+        journal.emit("authorization", case, phase="planning", policy=policy.identifier, checked=policy.wall,
+                     granted=not reason, reason=reason, initial=[g.target for g in case[4]])
+    tools = {}
+    if not journal.error and stop.signal is None:
+        try:
+            tools = prepare_tools(plan, primary, installed, install_aux, permissions, validate, stop)
+        except KeyboardInterrupt:
+            journal.fail("interrupted during tool preparation")
+        except Exception as error:
+            journal.fail("tool preparation error: " + failure(error))
+    for case in plan.cases:
+        try:
+            run_case(case, installed, tools, permissions, verify, validate, stop)
+        except (Exception, KeyboardInterrupt):
+            journal.fail("test evidence publication failed")
+
+
+def describe(tests):
+    lines = []
+    for item in tests["cases"]:
+        label = item["package"] + "/" + item["id"]
+        lines.append(f"{item['level'].upper():12} {label:32} {item['status'] or 'UNRESOLVED':13} "
+                     f"{item['reason'] or ''}".rstrip())
+    for level, group in tests.get("counts", {}).items():
+        lines.append(f"{level.upper()} {group['PASS']}/{group['planned']}")
+    return lines

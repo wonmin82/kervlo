@@ -1,0 +1,187 @@
+"""Controllers for private tmux servers and MC's interactive commands."""
+
+import os
+from pathlib import Path
+import re
+import stat
+import sys
+import tempfile
+import time
+
+from source import digest
+from test_runtime import Unavailable, check, guard
+from test_probes_transfer import endpoint, private_key, required, user_name
+
+
+def terminal_env(rt):
+    name = rt.equipment.get("locale", "en_US.UTF-8")
+    term = rt.equipment.get("term", "xterm")
+    if any(not isinstance(v, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.+-]{0,63}", v)
+           for v in (name, term)):
+        raise Unavailable("invalid locale or terminal name")
+    env = {"LANG": name, "LC_CTYPE": name, "TERM": term}
+    command = [sys.executable, "-ISB", "-c",
+               "import locale, sys; print(locale.setlocale(locale.LC_CTYPE, sys.argv[1])); "
+               "print(locale.getencoding())", name]
+    result = rt.run(command, env=env, codes=(0, 1))
+    if result.returncode or result.stdout.strip().splitlines()[-1].upper().replace(b"-", b"") != b"UTF8":
+        raise Unavailable("UTF-8 locale unavailable")
+    entry = rt.run([rt.host("tput"), "-T", term, "clear"], env=env, codes=range(256))
+    if entry.returncode or not entry.stdout:
+        raise Unavailable("terminal entry unavailable")
+    rt.record(ctype=name, encoding="UTF-8", term=term, terminfo=True)
+    return env
+
+
+def socket_length(path, system):
+    size = len(os.fsencode(path))
+    if size >= (104 if system == "Darwin" else 108):
+        raise Unavailable("dedicated socket path too long")
+    return size
+
+
+class Server:
+    """Keep the server itself as a child (-D), with detached sessions (-d)."""
+
+    def __init__(self, rt, root, stamp, label, env):
+        self.rt, self.root, self.stamp, self.env = rt, root, stamp, env
+        self.socket = root / label
+        self.identity = None
+        self.argv = [rt.command("tmux"), "-S", self.socket, "-f", "/dev/null"]
+        self.verify_directory()
+        rt.record(socket=label, path_bytes=socket_length(self.socket, rt.system))
+        guard(not os.path.lexists(self.socket), "socket name occupied")
+        self.process = rt.spawn([*self.argv, "-D"], env=env)
+        rt.defer(self.close)
+        self.ready()
+        self.call("new-session", "-d", "-s", "sample", str(rt.host("sleep")), "600")
+        self.query()
+
+    def verify_directory(self):
+        info = self.root.lstat()
+        guard(os.path.samestat(self.stamp, info) and stat.S_ISDIR(info.st_mode)
+              and info.st_uid == os.getuid() and info.st_mode & 0o077 == 0,
+              "unsafe tmux directory")
+
+    def ready(self, cleaning=False):
+        limit = time.monotonic() + 3
+        while self.process.poll() is None:
+            self.verify_directory()
+            if os.path.lexists(self.socket):
+                self.verify_socket()
+                return
+            if not cleaning:
+                self.rt.remaining()
+            if time.monotonic() >= limit:
+                break
+            time.sleep(.02)
+        check(False, "tmux server not ready")
+
+    def verify_socket(self):
+        self.verify_directory()
+        info = self.socket.lstat()
+        guard(stat.S_ISSOCK(info.st_mode) and info.st_uid == os.getuid()
+              and (self.identity is None or os.path.samestat(info, self.identity))
+              and self.process.poll() is None, "unconfirmed tmux socket ownership")
+        self.identity = info
+
+    def call(self, *args, cleaning=False):
+        self.verify_socket()
+        # -N prevents an accidental new server even if the original just exited.
+        run = self.rt.cleanup_run if cleaning else self.rt.run
+        return run([*self.argv, "-N", *args], env=self.env).stdout.strip()
+
+    def query(self, cleaning=False):
+        data = self.call("display-message", "-p", "-t", "sample", "#{pid}:#{session_name}:#{session_attached}",
+                         cleaning=cleaning)
+        guard(data == f"{self.process.pid}:sample:0".encode(), "wrong server or detached session")
+        self.rt.record(owned_server=self.process.pid, detached=True, control_check=cleaning)
+
+    def close(self):
+        if self.process.poll() is None:
+            if self.identity is None:
+                self.ready(cleaning=True)
+            self.call("kill-server", cleaning=True)
+            check(self.process.wait(timeout=5) == 0, "tmux shutdown failed")
+        elif self.identity is not None:
+            guard(False, "dedicated server exited before shutdown")
+        self.verify_directory()
+        guard(not os.path.lexists(self.socket), "tmux socket not released")
+        self.rt.record(server_stopped=self.process.pid, socket_removed=True)
+
+
+def tmux(rt):
+    env = terminal_env(rt)
+    parent = Path("/tmp").resolve(strict=True)
+    info = parent.lstat()
+    guard(stat.S_ISDIR(info.st_mode) and info.st_uid == 0 and info.st_mode & stat.S_ISVTX,
+          "unsafe short socket parent")
+    rt.authorize()
+    try:
+        root = Path(tempfile.mkdtemp(prefix="kv-", dir=parent))
+    except OSError as error:
+        raise Unavailable("short socket directory unavailable") from error
+    stamp = root.lstat()
+
+    def remove():
+        guard(os.path.samestat(stamp, root.lstat()), "tmux directory changed")
+        root.rmdir()
+
+    rt.defer(remove)
+    control = Server(rt, root, stamp, "control", env)
+    # Cleanup is LIFO, so verify the control after the target's shutdown,
+    # including when setup, a command, or the case itself is interrupted.
+    rt.defer(lambda: control.query(cleaning=True))
+    target = Server(rt, root, stamp, "target", env)
+    if rt.fixture == "tmux-utf8":
+        target.verify_socket()
+        text = "Kervlo-한글"
+        rt.pty([*target.argv, "-N", "split-window", "-t", "sample",
+                f"printf '%s\\n' '{text}'; exec sleep 600"], env=env)
+        check(len(target.call("list-panes", "-t", "sample").splitlines()) == 2, "split failed")
+        until = time.monotonic() + 5
+        while text.encode() not in target.call("capture-pane", "-p", "-t", "sample").splitlines():
+            check(time.monotonic() < until, "Unicode text not captured")
+            rt.remaining()
+            time.sleep(.05)
+        rt.record(panes=2, capture=text)
+
+
+def mc(rt):
+    env = terminal_env(rt)
+    settings = rt.home / ".config/mc"
+    settings.mkdir(parents=True, mode=0o700)
+    (settings / "ini").write_text("[Midnight-Commander]\nconfirm_exit=false\nconfirm_save=true\n")
+    source = rt.work / "note"
+    quit_key = b"\x1b[21~"
+    if rt.fixture == "mc-sftp":
+        host, port = endpoint(rt)
+        user = user_name(rt)
+        directory = rt.home / ".ssh"
+        directory.mkdir(mode=0o700)
+        identity = directory / "id_rsa"
+        private_key(rt, identity)
+        public = rt.run([rt.host("ssh-keygen"), "-y", "-P", "", "-f", identity])
+        (directory / "id_rsa.pub").write_bytes(public.stdout)
+        (directory / "known_hosts").write_bytes(Path(required(rt, "known_hosts")).read_bytes())
+        expect = required(rt, "sha256", r"[0-9a-f]{64}")
+        # Read-only test account. Only note and .. in its root. Never answer
+        # an unknown host, password, or overwrite prompt affirmatively.
+        address = f"sftp://{user}@{host}:{port}/"
+        rt.pty([rt.command("mc"), "-u", address, rt.work], env=env,
+               steps=[(b"note", b"\x1b[F\x1b[15~"), (b"Copy file", b"\r" + quit_key)])
+        check(source.is_file() and not source.is_symlink() and digest(source) == expect,
+              "wrong SFTP file")
+        rt.record(sftp_bytes=source.stat().st_size, digest_match=True)
+        return
+    source.write_bytes(b"KervloData\n")
+    if rt.fixture == "mc-view":
+        rt.pty([rt.command("mcview"), source], env=env, steps=[(b"KervloData", b"q")])
+        rt.record(viewer="KervloData")
+    else:
+        rt.pty([rt.command("mcedit"), source], env=env,
+               steps=[(b"KervloData", b"X\x1bOQ"), (b"Save", b"\r" + quit_key)])
+        check(source.read_bytes() == b"XKervloData\n", "MC editor bytes differ")
+        rt.pty([rt.command("mc"), "-u"], env=env,
+               steps=[(b"Quit", b"\x1bOP"), (b"Contents", b"q" + quit_key)])
+        rt.record(editor_bytes=source.stat().st_size, help="Contents")

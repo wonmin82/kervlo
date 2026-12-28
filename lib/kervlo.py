@@ -29,6 +29,8 @@ from audit import (LLVM_TARGET_READELF, READELF_REQUIRED, Audit, VerifiedBuild, 
                    readelf_common, readelf_missing, readelf_tool)
 from build_diagnostics import ERRORS as DIAGNOSTIC_ERRORS, UNCHANGED, FailureDiagnostics, redact
 from build_test import run_build_test
+from test_install import child_channel, prepare
+from test_runner import Policy
 from gcc_tools import check_gcc_inputs, gcc_development
 from host_tools import (SYSTEM_PATH, capture_runtime, check_fingerprint, checked_tool_digest, fingerprint,
                         host_directory, host_file,
@@ -149,7 +151,7 @@ def toolchain(host, *, fingerprint=True, timeout=None, env=None):
             "python": [sys.executable, platform.python_version()]}
 
 
-def build_test_host(host, overrides, plan, environment, checkpoint):
+def build_test_host(host, overrides, plan, environment, checkpoint, resources_by_name=None):
     details = {**host, "kernel_version": platform.release(), "python": [sys.executable, platform.python_version()],
                "os_version": None, "toolchain": None, "linker_version": None, "native_job_settings": None,
                "warnings": []}
@@ -175,7 +177,7 @@ def build_test_host(host, overrides, plan, environment, checkpoint):
         resources = detect_resources(host["os"])
         settings = {}
         for name, item in plan.items():
-            policy = Profile.resource_policy(current_recipe(name, item))
+            policy = resources_by_name[name] if resources_by_name else Profile.resource_policy(current_recipe(name, item))
             value = parallelism(resources, policy, overrides)
             settings[name] = {"jobs": value.jobs, "link_jobs": value.link_jobs, "nested_jobs": value.nested_jobs,
                               "jobs_source": value.jobs_source, "link_source": value.link_source}
@@ -622,6 +624,7 @@ class Builder:
         self.plan = {}
         self.verified = set()
         self.servers = {}
+        self.test_child = None
 
     def plan_roots(self, roots):
         """Plan exact identities for every root and dependency in one graph, dependencies first."""
@@ -840,6 +843,8 @@ class Builder:
 
     def check_inputs(self):
         tool_cache = {}
+        if self.test_child:
+            self.test_child.compare()
         require(self.engine == engine_digests(ROOT), "engine changed after planning")
         for value in self.plan.values():
             build = value.build
@@ -1654,6 +1659,10 @@ def arguments():
                             "lowercase 64-character ID from list. NAME@VERSION is reserved and unsupported.")
         if command == "build-test":
             child.add_argument("names", metavar="NAME", nargs="*")
+            child.add_argument("--all", action="store_true", help="include all enabled packages, including private ones")
+            levels = child.add_mutually_exclusive_group()
+            levels.add_argument("--functional", dest="level", action="store_const", const="functional")
+            levels.add_argument("--acceptance", dest="level", action="store_const", const="acceptance")
         if command in ALL_COMMANDS:
             child.add_argument("--all", action="store_true", help={
                 "install": "select every enabled recipe with public exports and the dependencies it requires",
@@ -1678,7 +1687,18 @@ def arguments():
             child.add_argument("--dry-run", action="store_true", help="print the read-only removal plan and stop")
             child.add_argument("-y", "--yes", action="store_true",
                                help="skip the confirmation of a removal of several builds or a reset")
+    # Preserve argparse abbreviations for the pre-existing resource and diagnostic options.
+    if sys.argv[1:2] == ["build-test"]:
+        for argument in sys.argv[2:]:
+            if argument == "--":
+                break
+            option = argument.partition("=")[0]
+            if option.startswith("--") and any(new.startswith(option) and new != option
+                                                for new in ("--all", "--functional", "--acceptance")):
+                children["build-test"].error("spell out --all, --functional and --acceptance")
     args = parser.parse_args()
+    if args.command == "build-test" and args.all and args.names:
+        children["build-test"].error("--all cannot be combined with names")
     if args.command in TARGET_COMMANDS:
         validate_targets(children[args.command], args)
     if args.command == "recipe" and bool(args.names) == args.all:
@@ -1698,6 +1718,7 @@ def main():
     require(os.geteuid() != 0 and os.geteuid() == os.getuid(), "run as an ordinary user")
     args = arguments()
     command = args.command
+    policy = Policy.load() if command == "build-test" and args.level else None
     if command in ("recipe", "plan"):
         write_stdout(offline(ROOT, args).encode("utf-8"))
         return 0
@@ -1715,6 +1736,11 @@ def main():
     if command not in ("build-test", "install-cli"):
         args.store_snapshot = store_snapshot(home / ".local", allow_empty=command == "install")
     if command == "build-test":
+        if policy is not None:
+            plan, excluded, request = prepare(ROOT, host, args, policy, llvm_extra_target(host), verify_builds)
+            return run_build_test(ROOT, home, host, args, overrides, None, plan, excluded,
+                                  lambda env, checkpoint: build_test_host(host, overrides, plan, env, checkpoint,
+                                                                          request.resources), request=request)
         recipes = catalog()
         excluded = {name: item for name, item in recipes.items() if "disabled" in item} if not args.names else {}
         targets = args.names or [name for name in recipes if name not in excluded]
@@ -1781,13 +1807,15 @@ def install_packages(args, home, host, overrides):
             llvm_extra_target(host)
             check_build_python()
         try:
-            return update_packages(args, home, host, recipes, roots, overrides, failure, progress)
+            child_target = roots[0] if command == "install" and single else None
+            with child_channel(ROOT, child_target) as child:
+                return update_packages(args, home, host, recipes, roots, overrides, failure, progress, child)
         except (KeyboardInterrupt, *DIAGNOSTIC_ERRORS) as error:
             progress.report_failure(error)
             raise
 
 
-def update_packages(args, home, host, recipes, roots, overrides, failure, progress):
+def update_packages(args, home, host, recipes, roots, overrides, failure, progress, child=None):
     command = args.command
     store = Store(home, create=command == "install", expected=args.store_snapshot)
     with store.locked(True) as present:
@@ -1820,6 +1848,7 @@ def update_packages(args, home, host, recipes, roots, overrides, failure, progre
               file=sys.stderr)
         builder = Builder(store, host, recipes, overrides, diagnostics=args.diagnostics, failure=failure,
                           progress=progress)
+        builder.test_child = child
         builder.plan_roots(roots)
         required, reusable, pending, _ = builder.resolve(roots)
         progress.pending = pending
@@ -1855,8 +1884,11 @@ def update_packages(args, home, host, recipes, roots, overrides, failure, progre
                     f"installed exports differ from the planned exports: {exact(build)}")
             if name not in changes:
                 print(f"installed private package {name} {build[2]}")
-        return apply_selection(store, host, active, selected, changes, verified=builder.verified,
-                               diagnostics=args.diagnostics, failure=progress)
+        status = apply_selection(store, host, active, selected, changes, verified=builder.verified,
+                                 diagnostics=args.diagnostics, failure=progress)
+        if child and status == 0:
+            child.confirm(builder.plan[roots[0]].build, len(pending))
+        return status
 
 
 def apply_selection(store, host, active, selected, changes=None, removed=(), *, verified=None, diagnostics=False,
