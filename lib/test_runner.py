@@ -183,6 +183,7 @@ class Permissions:
         self.blocked, self.reasons, self.first = set(), {}, {}
         self.lost = False
         self.host_expires = policy.expires
+        self.case_expires = {}
         self.denials = set()
         self.observe(policy, "planning", policy.now())
 
@@ -221,13 +222,16 @@ class Permissions:
                 continue
             try:
                 require(current.equipment.get(key, {}) == policy.equipment.get(key, {}), "equipment changed")
-                intersect_permissions(case, current.grants, now, LIMITS["seconds"], blocked=self.blocked)
+                require(key not in self.case_expires or now < self.case_expires[key], "authorization expired")
+                grants, _ = intersect_permissions(case, current.grants, now, LIMITS["seconds"], blocked=self.blocked)
+                self.case_expires[key] = min((grant.expires for grant in grants), default=self.host_expires)
             except ValueError as error:
                 self.block(key, str(error), phase, now, current)
 
     def authorize(self, case, phase, remaining, *, bind=None):
         key = case[:2]
         policy = self.policy
+
         def deny():
             loss = self.first[key]
             if key not in self.denials:

@@ -604,5 +604,12 @@ contract("test_probes_terminal", "terminal_env", "expected if consumer else {}",
 contract("kervlo", "process_snapshot", "re.fullmatch(", "re.match(",
          lambda tree: contains(tree, "re.fullmatch(rb'[DISRTtXZUWIKxP][+<>ACEJLNOSVWXslc-]*', state)"))
 
+contract("test_runner", "observe", "now < self.case_expires[key]", "True",
+         lambda tree: any(isinstance(n, ast.Try)
+                          and contains(n.body[1], "key not in self.case_expires or now < self.case_expires[key]")
+                          and contains(n.body[2], "intersect_permissions(case, current.grants, now, LIMITS['seconds'], blocked=self.blocked)")
+                          and matches_statement(n.body[3], "self.case_expires[key] = min((grant.expires for grant in grants), default=self.host_expires)")
+                          for n in ast.walk(tree)))
+
 print(f"N04: {len(keys)} registrations, 6 probes, 3 invalid registries, 1 wrong binding, "
       f"{len(controls)} guard mutations and {len(follow_up)} PR follow-up mutations")
