@@ -395,16 +395,35 @@ def external_inputs(name, package, host):
 
 
 def process_snapshot():
-    table = subprocess.check_output([system_tool("ps"), "-ax", "-o", "pid=,ppid=,pgid=,stat="],
+    table = subprocess.check_output([system_tool("ps"), "-ax", "-o", "uid=,pid=,ppid=,pgid=,stat="],
                                     env={"LC_ALL": "C", "PATH": SYSTEM_PATH}, timeout=2)
     for row in table.splitlines():
-        pid, parent, group, state = row.split()
-        yield int(pid), int(parent), int(group), state
+        uid, pid, parent, group, state = row.split()
+        if int(uid) == os.getuid():
+            yield int(pid), int(parent), int(group), state
+
+
+def live_sessions():
+    # Build tools may create additional process groups in the worker
+    # session. Observe these without sending signals to unpinned groups.
+    sessions = set()
+    seen_self = False
+    for pid, _, _, state in process_snapshot():
+        if state.startswith(b"Z"):
+            continue
+        try:
+            sessions.add(os.getsid(pid))
+        except ProcessLookupError:
+            continue
+        seen_self |= pid == os.getpid()
+    require(seen_self, "incomplete worker session snapshot")
+    return sessions
 
 
 def check_worker_support():
     try:
         require(signal.getsignal(signal.SIGCHLD) == signal.SIG_DFL, "cannot pin worker leader")
+        require(hasattr(os, "getsid") and os.getsid(0) in live_sessions(), "cannot inspect worker sessions")
         require(any(pid == os.getpid() and group == os.getpgrp()
                     for pid, _, group, _ in list(process_snapshot())), "incomplete process snapshot")
     except (OSError, ValueError, subprocess.SubprocessError) as error:
@@ -508,8 +527,10 @@ def spawn(command, environment, work, store):
                         break
                     time.sleep(.2)
             drain_worker(child)
+            require(child.pid not in live_sessions(), "live worker in a separate process group")
             status = child.wait(timeout=2)
             confirm_group_exit(child.pid)
+            require(child.pid not in live_sessions(), "worker session disappearance not confirmed")
         except BaseException as error:
             store.reject()
             with contextlib.suppress(OSError):

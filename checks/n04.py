@@ -232,8 +232,8 @@ for read in ("store.active()", "store.builds()", "store.record(build)"):
 
 
 sequence("kervlo", "operate", "recipes.items()", "if not present:", "return 0", "store.active()", "store.builds()")
-sequence("kervlo", "spawn", "start_new_session=True", "os.WNOWAIT", "drain_worker(child)", "child.wait(",
-         "confirm_group_exit(child.pid)", "store.reject()", "with contextlib.suppress(OSError):", "print(",
+sequence("kervlo", "spawn", "start_new_session=True", "os.WNOWAIT", "drain_worker(child)", "child.pid not in live_sessions()",
+         "child.wait(", "confirm_group_exit(child.pid)", "child.pid not in live_sessions()", "store.reject()", "with contextlib.suppress(OSError):", "print(",
          "CalledProcessError(child.returncode, command)")
 sequence("build_test", "stop_child", "while time.monotonic()", "if child.poll() is None:", "os.killpg(")
 sequence("kervlo", "confirm_group_exit", "os.killpg(group, 0)", "except ProcessLookupError:", "return")
@@ -280,6 +280,9 @@ sequence("kervlo", "abort_pinned_worker", "if child.returncode is not None:", "r
 sequence("kervlo", "abort_pinned_worker", "os.waitid(", "os.WNOWAIT", "child.poll() is not None",
          "return", "os.getpgid(", "os.killpg(")
 controls = [
+    ("kervlo", "spawn", "child.pid not in live_sessions()"),
+    ("kervlo", "live_sessions", "sessions.add(os.getsid(pid))"),
+    ("kervlo", "check_worker_support", "os.getsid(0) in live_sessions()"),
     ("kervlo", "spawn", "not isinstance(error, ChildProcessError)"),
     ("kervlo", "spawn", "child.returncode and (exited or (child.returncode > 0 and not deferred))"),
     ("kervlo", "abort_pinned_worker", "action == signal.SIGTERM and child.poll() is not None"),
