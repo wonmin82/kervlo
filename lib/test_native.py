@@ -551,31 +551,19 @@ def debugger(rt):
     candidate = server_candidate(rt)
     rt.record(version=version, candidate=candidate, target=target, compiler=clang,
               system=rt.system, arch=rt.arch, source=src.DEBUG, expected=[7, 9])
-    observed = set()
-
-    def verify_exit():
-        until = time.monotonic() + 5
-        while observed:
-            for pid in tuple(observed):
-                try:
-                    os.kill(pid, 0)
-                except ProcessLookupError:
-                    observed.remove(pid)
-            if time.monotonic() > until:
-                raise Unsafe("debug process shutdown unconfirmed")
-            if observed:
-                time.sleep(.05)
-        rt.record(debug_processes_stopped=True)
-
-    rt.defer(verify_exit)
+    # The runtime's whole-case process boundary is already active. Record
+    # the attempt before the PTY write, even if LLDB never prompts again.
+    attempting = False
     if attach:
         child = rt.spawn([target, "wait"])
+        rt.observe(child.pid)
         while not (rt.work / "ready").is_file():
             rt.checkpoint()
             check(child.poll() is None, "debug target exited before readiness")
             time.sleep(.02)
 
     def begin(pid, transcript):
+        nonlocal attempting
         check(process_image(rt.system, pid) == lldb.resolve(strict=True), "wrong active debugger")
         if not os.path.samestat(original, target.lstat()) or server_candidate(rt) != candidate:
             raise Unsafe("debug input changed")
@@ -583,10 +571,23 @@ def debugger(rt):
             # Do not reap this child during attach. Its PID cannot be reused.
             check(child.poll() is None and process_image(rt.system, child.pid) == target,
                   "debug target changed")
-            rt.record(attach_pid=child.pid)
-            return f"process attach --pid {child.pid}\n".encode()
-        check(b"Breakpoint 1:" in transcript and b"debug.c:11" in transcript, "breakpoint not resolved")
-        return b"run\n"
+            command = f"process attach --pid {child.pid}\n".encode()
+        else:
+            check(b"Breakpoint 1:" in transcript and b"debug.c:11" in transcript, "breakpoint not resolved")
+            command = b"run\n"
+        attempting = True
+        rt.record(debugger_pid=pid, attach_pid=child.pid if attach else None,
+                  operation="attach" if attach else "launch", process_audit_required=True)
+        return command
+
+    def abort(pid, transcript):
+        # Request cleanup only through this session's dedicated PTY. Never
+        # signal a PID extracted from LLDB output. Even a graceful LLDB exit
+        # still needs the runner's descendant and observed-process checks.
+        if not attempting:
+            return b"quit\n"
+        action = b"process detach\n" if attach else b"process kill\n"
+        return b"\x03" + action + b"quit\ny\n"
 
     def stopped(pid, transcript):
         match = re.search(rb"Process (\d+) stopped", transcript)
@@ -598,10 +599,10 @@ def debugger(rt):
         if attach:
             check(inferior == child.pid and child.poll() is None, "wrong attached process")
         else:
-            observed.add(inferior)
+            rt.observe(inferior)
         check(process_image(rt.system, inferior) == target, "wrong debug image")
         server, path = server_process(rt.system, pid)
-        observed.add(server)
+        rt.observe(server)
         rt.record(server_pid=server, server_image=path, matches_candidate=path == candidate, target_pid=inferior)
         check(path == candidate, "unexpected debug server")
         return b"thread backtrace\n"
@@ -614,7 +615,7 @@ def debugger(rt):
                    b"frame variable value\n", b"thread backtrace\n", b"thread step-over\n",
                    b"frame variable value\n", b"continue\n", b"quit\n"]
     output = rt.pty([lldb, "-x", "--no-use-colors"], env={"TERM": "dumb"},
-                    steps=[(prompt, action) for action in actions])
+                    steps=[(prompt, action) for action in actions], abort=abort)
     check(b"error:" not in output, "debug operation failed")
     if attach:
         check(re.search(rb"frame #\d+: .*?\x60wait_point.*? at debug.c:", output)
@@ -623,7 +624,10 @@ def debugger(rt):
         check(f"Process {child.pid} detached".encode() in output and child.poll() is None,
               "detach not confirmed")
         (rt.work / "continue").touch(exist_ok=False)
-        check(child.wait(timeout=rt.remaining()) == 0, "target did not resume normally")
+        while child.poll() is None:
+            rt.checkpoint()
+            time.sleep(.02)
+        check(child.returncode == 0, "target did not resume normally")
         rt.record(stack=["wait_point", "main"], detached=True, resumed_exit=0)
     else:
         patterns = (rb"stop reason = breakpoint 1\.1", rb"frame #0: .*?\x60caller.*? at debug.c:11",

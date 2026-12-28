@@ -10,8 +10,9 @@ import time
 from pathlib import Path
 
 from build_diagnostics import child_directory, exclusive_file, file_info, redact, regular_file, save_file
+from engine import freeze
 from host_tools import host_file
-from store import NAME, UID, require, same_directory, unique_pairs
+from store import NAME, UID, identity_hash, require, same_directory, unique_pairs
 from test_contracts import (FIXTURES, Authorization, TestContext, intersect_permissions,
                             valid_grant, validate_case)
 from test_runtime import LIMITS, Mismatch, Runtime, Unavailable, Unsafe, check, command, guard, workspace
@@ -90,7 +91,9 @@ class Policy:
         handlers = registry()
         require(all(case["fixture"] in handlers and validate_case(name, case) == fixture
                     for name, _, case, fixture, _ in plan.cases), "unsupported test handler")
-        return {"schema": 1, **plan.selection(), "policy": self.identifier,
+        # Public labels alone do not distinguish two configurations of the same endpoint.
+        equipment = {f"{name}/{key}": self.equipment.get((name, key), {}) for name, key, *_ in plan.cases}
+        return {"schema": 1, **plan.selection(), "policy": self.identifier, "equipment_digest": identity_hash(equipment),
                 "uid": UID, "expires": self.expires, "limits": dict(LIMITS)}
 
 
@@ -102,21 +105,42 @@ def registry():
     return {**native, **other}
 
 
-def check_equipment(equipment):
+def bind_equipment(runtime, equipment):
+    """Read authorized inputs once. No controller reopens an operator's key or CA."""
+    bound = dict(equipment)
+    limit = 4 << 20
     for name in ("ca", "wrong_ca", "key", "known_hosts", "wrong_hosts", "release_keys"):
         if name not in equipment:
             continue
         try:
+            runtime.authorize()
             path = Path(equipment[name])
             info = path.lstat() if path.is_absolute() else None
             guard(info and stat.S_ISREG(info.st_mode) and info.st_nlink == 1
                   and not info.st_mode & 0o7022 and host_file(path) == path
                   and (name != "key" or (info.st_uid == UID and stat.S_IMODE(info.st_mode) == 0o600)),
                   "unsafe test equipment file")
+            with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+                opened = os.fstat(stream.fileno())
+                guard(os.path.samestat(info, opened) and info.st_ctime_ns == opened.st_ctime_ns
+                      and opened.st_size <= limit, "changed or oversized test input")
+                content = stream.read(limit + 1)
+                final = path.lstat()
+                guard(os.path.samestat(final, opened) and final.st_ctime_ns == opened.st_ctime_ns
+                      and len(content) == opened.st_size, "equipment changed while reading")
+            runtime.authorize()
+            dest = runtime.home.parent / ("input-" + name)
+            with os.fdopen(os.open(dest.name, os.O_WRONLY | os.O_NOFOLLOW | os.O_CREAT | os.O_EXCL,
+                                   0o600, dir_fd=runtime.fd), "wb") as copy:
+                copy.write(content)
+                copy.flush()
+                runtime.inputs[dest] = os.fstat(copy.fileno())
+            bound[name] = str(dest)
         except (FileNotFoundError, PermissionError) as error:
             raise Unavailable("inaccessible test equipment file") from error
         except (ValueError, TypeError) as error:
             raise Unsafe("untrusted test equipment path") from error
+    return freeze(bound)
 
 
 def line(value):
@@ -279,7 +303,8 @@ class Journal:
             if item is None:
                 self.fail("missing or unverified terminal record")
                 item = {"package": package, "id": key, "level": level, "run_id": self.run.name,
-                        "status": None, "reason": "unresolved test result"}
+                        "status": None, "reason": "unresolved test result",
+                        "installation": self.refs[package]}
             cases.append(item)
             total[item["status"] or "unresolved"] += 1
         passed = sum(group["PASS"] for group in counts.values())
@@ -372,6 +397,13 @@ def run_case(case, installed, tools, permissions, verify, validate, stop):
             if name in tools:
                 verify(tools[name])
 
+    def before_use(left):
+        try:
+            validate()
+        except (OSError, ValueError, RuntimeError) as error:
+            raise Unsafe("test inputs changed before resource use") from error
+        return permissions.authorize(case, "use", left)
+
     try:
         if stop.signal is not None:
             reason = "interrupted before case"
@@ -398,12 +430,12 @@ def run_case(case, installed, tools, permissions, verify, validate, stop):
             active, cleaned = True, False
             with workspace(journal.fd, path) as fd:
                 runtime = Runtime(context, installation, declaration["fixture"], equipment, fd, deadline,
-                                  lambda left: permissions.authorize(case, "use", left), stop)
+                                  before_use, stop)
                 observations = runtime.observations
                 try:
                     phase = "prerequisites"
                     runtime.authorize()
-                    check_equipment(equipment)
+                    runtime.equipment = bind_equipment(runtime, equipment)
                     runtime.record(platform=runtime.system, arch=runtime.arch, workspace=path)
                     phase = "execution"
                     execute(runtime, declaration)
@@ -456,20 +488,7 @@ def run_case(case, installed, tools, permissions, verify, validate, stop):
 
 def run_tests(run, run_fd, plan, policy, installed, primary, verify, install_aux, validate, stop, runner_error,
               results=()):
-    with child_directory(run_fd, "tests", create=True, private=True) as fd:
-        with exclusive_file(fd, "events.jsonl") as events:
-            journal = Journal(run, fd, events)
-            journal.stamp = os.fstat(events.fileno())
-            dispatch(journal, plan, policy, installed, primary, verify, install_aux, validate, stop, runner_error, results)
-        try:
-            return journal.reconcile(plan)
-        except (Exception, KeyboardInterrupt):
-            journal.fail("cannot reconcile test evidence")
-            return journal.summary(plan, {})
-
-
-def dispatch(journal, plan, policy, installed, primary, verify, install_aux, validate, stop, runner_error, results):
-    fd = journal.fd
+    journal = Journal(run, None, None)
     journal.refs = {name: reference(installed.get(name)) for name in plan.targets}
     # Receipts were validated at child exit. On a global stop, retain them
     # even if the subsequent profile audit could not be repeated.
@@ -483,6 +502,25 @@ def dispatch(journal, plan, policy, installed, primary, verify, install_aux, val
         else:
             journal.refs[name]["missing"] = "installation passed without a verified receipt"
         journal.fail("missing final installation audit")
+    try:
+        with child_directory(run_fd, "tests", create=True, private=True) as fd:
+            journal.fd = fd
+            try:
+                with exclusive_file(fd, "events.jsonl") as events:
+                    journal.events = events
+                    journal.stamp = os.fstat(events.fileno())
+                    dispatch(journal, plan, policy, installed, primary, verify, install_aux, validate, stop, runner_error)
+            except (Exception, KeyboardInterrupt):
+                journal.fail("test event publication failed")
+            if journal.events is not None and journal.events.closed:
+                return journal.reconcile(plan)
+    except (Exception, KeyboardInterrupt):
+        journal.fail("cannot reconcile test evidence")
+    return journal.summary(plan, {})
+
+
+def dispatch(journal, plan, policy, installed, primary, verify, install_aux, validate, stop, runner_error):
+    fd = journal.fd
     if runner_error:
         journal.fail("stopped during installation")
     for name in plan.targets:

@@ -1,6 +1,7 @@
 """Private case resources and bounded execution for reviewed probe controllers."""
 
 import contextlib
+import ctypes
 import errno
 import fcntl
 import json
@@ -15,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import termios
+import threading
 import time
 from pathlib import Path
 
@@ -128,21 +130,165 @@ os.execv(sys.argv[3], sys.argv[3:])
 """
 
 
+def waiting(child):
+    """Leave an exited leader unreaped until the group has been signalled."""
+    if child.returncode is not None:
+        return False
+    if not hasattr(os, "waitid") or not hasattr(os, "WNOWAIT"):
+        return child.poll() is None
+    return os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is None
+
+
 def release(child):
-    # An unreaped leader pins the group ID. Never signal a recycled PID
-    # after wait/poll by a controller. Require separate detached cleanup.
-    if child.returncode is None:
+    # A controller may already have reaped a server. In that case never
+    # signal by numeric ID, even when a group by that name still exists.
+    waiting(child)
+    pinned = child.returncode is None
+    if pinned:
         with contextlib.suppress(ProcessLookupError):
             os.killpg(child.pid, signal.SIGKILL)
         child.wait(timeout=5)
     until = time.monotonic() + 3
     while True:
+        if pinned and sys.platform == "linux":
+            # A killed descendant can remain in this group as our zombie.
+            with contextlib.suppress(ChildProcessError):
+                while os.waitid(os.P_PGID, child.pid, os.WEXITED | os.WNOHANG):
+                    guard(time.monotonic() < until, "group reaping timed out")
         try:
             os.killpg(child.pid, 0)
         except ProcessLookupError:
             return
         guard(time.monotonic() < until, "test process group still present")
         time.sleep(.05)
+
+
+def has_children():
+    # Only ECHILD proves absence. A /proc children listing can miss entries
+    # during concurrent exits, and WNOHANG alone does not distinguish absence.
+    try:
+        os.waitid(os.P_ALL, 0, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+        return True
+    except ChildProcessError:
+        return False
+
+
+def child_ids():
+    path = Path("/proc/self/task") / str(os.getpid()) / "children"
+    return [int(value) for value in path.read_bytes().split()]
+
+
+def subreaper(enable=None):
+    # Linux prctl's second argument is a pointer for GET, an unsigned
+    # long for SET. Preserve the mode inherited by this runner.
+    get_child_subreaper, set_child_subreaper = 37, 36
+    prctl = ctypes.CDLL(None).prctl
+    value = ctypes.c_int()
+    zero = ctypes.c_ulong(0)
+    if enable is not None:
+        guard(prctl(set_child_subreaper, ctypes.c_ulong(enable), zero, zero, zero) == 0,
+              "cannot set child subreaper")
+    guard(prctl(get_child_subreaper, ctypes.byref(value), zero, zero, zero) == 0,
+          "cannot inspect child subreaper")
+    return value.value
+
+
+def reap_adopted():
+    """Only after callbacks and normal child handles are finished."""
+    end = time.monotonic() + 5
+    removed = []
+    while has_children():
+        guard(time.monotonic() < end, "unconfirmed descendant shutdown")
+        for pid in child_ids():
+            # The sole waiter never reaps between the relationship check and
+            # kill. Even a concurrent exit keeps the child's PID allocated.
+            guard(pid > 1 and time.monotonic() < end, "cannot confirm adopted process")
+            state = os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+            if state is None:
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(pid, signal.SIGKILL)
+            elif state.si_pid == pid:
+                guard(os.waitpid(pid, os.WNOHANG)[0] == pid, "cannot reap adopted process")
+                removed.append(pid)
+        time.sleep(.02)
+    return removed
+
+
+def account_processes():
+    """Darwin has no Linux subreaper. Detect leaks without assuming ownership."""
+    ps = Path("/bin/ps")
+    host_file(ps, executable=True)
+    with subprocess.Popen([ps, "-ax", "-o", "uid=,pid=,lstart="], stdin=subprocess.DEVNULL,
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                          env={"PATH": SYSTEM_PATH, "LC_ALL": "C"}) as child:
+        try:
+            data, _ = child.communicate(timeout=3)
+        except (Exception, KeyboardInterrupt):
+            child.kill()
+            raise
+        guard(child.returncode == 0, "cannot inspect dedicated account processes")
+        rows = set()
+        for line in data.splitlines():
+            uid, pid, started = line.split(None, 2)
+            if int(uid) == UID and int(pid) != child.pid:
+                rows.add((int(pid), started))
+        guard(any(pid == os.getpid() for pid, _ in rows), "incomplete process snapshot")
+        return rows
+
+
+class Descendants:
+    """One boundary per case, established before the first possible spawn."""
+
+    def __init__(self, system):
+        self.system = system
+        self.observed = set()
+        guard(signal.getsignal(signal.SIGCHLD) == signal.SIG_DFL, "unexpected child reaper")
+        if system == "Linux":
+            guard(threading.active_count() == 1 and threading.get_native_id() == os.getpid()
+                  and not has_children() and not child_ids(), "test runner must be the sole waiter")
+            self.previous = subreaper()
+            try:
+                guard(subreaper(1) == 1, "cannot supervise descendants")
+            except (Exception, KeyboardInterrupt):
+                subreaper(self.previous)
+                raise
+        else:
+            self.baseline = account_processes()
+
+    def finish(self):
+        removed = []
+        if self.system == "Linux":
+            try:
+                removed = reap_adopted()
+            finally:
+                guard(subreaper(self.previous) == self.previous, "cannot restore subreaper mode")
+        end = time.monotonic() + 3
+        while True:
+            for pid in tuple(self.observed):
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    self.observed.remove(pid)
+            if not self.observed and (self.system == "Linux" or account_processes() <= self.baseline):
+                return removed
+            guard(time.monotonic() < end, "detached process shutdown unconfirmed")
+            time.sleep(.1)
+
+
+def abort_terminal(child, master, data, abort):
+    """Give the controller a bounded chance to detach before forced release."""
+    if not waiting(child):
+        return
+    reply = abort(child.pid, bytes(data))
+    guard(len(reply) <= 1024 and os.write(master, reply) == len(reply), "incomplete terminal abort")
+    end = time.monotonic() + 3
+    while waiting(child) and time.monotonic() < end:
+        try:
+            os.read(master, 65536)
+        except OSError as error:
+            if error.errno not in (errno.EAGAIN, errno.EIO):
+                raise
+        time.sleep(.02)
 
 
 class Runtime:
@@ -164,6 +310,12 @@ class Runtime:
         self.last = None
         self.next_scan = self.next_check = 0
         self.anchors = {p: p.lstat() for p in (self.home, self.tmp, self.work)}
+        self.inputs = {}
+        self.descendants = Descendants(self.system)
+
+    def observe(self, pid):
+        guard(type(pid) is int and pid > 1, "invalid observed process")
+        self.descendants.observed.add(pid)
 
     def record(self, **fields):
         # Controllers submit only public observations. Never store raw streams,
@@ -224,6 +376,13 @@ class Runtime:
 
     def boundary(self):
         guard(same_directory(self.home.parent, self.fd), "case directory changed")
+        for path, pinned in self.inputs.items():
+            try:
+                info = path.lstat()
+            except OSError as error:
+                raise Unsafe("missing private test input") from error
+            guard(os.path.samestat(info, pinned) and info.st_ctime_ns == pinned.st_ctime_ns,
+                  "changed private test input")
         for path, expected in self.anchors.items():
             info = path.lstat()
             guard(os.path.samestat(info, expected) and not info.st_mode & 0o077,
@@ -259,6 +418,11 @@ class Runtime:
                 release(child)
             except (Exception, KeyboardInterrupt) as error:
                 failures.append(type(error).__name__)
+        try:
+            removed = self.descendants.finish()
+            self.record(adopted=removed, descendant_check=self.system, descendants_released=True)
+        except (Exception, KeyboardInterrupt) as error:
+            failures.append(type(error).__name__)
         guard(not failures, "resource cleanup failed: " + ", ".join(failures))
         self.boundary()
 
@@ -330,7 +494,7 @@ class Runtime:
                 for stream, data in ((child.stdout, out), (child.stderr, err)):
                     stack.enter_context(stream)
                     selector.register(stream, selectors.EVENT_READ, data)
-                while selector.get_map() or child.poll() is None:
+                while selector.get_map() or waiting(child):
                     if cleanup:
                         guard(time.monotonic() < end, "cleanup deadline exceeded")
                     else:
@@ -348,7 +512,7 @@ class Runtime:
             self.last = result
         return result
 
-    def pty(self, argv, *, env=None, cwd=None, steps=(), codes=(0,)):
+    def pty(self, argv, *, env=None, cwd=None, steps=(), codes=(0,), abort=None):
         data = bytearray()
         pending = iter(steps)
         step, cursor = next(pending, None), 0
@@ -363,8 +527,16 @@ class Runtime:
                 child = stack.enter_context(self.foreground(argv, env, cwd, tty=True,
                                                             stdin=device, stdout=device, stderr=device))
             os.set_blocking(master, False)
+            if abort is not None:
+                def on_abort(kind, error, traceback):
+                    if error is not None:
+                        try:
+                            abort_terminal(child, master, data, abort)
+                        except (Exception, KeyboardInterrupt) as failure:
+                            raise Unsafe("terminal abort failed") from failure
+                stack.push(on_abort)
             selector.register(master, selectors.EVENT_READ)
-            while selector.get_map() or child.poll() is None:
+            while selector.get_map() or waiting(child):
                 self.checkpoint()
                 while step is not None:
                     marker, reply = step

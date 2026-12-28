@@ -53,3 +53,17 @@ git diff --check b51b2fd01d39c586d576961ad61adbe72ec9159c HEAD
 ```
 
 The registered tuple digest uses sorted arrays of package, case ID, lower-case level, probe and fixture from [§9.3](https://github.com/wonmin82/kervlo/issues/9#issuecomment-8127432127), encoded with standard Python JSON defaults and SHA-256. The 65 registrations include 27 functional and 38 additional cases. The [checker](../checks/n04.py) compares source structure and rejects altered registries and removed guards. It cannot prove behavior, compile embedded source, or check the host. Hosted CI is NOT_RUN for the integration branch. The host or VM must enforce isolation. Time and disk sampling can miss short-lived changes. Compiler traces, server identification, PTY dialogues and localized diagnostic expectations require validation on all four targets.
+
+## Review controls
+
+| ID | Risk and affected path | Correction and static inspection |
+|---|---|---|
+| R01 P1 | AC55/77, test_native.debugger and test_runtime.release. Interrupt before the first stop can leave an unknown server, target or terminal descendant after the leader exits. | Record the attempt before sending it. Abort via the PTY, pin group leaders when supported and require a whole-case descendant check. Inspect close, finish and pty mutations. |
+| R02 P1 | AC56/67, test_runner equipment. A controller reopening an operator file can use a replacement or report a missing prerequisite as a test mismatch. | Authorize a bounded, no-follow read, compare identity and change time, then use only a pinned private copy. Inspect bind_equipment and boundary mutations. |
+| R03 P2 | AC61, Policy.selection. Reusing endpoint labels could hide changed policy inputs in the execution digest. | Include a digest of selected equipment settings without copying key material to run metadata. Inspect selection mutation. |
+| R04 P2 | AC55/67, debugger. A blocking post-detach wait could ignore cancellation or expiry until timeout. | Poll with checkpoints and verify the resumed exit. Inspect debugger order and exit mutation. |
+| R05 P1 | AC58/59/66, test_runner.run_tests. Event creation, publication or close failure could erase planned cases and denominators. | Create the journal first, reconcile after closure and retain every unresolved key and reference on failure. Inspect summary fallback mutation. |
+| R06 P1 | AC32/58/61, build_test.run_build_test. Missing or replaced run and installation records could still yield success. | Pin file identities and bytes through each phase and final reporting. Inspect Evidence.check_files mutation and call order. |
+| R07 P2 | AC61, run_case. Input drift between commands could allow another launch. | Recheck the snapshot at resource use and stop on integrity failure. Inspect before_use order and authorization mutation. |
+
+Linux execution needs a single waiter with default SIGCHLD, procfs children and child subreaper support. On macOS the dedicated account must stay quiet. New processes can prevent a clean audit. Never terminate an unidentified process based on a snapshot. Equipment inputs are limited to 4 MiB each and temporary copies require protected disposable storage. Exercise aborted sessions, credential loss, journal faults and drift separately under #15 and #16.
