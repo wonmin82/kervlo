@@ -87,7 +87,8 @@ sequence("build_test", "run_build_test", "execution_digest(", "execution_digest(
          "'run.json'", "'results.jsonl'", "attempt(", "extended(", "finalize_run(")
 sequence("build_test", "extended", "name not in plan", "name not in prepared", "attempt(", "read_installation(",
          "run_tests(")
-sequence("build_test", "install_child", "channel.fileno()", "authorize()", "validate()", "stop.check()", "Popen(")
+sequence("build_test", "install_child", "channel.fileno()", "check_paths(active=bool(active))",
+         "authorize()", "validate()", "stop.check()", "Popen(")
 sequence("kervlo", "update_packages", "store.locked(True)", "builder.execute(", "apply_selection(", "child.confirm(")
 sequence("test_install", "receipt", "receive(", "ref(", "store.locked(False)", "verify=True", "result.update(")
 sequence("test_install", "read_installation", "store.locked(False)", "request.audit(", "store.active()",
@@ -131,7 +132,10 @@ check("index.source_inputs(())" in ast.unparse(request_class)
       and "sha256(index.read(Path(path))).hexdigest() == digest" in ast.unparse(request_class),
       "rehash original inputs and pinned patches without repeated decoding")
 
+sequence("test_runner", "run_tests", "with child_directory(", "os.dup(original)", "handles.callback(os.close, fd)",
+         "journals.append(journal)", "dispatch(", "journal.reconcile(plan)")
 controls = [
+    ("test_runner", "run_tests", "os.dup(original)"),
     ("test_probes_transfer", "run_launcher", "(root / '.repo').lstat()"),
     ("test_install", "failed_counts", "0 <= message['completed'] <= message['started']"),
     ("test_install", "prepare", "request.compare(root)"),
@@ -139,7 +143,9 @@ controls = [
     ("test_runner", "emit", "current.st_size == self.stamp.st_size + len(data)"),
     ("build_test", "seal", "hashlib.file_digest(stream, 'sha256').digest() == log.digest.digest()"),
     ("build_test", "check_files", "info.st_size == stamp.st_size"),
-    ("test_runner", "authorize", "policy.now() >= min(now + budget, policy.expires, current.expires)"),
+    ("build_test", "install_child", "active is None and authorize"),
+    ("test_runner", "authorize", "policy.now() >= expires"),
+    ("test_runner", "authorize", "result.permissions if bind else result[0]"),
     ("test_runtime", "close", "self.descendants.finish()"),
     ("test_runtime", "finish", "account_processes() <= self.baseline"),
     ("test_runtime", "finish", "reap_adopted()"),

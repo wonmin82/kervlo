@@ -192,8 +192,9 @@ class Permissions:
             self.journal.emit("authorization", case, **event, granted=False, reason=reason)
             raise Denied(reason) from error
         self.journal.emit("authorization", case, **event, granted=True)
-        budget = result.remaining if bind else result[1]
-        if policy.now() >= min(now + budget, policy.expires, current.expires):
+        grants = result.permissions if bind else result[0]
+        expires = min(policy.expires, current.expires, *(grant.expires for grant in grants))
+        if policy.now() >= expires:
             self.blocked.add(key)
             reason = self.reasons.setdefault(key, "authorization expired during publication")
             self.journal.emit("authorization", case, **{**event, "checked": policy.now()}, granted=False, reason=reason)
@@ -526,7 +527,11 @@ def run_tests(run, run_fd, plan, policy, installed, primary, verify, install_aux
             journal.refs[name]["missing"] = "installation passed without a verified receipt"
         journal.fail("missing final installation audit")
     try:
-        fd = handles.enter_context(child_directory(run_fd, "tests", create=True, private=True))
+        # Finish path checks inside the reporting boundary. Only descriptor
+        # closure may remain after finalize_run has selected the exit code.
+        with child_directory(run_fd, "tests", create=True, private=True) as original:
+            fd = os.dup(original)
+            handles.callback(os.close, fd)
         journal.fd = fd
         try:
             with exclusive_file(fd, "events.jsonl") as events:

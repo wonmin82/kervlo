@@ -221,7 +221,7 @@ def add_runner_error(result, error):
         result["runner_error"] = f"{previous}; {error}" if previous else str(error)
 
 
-def install_child(command, env, cwd, log, stop, validate, result, started, diagnostics_fd,
+def install_child(command, env, cwd, log, stop, check_paths, result, started, diagnostics_fd,
                   channel=None, authorize=None):
     with selectors.DefaultSelector() as selector:
         stop.check()
@@ -232,8 +232,12 @@ def install_child(command, env, cwd, log, stop, validate, result, started, diagn
         if channel is not None:
             env = {**env, CHANNEL: str(channel.fileno())}
             pass_fds += (channel.fileno(),)
-        if authorize:
-            authorize()
+
+        def validate(*, active=None):
+            check_paths(active=bool(active))
+            if active is None and authorize:
+                authorize()
+
         validate()
         stop.check()
         child = subprocess.Popen(command, cwd=cwd, env=env, stdin=subprocess.DEVNULL, pass_fds=pass_fds,
