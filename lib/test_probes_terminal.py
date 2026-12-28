@@ -9,7 +9,7 @@ import tempfile
 import time
 
 from source import digest
-from test_runtime import Unavailable, check, guard
+from test_runtime import Unavailable, Unsafe, check, guard
 from test_probes_transfer import endpoint, required, user_name
 
 
@@ -47,6 +47,7 @@ class Server:
         self.rt, self.root, self.stamp, self.env = rt, root, stamp, env
         self.socket = root / label
         self.identity = None
+        self.rejected = False
         self.argv = [rt.command("tmux"), "-S", self.socket, "-f", "/dev/null"]
         self.verify_directory()
         rt.record(socket=label, path_bytes=socket_length(self.socket, rt.system))
@@ -85,8 +86,21 @@ class Server:
               and self.process.poll() is None, "unconfirmed tmux socket ownership")
         self.identity = info
 
-    def call(self, *args, cleaning=False):
+    def confirm_server(self, cleaning=False):
+        guard(not self.rejected, "tmux ownership previously lost")
+        self.rejected = True
         self.verify_socket()
+        run = self.rt.cleanup_run if cleaning else self.rt.run
+        try:
+            reply = run([*self.argv, "-N", "display-message", "-p", "#{pid}"], env=self.env)
+            self.verify_socket()
+            guard(reply.stdout.strip() == str(self.process.pid).encode(), "unowned tmux server")
+        except Exception as error:
+            raise Unsafe("cannot prove tmux server ownership") from error
+        self.rejected = False
+
+    def call(self, *args, cleaning=False):
+        self.confirm_server(cleaning)
         # -N prevents an accidental new server even if the original just exited.
         run = self.rt.cleanup_run if cleaning else self.rt.run
         return run([*self.argv, "-N", *args], env=self.env).stdout.strip()
@@ -94,7 +108,9 @@ class Server:
     def query(self, cleaning=False):
         data = self.call("display-message", "-p", "-t", "sample", "#{pid}:#{session_name}:#{session_attached}",
                          cleaning=cleaning)
-        guard(data == f"{self.process.pid}:sample:0".encode(), "wrong server or detached session")
+        if data != f"{self.process.pid}:sample:0".encode():
+            self.rejected = True
+            raise Unsafe("wrong server or detached session")
         self.rt.record(owned_server=self.process.pid, detached=True, control_check=cleaning)
 
     def close(self):
@@ -134,7 +150,7 @@ def tmux(rt):
     rt.defer(lambda: control.query(cleaning=True))
     target = Server(rt, root, stamp, "target", env)
     if rt.fixture == "tmux-utf8":
-        target.verify_socket()
+        target.confirm_server()
         text = "Kervlo-한글"
         rt.pty([*target.argv, "-N", "split-window", "-t", "sample",
                 f"printf '%s\\n' '{text}'; exec sleep 600"], env=env)
