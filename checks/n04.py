@@ -804,5 +804,13 @@ contract("test_probes_terminal", "valid_extension", "cursor == len(data)", "True
 contract("test_probes_terminal", "read_terminal", "os.read(fd, ENTRY_LIMIT + 1)", "os.read(fd, ENTRY_LIMIT)",
          terminal_descriptor)
 
+contract("host_tools", "resolve_host_path", "raise ValueError('observed host alias changed') from error", "pass",
+         lambda tree: any(isinstance(n, ast.Try) and contains(n.body[0], "os.readlink(entry)")
+                          and branch_has(n.handlers[0], "observe is not None",
+                                         "raise ValueError('observed host alias changed') from error")
+                          for n in ast.walk(tree)))
+contract("test_probes_terminal", "terminal_entry", "aliases.get(directory)", "base",
+         lambda tree: contains(tree, "base in (root, aliases.get(directory)) and path.is_relative_to(base)"))
+
 print(f"N04: {len(keys)} registrations, 6 probes, 3 invalid registries, 1 wrong binding, "
       f"{len(controls)} guard mutations and {len(follow_up)} PR follow-up mutations")

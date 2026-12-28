@@ -102,7 +102,12 @@ def resolve_host_path(path, *, optional_leaf=False, allow_parent=False, observe=
             # Once the interpreter itself is a link, a missing target is an error.
             if not remaining:
                 allow_missing_leaf = False
-            target = Path(os.readlink(entry))
+            try:
+                target = Path(os.readlink(entry))
+            except OSError as error:
+                if observe is not None:
+                    raise ValueError("observed host alias changed") from error
+                raise
             if target.is_absolute():
                 parent = Path("/")
             remaining.extendleft(reversed(target.parts[1:] if target.is_absolute() else target.parts))

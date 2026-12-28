@@ -186,9 +186,13 @@ def terminal_entry(rt, term, wide):
             except FileNotFoundError:
                 guard(not candidate.is_symlink(), "dangling terminal entry")
                 continue
-            base = resolve_host_path(root, observe=observe)
-            guard(base in (root, Path("/usr/lib/terminfo"), Path("/private/etc/terminfo"))
-                  and path.is_relative_to(base), "terminal entry escaped system database")
+            try:
+                base = resolve_host_path(root, observe=observe)
+            except OSError as error:
+                raise Unsafe("terminal database root changed") from error
+            aliases = {"/lib/terminfo": Path("/usr/lib/terminfo"), "/etc/terminfo": Path("/private/etc/terminfo")}
+            guard(base in (root, aliases.get(directory)) and path.is_relative_to(base),
+                  "terminal entry escaped system database")
             entries[candidate] = path
         if not entries:
             continue
