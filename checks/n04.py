@@ -293,7 +293,12 @@ spawn_tail = function("kervlo", "spawn").body[-3:]
 check(isinstance(spawn_tail[0], ast.With) and isinstance(spawn_tail[1], ast.If)
       and ast.unparse(spawn_tail[1].test) == "deferred"
       and contains(spawn_tail[1], "WorkerInterrupted(status)"), "interrupt lost during signal restoration")
+sequence("audit", "llvm_outputs", "commands = list(exports['bin'])", "commands.append('lldb-server')",
+         "for command in commands:", "target = artifact(", "'executable'")
 controls = [
+    ("audit", "llvm_outputs", "self.os == 'Darwin' and lookup(image / 'bin/lldb-server') is not None"),
+    ("audit", "llvm_outputs", "commands.append('lldb-server')"),
+    ("audit", "artifacts", "self.binary_types.get(target) != 'executable'"),
     ("kervlo", "spawn", "deferred and exited and child.returncode"),
     ("kervlo", "spawn", "WorkerInterrupted(child.returncode)"),
     ("kervlo", "spawn", "WorkerInterrupted(status)"),

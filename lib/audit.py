@@ -931,7 +931,7 @@ class Audit:
             require(info.st_size > 0, f"empty artifact: {relative}")
             if relative.startswith("bin/") and not relative.endswith(".cfg"):
                 require(info.st_mode & 0o100 and os.access(path, os.X_OK), f"invalid executable: {path}")
-                if not self.policy.llvm and self.binary_types.get(target) != "executable":
+                if self.binary_types.get(target) != "executable":
                     with target.open("rb") as stream:
                         require(stream.read(2) == b"#!", f"expected executable or script: {relative}")
             if path.parent == image / "lib" and path.suffix in (".so", ".dylib", ".a"):
@@ -978,7 +978,11 @@ class Audit:
             machine = "aarch64" if self.arch == "arm64" else "x86_64"
             for obj in ("crtbegin", "crtend"):
                 artifact(f"lib/clang/23/lib/linux/clang_rt.{obj}-{machine}.o", "object")
-        for command in exports["bin"]:
+        commands = list(exports["bin"])
+        if self.os == "Darwin" and lookup(image / "bin/lldb-server") is not None:
+            # Apply the native helper policy without adding a profile export.
+            commands.append("lldb-server")
+        for command in commands:
             target = artifact(f"bin/{command}", "script" if command == "kervlo-clang-libc++" else "executable")
             if command == "kervlo-clang-libc++":
                 require(target.read_bytes() == libcxx_launcher(self.prefix).encode(), f"incorrect launcher: {target}")
