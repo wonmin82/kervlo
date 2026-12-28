@@ -647,3 +647,27 @@ check(statements(reset_context, "self.environment = None", "self.identity = {}",
       and contains(save, "self.phase") and not calls(inputs, "self.progress.common"),
       "R28 discard previous build evidence only at context changes")
 print("R28 request-wide input and store revalidation phases")
+
+
+public_paths = function("store.public_paths")
+public_check = function("store.public_snapshot")
+attempts = [n for n in ast.walk(public_paths) if isinstance(n, (ast.For, ast.While))]
+check(len(attempts) == 1 and isinstance(attempts[0], ast.For) and ast.dump(attempts[0].iter) == expression("range(3)")
+      and len(calls(attempts[0], "store_snapshot")) == 2 and not any(isinstance(n, ast.Try)
+          for n in ast.walk(public_paths))
+      and statements(attempts[0], "stable = public_snapshot(home, snapshot)",
+                     'final = store_snapshot(home / ".local")', "check_public_generation(snapshot, final[1], final[2])")
+      and statements(branch(attempts[0], "stable and snapshot == final"), "return paths")
+      and isinstance(public_paths.body[-1], ast.Raise), "R29 share one bounded retry loop for path changes")
+same_root = branch(function("store.check_public_generation"),
+                   "previous is not None and root_id is not None and previous[:2] == root_id[:2]")
+check(contains(same_root, 'require(snapshot[2] == stamp, "store markers changed during shellenv")')
+      and contains(public_check, "contextlib.ExitStack()")
+      and contains(public_check, "check_public_generation(snapshot, observed_entry(os.fstat(root_fd)), "
+                   "generation(root, root_fd))")
+      and any(isinstance(n, ast.ExceptHandler) and contains(n.type, "StoreBoundary")
+              and isinstance(n.body[0], ast.Raise) for n in ast.walk(public_check))
+      and contains(branch(function("kervlo.main"), 'command == "shellenv"'),
+                   'write_stdout(shellenv(mode_safe_home()).encode("ascii"))'),
+      "R29 reject changed markers on the same inode before shell output")
+print("R29 bounded shellenv retries and immediate marker rejection")

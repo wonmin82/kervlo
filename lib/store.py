@@ -607,7 +607,14 @@ def active_target(link, fd=None):
     return token(PROFILE, value[len("profiles/"):], "active profile ID"), info
 
 
-def public_snapshot(home):
+def check_public_generation(snapshot, root_id, stamp):
+    # A valid mode or parent change must not conceal a rewrite on the same root inode.
+    previous = snapshot[1]
+    if previous is not None and root_id is not None and previous[:2] == root_id[:2]:
+        require(snapshot[2] == stamp, "store markers changed during shellenv")
+
+
+def public_snapshot(home, snapshot):
     """Run one read-only check from HOME through the public profile directories.
 
     Each directory is opened relative to its validated parent and held with its first validated stat.
@@ -668,7 +675,8 @@ def public_snapshot(home):
                 return consistent()
             root_fd = hold(root, local_fd, private=True)
             current = root / MARKER
-            generation(root, root_fd)
+            with boundary(root):
+                check_public_generation(snapshot, observed_entry(os.fstat(root_fd)), generation(root, root_fd))
             link = root / "active"
             if absent(link, root_fd):
                 return consistent()
@@ -685,6 +693,8 @@ def public_snapshot(home):
             share_fd = hold(selected / "share", profile_fd)
             hold(selected / "share" / "man", share_fd)
             return consistent()
+        except StoreBoundary:
+            raise
         except (OSError, ValueError) as error:
             # Retry only when the recorded state has visibly changed. Otherwise the error is stable.
             failure = error
@@ -705,11 +715,13 @@ def public_paths(home):
     for _ in range(3):
         snapshot = store_snapshot(home / ".local")
         with boundary(link.parent):
-            if public_snapshot(home):
-                require(snapshot == store_snapshot(home / ".local"), "store changed during shellenv")
+            stable = public_snapshot(home, snapshot)
+            final = store_snapshot(home / ".local")
+            check_public_generation(snapshot, final[1], final[2])
+            if stable and snapshot == final:
                 return paths
     raise ValueError(f"managed paths changed during each validation attempt: {home / '.local'}; "
-                     "retry after the profile switch")
+                     "retry after the managed paths stop changing")
 
 
 class StoreBoundary(ValueError):
