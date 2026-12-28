@@ -134,7 +134,18 @@ check("index.source_inputs(())" in ast.unparse(request_class)
 
 sequence("test_runner", "run_tests", "with child_directory(", "os.dup(original)", "handles.callback(os.close, fd)",
          "journals.append(journal)", "dispatch(", "journal.reconcile(plan)")
+sequence("test_runtime", "workspace", "opened_directory(child", "os.fstat(handle)", "yield",
+         "check_workspace(", "usage(fd, cleaning=True)", "check_workspace(", "shutil.rmtree(")
+sequence("test_probes_transfer", "ssh_config", "required(rt, 'key')", "rt.pin_file(config", "rt.pin_file(wrapper")
+sequence("test_probes_transfer", "git_remote", "ssh_config(", "count(marker)", "str(negative)", "count(wrong_marker)")
+sequence("test_probes_terminal", "mc", "rt.pin_file(identity", "rt.pin_file(directory / 'known_hosts'")
+sequence("test_runtime", "host", "'gpg' in self.equipment", "checked_tool_digest(", "self.pinned[path]", "return path")
 controls = [
+    ("test_runtime", "pin_file", "os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW"),
+    ("test_runtime", "host", "Path(location).is_absolute()"),
+    ("test_runtime", "boundary", "self.pinned.items()"),
+    ("test_runtime", "check_workspace", "os.path.samestat(info, stamp) and not info.st_mode & 0o077"),
+    ("test_runtime", "check_workspace", "set(os.listdir(fd)) == {entry.name for entry in (*anchors, *inputs)}"),
     ("test_runner", "run_tests", "os.dup(original)"),
     ("test_probes_transfer", "run_launcher", "(root / '.repo').lstat()"),
     ("test_install", "failed_counts", "0 <= message['completed'] <= message['started']"),

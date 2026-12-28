@@ -10,7 +10,7 @@ import time
 
 from source import digest
 from test_runtime import Unavailable, check, guard
-from test_probes_transfer import endpoint, private_key, required, user_name
+from test_probes_transfer import endpoint, required, user_name
 
 
 def terminal_env(rt):
@@ -160,10 +160,10 @@ def mc(rt):
         directory = rt.home / ".ssh"
         directory.mkdir(mode=0o700)
         identity = directory / "id_rsa"
-        private_key(rt, identity)
+        rt.pin_file(identity, Path(required(rt, "key")).read_bytes())
         public = rt.run([rt.host("ssh-keygen"), "-y", "-P", "", "-f", identity])
-        (directory / "id_rsa.pub").write_bytes(public.stdout)
-        (directory / "known_hosts").write_bytes(Path(required(rt, "known_hosts")).read_bytes())
+        rt.pin_file(directory / "id_rsa.pub", public.stdout)
+        rt.pin_file(directory / "known_hosts", Path(required(rt, "known_hosts")).read_bytes())
         expect = required(rt, "sha256", r"[0-9a-f]{64}")
         # Read-only test account. Only note and .. in its root. Never answer
         # an unknown host, password, or overwrite prompt affirmatively.

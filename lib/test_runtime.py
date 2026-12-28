@@ -102,17 +102,36 @@ def workspace(parent_fd, path):
     guard(shutil.rmtree.avoids_symlink_attacks, "secure directory removal unavailable")
     os.mkdir(path.name, 0o700, dir_fd=parent_fd)
     with opened_directory(path, parent_fd=parent_fd, expected=directory(path, private=True)) as fd:
-        try:
-            for name in ("home", "tmp", "work"):
-                os.mkdir(name, 0o700, dir_fd=fd)
-            yield fd
-        finally:
-            guard(same_directory(path, fd), "workspace replaced")
-            usage(fd, cleaning=True)
-            guard(os.path.samestat(os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False), os.fstat(fd)),
-                  "workspace changed before removal")
-            shutil.rmtree(path.name, dir_fd=parent_fd)
-            guard(path.name not in os.listdir(parent_fd), "workspace removal incomplete")
+        anchors, inputs = {}, {}
+        with contextlib.ExitStack() as handles:
+            try:
+                for name in ("home", "tmp", "work"):
+                    os.mkdir(name, 0o700, dir_fd=fd)
+                    child = path / name
+                    handle = handles.enter_context(opened_directory(child, parent_fd=fd,
+                                                                    expected=directory(child, private=True)))
+                    anchors[child] = os.fstat(handle)
+                yield fd, anchors, inputs
+            finally:
+                check_workspace(path, fd, anchors, inputs)
+                usage(fd, cleaning=True)
+                check_workspace(path, fd, anchors, inputs)
+                guard(os.path.samestat(os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False), os.fstat(fd)),
+                      "workspace changed before removal")
+                shutil.rmtree(path.name, dir_fd=parent_fd)
+                guard(path.name not in os.listdir(parent_fd), "workspace removal incomplete")
+
+
+def check_workspace(path, fd, anchors, inputs):
+    guard(same_directory(path, fd), "workspace replaced")
+    guard(set(os.listdir(fd)) == {entry.name for entry in (*anchors, *inputs)}, "unexpected workspace entry")
+    for child, stamp in anchors.items():
+        info = os.stat(child.name, dir_fd=fd, follow_symlinks=False)
+        guard(os.path.samestat(info, stamp) and not info.st_mode & 0o077, "workspace child replaced or exposed")
+    for child, stamp in inputs.items():
+        info = os.stat(child.name, dir_fd=fd, follow_symlinks=False)
+        guard(os.path.samestat(info, stamp) and info.st_ctime_ns == stamp.st_ctime_ns,
+              "private test input changed before cleanup")
 
 
 # Avoid preexec_fn in a process that may have a local HTTP fixture thread.
@@ -292,7 +311,7 @@ def abort_terminal(child, master, data, abort):
 
 
 class Runtime:
-    def __init__(self, context, installation, fixture, equipment, fd, deadline, authorize, stop):
+    def __init__(self, context, installation, fixture, equipment, fd, anchors, inputs, deadline, authorize, stop):
         self.home, self.tmp = context.home, context.temporary
         self.work = self.home.parent / "work"
         self.tools, self.fixture = context.tools, fixture
@@ -309,9 +328,22 @@ class Runtime:
         self.log_size = self.output = 0
         self.last = None
         self.next_scan = self.next_check = 0
-        self.anchors = {p: p.lstat() for p in (self.home, self.tmp, self.work)}
-        self.inputs = {}
+        self.anchors, self.inputs = anchors, inputs
+        self.pinned = {}
         self.descendants = Descendants(self.system)
+
+    def pin_file(self, path, content, *, executable=False):
+        """Register derived transport inputs without overwriting any existing entry."""
+        self.authorize()
+        guard(path.parent.resolve(strict=True) == path.parent and path.is_relative_to(self.home.parent),
+              "untrusted transport input directory")
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+        with os.fdopen(os.open(path, flags, 0o600), "wb") as stream:
+            stream.write(content)
+            stream.flush()
+            os.fchmod(stream.fileno(), 0o700 if executable else 0o600)
+            self.pinned[path] = os.fstat(stream.fileno())
+        self.boundary()
 
     def observe(self, pid):
         guard(type(pid) is int and pid > 1, "invalid observed process")
@@ -340,6 +372,11 @@ class Runtime:
             path, expected = Path(item["path"]), item["sha256"]
         elif name in host.get("tools", {}):
             path, expected = Path(host["tools"][name]), host["tool_digests"][name]
+        elif name == "gpg" and "gpg" in self.equipment:
+            location = self.equipment["gpg"]
+            if not isinstance(location, str) or not Path(location).is_absolute():
+                raise Unavailable("absolute GnuPG executable required")
+            path = Path(location)
         elif name == "python":
             path = Path(host["python"][0])
             guard(path == Path(sys.executable), "engine Python changed")
@@ -357,6 +394,10 @@ class Runtime:
         except ValueError as error:
             raise Unsafe("unsafe host tool") from error
         guard(expected is None or actual == expected, "host tool changed")
+        if name in ("gpg", "ssh"):
+            path = host_file(path, executable=True)
+            self.pinned[path] = path.lstat()
+            guard(checked_tool_digest(path, {}) == actual, "transport executable changed")
         self.record(host_tool=name, path=path, sha256=actual)
         return path
 
@@ -376,7 +417,7 @@ class Runtime:
 
     def boundary(self):
         guard(same_directory(self.home.parent, self.fd), "case directory changed")
-        for path, pinned in self.inputs.items():
+        for path, pinned in (*self.inputs.items(), *self.pinned.items()):
             try:
                 info = path.lstat()
             except OSError as error:

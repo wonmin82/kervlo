@@ -452,9 +452,9 @@ def run_case(case, installed, tools, permissions, verify, validate, stop):
             phase = "setup"
             journal.emit("start", case, installation=identity, tools=tool_refs, fixture=declaration["fixture"])
             active, cleaned = True, False
-            with workspace(journal.fd, path) as fd:
-                runtime = Runtime(context, installation, declaration["fixture"], equipment, fd, deadline,
-                                  before_use, stop)
+            with workspace(journal.fd, path) as (fd, anchors, inputs):
+                runtime = Runtime(context, installation, declaration["fixture"], equipment, fd,
+                                  anchors, inputs, deadline, before_use, stop)
                 observations = runtime.observations
                 try:
                     phase = "prerequisites"

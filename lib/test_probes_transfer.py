@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import shlex
 import socket
 import threading
@@ -37,12 +38,6 @@ def endpoint(rt):
 
 def user_name(rt):
     return required(rt, "user", r"[a-z_][a-z0-9_-]{0,30}")
-
-
-def private_key(rt, path):
-    rt.authorize()
-    with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as stream:
-        stream.write(Path(required(rt, "key")).read_bytes())
 
 
 def restricted(rt):
@@ -228,9 +223,7 @@ def ssh_config(rt, host, port):
     """Supply exactly one ephemeral key and one pinned server, with no agent."""
     ssh = rt.host("ssh")
     user = user_name(rt)
-    config = rt.work / "config"
-    identity = rt.work / "key"
-    private_key(rt, identity)
+    identity = required(rt, "key")
     named_host = host if port == 22 else f"[{host}]:{port}"
     entries = []
     for field in ("known_hosts", "wrong_hosts"):
@@ -242,14 +235,18 @@ def ssh_config(rt, host, port):
         raise Unavailable("negative pin must be distinct")
     if any(ch in str(rt.work) for ch in '%$"\\\r\n'):
         raise Unavailable("ambiguous SSH configuration path")
-    config.write_text(f"""Host *
+    clients = []
+    for field in ("known_hosts", "wrong_hosts"):
+        config = rt.work / ("config-" + field)
+        pin = required(rt, field)
+        rt.pin_file(config, f"""Host *
     HostName {host}
     Port {port}
     User {user}
     IdentityFile "{identity}"
     IdentitiesOnly yes
     IdentityAgent none
-    UserKnownHostsFile "{rt.work}/pin"
+    UserKnownHostsFile "{pin}"
     GlobalKnownHostsFile /dev/null
     HostKeyAlgorithms ssh-ed25519
     StrictHostKeyChecking yes
@@ -265,21 +262,24 @@ def ssh_config(rt, host, port):
     PreferredAuthentications publickey
     PasswordAuthentication no
     KbdInteractiveAuthentication no
-""")
-    wrapper = rt.work / "transport"
-    marker = rt.work / "invocations"
-    wrapper.write_text(f'#!/bin/sh\necho ssh >> {shlex.quote(str(marker))} || exit 1\n'
-                       f'exec {shlex.quote(str(ssh))} -F {shlex.quote(str(config))} "$@"\n')
-    wrapper.chmod(0o700)
-    for default in ("invalid.example", "other.invalid"):
-        directory = rt.home / ".ssh"
-        directory.mkdir(mode=0o700, exist_ok=True)
-        (directory / "config").write_text(f"Host *\n HostName {default}\n IdentityFile /invalid\n")
+""".encode())
+        wrapper = rt.work / ("transport-" + field)
+        marker = "transport-" + secrets.token_hex(16)
+        script = (f'#!/bin/sh\necho {marker} >&2\n'
+                  f'exec {shlex.quote(str(ssh))} -F {shlex.quote(str(config))} "$@"\n')
+        rt.pin_file(wrapper, script.encode(), executable=True)
+        clients.append((wrapper, marker.encode()))
+        # Compare no simulated defaults with a conflicting default, without
+        # rewriting a path or touching the account's real SSH directory.
+        if field == "wrong_hosts":
+            directory = rt.home / ".ssh"
+            directory.mkdir(mode=0o700)
+            rt.pin_file(directory / "config", b"Host *\n HostName invalid.example\n IdentityFile /invalid\n")
         values = rt.run([ssh, "-G", "-F", config, host]).stdout.decode().splitlines()
         check(f"hostname {host}" in values and f"user {user}" in values and f"port {port}" in values
               and [v for v in values if v.startswith("identityfile ")] == [f"identityfile {identity}"]
               and "identitiesonly yes" in values, "unexpected SSH identity or endpoint")
-    return wrapper, marker, entries
+    return clients
 
 
 def git_remote(rt):
@@ -291,23 +291,21 @@ def git_remote(rt):
     env = git_env(rt.prefix, protocol)
     expected = required(rt, "tree" if ssh else "commit", r"[0-9a-f]{40}")
     if ssh:
-        wrapper, marker, entries = ssh_config(rt, host, port)
+        (wrapper, marker), (negative, wrong_marker) = ssh_config(rt, host, port)
         env.update(GIT_SSH=str(wrapper), GIT_SSH_VARIANT="ssh")
-        pin = rt.work / "pin"
-        pin.write_text(entries[0])
     else:
         env["GIT_SSL_CAINFO"] = required(rt, "ca")
-    rt.run([command, "clone", "--no-checkout", url, "copy"], env=env)
+    clone = rt.run([command, "clone", "--no-checkout", url, "copy"], env=env)
     repo = [command, "-C", "copy"]
     revision = "HEAD^{tree}" if ssh else "HEAD"
     check(rt.run([*repo, "rev-parse", revision], env=env).stdout.strip() == expected.encode(),
           "unexpected cloned revision")
     if ssh:
-        check(marker.read_bytes() == b"ssh\n", "specified SSH client not selected")
+        check(clone.stderr.splitlines().count(marker) == 1, "specified SSH client not selected")
         rt.record(pinned_identity_match=True, tree_match=True)
-        pin.write_text(entries[1])
+        env["GIT_SSH"] = str(negative)
         result = rt.run([command, "ls-remote", url, "HEAD"], env=env, codes=(128,))
-        check(marker.read_bytes() == b"ssh\nssh\n" and b"REMOTE HOST IDENTIFICATION HAS CHANGED" in result.stderr
+        check(result.stderr.splitlines().count(wrong_marker) == 1 and b"REMOTE HOST IDENTIFICATION HAS CHANGED" in result.stderr
               and b"Host key verification failed" in result.stderr, "expected host key mismatch not proven")
         rt.record(pinned_identity_match=False, rejection="server key mismatch")
     else:
@@ -381,9 +379,9 @@ def repo_init(rt):
         tools.mkdir()
         ring.mkdir(parents=True, mode=0o700)
         isolated = tools / "gpg"
-        isolated.write_text(f'#!/bin/sh\nexec {shlex.quote(str(gpg))} --no-options --no-autostart '
-                            '--no-auto-key-retrieve --batch "$@"\n')
-        isolated.chmod(0o700)
+        script = (f'#!/bin/sh\nexec {shlex.quote(str(gpg))} --no-options --no-autostart '
+                  '--no-auto-key-retrieve --batch "$@"\n')
+        rt.pin_file(isolated, script.encode(), executable=True)
     except OSError as error:
         raise Unavailable("cannot prepare Repo keyring") from error
     env = git_env(prefix, "file")
