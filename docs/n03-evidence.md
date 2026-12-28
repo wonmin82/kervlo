@@ -1,0 +1,77 @@
+# N03 · TOML declarations and offline planning
+
+Implementation reviewed at b2e16909bac8f343d6922d0b61b58506509d1356, tree 5a7c1ed5f007e4a6b90cf9ff8272c1d882b0b4da. Integration base 46531760e6b7f8a45df529650a85cedc2d549916, tree 25b69cf3f80f6135b4db1a75bab624e9bb5676f6. See the [N01 comparison](n01-baseline.md) for original inputs and interpreter impact. [Issue 12](https://github.com/wonmin82/kervlo/issues/12) and [the design](https://github.com/wonmin82/kervlo/issues/9) govern this integration step. After a synchronization or merge, use the PR record for the new revision and repeat verification against the actual base.
+
+## Checklist and handoff in issue order
+
+1. Both the [Bash launcher](../bin/kervlo) and the direct [build-test child](../lib/build_test.py) invoke the same [entry point](../lib/kervlo.py) with `-E -s -S -B`. It imports only sys before the 3.11 gate. See [operator guidance](usage.md) for absolute interpreter selection, identity changes and the independent package runtime requirements. AC01, AC02.
+2. [Catalog](../lib/planner.py) indexes sorted names. It accepts only exact TOML filenames and regular, singly linked, non-executable sources and patches in checked directories. The same raw bytes feed parsing and hashing. [Recipe validation](../lib/recipe.py) checks original TOML values, [registered fields](../lib/recipe_fields.py), URLs and release captures. The [editor schema](../schemas/recipe-v1.schema.json) is generated from literals with `python3 -I -S -B checks/n03.py --schema > schemas/recipe-v1.schema.json`. No engine import, online reference resolution or editor dependency is needed. AC01, AC03, AC04, AC07, AC09, AC30.
+3. The effective recipe is frozen by [engine.Recipe](../lib/engine.py) after composition and passed to engine.plan. TOML config, test declarations, dependency and test locations, original digest and patch digests remain in `node.recipe.declaration`. AC06, AC51, AC74, AC76.
+4. [Test contracts](../lib/test_contracts.py) record all 65 registered fixture names, outcomes, levels, probes and mandatory IDs from §9.3. For #13 pass the ordered direct targets, selected level, per-package declarations under `tests` and initial grants to `test_plan`. Bind the returned cases and first-use tool list to verified installations. The scope identifiers need the trusted policy and execution handlers from #13. No production tests run here. AC01, AC50, AC51, AC76.
+5. Use `resolve(catalog, (system, arch), roots)` with system linux or macos and arch arm64 or x86_64. The immutable primary and auxiliary mappings contain ordered BuildPlan values. The auxiliary graph is the set of validated potential test inputs. Install only tools selected for authorized cases. The validation flag allows directly inspected disabled entries. Use `Catalog.source_inputs(nodes)` to select the complete recipe hashes and actual primary and auxiliary patch hashes. Include engine_digests in fingerprints. Recheck catalog bytes before execution. AC04, AC06, AC27, AC28.
+6. [Offline commands](../lib/planner.py) validate named graphs or all entries on four targets. Static plans use only the host OS and architecture. Shell recipe paths remain solely for pre-switch operations. A request against those files fails validation. No production TOML is installed by this change. AC07, AC27, AC28, AC30.
+7. #14 must switch all consumers together, retire the shell loader and its pre-switch profile bindings, complete profile operations, and repeat the static comparisons against 26 real sources. Preserve the catalog-independent paths in main, update_packages and operate, scoped doctor and the existing TSV layout. Replace the examples scope in the [version comparison](../checks/toml_versions.py) with the complete candidate and verify the committed raw source inventory on both versions. AC02, AC09, AC29, AC30.
+
+## Reproduction and limitations
+
+Local Linux x86_64, Bash 5.2.37, ShellCheck 0.11.0, Python 3.12.14 and 3.13.5. All commands below returned 0 on the implementation commit. 28 tracked Bash scripts including the launcher, 20 tracked Python ASTs, 17 local module checks and 19 tracked engine files. No zsh sources changed. Reviewed Bash 3.2 file tests, quoted arguments, portable readlink usage, N01 provider selection and the original 26/10/17/30/2 catalog counts. Commands assume the repository root.
+
+```bash
+set -e
+scripts=()
+while IFS= read -r -d '' path; do
+  case "$path" in *.sh|bin/kervlo) scripts+=("$path") ;; esac
+done < <(git ls-files -z)
+for path in "${scripts[@]}"; do /bin/bash -n "$path"; done
+shellcheck -x "${scripts[@]}"
+printf '%s scripts\n' "${#scripts[@]}"
+for python in python3 python3.13; do
+  "$python" -I -S -B - <<'PY'
+import ast, pathlib, subprocess
+paths = subprocess.check_output(["git","ls-files","-z","--","*.py"]).split(b"\0")
+for raw in filter(None, paths):
+    path = pathlib.Path(raw.decode())
+    ast.parse(path.read_bytes(), filename=str(path), feature_version=(3, 9 if str(path) == "lib/kervlo.py" else 11))
+print(len(paths)-1, "Python ASTs")
+PY
+  "$python" -I -S -B checks/n01.py
+  "$python" -I -S -B checks/n03.py
+  "$python" -I -S -B checks/toml_versions.py
+done
+git diff --check
+git diff --cached --check
+git diff --check 46531760e6b7f8a45df529650a85cedc2d549916 HEAD
+git status --short
+```
+
+Both supplemental parsers read these exact examples at the implementation commit. Both rejected `expect = { exit_code = 0, }`. The editor check covers the three examples, 16 mutated declarations, duplicate TOML keys and tables, absent-parent append and disabled hash controls. It checks source expressions and a structural subset of the generated schema. It cannot establish execution behavior.
+
+| Committed relative path | SHA-256 of original bytes |
+|---|---|
+| checks/examples/libssh2.toml | 8f3c93f9b787322e046f93fffa204e692f57cb30faf4fd6fdaa6a87b2fc786c3 |
+| checks/examples/llvm.toml | b0e6fe38d9733d1114c6cfce7bd226634e87e1e80db44a73f8e60e80a0abf840 |
+| checks/examples/tmux.toml | 20f8e306cdabae96c1522294a7535a7f972f12955da9990dfce6bf65c7aa40d1 |
+
+`command -v python3.11` and `command -v python3.15` found neither interpreter. The required comparison `python3.15 -I -S -B checks/toml_versions.py --minimum "$(command -v python3.11)"` is UNAVAILABLE locally. The workflow keeps its main-only triggers. Hosted CI NOT_RUN. The cross-version comparison requires the minimum parser to reject the trailing comma and the newer parser to accept it. These intermediate examples cannot qualify the full catalog for deployment.
+
+## Acceptance ledger
+
+S describes only the static observation here. F is deferred to #15 and N to #16. N/A means inapplicable. All fifteen F conditions remain NOT_RUN, as does the one applicable native condition. The four target combinations are macOS and glibc Linux on arm64 and x86_64. No product imports, CLI calls, builds or runtime fixtures.
+
+| AC | Source review and expected follow-up | S | F | N |
+|---|---|---|---|---|
+| 01 | Catalog.load, decode and structure require UTF-8, integer schema 1, string pins and safe disabled reasons. Check exact status preservation and original bytes on the minimum parser. | UNAVAILABLE for 3.11, other source checks PASS | NOT_RUN | N/A |
+| 02 | Launcher and child isolation, version gate and committed raw-source workflow reviewed. Exercise unsupported Python stderr, zero shell output and zero writes. | UNAVAILABLE for 3.11/3.15, source checks PASS | NOT_RUN | N/A |
+| 03 | Generated schema matches registered fields, enum and adapter tables. Engine original type checks reject integral floats that JSON Schema may accept. | PASS | NOT_RUN | N/A |
+| 04 | resolve.visit, dependency_sources, providers and decode check both dependency roles, cycles, missing and disabled inputs, tool collisions and capture count. Exercise independent and secondary errors. | PASS | NOT_RUN | N/A |
+| 06 | compose and effective_plan preserve OS-specific wrapper and LLVM options. OpenSSL target table shared with commands. 104 production configurations await #14. | PASS | NOT_RUN | N/A |
+| 07 | main dispatches before host_platform and storage. Offline modules have no shell, import-by-name, build, store or network dispatch. Count calls under failure injection. | PASS | NOT_RUN | N/A |
+| 09 | Original recipes, patches and [signature record](packages.md#verify-the-android-repo-release-pin) unchanged. HTTPS, ordered auxiliary inputs and hashes checked. Repeat pins in #14 and verify cache, extraction and download rejection later. | PASS | NOT_RUN | NOT_RUN |
+| 27 | validate iterates four targets, retains paths and reasons, validates even a missing Ninja via the Meson case edge. Exercise invalid JSON planning and full error aggregation. | PASS | NOT_RUN | N/A |
+| 28 | ordered traverses build then runtime, excludes test-only tools. render constructs schema 1 completely before write_stdout. OpenSSL node displays the same Linux rule from every root. Check actual tmux order and no probes. | PASS | NOT_RUN | N/A |
+| 29 | Existing shellenv, doctor, list, check, verify, activation, rollback and no-active upgrade branches preserved. Count catalog lookups and TSV columns after switch. | PASS | NOT_RUN | N/A |
+| 30 | New graph rejects mismatched file sets and never calls describe. #14 owns removal of the original Bash recipes and translation path. | PASS | NOT_RUN | N/A |
+| 50 | Closed case and expect tables, actual integer check, fixed exit and exact newline constraints. Exercise arbitrary commands, paths and invalid tool declarations. | PASS | NOT_RUN | N/A |
+| 51 | require_cases enforces mandatory behavior per package and level after test additions. Confirm attempted replacements and downgrades fail. | PASS | NOT_RUN | N/A |
+| 74 | merge preserves omission, replacement, and optional-array append. Structural check rejects simultaneous operations. Example command order and counts checked for both systems. | PASS | NOT_RUN | N/A |
+| 76 | Duplicate TOML keys rejected by the available parsers. Merged IDs checked by key with both locations. Engine validates original types before defaults. Verify diagnostics on all targets. | PASS | NOT_RUN | N/A |
