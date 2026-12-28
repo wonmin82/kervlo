@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from pathlib import Path
 import stat
 
-from engine import DependencyPrefix, relative
+from engine import DependencyPrefix, relative, validate_arguments
 from host_tools import openssl_directory
 from store import checked, confined, directory, require
 
@@ -50,6 +50,7 @@ def commands(context):
     env = context.environment
     src, out, prefix, dest = paths.source, str(paths.output), str(paths.prefix), str(paths.dest)
     jobs = str(context.resources.jobs)
+    validate_arguments(recipe)
     args = tuple(f"{v[0]}={resolve(context, v[1])}" if isinstance(v, tuple) else v for v in recipe.arguments)
 
     def managed(name):

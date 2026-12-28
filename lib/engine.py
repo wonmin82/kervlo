@@ -222,17 +222,7 @@ def plan(recipe, platform, extra_target="", *, worker=False):
             f"{name}: Python commands are reserved by the engine")
     require(name not in data["build"] + data["runtime"], f"{name}: self dependency")
     require(not worker or WORKERS.get(name) == recipe.system, f"{name}: no registered worker")
-    require(len(set(recipe.arguments)) == len(recipe.arguments), f"{name}: duplicate arguments")
-    for arg in recipe.arguments:
-        if isinstance(arg, tuple):
-            flag, ref = arg
-            require(recipe.system == "autotools" and isinstance(ref, DependencyPrefix)
-                    and {"--with-libssl-prefix": "openssl", "--with-libz-prefix": "zlib"}.get(flag) == ref.name
-                    and not ref.tool and ref.name in data["runtime"], f"{name}: invalid prefix reference")
-            if ref.path:
-                relative(ref.path)
-        else:
-            validate_argument(recipe.system, arg)
+    validate_arguments(recipe)
     if recipe.system == "autotools":
         features = [a.split("-", 3)[-1] for a in recipe.arguments if isinstance(a, str)
                     and a.startswith(("--enable-", "--disable-"))]
@@ -250,6 +240,26 @@ def plan(recipe, platform, extra_target="", *, worker=False):
     return BuildPlan(recipe, freeze(platform), stages,
                      Profile.requirements(recipe, platform), Profile.resource_policy(recipe),
                      Profile.resolve_options(recipe, inputs), rule, worker)
+
+
+PREFIX_OPTIONS = {"--with-libssl-prefix": "openssl", "--with-libz-prefix": "zlib"}
+
+
+def validate_arguments(recipe):
+    seen = set()
+    for arg in recipe.arguments:
+        if isinstance(arg, tuple):
+            require(len(arg) == 2 and isinstance(arg[0], str), "invalid prefix option")
+            flag, ref = arg
+            require(recipe.system == "autotools" and flag in PREFIX_OPTIONS
+                    and type(ref) is DependencyPrefix and ref.name == PREFIX_OPTIONS[flag]
+                    and ref.path == "" and ref.tool is False and ref.name in recipe.declaration["runtime"],
+                    f"{recipe.name}: invalid prefix reference for {flag}")
+        else:
+            validate_argument(recipe.system, arg)
+            flag = arg
+        require(flag not in seen, f"{recipe.name}: duplicate argument {flag}")
+        seen.add(flag)
 
 
 def validate_argument(system, value):
