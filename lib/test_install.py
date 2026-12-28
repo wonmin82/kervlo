@@ -2,6 +2,7 @@
 
 import contextlib
 from dataclasses import dataclass
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -38,7 +39,14 @@ class Request:
                                  for name in self.tests.tools}}
 
     def compare(self, root):
-        require(snapshot(root, Catalog(root), self.nodes) == self.inputs, "build-test inputs changed")
+        # The original snapshot already validated the declarations. Rehash
+        # every raw blob and selected patch without reparsing identical TOML.
+        index = Catalog(root)
+        recipes, _ = index.source_inputs(())
+        require(recipes == self.inputs["recipes"] and engine_digests(root) == self.inputs["engine"],
+                "build-test inputs changed")
+        for path, digest in self.inputs["patches"].items():
+            require(sha256(index.read(Path(path))).hexdigest() == digest, "build-test patch changed")
 
 
 def prepare(root, host, args, policy, extra_target, audit):
@@ -75,13 +83,11 @@ def prepare(root, host, args, policy, extra_target, audit):
 @contextlib.contextmanager
 def delivery(request):
     """One anonymous socket per child. No filesystem name, shared log or global mailbox."""
-    if request is None:
-        yield None, None
-        return
     parent, child = socket.socketpair()
     with parent, child:
         parent.settimeout(2)
-        parent.sendall(json.dumps([request.nodes, identity_hash(request.inputs)]).encode("ascii"))
+        message = [request.nodes, identity_hash(request.inputs)] if request else None
+        parent.sendall(json.dumps(message).encode("ascii"))
         parent.shutdown(socket.SHUT_WR)
         yield parent, child
 
@@ -108,6 +114,10 @@ class Child:
         self.root = root
         self.name = name
         message = receive(channel, 65536)
+        self.sent = False
+        self.nodes = None
+        if message is None:
+            return  # Installation-only request, count builds without a test plan.
         require(isinstance(message, list) and len(message) == 2, "invalid test request")
         self.nodes, self.digest = message
         require(isinstance(self.nodes, list) and name in self.nodes, "unexpected test child")
@@ -116,6 +126,8 @@ class Child:
         self.compare()
 
     def compare(self):
+        if self.nodes is None:
+            return
         current = snapshot(self.root, Catalog(self.root), self.nodes)
         require(identity_hash(current) == self.digest, "child source fingerprint changed")
 
@@ -123,11 +135,26 @@ class Child:
         self.compare()
         require(build[0] == self.name, "unexpected installation receipt")
         self.channel.sendall(json.dumps([build, count]).encode("ascii"))
+        self.sent = True
         self.channel.shutdown(socket.SHUT_WR)
+
+    def incomplete(self, progress):
+        if not self.sent:
+            counts = {"started": progress.new_builds, "completed": len(progress.completed)}
+            self.channel.sendall(json.dumps(counts).encode("ascii"))
+            self.channel.shutdown(socket.SHUT_WR)
+
+
+def failed_counts(stream, result):
+    message = receive(stream)
+    require(isinstance(message, dict) and set(message) == {"started", "completed"}
+            and all(type(value) is int for value in message.values())
+            and 0 <= message["completed"] <= message["started"], "invalid failed installation counts")
+    result.update(new_builds=message["started"], completed_builds=message["completed"])
 
 
 @contextlib.contextmanager
-def child_channel(root, single):
+def child_channel(root, single, progress):
     raw = os.environ.pop(CHANNEL, None)
     if raw is None:
         yield None
@@ -138,7 +165,12 @@ def child_channel(root, single):
         require(channel.family == socket.AF_UNIX and channel.type == socket.SOCK_STREAM
                 and not channel.getsockname() and not channel.getpeername(), "expected local socket pair")
         channel.settimeout(2)
-        yield Child(channel, root, single)
+        child = Child(channel, root, single)
+        try:
+            yield child
+        finally:
+            with contextlib.suppress(OSError):
+                child.incomplete(progress)
 
 
 @dataclass(frozen=True)
@@ -187,7 +219,8 @@ def receipt(stream, home, result, package, request):
     with store.locked(False) as present:
         require(present, "missing child store")
         entry = store.record(build, verify=True)
-        require(entry["identity"]["recipe"] == package["digest"]
-                and entry["identity"]["engine"] == request.inputs["engine"], "wrong child inputs")
-        result.update(build=build, prefix=str(store.prefix(build)), new_builds=count)
+        require(entry["identity"]["recipe"] == package["digest"], "wrong child recipe")
+        if request is not None:
+            require(entry["identity"]["engine"] == request.inputs["engine"], "wrong child engine")
+        result.update(build=build, prefix=str(store.prefix(build)), new_builds=count, completed_builds=count)
         return {"build_id": build[2], **entry["provenance"]}

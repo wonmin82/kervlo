@@ -13,7 +13,7 @@ import uuid
 
 from host_tools import SYSTEM_PATH
 from source import digest
-from test_runtime import Unavailable, check, guard
+from test_runtime import Unsafe, Unavailable, check, guard
 
 
 def required(rt, key, pattern=None):
@@ -334,6 +334,22 @@ def verified_release(trace, tag):
     return False
 
 
+def run_launcher(rt, argv, *, cwd=None, **options):
+    def outside_checkout():
+        directory = Path(cwd or rt.work).resolve(strict=True)
+        for root in (directory, *directory.parents):
+            try:
+                (root / ".repo").lstat()
+            except FileNotFoundError:
+                continue
+            except OSError as error:
+                raise Unsafe("cannot verify Repo isolation") from error
+            raise Unsafe("existing Repo workspace in launch path")
+
+    outside_checkout()
+    return rt.run(argv, cwd=cwd, before_spawn=outside_checkout, **options)
+
+
 def repo_init(rt):
     restricted(rt)
     launcher = rt.command("repo")
@@ -392,7 +408,7 @@ def repo_init(rt):
     ref = "refs/tags/" + tag
     verify(client, ref)
     trace = rt.work / "git-events"
-    rt.run([launcher, "init", "--repo-url", client.as_uri(), "--repo-rev", tag,
+    run_launcher(rt, [launcher, "init", "--repo-url", client.as_uri(), "--repo-rev", tag,
             "--no-clone-bundle", "-u", manifest.as_uri(), "-b", "main"],
            env={**env, "GIT_TRACE2_EVENT": str(trace)})
     check(trace.is_file() and verified_release(trace, tag), "missing launcher release verification")

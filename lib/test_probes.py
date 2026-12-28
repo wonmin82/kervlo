@@ -12,7 +12,7 @@ import zipfile
 
 from test_runtime import Unavailable, check
 from test_probes_terminal import mc, tmux
-from test_probes_transfer import cmake_https, git_local, git_remote, repo_init, wget
+from test_probes_transfer import cmake_https, git_local, git_remote, repo_init, run_launcher, wget
 
 
 def pkgconf(rt):
@@ -109,9 +109,9 @@ def repo_help(rt):
     directory.mkdir()
     command = rt.command("repo")
     offline = {"REPO_URL": (rt.work / "absent").as_uri(), "GIT_ALLOW_PROTOCOL": "file"}
-    result = rt.run([command, "--help"], cwd=directory, env=offline)
+    result = run_launcher(rt, [command, "--help"], cwd=directory, env=offline)
     check(b"usage:" in (result.stdout + result.stderr).lower(), "missing launcher help")
-    bad = rt.run([command, "init", "--kervlo-invalid"], cwd=directory, env=offline, codes=(2,))
+    bad = run_launcher(rt, [command, "init", "--kervlo-invalid"], cwd=directory, env=offline, codes=(2,))
     check(b"no such option: --kervlo-invalid" in bad.stderr, "wrong launcher rejection")
     rt.record(help=True, rejection="no such option")
 

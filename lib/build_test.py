@@ -3,6 +3,7 @@
 import codecs
 import contextlib
 import datetime
+import hashlib
 import json
 import os
 import secrets
@@ -16,10 +17,10 @@ from pathlib import Path
 
 from build_diagnostics import FD_KEY, diagnostic_result, exclusive_file, file_info, json_payload, redact, regular_file, save_file
 from host_tools import SYSTEM_PATH
-from test_install import CHANNEL, delivery, read_installation, receipt
+from test_install import CHANNEL, delivery, failed_counts, read_installation, receipt
 from test_runner import describe, run_tests
 from source import digest, engine_digests, patch_path
-from store import (GENERATION, MARKER, Store, cache_snapshot, directory, identity_hash, lookup, observed_entry,
+from store import (GENERATION, MARKER, cache_snapshot, directory, identity_hash, lookup, observed_entry,
                    opened_directory, require, same_directory, store_snapshot)
 
 
@@ -342,19 +343,22 @@ def test_environment(home, isolated_home):
     return environment
 
 
-def installed_observation(home, name, package):
-    store = Store(home)
-    with store.locked(False):
-        candidates = [(build, record) for build, record in store.builds(name)
-                      if build[1] == package["version"] and record["identity"]["recipe"] == package["digest"]]
-    if len(candidates) != 1:
-        return None
-    build, record = candidates[0]
-    provenance = record.get("provenance")
-    if not provenance:
-        return None
-    return {"build_id": build[2], "jobs": provenance["jobs"], "link_jobs": provenance["link_jobs"],
-            "rust": {key: provenance["tools"][key] for key in ("cargo", "rustc") if key in provenance["tools"]}}
+class InstallLog:
+    """Hash exactly what the runner writes, without retaining build output."""
+
+    def __init__(self, stream):
+        self.stream = stream
+        self.digest = hashlib.sha256()
+
+    def write(self, data):
+        require(self.stream.write(data) == len(data), "short install log write")
+        self.digest.update(data)
+
+    def flush(self):
+        self.stream.flush()
+
+    def fileno(self):
+        return self.stream.fileno()
 
 
 class Evidence:
@@ -363,6 +367,15 @@ class Evidence:
     def __init__(self, fd):
         self.fd = fd
         self.files = {}
+        self.logs = {}
+
+    def seal(self, fd, name, log):
+        stamp = os.fstat(log.fileno())
+        with regular_file(fd, name, stamp) as stream:
+            file_info(fd, name, stream)
+            require(hashlib.file_digest(stream, "sha256").digest() == log.digest.digest(),
+                    "install log content changed")
+        self.logs[name] = fd, stamp
 
     def append(self, name, stream, payload):
         stamp, data = self.files.setdefault(name, (os.fstat(stream.fileno()), bytearray()))
@@ -372,6 +385,11 @@ class Evidence:
         data.extend(payload)
 
     def check_files(self):
+        for name, (fd, stamp) in self.logs.items():
+            info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            require(os.path.samestat(info, stamp) and info.st_ctime_ns == stamp.st_ctime_ns
+                    and info.st_mtime_ns == stamp.st_mtime_ns and info.st_size == stamp.st_size,
+                    f"completed installation log changed: {name}")
         for name, (stamp, data) in self.files.items():
             with regular_file(self.fd, name, stamp) as stream:
                 file_info(self.fd, name, stream)
@@ -405,7 +423,8 @@ def attempt(command, env, cwd, run, run_fd, logs_fd, validate, storage, events, 
         validate()
         storage.validate()
         compare()
-        with exclusive_file(logs_fd, name) as log, delivery(request) as (parent, child):
+        with exclusive_file(logs_fd, name) as stream, delivery(request) as (parent, child):
+            log = InstallLog(stream)
             result.update(command=command, log=log_path)
             print(f"\n==> {result['package']} {result['version']} | {run / log_path}", flush=True)
             log.write(json_line({"package": result["package"], "version": result["version"], "command": command}))
@@ -446,15 +465,22 @@ def attempt(command, env, cwd, run, run_fd, logs_fd, validate, storage, events, 
                         check()
                     except RUN_ERRORS as error:
                         add_runner_error(result, error)
-            if result["status"] == "PASS" and not result.get("runner_error") and (
-                    request is not None or stop.signal is None):
-                try:
-                    if request is None:
-                        result["installed_provenance"] = installed_observation(run / "home", result["package"], package)
-                    else:
-                        result["installed_provenance"] = receipt(parent, run / "home", result, package, request)
-                except RUN_ERRORS as error:
-                    add_runner_error(result, error)
+                result.update(new_builds=None, completed_builds=None)
+                if result["status"] == "PASS" and not result.get("runner_error"):
+                    try:
+                        observed = receipt(parent, run / "home", result, package, request)
+                        if request is None:
+                            rust = {k: v for k, v in observed["tools"].items() if k in ("cargo", "rustc")}
+                            observed = {k: observed[k] for k in ("build_id", "jobs", "link_jobs")}
+                            observed["rust"] = rust
+                        result["installed_provenance"] = observed
+                    except RUN_ERRORS as error:
+                        add_runner_error(result, error)
+                elif result["status"] == "FAIL":
+                    try:
+                        failed_counts(parent, result)
+                    except RUN_ERRORS:
+                        result["counts_error"] = "child build counts unavailable"
 
             if result["child_started"] and result["status"] != "PASS":
                 try:
@@ -474,6 +500,7 @@ def attempt(command, env, cwd, run, run_fd, logs_fd, validate, storage, events, 
             file_info(logs_fd, name, log)
             log.write(b"\n" + json_line(result))
             log.flush()
+            evidence.seal(logs_fd, name, log)
             if start_recorded:
                 details = {key: value for key, value in result.items() if key not in ("package", "version")}
                 record_event(events, run_fd, result, "finish", evidence, **details)
@@ -637,10 +664,18 @@ def run_build_test(root, home, host, args, overrides, recipes, plan, excluded, h
             env = test_environment(home, run / "home")
             storage = TestStorePaths(run / "home")
             evidence = Evidence(run_fd)
+            auxiliary_evidence = []
+            journals = []
 
             def validate_run():
                 validate()
                 evidence.check_files()
+                for journal in journals:
+                    journal.inspect_files()
+                for path, fd, logs, pins in auxiliary_evidence:
+                    require(same_directory(path, fd) and same_directory(path / "logs", logs),
+                            "auxiliary log directory changed")
+                    pins.check_files()
 
             try:
                 print(f"Build test directory: {run} | available bytes: "
@@ -690,7 +725,7 @@ def run_build_test(root, home, host, args, overrides, recipes, plan, excluded, h
                 runner_error = str(error)
             if request is not None:
                 tests = extended(root, home, host, run, run_fd, validate_run, storage, compare, request, results,
-                                 plan, flags, stop, runner_error)
+                                 plan, flags, stop, runner_error, diagnostic_dirs, auxiliary_evidence, journals)
                 initial["tests"] = tests
                 runner_error = runner_error or tests.get("runner_error")
             try:
@@ -702,90 +737,85 @@ def run_build_test(root, home, host, args, overrides, recipes, plan, excluded, h
 
 
 def extended(root, home, host, run, run_fd, validate, storage, compare, request, results,
-             plan, flags, stop, runner_error):
+             plan, flags, stop, runner_error, handles, auxiliary_evidence, journals):
     installed = {}
     prepared = {}
-    with contextlib.ExitStack() as stack:
-        auxiliary_stores = []
-        auxiliary_evidence = []
+    auxiliary_stores = []
 
-        def validate_all():
+    def validate_all():
+        validate()
+        storage.validate()
+        compare()
+        for path, fd, auxiliary in auxiliary_stores:
+            directory(path, private=True)
+            require(same_directory(path, fd), "auxiliary workspace changed")
+            auxiliary.validate()
+
+    def verify(item):
+        validate_all()
+        require(read_installation(item.home, item.build, host, request) == item,
+                "verified test installation changed")
+
+    def install_aux(name, authorize):
+        require(name not in plan and name in request.tests.tools and name not in prepared,
+                "unplanned or repeated auxiliary installation")
+        item = request.auxiliary[name]
+        result = {"package": name, "version": item["version"], "status": "NOT_RUN", "child_started": False,
+                  "diagnostics": diagnostics_status("not_applicable")}
+        result["inputs"] = {key: request.inputs[key] for key in ("recipes", "patches")}
+        prepared[name] = result
+        stop.check()
+        validate_all()
+        path = run / ("auxiliary-" + name)
+        os.mkdir(path.name, 0o700, dir_fd=run_fd)
+        fd = handles.enter_context(opened_directory(path, parent_fd=run_fd, expected=directory(path, private=True)))
+        local = TestStorePaths(path / "home")
+        for child in ("home", "logs"):
+            os.mkdir(child, 0o700, dir_fd=fd)
+            child_fd = handles.enter_context(opened_directory(path / child, parent_fd=fd,
+                                                            expected=directory(path / child, private=True)))
+            auxiliary_stores.append((path / child, child_fd, local))
+        auxiliary_stores.append((path, fd, local))
+
+        pins = Evidence(fd)
+        auxiliary_evidence.append((path, fd, child_fd, pins))
+
+        def check_auxiliary():
             validate()
             storage.validate()
-            compare()
-            for pins in auxiliary_evidence:
-                pins.check_files()
-            for path, fd, auxiliary in auxiliary_stores:
-                directory(path, private=True)
-                require(same_directory(path, fd), "auxiliary workspace changed")
-                auxiliary.validate()
+            for current, handle, _ in auxiliary_stores:
+                require(same_directory(current, handle), "auxiliary directory replaced")
 
-        def verify(item):
-            validate_all()
-            require(read_installation(item.home, item.build, host, request) == item,
-                    "verified test installation changed")
+        command = [sys.executable, "-E", "-s", "-S", "-B", str(root / "lib/kervlo.py"), "install", name, *flags]
+        env = test_environment(home, path / "home")
+        with exclusive_file(fd, "results.jsonl") as events:
+            pins.append("results.jsonl", events, b"")
+            error = attempt(command, env, Path.cwd(), path, fd, child_fd, check_auxiliary, local, events,
+                            result, item, stop, compare, None, None, pins, request, authorize)
+        stop.check()
+        validate_all()
+        require(not error, error)
+        if result["status"] != "PASS":
+            return None
+        return read_installation(path / "home", result["build"], host, request)
 
-        def install_aux(name, authorize):
-            require(name not in plan and name in request.tests.tools and name not in prepared,
-                    "unplanned or repeated auxiliary installation")
-            item = request.auxiliary[name]
-            result = {"package": name, "version": item["version"], "status": "NOT_RUN", "child_started": False,
-                      "diagnostics": diagnostics_status("not_applicable")}
-            result["inputs"] = {key: request.inputs[key] for key in ("recipes", "patches")}
-            prepared[name] = result
-            stop.check()
-            validate_all()
-            path = run / ("auxiliary-" + name)
-            os.mkdir(path.name, 0o700, dir_fd=run_fd)
-            fd = stack.enter_context(opened_directory(path, parent_fd=run_fd, expected=directory(path, private=True)))
-            local = TestStorePaths(path / "home")
-            for child in ("home", "logs"):
-                os.mkdir(child, 0o700, dir_fd=fd)
-                child_fd = stack.enter_context(opened_directory(path / child, parent_fd=fd,
-                                                                expected=directory(path / child, private=True)))
-                auxiliary_stores.append((path / child, child_fd, local))
-            auxiliary_stores.append((path, fd, local))
-
-            pins = Evidence(fd)
-            auxiliary_evidence.append(pins)
-
-            def check_auxiliary():
-                pins.check_files()
-                validate()
-                storage.validate()
-                for current, handle, _ in auxiliary_stores:
-                    require(same_directory(current, handle), "auxiliary directory replaced")
-
-            command = [sys.executable, "-E", "-s", "-S", "-B", str(root / "lib/kervlo.py"), "install", name, *flags]
-            env = test_environment(home, path / "home")
-            with exclusive_file(fd, "results.jsonl") as events:
-                pins.append("results.jsonl", events, b"")
-                error = attempt(command, env, Path.cwd(), path, fd, child_fd, check_auxiliary, local, events,
-                                result, item, stop, compare, None, None, pins, request, authorize)
-            stop.check()
-            validate_all()
-            require(not error, error)
-            if result["status"] != "PASS":
-                return None
-            return read_installation(path / "home", result["build"], host, request)
-
-        try:
-            if not runner_error:
-                for row in results:
-                    stop.check()
-                    if row["status"] == "PASS" and row["package"] in (*request.tests.targets, *request.tests.tools):
-                        validate_all()
-                        installed[row["package"]] = read_installation(run / "home", row["build"], host, request)
-        except KeyboardInterrupt:
-            runner_error = "interrupted while checking test installations"
-        except RUN_ERRORS as error:
-            runner_error = f"installation recheck failed: {error}"
-        report = run_tests(run, run_fd, request.tests, request.policy, installed, tuple(plan), verify,
-                           install_aux, validate_all, stop, runner_error, results)
-        report["auxiliary_installs"] = prepared
-        try:
-            validate_all()
-        except RUN_ERRORS as error:
-            report["success"] = False
-            report["runner_error"] = report.get("runner_error") or str(error)
-        return report
+    try:
+        if not runner_error:
+            for row in results:
+                stop.check()
+                if row["status"] == "PASS" and row["package"] in (*request.tests.targets, *request.tests.tools):
+                    validate_all()
+                    installed[row["package"]] = read_installation(run / "home", row["build"], host, request)
+    except KeyboardInterrupt:
+        runner_error = "interrupted while checking test installations"
+    except RUN_ERRORS as error:
+        runner_error = f"installation recheck failed: {error}"
+    report = run_tests(run, run_fd, request.tests, request.policy, installed, tuple(plan), verify,
+                       install_aux, validate_all, stop, runner_error, results, handles, journals)
+    report["auxiliary_installs"] = prepared
+    try:
+        validate_all()
+    except RUN_ERRORS as error:
+        report["success"] = False
+        report["runner_error"] = report.get("runner_error") or str(error)
+    return report

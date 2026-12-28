@@ -192,6 +192,12 @@ class Permissions:
             self.journal.emit("authorization", case, **event, granted=False, reason=reason)
             raise Denied(reason) from error
         self.journal.emit("authorization", case, **event, granted=True)
+        budget = result.remaining if bind else result[1]
+        if policy.now() >= min(now + budget, policy.expires, current.expires):
+            self.blocked.add(key)
+            reason = self.reasons.setdefault(key, "authorization expired during publication")
+            self.journal.emit("authorization", case, **{**event, "checked": policy.now()}, granted=False, reason=reason)
+            raise Denied(reason)
         return result
 
 
@@ -201,6 +207,20 @@ class Journal:
         self.expected, self.logs, self.tools = [], {}, []
         self.refs = {}
         self.error = None
+        self.stamp = None
+
+    def inspect_files(self):
+        def unchanged(fd, name, expected):
+            info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            require(os.path.samestat(info, expected) and info.st_size == expected.st_size
+                    and info.st_ctime_ns == expected.st_ctime_ns and info.st_mtime_ns == expected.st_mtime_ns,
+                    "test evidence changed")
+
+        require(same_directory(self.run / "tests", self.fd), "test directory changed")
+        unchanged(self.fd, "events.jsonl", self.stamp)
+        for (package, key), (info, _) in self.logs.items():
+            with child_directory(self.fd, package, private=True) as fd:
+                unchanged(fd, key + ".log", info)
 
     def fail(self, reason):
         self.error = self.error or reason
@@ -210,12 +230,15 @@ class Journal:
         if case:
             event.update(package=case[0], id=case[1], level=case[2]["level"])
         try:
-            guard(same_directory(self.run / "tests", self.fd), "test journal replaced")
+            self.inspect_files()
             file_info(self.fd, "events.jsonl", self.events)
             data = line(event)
             guard(len(data) <= LIMITS["log"], "oversized journal entry")
             self.events.write(data)
             self.events.flush()
+            current = os.fstat(self.events.fileno())
+            guard(current.st_size == self.stamp.st_size + len(data), "event file length changed")
+            self.stamp = current
             self.expected.append(data)
         except (OSError, ValueError, Unsafe) as error:
             self.fail("cannot publish test event")
@@ -487,7 +510,7 @@ def run_case(case, installed, tools, permissions, verify, validate, stop):
 
 
 def run_tests(run, run_fd, plan, policy, installed, primary, verify, install_aux, validate, stop, runner_error,
-              results=()):
+              results, handles, journals):
     journal = Journal(run, None, None)
     journal.refs = {name: reference(installed.get(name)) for name in plan.targets}
     # Receipts were validated at child exit. On a global stop, retain them
@@ -503,17 +526,18 @@ def run_tests(run, run_fd, plan, policy, installed, primary, verify, install_aux
             journal.refs[name]["missing"] = "installation passed without a verified receipt"
         journal.fail("missing final installation audit")
     try:
-        with child_directory(run_fd, "tests", create=True, private=True) as fd:
-            journal.fd = fd
-            try:
-                with exclusive_file(fd, "events.jsonl") as events:
-                    journal.events = events
-                    journal.stamp = os.fstat(events.fileno())
-                    dispatch(journal, plan, policy, installed, primary, verify, install_aux, validate, stop, runner_error)
-            except (Exception, KeyboardInterrupt):
-                journal.fail("test event publication failed")
-            if journal.events is not None and journal.events.closed:
-                return journal.reconcile(plan)
+        fd = handles.enter_context(child_directory(run_fd, "tests", create=True, private=True))
+        journal.fd = fd
+        try:
+            with exclusive_file(fd, "events.jsonl") as events:
+                journal.events = events
+                journal.stamp = os.fstat(events.fileno())
+                journals.append(journal)
+                dispatch(journal, plan, policy, installed, primary, verify, install_aux, validate, stop, runner_error)
+        except (Exception, KeyboardInterrupt):
+            journal.fail("test event publication failed")
+        if journal.events is not None and journal.events.closed:
+            return journal.reconcile(plan)
     except (Exception, KeyboardInterrupt):
         journal.fail("cannot reconcile test evidence")
     return journal.summary(plan, {})

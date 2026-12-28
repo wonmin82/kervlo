@@ -513,6 +513,7 @@ class Progress:
         # Verified reusable builds, recorded when each verification succeeds. A dict keeps the order.
         self.reused = {}
         self.completed = []
+        self.new_builds = 0
         self.preflight_failed = {}
         self.outcome = None
         # Requested packages whose required builds were fully resolved. Others in needs are partly analyzed.
@@ -868,6 +869,7 @@ class Builder:
             self.progress.step("build_start", build)
             print(f"[{index}/{len(pending)}] new build {exact(build)} ({build[1]})", file=sys.stderr)
             try:
+                self.progress.new_builds += 1
                 self.install(build, *prepared[build])
             except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, tarfile.TarError, KeyboardInterrupt) as original:
                 # The normal and evidence-collecting paths both report the observed store state and the shared
@@ -1808,7 +1810,7 @@ def install_packages(args, home, host, overrides):
             check_build_python()
         try:
             child_target = roots[0] if command == "install" and single else None
-            with child_channel(ROOT, child_target) as child:
+            with child_channel(ROOT, child_target, progress) as child:
                 return update_packages(args, home, host, recipes, roots, overrides, failure, progress, child)
         except (KeyboardInterrupt, *DIAGNOSTIC_ERRORS) as error:
             progress.report_failure(error)
@@ -1887,7 +1889,7 @@ def update_packages(args, home, host, recipes, roots, overrides, failure, progre
         status = apply_selection(store, host, active, selected, changes, verified=builder.verified,
                                  diagnostics=args.diagnostics, failure=progress)
         if child and status == 0:
-            child.confirm(builder.plan[roots[0]].build, len(pending))
+            child.confirm(builder.plan[roots[0]].build, len(progress.completed))
         return status
 
 

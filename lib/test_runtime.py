@@ -392,6 +392,10 @@ class Runtime:
         self.boundary()
         now = time.monotonic()
         _, budget = self.recheck(self.remaining())
+        # Snapshot, grant and evidence checks may block. Do not carry an old
+        # cancellation or deadline decision across that work.
+        self.boundary()
+        self.remaining()
         self.next_check = now + min(1, budget)
 
     def checkpoint(self, *, force=False):
@@ -426,7 +430,7 @@ class Runtime:
         guard(not failures, "resource cleanup failed: " + ", ".join(failures))
         self.boundary()
 
-    def start(self, argv, env, cwd, *, tty=False, cleanup=False, **streams):
+    def start(self, argv, env, cwd, *, tty=False, cleanup=False, before_spawn=None, **streams):
         directory = Path(cwd or self.work).resolve(strict=True)
         guard(directory.is_relative_to(self.home.parent) and Path(argv[0]).is_absolute(),
               "unconfined cwd or relative executable")
@@ -437,6 +441,9 @@ class Runtime:
             self.boundary()
         else:
             self.checkpoint(force=True)
+        if before_spawn:
+            before_spawn()
+            self.remaining()
         child = subprocess.Popen([sys.executable, "-I", "-S", "-B", "-c", _CHILD,
                                   "tty" if tty else "pipe", str(LIMITS["disk"]), *argv],
                                  cwd=directory, env=values, start_new_session=True, umask=0o077, **streams)
@@ -473,13 +480,13 @@ class Runtime:
         check(len(data) + len(chunk) <= LIMITS["output"], "output limit exceeded")
         data.extend(chunk)
 
-    def run(self, argv, *, env=None, cwd=None, stdin=b"", codes=(0,)):
-        return self._run(argv, env, cwd, stdin, codes, False)
+    def run(self, argv, *, env=None, cwd=None, stdin=b"", codes=(0,), before_spawn=None):
+        return self._run(argv, env, cwd, stdin, codes, False, before_spawn)
 
     def cleanup_run(self, argv, *, env=None, cwd=None, stdin=b"", codes=(0,)):
         return self._run(argv, env, cwd, stdin, codes, True)
 
-    def _run(self, argv, env, cwd, stdin, codes, cleanup):
+    def _run(self, argv, env, cwd, stdin, codes, cleanup, before_spawn=None):
         end = time.monotonic() + 5
         out, err = bytearray(), bytearray()
         with contextlib.ExitStack() as stack, selectors.DefaultSelector() as selector:
@@ -489,7 +496,7 @@ class Runtime:
                 source = stack.enter_context(tempfile.TemporaryFile(dir=self.tmp))
                 source.write(stdin)
                 source.seek(0)
-            with self.foreground(argv, env, cwd, cleanup=cleanup, stdin=source,
+            with self.foreground(argv, env, cwd, cleanup=cleanup, before_spawn=before_spawn, stdin=source,
                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
                 for stream, data in ((child.stdout, out), (child.stderr, err)):
                     stack.enter_context(stream)

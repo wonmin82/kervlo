@@ -117,7 +117,29 @@ sequence("test_runner", "bind_equipment", "runtime.authorize()", "os.open(path",
          "os.O_EXCL", "runtime.inputs[dest]", "return freeze(bound)")
 sequence("build_test", "run_build_test", "evidence.check_files()", "evidence.append('run.json'",
          "evidence.append('results.jsonl'", "validate_run, storage", "validate_run()", "finalize_run(")
+sequence("test_runtime", "authorize", "self.recheck(self.remaining())", "self.boundary()", "self.remaining()")
+sequence("build_test", "attempt", "InstallLog(stream)", "install_child(", "log.flush()", "evidence.seal(")
+sequence("test_probes", "repo_help", "run_launcher(", "run_launcher(")
+sequence("test_probes_transfer", "repo_init", "run_launcher(")
+sequence("test_runtime", "start", "before_spawn()", "self.remaining()", "subprocess.Popen(")
+sequence("test_install", "child_channel", "yield child", "child.incomplete(progress)")
+sequence("build_test", "attempt", "new_builds=None", "receipt(", "failed_counts(")
+sequence("test_runner", "emit", "self.inspect_files()", "self.events.write(", "self.stamp = current")
+sequence("build_test", "run_build_test", "journal.inspect_files()", "extended(", "validate_run()", "finalize_run(")
+request_class, = (n for n in modules["test_install"].body if isinstance(n, ast.ClassDef) and n.name == "Request")
+check("index.source_inputs(())" in ast.unparse(request_class)
+      and "sha256(index.read(Path(path))).hexdigest() == digest" in ast.unparse(request_class),
+      "rehash original inputs and pinned patches without repeated decoding")
+
 controls = [
+    ("test_probes_transfer", "run_launcher", "(root / '.repo').lstat()"),
+    ("test_install", "failed_counts", "0 <= message['completed'] <= message['started']"),
+    ("test_install", "prepare", "request.compare(root)"),
+    ("test_runner", "inspect_files", "info.st_ctime_ns == expected.st_ctime_ns"),
+    ("test_runner", "emit", "current.st_size == self.stamp.st_size + len(data)"),
+    ("build_test", "seal", "hashlib.file_digest(stream, 'sha256').digest() == log.digest.digest()"),
+    ("build_test", "check_files", "info.st_size == stamp.st_size"),
+    ("test_runner", "authorize", "policy.now() >= min(now + budget, policy.expires, current.expires)"),
     ("test_runtime", "close", "self.descendants.finish()"),
     ("test_runtime", "finish", "account_processes() <= self.baseline"),
     ("test_runtime", "finish", "reap_adopted()"),
