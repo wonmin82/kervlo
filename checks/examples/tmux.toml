@@ -1,0 +1,41 @@
+schema = 1
+
+[package]
+version = "3.8a"
+
+[source]
+url = "https://github.com/tmux/tmux/releases/download/3.8a/tmux-3.8a.tar.gz"
+sha256 = "fabf29af2d69e2760f3d07aed912f281907290a25ec4459e31e4b8cff154d0c9"
+provenance = "https://api.github.com/repos/tmux/tmux/releases/assets/855703010"
+
+[update]
+url = "https://api.github.com/repos/tmux/tmux/releases/latest"
+pattern = '^([0-9]+\.[0-9]+[a-z]?)$'
+
+[dependencies]
+host = ["bison"]
+build = ["pkgconf"]
+runtime = ["libevent", "ncurses", "utf8proc"]
+
+[build]
+system = "autotools"
+
+[build.configure]
+enable = ["utf8proc"]
+disable = ["utempter", "systemd", "cgroups", "jemalloc", "sixel"]
+
+[exports]
+bin = ["tmux"]
+man = ["share/man/man1/tmux.1"]
+
+[[tests]]
+id = "session"
+level = "functional"
+probe = "terminal"
+fixture = "tmux-session"
+
+[[tests]]
+id = "panes"
+level = "acceptance"
+probe = "terminal"
+fixture = "tmux-utf8"

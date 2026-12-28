@@ -72,11 +72,28 @@ jobs:
           done
           printf 'Bash syntax checked %s scripts.\n' "${#scripts[@]}"
           shellcheck -x "${scripts[@]}"
+      - name: Select the minimum Python
+        id: minimum
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.11'
+      - name: Select the latest stable Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.x'
+          check-latest: true
+      - name: Compare raw TOML sources at the checked-out commit
+        env:
+          MINIMUM: ${{ steps.minimum.outputs.python-path }}
+        run: python3 -I -S -B checks/toml_versions.py --minimum "$MINIMUM"
       - name: Parse Python sources without importing or executing them
+        env:
+          MINIMUM: ${{ steps.minimum.outputs.python-path }}
         if: ${{ !cancelled() }}
         shell: bash
         run: |
-          python3 -I -S -B - <<'PY'
+          for python in "$MINIMUM" python3; do
+            "$python" -I -S -B - <<'PY'
           import ast
           import pathlib
           import subprocess
@@ -84,9 +101,17 @@ jobs:
           paths = subprocess.check_output(["git", "ls-files", "-z", "--", "*.py"]).split(b"\0")
           for name in filter(None, paths):
               path = pathlib.Path(name.decode())
-              ast.parse(path.read_bytes(), filename=str(path), feature_version=(3, 9))
+              grammar = (3, 9) if str(path) == "lib/kervlo.py" else (3, 11)
+              ast.parse(path.read_bytes(), filename=str(path), feature_version=grammar)
               print(path)
           PY
+          done
       - name: Compare integration source contracts without executing Kervlo
         if: ${{ !cancelled() }}
-        run: python3 -I -S -B checks/n01.py
+        env:
+          MINIMUM: ${{ steps.minimum.outputs.python-path }}
+        shell: bash
+        run: |
+          for python in "$MINIMUM" python3; do
+            "$python" -I -S -B checks/n01.py
+          done
