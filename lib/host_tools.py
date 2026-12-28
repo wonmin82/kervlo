@@ -1,5 +1,6 @@
 """Pin the selected host runtime files and recheck them without executing launchers."""
 
+import ast
 import os
 import platform
 import re
@@ -210,6 +211,42 @@ def capture_runtime(name, package, host, embed=None):
     return external
 
 
+def embedding_abi(spec):
+    """Use the pinned standard library without importing its code or launching a recorded executable."""
+    prefix = host_directory(Path(spec["prefix"]))
+    marker = Path(spec["stdlib"]["path"])
+    require(marker.parts[-2:] == ("encodings", "__init__.py"), "invalid Python standard library marker")
+    if (os.path.samefile(sys.executable, spec["file"]["resolved"])
+            and os.path.samefile(sys.prefix, prefix)
+            and os.path.samefile(sysconfig.get_path("stdlib"), marker.parent.parent)):
+        require(platform.python_version() == spec["version"], "pinned CPython version changed")
+        return sysconfig.get_config_var("SOABI")
+
+    # CPython generates a literal build_time_vars mapping. Accept only an unambiguous
+    # ABI for this Python version. Never execute assignments from a host file.
+    version = ".".join(spec["version"].split(".")[:2])
+    candidates = set()
+    for path in marker.parent.parent.glob("_sysconfigdata_*.py"):
+        resolved = host_file(path)
+        with resolved.open("rb") as stream:
+            data = stream.read(1024 * 1024 + 1)
+        require(len(data) <= 1024 * 1024, "oversized Python configuration")
+        try:
+            statements = ast.parse(data).body
+        except (SyntaxError, RecursionError) as error:
+            raise ValueError("invalid Python configuration") from error
+        for node in statements:
+            if (isinstance(node, ast.Assign) and len(node.targets) == 1
+                    and isinstance(node.targets[0], ast.Name) and node.targets[0].id == "build_time_vars"
+                    and isinstance(node.value, ast.Dict)):
+                fields = {k.value: v.value for k, v in zip(node.value.keys, node.value.values)
+                          if isinstance(k, ast.Constant) and isinstance(v, ast.Constant)}
+                if fields.get("VERSION") == version and isinstance(fields.get("SOABI"), str):
+                    candidates.add(fields["SOABI"])
+    require(len(candidates) == 1, f"cannot identify pinned CPython ABI under {marker.parent.parent}")
+    return candidates.pop()
+
+
 def verify_external(requirements, host):
     def version(text):
         return tuple(map(int, text.split(".")))
@@ -229,10 +266,7 @@ def verify_external(requirements, host):
                 if spec["library"] is not None:
                     check_fingerprint(spec["library"])
                 if kind == "python-embed":
-                    host_directory(Path(spec["prefix"]))
-                    require(sysconfig.get_config_var("SOABI") == spec["abi"]
-                            and sys.prefix == spec["prefix"] and sys.executable == path,
-                            "use the original pinned CPython and embedding ABI")
+                    require(embedding_abi(spec) == spec["abi"], "pinned CPython embedding ABI changed")
 
 
 def openssl_directory():

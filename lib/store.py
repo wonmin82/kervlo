@@ -364,6 +364,7 @@ def validate_identity(identity):
         spec, embed = external["python-embed"], host.get("python_embed")
         require(isinstance(embed, dict) and set(embed) == {
             "library", "checksum", "header", "platform_header", "config", "prefix"}
+            and host["python"] == [spec["file"]["path"], spec["version"]] and host["arch"] == spec["arch"]
             and embed["library"] == spec["library"]["path"] and embed["checksum"] == spec["library"]["sha256"]
             and embed["prefix"] == spec["prefix"] and absolute(embed["config"])
             and all(matches(ID, embed[key]) for key in ("header", "platform_header")), "invalid embedding inputs")
