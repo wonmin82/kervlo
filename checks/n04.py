@@ -1,0 +1,270 @@
+"""Check test registration and safety gates from source only. No Kervlo imports."""
+
+import ast
+from collections import Counter
+from hashlib import sha256
+import json
+from pathlib import Path
+
+
+def check(value, message):
+    if not value:
+        raise SystemExit(message)
+
+
+modules = {p.stem: ast.parse(p.read_bytes(), filename=str(p), feature_version=(3, 11))
+           for p in Path("lib").glob("*.py")}
+
+
+def assignment(module, key):
+    node, = (n for n in modules[module].body if isinstance(n, ast.Assign)
+             and ast.unparse(n.targets[0]) == key)
+    return node.value
+
+
+# Digest of sorted [package, id, level, probe, fixture] tuples from §9.3.
+contracts = ast.literal_eval(assignment("test_contracts", "CONTRACTS"))
+rows = sorted([p, i, level, probe, f] for f, (p, i, level, probe, _) in contracts.items())
+check(sha256(json.dumps(rows).encode()).hexdigest() ==
+      "e5bca52a4b268dc96e7c92ba9426ca310c35df2c6d98d70e1e99fa03b17955c5", "case contract drift")
+check(Counter(r[2] for r in rows) == {"functional": 27, "acceptance": 38}, "level totals")
+check(Counter(r[3] for r in rows) == {"consumer": 22, "cli": 13, "project": 12, "terminal": 5,
+                                     "transfer": 11, "debugger": 2}, "probe totals")
+check(ast.literal_eval(assignment("test_contracts", "TOOLS")) == {"meson-ninja": ("ninja",)},
+      "test-only dependency changed")
+
+
+def registrations(module):
+    handlers = assignment(module, "HANDLERS")
+    functions = {n.name for n in modules[module].body if isinstance(n, ast.FunctionDef)}
+    for node in modules[module].body:
+        if isinstance(node, ast.ImportFrom) and node.module in modules:
+            functions.update(alias.name for alias in node.names)
+    for key, value in zip(handlers.keys, handlers.values, strict=True):
+        if key is None:
+            check(isinstance(value, ast.Call) and ast.unparse(value.func) == "dict.fromkeys"
+                  and len(value.args) == 2 and not value.keywords and value.args[1].id in functions,
+                  "unexpected controller spread")
+            table = assignment(module, value.args[0].id)
+            yield from ((ast.literal_eval(item), value.args[1].id) for item in table.keys)
+            continue
+        check(isinstance(value, ast.Name) and value.id in functions, f"unregistered controller in {module}")
+        yield ast.literal_eval(key), value.id
+
+
+def registry_valid(keys):
+    return Counter(keys) == Counter(contracts.keys())
+
+
+bindings = [*registrations("test_probes"), *registrations("test_native")]
+keys = [key for key, _ in bindings]
+check(registry_valid(keys), "missing, duplicate or unregistered handler")
+for malformed in (keys[1:], [*keys, keys[0]], [*keys[1:], "unregistered"]):
+    check(not registry_valid(malformed), "registry mutation accepted")
+
+
+def correct_bindings(pairs):
+    # Ordered independently of declaration order. The digest pins the reviewed
+    # fixture to function associations, including both consumer table spreads.
+    return sha256(json.dumps(sorted(pairs)).encode()).hexdigest() == "b7496621d6365120bb3eb2a2c710758c5299a20323ad275cb4672f9cbeeb1b14"
+
+
+check(correct_bindings(bindings), "wrong fixture controller")
+swapped = [(key, "git_local" if key == "git-ssh" else handler) for key, handler in bindings]
+check(not correct_bindings(swapped), "wrong existing handler accepted")
+
+
+def function(module, name):
+    scopes = [modules[module], *(n for n in modules[module].body if isinstance(n, ast.ClassDef))]
+    node, = (n for scope in scopes for n in scope.body if isinstance(n, ast.FunctionDef) and n.name == name
+             and (module != "test_runtime" or name != "command" or scope == modules[module]))
+    return node
+
+
+def sequence(module, name, *tokens):
+    text = ast.unparse(function(module, name))
+    for token in tokens:
+        position = text.find(token)
+        check(position >= 0, f"{module}.{name} missing or out of order: {token}")
+        text = text[position + len(token):]
+
+
+sequence("kervlo", "arguments", "'--all'", "add_mutually_exclusive_group", "'--functional'",
+         "'--acceptance'", "new.startswith(option)", "parser.parse_args()", "args.all and args.names")
+sequence("kervlo", "main", "arguments()", "Policy.load()", "host_platform()", "prepare(", "run_build_test(")
+sequence("test_install", "prepare", "resolve(", "selected =", "test_plan(", "for name in tests.tools",
+         "if name not in primary", "snapshot(", "request.compare(")
+sequence("test_install", "snapshot", "index.source_inputs(nodes)", "engine_digests(root)")
+sequence("build_test", "run_build_test", "execution_digest(", "execution_digest(", "new_run(", "request.selection()",
+         "'run.json'", "'results.jsonl'", "attempt(", "extended(", "finalize_run(")
+sequence("build_test", "extended", "name not in plan", "name not in prepared", "attempt(", "read_installation(",
+         "run_tests(")
+sequence("build_test", "install_child", "channel.fileno()", "check_paths(active=bool(active))",
+         "authorize()", "validate()", "stop.check()", "Popen(")
+sequence("kervlo", "update_packages", "store.locked(True)", "builder.execute(", "apply_selection(", "child.confirm(")
+sequence("test_install", "receipt", "receive(", "ref(", "store.locked(False)", "verify=True", "result.update(")
+sequence("test_install", "read_installation", "store.locked(False)", "request.audit(", "store.active()",
+         "build in store.profile(", "Installation(")
+sequence("test_runner", "run_tests", "dispatch(", "journal.reconcile(")
+sequence("test_runner", "dispatch", "Permissions(", "prepare_tools(", "for case in plan.cases", "run_case(")
+sequence("test_runner", "prepare_tools", "for name in plan.tools", "if name in primary", "installed.get(name)",
+         "permissions.authorize(", "install_aux(name, authorize)")
+sequence("test_runner", "run_case", "recheck()", "permissions.authorize(", "workspace(", "execute(",
+         "runtime.close()", "recheck()", "journal.log(", "'terminal'")
+sequence("test_runtime", "start", "self.checkpoint(force=True)", "subprocess.Popen(", "start_new_session=True")
+sequence("test_probes_terminal", "socket_length", "os.fsencode(path)", "104 if system == 'Darwin' else 108")
+sequence("test_runtime", "close", "reversed(self.callbacks)", "release(child)", "guard(not failures")
+sequence("test_runner", "summary", "for case in plan.cases", "['planned'] += 1", "rows.get(",
+         "'unresolved'", "passed == len(cases) > 0")
+
+# Remove each critical expression from an AST copy, then repeat the same predicate.
+def contains(tree, expression):
+    expected = ast.dump(ast.parse(expression, mode="eval").body)
+    return any(ast.dump(n) == expected for n in ast.walk(tree) if isinstance(n, ast.expr))
+
+
+sequence("test_native", "debugger", "attempting = True", "process_audit_required=True", "abort=abort",
+         "while child.poll() is None:", "rt.checkpoint()", "child.returncode == 0")
+sequence("test_runner", "run_case", "def before_use", "validate()", "return permissions.authorize", "before_use, stop")
+sequence("test_runner", "bind_equipment", "runtime.authorize()", "os.open(path", "runtime.authorize()",
+         "os.O_EXCL", "runtime.inputs[dest]", "return freeze(bound)")
+sequence("build_test", "run_build_test", "evidence.check_files()", "evidence.append('run.json'",
+         "evidence.append('results.jsonl'", "validate_run, storage", "validate_run()", "finalize_run(")
+sequence("test_runtime", "authorize", "self.recheck(self.remaining())", "self.boundary()", "self.remaining()", "check_expiry()")
+sequence("build_test", "attempt", "InstallLog(stream)", "install_child(", "log.flush()", "evidence.seal(")
+sequence("test_probes", "repo_help", "run_launcher(", "run_launcher(")
+sequence("test_probes_transfer", "repo_init", "run_launcher(")
+sequence("test_runtime", "start", "before_spawn()", "self.remaining()", "self.check_expiry()", "subprocess.Popen(")
+sequence("test_install", "child_channel", "yield child", "child.incomplete(progress)")
+sequence("build_test", "attempt", "new_builds=None", "receipt(", "failed_counts(")
+sequence("test_runner", "emit", "self.inspect_files()", "self.events.write(", "self.stamp = current")
+sequence("build_test", "run_build_test", "journal.inspect_files()", "extended(", "validate_run()", "finalize_run(")
+request_class, = (n for n in modules["test_install"].body if isinstance(n, ast.ClassDef) and n.name == "Request")
+check("index.source_inputs(())" in ast.unparse(request_class)
+      and "sha256(index.read(Path(path))).hexdigest() == digest" in ast.unparse(request_class),
+      "rehash original inputs and pinned patches without repeated decoding")
+
+sequence("test_runner", "run_tests", "with child_directory(", "os.dup(original)", "handles.callback(os.close, fd)",
+         "journals.append(journal)", "dispatch(", "journal.reconcile(plan)")
+sequence("test_runtime", "workspace", "opened_directory(child", "os.fstat(handle)", "yield",
+         "check_workspace(", "usage(fd, cleaning=True)", "check_workspace(", "shutil.rmtree(")
+sequence("test_probes_transfer", "ssh_config", "required(rt, 'key')", "rt.pin_file(config", "rt.pin_file(wrapper")
+sequence("test_probes_transfer", "git_remote", "ssh_config(", "count(marker)", "str(negative)", "count(wrong_marker)")
+sequence("test_probes_terminal", "mc", "rt.pin_file(identity", "rt.pin_file(directory / 'known_hosts'")
+sequence("test_runtime", "host", "'gpg' in self.equipment", "checked_tool_digest(", "self.pinned[path]", "return path")
+sequence("test_runtime", "start", "self.home.parent.resolve(strict=True)", "'GIT_CEILING_DIRECTORIES': str(ceiling)",
+         "subprocess.Popen(")
+sequence("test_probes_transfer", "git_remote", "GIT_SSH_COMMAND=shlex.quote(str(wrapper))",
+         "env['GIT_SSH_COMMAND'] = shlex.quote(str(negative))")
+sequence("test_probes_transfer", "repo_init", "for directory in (client, manifest)", "'--git-dir', directory",
+         "'--is-bare-repository'", "args = [git, '--git-dir', directory]", "verify(client, ref)", "verify(checkout, ref)")
+sequence("test_probes_transfer", "git_remote", "https_helper(rt, env)", "'clone'", "'fetch'")
+sequence("test_probes_transfer", "https_helper", "git-remote-https", "os.access(path, os.X_OK)",
+         "digest(target)", "env['PATH'] = str(path.parent)", "rt.record(")
+inputs = ast.literal_eval(assignment("test_runner", "INPUT_FILES"))
+check(inputs == {"git-ssh": ("key", "known_hosts", "wrong_hosts"), "mc-sftp": ("key", "known_hosts"),
+                 "ssh-sftp": ("key",), "repo-verified-init": ("release_keys",), "wget-https": ("ca", "wrong_ca"),
+                 "cmake-https": ("ca",), "git-https": ("ca",), "curl-https": ("ca",)}
+      and all(contracts[key][3] == "transfer" for key in inputs), "unexpected equipment bindings")
+sequence("test_runtime", "pin_file", "self.anchors[parent] = directory(", "self.inputs[path] = None",
+         "os.open(path", "self.inputs[path] = os.fstat(")
+sequence("test_probes_terminal", "confirm_server", "self.verify_socket()", "self.rt.cleanup_run if cleaning",
+         "'display-message'", "'#{pid}'", "self.verify_socket()", "self.process.pid", "self.rejected = True")
+sequence("test_probes_terminal", "call", "self.confirm_server(cleaning)", "run([*self.argv")
+sequence("test_probes_terminal", "close", "self.call('kill-server', cleaning=True)")
+sequence("test_probes_terminal", "tmux", "target.confirm_server()", "rt.pty(")
+check(ast.unparse(function("test_probes_terminal", "confirm_server")).count("self.rejected =") == 1,
+      "do not reject before the read-only ownership verdict")
+sequence("test_install", "child_channel", "child.compare()", "yield child", "child.incomplete(progress)")
+sequence("kervlo", "check_inputs", "self.test_child.compare()", "self.test_child.integrity_failed = True", "raise")
+sequence("build_test", "attempt", "failed_counts(", "if result['integrity_failed']:", "add_runner_error(")
+sequence("test_runtime", "pty", "self.authorize()", "os.write(master, reply)")
+sequence("build_test", "publish_reports", "os.link(", "remove_own_file(", "validate()", "for name, writer in published",
+         "regular_file(fd, name, os.fstat(writer.fileno()))", "expected = files[name]", "reader.read(", "checkpoint()")
+sequence("test_probes_terminal", "tmux", "rt.defer(remove)", "rt.record(socket_directory=root", "Server(")
+sequence("test_probes_terminal", "verify_socket", "socket_path=self.socket", "device=info.st_dev",
+         "inode=info.st_ino", "expected_server=self.process.pid", "self.identity = info")
+sequence("test_probes_terminal", "confirm_server", "raise Unsafe(", "verified_socket=self.socket",
+         "owned_server=self.process.pid")
+sequence("test_runtime", "pty", "pty.openpty()", "terminal=os.ttyname(slave)", "self.foreground(")
+sequence("test_native", "consumer", "remote_basename=env['REMOTE']", "def confirm_unlink()",
+         "remote_cleanup_unconfirmed=True", "rt.defer(confirm_unlink)", "rt.run([program]")
+sequence("test_probes_transfer", "loopback", "rt.defer(confirm_shutdown)", "worker.start()")
+sequence("test_runner", "run_tests", "for name in plan.targets", "os.dup(package_fd)", "journal.directories[name] = held",
+         "journals.append(journal)", "dispatch(")
+sequence("test_runner", "log", "self.validate_directories()", "self.directories[package]", "save_file(")
+sequence("test_runner", "check_log", "self.validate_directories()", "self.directories[package]", "regular_file(")
+controls = [
+    ("test_runner", "validate_directories", "os.path.samestat(info, os.fstat(fd))"),
+    ("test_runner", "validate_directories", "not root.st_mode & 0o7077"),
+    ("test_runtime", "boundary", "private_root(self.fd)"),
+    ("test_native", "consumer", "(rt.work / 'pending').lstat()"),
+    ("test_probes_transfer", "loopback", "not worker.is_alive() and listener.fileno() == -1"),
+    ("test_probes_terminal", "verify_socket", "info.st_ino"),
+    ("build_test", "publish_reports", "reader.read(len(expected) + 1) == expected"),
+    ("test_runtime", "start", "self.check_expiry()"),
+    ("test_runner", "authorize", "phase == 'use'"),
+    ("test_install", "failed_counts", "type(message['integrity_failed']) is bool"),
+    ("build_test", "attempt", "result['integrity_failed']"),
+    ("test_probes_terminal", "confirm_server", "not self.rejected"),
+    ("test_probes_terminal", "confirm_server", "reply.stdout.strip() != str(self.process.pid).encode()"),
+    ("test_native", "transfer_environment", "endpoint(rt)"),
+    ("test_probes_transfer", "endpoint", "address.is_unspecified"),
+    ("test_probes_transfer", "endpoint", "address.is_multicast"),
+    ("test_runtime", "check_workspace", "child.parent == path or child.parent in anchors"),
+    ("test_runtime", "check_workspace", "info.st_ctime_ns == stamp.st_ctime_ns"),
+    ("test_runner", "bind_equipment", "INPUT_FILES.get(runtime.fixture, ())"),
+    ("test_runner", "bind_equipment", "field not in file_fields"),
+    ("test_probes_transfer", "https_helper", "target.is_relative_to(rt.prefix)"),
+    ("test_probes_transfer", "https_helper", "digest(target) == item[2]"),
+    ("test_probes_transfer", "repo_init", 'bare.stdout.strip() != b"true"'),
+    ("test_runtime", "start", "os.pathsep not in str(ceiling)"),
+    ("test_probes_transfer", "git_remote", "shlex.quote(str(negative))"),
+    ("test_runtime", "pin_file", "os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW"),
+    ("test_runtime", "host", "Path(location).is_absolute()"),
+    ("test_runtime", "boundary", "self.pinned.items()"),
+    ("test_runtime", "check_workspace", "os.path.samestat(info, stamp) and not info.st_mode & 0o077"),
+    ("test_runtime", "check_workspace", "set(os.listdir(fd)) == direct"),
+    ("test_runner", "run_tests", "os.dup(original)"),
+    ("test_probes_transfer", "run_launcher", "(root / '.repo').lstat()"),
+    ("test_install", "failed_counts", "0 <= message['completed'] <= message['started']"),
+    ("test_install", "prepare", "request.compare(root)"),
+    ("test_runner", "inspect_files", "info.st_ctime_ns == expected.st_ctime_ns"),
+    ("test_runner", "emit", "current.st_size == self.stamp.st_size + len(data)"),
+    ("build_test", "seal", "hashlib.file_digest(stream, 'sha256').digest() == log.digest.digest()"),
+    ("build_test", "check_files", "info.st_size == stamp.st_size"),
+    ("build_test", "install_child", "active is None and authorize"),
+    ("test_runner", "authorize", "policy.now() >= expires"),
+    ("test_runner", "authorize", "result.permissions if bind else result[0]"),
+    ("test_runtime", "close", "self.descendants.finish()"),
+    ("test_runtime", "finish", "account_processes() <= self.baseline"),
+    ("test_runtime", "finish", "reap_adopted()"),
+    ("test_runtime", "pty", "abort_terminal(child, master, data, abort)"),
+    ("test_runner", "bind_equipment", "os.path.samestat(final, opened)"),
+    ("test_runtime", "boundary", "info.st_ctime_ns == pinned.st_ctime_ns"),
+    ("test_runner", "selection", "identity_hash(equipment)"),
+    ("test_native", "debugger", "child.returncode == 0"),
+    ("test_runner", "run_tests", "journal.summary(plan, {})"),
+    ("build_test", "check_files", "stream.read(len(data) + 1) == data"),
+    ("test_runner", "run_case", "permissions.authorize(case, 'use', left)"),
+    ("test_install", "prepare", "name not in primary"),
+    ("test_install", "read_installation", "identity['patches'] == expected"),
+    ("test_install", "receipt", 'entry["identity"]["recipe"] == package["digest"]'),
+    ("test_runner", "authorize", "key not in self.blocked"),
+    ("test_runner", "authorize", "current.equipment.get(key, {}) == policy.equipment.get(key, {})"),
+    ("test_runner", "reconcile", "item['run_id'] == self.run.name"),
+    ("test_runner", "reconcile", "key not in rows"),
+    ("test_runner", "summary", "passed == len(cases) > 0"),
+    ("test_runtime", "command", "target.is_relative_to(installation.prefix)"),
+    ("test_runtime", "boundary", "same_directory(self.home.parent, self.fd)"),
+    ("test_runtime", "checkpoint", "usage(self.fd) <= LIMITS['disk']"),
+    ("test_runtime", "collect", "self.output <= LIMITS['output']"),
+]
+for module, method, expression in controls:
+    tree = function(module, method)
+    check(contains(tree, expression), f"missing {module}.{method} guard: {expression}")
+    original = ast.unparse(tree)
+    target = ast.unparse(ast.parse(expression, mode="eval").body)
+    mutated = ast.parse(original.replace(target, "False"))
+    check(not contains(mutated, expression), f"mutation undetected: {expression}")
+print(f"N04: {len(keys)} registrations, 6 probes, 3 invalid registries, 1 wrong binding and {len(controls)} guard mutations")

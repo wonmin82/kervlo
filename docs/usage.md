@@ -59,7 +59,7 @@ The optional `install-cli` command creates a symlink from `~/.local/bin/kervlo` 
 | `list` | Print recipe pins, unavailable recipes, installed build IDs and active builds | No |
 | `doctor [NAME ...] [-j N] [--link-jobs N]` | Inspect prerequisites and preview CPU-based job limits for the catalog or the named dependency graphs | No |
 | `check` | Read upstream release metadata and report newer candidates or failed lookups | No |
-| `build-test [NAME ...] [-j N] [--link-jobs N] [--diagnostics]` | Test ordinary installing in a new private HOME and retain results | Test run only |
+| `build-test [NAME ...] [--all] [--functional or --acceptance] [-j N] [--link-jobs N] [--diagnostics]` | Test ordinary installing in a new private HOME and retain results | Test run only |
 | `install NAME [NAME ...] [-j N] [--link-jobs N] [--diagnostics]` | Build or reuse the reviewed pins in one plan, then activate the requested public packages in one profile switch | Yes |
 | `install --all [-j N] [--link-jobs N] [--diagnostics]` | Do the same for every enabled recipe with public exports | Yes |
 | `upgrade NAME [NAME ...] [-j N] [--link-jobs N] [--diagnostics]` | Require active public packages, build or reuse the reviewed pins and switch their exports once after verification | Yes |
@@ -122,7 +122,7 @@ Installation records, profile records, the store and cache layout and the intern
 | `verify` | `NAME` and `NAME:BUILD-ID`, mixed | An identical selector is rejected. Different IDs of one package and a name overlapping its exact selector are allowed | Every installed build |
 | `doctor` | `NAME ...`, or none for the catalog | A repeated name is rejected | Not available |
 
-Name-only commands reject exact selectors, and `activate` rejects names. `--all` cannot be combined with explicit targets, except in `remove NAME [NAME ...] --all`. Exact removal cannot be combined with names or `--all`, and removing every build of a named package requires `--all`. `build-test` keeps its existing arguments and still runs one ordinary `install NAME` per planned package.
+Name-only commands reject exact selectors, and `activate` rejects names. `--all` cannot be combined with explicit targets, except in `remove NAME [NAME ...] --all`. Exact removal cannot be combined with names or `--all`, and removing every build of a named package requires `--all`. `build-test` also accepts explicit all and level selection and still runs one ordinary `install NAME` per planned package.
 
 Explicit targets that do not exist fail. `upgrade --all`, `deactivate --all` and `verify --all` succeed without a change when nothing is active or installed, including when the store does not exist. They then create no store, cache, lock, marker or scratch directory. An empty `upgrade --all` also skips the catalog, cache, download tool and build tool checks. The host, rootless and HOME checks still apply. `install --all` returns 1 when no enabled recipe declares public exports. `remove --all` keeps its existing empty-store behavior.
 
@@ -436,7 +436,42 @@ Each new native build rereads CPU limits just before the worker starts. The cons
 
 ## Native build tests
 
-Run these commands yourself in a suitable non-root native environment.
+### Declarative tests on a dedicated host
+
+`build-test` without names and `build-test --all` select the same enabled public and private packages. Spell out `--all`, `--functional` and `--acceptance`. Combining names with all or combining levels is a usage error (2). Leave out both levels for ordinary installs without any test policy, test workspace or helper installation. The extended levels require the full TOML catalog from N05 and a separately authorized, isolated test host. Before catalog cutover the extended path rejects the legacy inputs.
+
+Functional selection runs only the first level. Acceptance selection runs the functional phase first and then additional cases, each once. For example, `kervlo build-test repo --acceptance` tests just Repo after installing its dependencies. `kervlo build-test meson --acceptance` may install Ninja once under a separate auxiliary HOME if authorized and absent from the primary plan. A failed primary tool cannot be replaced by a host executable or retried by the test runner.
+
+The operator supplies a root-owned policy at `/etc/kervlo/build-test.json` (physical `/private/etc/kervlo/build-test.json` on macOS). Every parent must be a root-owned real directory without group or other write permission. Use a single-link regular UTF-8 file up to 1 MiB without special or group/other write bits. The CLI has no policy override. The following expired example illustrates the shape only.
+
+```json
+{
+  "schema": 1, "uid": 1001, "id": "test-vm", "dedicated": true, "expires": 1600000000,
+  "cases": {
+    "git/commit": {"scopes": {"case": "local"}, "expires": 1600000000},
+    "meson/build": {"scopes": {"case": "builder"}, "expires": 1600000000}
+  }
+}
+```
+
+Use the dedicated non-root account's UID, Unix expiry seconds and public identifiers for the policy and each target. Each case needs a `case` grant. Terminal, transfer and debugger probes also require a scope with the probe name. MC SFTP and the terminfo query need terminal permission. Gettext translation needs locale permission. Authorize debugger launch and attach separately by case ID. Missing grants, changed equipment or an expired grant block use for the rest of the run. Later grants or renewals cannot expand the original approval. Missing dedicated-host permission prevents the extended run entirely.
+
+Use an optional per-case `equipment` object containing strings and integers only. Keep secrets out of policy fields, use canonical paths to dedicated files with trusted parents, and restrict one-time private keys to mode 0600 under the dedicated UID. Isolate the account from personal agents, existing settings and user resources. The VM or host must block off-target traffic including redirected and passive data connections and enforce disk and process quotas. The test workspace alone cannot enforce those boundaries.
+
+| Cases | Equipment fields and requirements |
+|---|---|
+| Terminal and translation | A working `locale` and, for terminal cases, `term`. Defaults are en_US.UTF-8 and xterm. |
+| Wget HTTP and WARC | Single-use internal loopback listener. No external server. |
+| HTTPS, FTP and SSH services | Literal IPv4 `host` and integer `port`. Supply `ca` for HTTPS. Wget and CMake expect the `sha256` of /fixture, libcurl the digest of /. Wget TLS also needs `wrong_ca`. Use `redirect_blocked = 1` only with enforced filtering for FTP, CMake HTTPS and Repo client initialization. |
+| Git HTTPS and SSH | Serve /fixture.git. Supply the expected `commit` for HTTPS or the expected `tree`, `user`, `key`, `known_hosts` and `wrong_hosts` for SSH. Use two distinct dedicated Ed25519 pins. |
+| SFTP | Supply `user` and `key`. For libssh2 provide the server key `fingerprint` as lowercase SHA-256 hex and disposable storage. For MC supply `known_hosts` and `sha256` for the sole file note in a read-only test account. |
+| Repo client | A local `mirror` containing repo.git and manifest.git, signed `tag`, expected `commit`, `release_keys` and uppercase `signer` fingerprint. Provide GnuPG separately. Set the optional equipment field `gpg` to its trusted absolute executable path if outside the system search path. The launcher registration signature is independent. |
+
+Extended `run.json` freezes a schema 1 tests section before installation. A dedicated child channel supplies the exact reference. The runner rechecks the store, profile, sources, providers and permissions. Case limits are 180 seconds, 8 MiB captured output, 256 KiB evidence logs and 256 MiB per file with periodic aggregate workspace checks. Preserve `tests/events.jsonl` and `tests/NAME/ID.log` with the summaries. The tests summary has its own schema 1, per-level counts, tool evidence and case results. A missing or inconsistent result stays unresolved. A successful install remains successful when a test fails. Complete success returns 0, unsatisfied cases or runner failures return 1, and handled interruptions return 130. Inspect any unconfirmed cleanup in the dedicated environment before reuse. See [N04 evidence](n04-evidence.md) for verification boundaries.
+
+### Installation-only examples
+
+Use a suitable non-root native environment.
 
 ```bash
 kervlo build-test git repo
@@ -466,7 +501,7 @@ An attempt counts only when the child process is created. A normal exit establis
 | `diagnostics/NAME/work/` | Selected configuration diagnostics arranged by path relative to the worker workspace |
 | `diagnostics/NAME/audit.json` | Failed binary inspection rule, relative path and expected architecture where available, original error and bounded readelf or otool output |
 
-A unique matching installation record can establish the build ID, recorded job counts and Rust tool data. Reused builds retain historic provenance. The source fingerprint covers the launcher, engine, complete recipe catalog and version-specific patches in the selected plan. The execution fingerprint adds the requested names, plan, exclusions, job settings, LLVM target and diagnostics. Both are report metadata outside package identity. The runner compares sources before and after attempts and can miss a change reverted between comparisons. The Git revision can remain unknown.
+The child reports its exact installation over a private socket. The parent checks the record for the build ID, recorded job counts and Rust tool data. Each attempted request reports new builds started and builds completed separately. An unavailable count is null. A reported preflight failure starts zero builds. Reused builds retain historic provenance. The source fingerprint covers the launcher, engine, complete recipe catalog and version-specific patches in the selected plan. The execution fingerprint adds the requested names, plan, exclusions, job settings, LLVM target and diagnostics. Both are report metadata outside package identity. The runner compares sources before and after attempts and can miss a change reverted between comparisons. The Git revision can remain unknown.
 
 Failed attempts collect diagnostics by default. `--diagnostics` still requests the advisory native binary path scan during installed verification. The install child saves evidence before cleaning its worker scratch directory. For an audit failure it inspects the offending file while the staging or installed image is still accessible, without running the file. If a requested install fails while building a dependency, the directory follows the attempted name from the summary and `failed_build` identifies the dependency. A failure in a shared phase, such as cache setup or activation, records no failing build. Evidence collection applies only to the single-package `install NAME` the runner issues. Worker launch settings and the last observed shell checkpoint are separate from start-of-run host observations. A checkpoint describes the last observed step and can precede the actual failure inside a custom recipe or nested build. Unavailable host observations appear as empty fields with warnings when applicable.
 
