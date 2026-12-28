@@ -1,9 +1,11 @@
 """Materialize approved operations from verified contexts."""
 
 from dataclasses import dataclass
+import os
 from pathlib import Path
 import stat
 
+from build_profiles import cppcheck_options, curl_options, executable, git_options, lua_options, runtime, vim_options
 from engine import OPENSSL_TARGETS, DependencyPrefix, relative, validate_arguments
 from llvm_profile import cmake_arguments
 from host_tools import openssl_directory
@@ -46,6 +48,15 @@ def cmake_options(env):
     return args
 
 
+def create_image(paths):
+    """Create a fresh, empty image for engine-owned file installation."""
+    directory(paths.dest)
+    require(paths.dest.resolve(strict=True) == paths.dest and not any(paths.dest.iterdir()),
+            f"unexpected staging destination: {paths.dest}")
+    require(paths.image == paths.dest / paths.prefix.relative_to("/"), "incorrect staging image")
+    paths.image.mkdir(parents=True)
+
+
 def commands(context):
     recipe, paths = context.plan.recipe, context.paths
     env = context.environment
@@ -60,6 +71,8 @@ def commands(context):
     if recipe.system == "cmake":
         if recipe.profile == "llvm-bootstrap":
             args = cmake_arguments(context)
+        elif recipe.profile == "cppcheck":
+            args += cppcheck_options(context)
         cmake = managed("cmake")
         ninja = recipe.generator == "ninja"
         generator = "Ninja" if ninja else "Unix Makefiles"
@@ -93,10 +106,13 @@ def commands(context):
         yield Command("bootstrap", src, (env["KERVLO_PYTHON"], "configure.py", "--bootstrap",
                                          f"--with-python={env['KERVLO_PYTHON']}"))
         checked(src / "ninja", stat.S_ISREG)
+        create_image(paths)
         target = paths.image / "bin"
-        target.mkdir(parents=True)
+        target.mkdir()
         yield Command("install", src, (context.tools["install"], "-m", "755", "ninja", str(target / "ninja")))
         return
+    settings = recipe.declaration["config"]["build"]
+    make_args = make_env = make_dir = ()
     install = "install"
     if recipe.profile == "cmake-bootstrap":
         ssl = resolve(context, DependencyPrefix("openssl"))
@@ -114,10 +130,38 @@ def commands(context):
     elif recipe.system == "autotools":
         args += tuple(f"{key}={paths.prefix / value if isinstance(value, Path) else value}"
                       for key, value in generated)
-        yield Command("configure", src, ("./configure", f"--prefix={prefix}", f"--libdir={prefix}/lib", *args))
+        before = ()
+        if recipe.profile in ("ncurses", "zlib"):
+            require(settings["env"]["CFLAGS"] == ("-fPIC",), "missing PIC declaration")
+            make_env = (("CFLAGS", env["CFLAGS"] + " -fPIC"),)
+            if recipe.profile == "zlib":
+                before = ("--static",)
+        elif recipe.profile == "libcurl":
+            options, make_env = curl_options(context)
+            args = options + args
+        elif recipe.profile == "mc":
+            make_env = (("PERL_FOR_BUILD", env["KERVLO_HOST_PERL"]), ("PERL", "/usr/bin/env perl"),
+                        ("PYTHON", "/usr/bin/env python3"))
+        elif recipe.profile == "vim":
+            args, make_env = vim_options(context)
+        yield Command("configure", src, ("./configure", *before, f"--prefix={prefix}", f"--libdir={prefix}/lib", *args),
+                      make_env)
+        if recipe.profile == "zlib":
+            make_env = ()
+        if "make_dir" in settings:
+            make_dir = ("-C", relative(settings["make_dir"]))
+    elif recipe.profile == "git":
+        make_args, make_env = git_options(context)
+        worker = Path(__file__).with_name("build.sh")
+        yield Command("curl-config", src, ("/bin/bash", "-p", str(worker), "curl-config"))
+    elif recipe.profile == "lua":
+        make_args = lua_options(context)
     make = env["KERVLO_HOST_MAKE"]
-    yield Command("build", src, (make, "-j", jobs))
-    yield Command("install", src, (make, f"DESTDIR={dest}", install))
+    yield Command("build", src, (make, *make_dir, "-j", jobs, *make_args), make_env)
+    if recipe.profile == "lua":
+        yield Command("install", src, (make, f"INSTALL_TOP={paths.image}", "install"))
+    else:
+        yield Command("install", src, (make, *make_dir, *make_args, f"DESTDIR={dest}", install), make_env)
 
 
 def check_openssl_directory(plan, host):
@@ -126,27 +170,44 @@ def check_openssl_directory(plan, host):
                 "OpenSSL configuration directory changed after planning")
 
 
+def operation_path(context, command):
+    """Locate the real build directory or staging image for diagnostics."""
+    if command.operation == "install":
+        return context.paths.image
+    if context.plan.recipe.system in ("cmake", "meson"):
+        return context.paths.output
+    if command.argv[1:2] == ("-C",):
+        return command.cwd / command.argv[2]
+    return command.cwd
+
+
 def before_command(context, command):
     if command.operation == "Configure":
         check_openssl_directory(context.plan, context.identity.record()["host"])
+    if command.argv[1:2] == ("-C",):
+        directory(confined(command.cwd / command.argv[2], command.cwd))
 
 
 def files(context):
     paths = context.paths
-    name = context.plan.recipe.profile
+    name = context.plan.recipe.name
+    profile = context.plan.recipe.profile
+    create_image(paths)
     binary = paths.image / "bin" / name
-    binary.parent.mkdir(parents=True)
+    binary.parent.mkdir()
     python = context.environment["KERVLO_PYTHON"]
-    if name == "repo":
+    if profile == "python-launcher":
         script = "libexec/android-repo/repo"
         target = paths.image / script
         target.parent.mkdir(parents=True)
         checked(paths.source, stat.S_ISREG)
         yield Command("install", paths.work, (context.tools["install"], "-m", "644", str(paths.source), str(target)))
-        git = resolve(context, DependencyPrefix("git"))
+        git = runtime(context, "git")
+        executable(git / "bin/git", git)
         header = f'PATH="{git}/bin:$PATH"\nexport PATH\n'
         flags = "-E -s"
     else:
+        require(profile == "python-app", "unregistered file installation")
         script = "share/meson/meson.py"
         target = paths.image / "share/meson"
         target.mkdir(parents=True)
@@ -156,4 +217,4 @@ def files(context):
         header, flags = "", "-E -s -B"
     with binary.open("x") as stream:
         stream.write(f'#!/bin/sh\n{header}exec "{python}" {flags} "{paths.prefix}/{script}" "$@"\n')
-    binary.chmod(0o755)
+        os.fchmod(stream.fileno(), 0o755)

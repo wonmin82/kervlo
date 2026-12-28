@@ -17,9 +17,8 @@ from pathlib import Path
 
 from build_diagnostics import FD_KEY, diagnostic_result, exclusive_file, file_info, json_payload, redact, regular_file, save_file
 from host_tools import SYSTEM_PATH
-from test_install import CHANNEL, delivery, failed_counts, read_installation, receipt
+from test_install import CHANNEL, compare_inputs, delivery, failed_counts, read_installation, receipt, snapshot
 from test_runner import describe, run_tests
-from source import digest, engine_digests, patch_path
 from store import (GENERATION, MARKER, cache_snapshot, directory, identity_hash, lookup, observed_entry,
                    opened_directory, require, same_directory, store_snapshot)
 
@@ -44,21 +43,6 @@ def elapsed(start):
 
 def json_line(value):
     return (json.dumps(value, sort_keys=True, ensure_ascii=True) + "\n").encode("ascii")
-
-
-def source_inputs(root, plan):
-    recipes = {}
-    catalog = root / "packages"
-    require(catalog.resolve(strict=True) == catalog, "unsafe recipe directory")
-    for path in sorted(catalog.iterdir()):
-        if path.suffix != ".sh":
-            continue
-        require(path.is_file() and not path.is_symlink(), f"unsafe test recipe: {path}")
-        recipes[path.stem] = digest(path)
-    patches = {path.relative_to(root).as_posix(): digest(path)
-               for name, item in plan.items() for patch in item["patch"]
-               for path in (patch_path(root, name, item["version"], patch),)}
-    return {"engine": engine_digests(root), "recipes": recipes, "patches": patches}
 
 
 @contextlib.contextmanager
@@ -423,7 +407,7 @@ def validate_diagnostics(run, fd):
 
 
 def attempt(command, env, cwd, run, run_fd, logs_fd, validate, storage, events, result, package, stop, compare,
-            diagnostics_fd, diagnostic_warning, evidence, request=None, authorize=None):
+            diagnostics_fd, diagnostic_warning, evidence, request=None, authorize=None, *, nodes, fingerprint):
     name = result["package"] + ".log"
     log_path = "logs/" + name
     start_recorded = False
@@ -432,7 +416,7 @@ def attempt(command, env, cwd, run, run_fd, logs_fd, validate, storage, events, 
         validate()
         storage.validate()
         compare()
-        with exclusive_file(logs_fd, name) as stream, delivery(request) as (parent, child):
+        with exclusive_file(logs_fd, name) as stream, delivery(nodes, fingerprint) as (parent, child):
             log = InstallLog(stream)
             result.update(command=command, log=log_path)
             print(f"\n==> {result['package']} {result['version']} | {run / log_path}", flush=True)
@@ -620,9 +604,8 @@ def run_build_test(root, home, host, args, overrides, recipes, plan, excluded, h
                "requested_limits": dict(zip(("jobs", "link_jobs"), overrides)),
                "llvm_extra_target": os.environ.get("KERVLO_LLVM_EXTRA_TARGET", "")}
     if request is None:
-        inputs = source_inputs(root, plan)
-        require(inputs["recipes"] == {name: item["digest"] for name, item in recipes.items()},
-                "recipe catalog changed while planning the build test")
+        inputs = snapshot(root, recipes.index, plan)
+        recipes.index.recheck()
     else:
         inputs = request.inputs
     planned_builds = [{"package": name, "version": item["version"]} for name, item in plan.items()]
@@ -638,7 +621,7 @@ def run_build_test(root, home, host, args, overrides, recipes, plan, excluded, h
         if request is not None:
             request.compare(root)
         else:
-            require(source_inputs(root, plan) == inputs, "test source fingerprint changed during the run")
+            compare_inputs(root, inputs)
 
     flags = []
     for key, value in (("--jobs", args.jobs), ("--link-jobs", args.link_jobs)):
@@ -724,7 +707,8 @@ def run_build_test(root, home, host, args, overrides, recipes, plan, excluded, h
                                    "install", name, *flags]
                         runner_error = attempt(command, env, cwd, run, run_fd, logs_fd, validate_run, storage, events,
                                                result, plan[name], stop, compare, diagnostics_fd, diagnostic_warning,
-                                               evidence, request, request.policy.check if request else None)
+                                               evidence, request, request.policy.check if request else None,
+                                               nodes=request.nodes if request else tuple(plan), fingerprint=source_fingerprint)
                         if runner_error or stop.signal is not None:
                             break
                 if not runner_error:
@@ -803,7 +787,8 @@ def extended(root, home, host, run, run_fd, validate, storage, compare, request,
         with exclusive_file(fd, "results.jsonl") as events:
             pins.append("results.jsonl", events, b"")
             error = attempt(command, env, Path.cwd(), path, fd, child_fd, check_auxiliary, local, events,
-                            result, item, stop, compare, None, None, pins, request, authorize)
+                            result, item, stop, compare, None, None, pins, request, authorize,
+                            nodes=request.nodes, fingerprint=identity_hash(request.inputs))
         stop.check()
         validate_all()
         require(not error, error)

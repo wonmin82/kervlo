@@ -39,14 +39,17 @@ class Request:
                                  for name in self.tests.tools}}
 
     def compare(self, root):
-        # The original snapshot already validated the declarations. Rehash
-        # every raw blob and selected patch without reparsing identical TOML.
-        index = Catalog(root)
-        recipes, _ = index.source_inputs(())
-        require(recipes == self.inputs["recipes"] and engine_digests(root) == self.inputs["engine"],
-                "build-test inputs changed")
-        for path, digest in self.inputs["patches"].items():
-            require(sha256(index.read(Path(path))).hexdigest() == digest, "build-test patch changed")
+        compare_inputs(root, self.inputs)
+
+
+def compare_inputs(root, inputs):
+    """Rehash the full index, engine and pinned patches without repeating TOML validation."""
+    index = Catalog(root)
+    recipes, _ = index.source_inputs(())
+    require(recipes == inputs["recipes"] and engine_digests(root) == inputs["engine"],
+            "build-test inputs changed")
+    for path, digest in inputs["patches"].items():
+        require(sha256(index.read(Path(path))).hexdigest() == digest, "build-test patch changed")
 
 
 def prepare(root, host, args, policy, extra_target, audit):
@@ -81,12 +84,12 @@ def prepare(root, host, args, policy, extra_target, audit):
 
 
 @contextlib.contextmanager
-def delivery(request):
+def delivery(nodes, fingerprint):
     """One anonymous socket per child. No filesystem name, shared log or global mailbox."""
     parent, child = socket.socketpair()
     with parent, child:
         parent.settimeout(2)
-        message = [request.nodes, identity_hash(request.inputs)] if request else None
+        message = [nodes, fingerprint]
         parent.sendall(json.dumps(message).encode("ascii"))
         parent.shutdown(socket.SHUT_WR)
         yield parent, child
@@ -116,9 +119,7 @@ class Child:
         message = receive(channel, 65536)
         self.sent = False
         self.integrity_failed = False
-        self.nodes = None
-        if message is None:
-            return  # Installation-only request, count builds without a test plan.
+        self.inputs = None
         require(isinstance(message, list) and len(message) == 2, "invalid test request")
         self.nodes, self.digest = message
         require(isinstance(self.nodes, list) and name in self.nodes, "unexpected test child")
@@ -126,12 +127,14 @@ class Child:
             token(NAME, item, "test input")
 
     def compare(self):
-        if self.nodes is None:
-            return
         require(not self.integrity_failed, "test input integrity already lost")
         try:
-            current = snapshot(self.root, Catalog(self.root), self.nodes)
-            require(identity_hash(current) == self.digest, "child source fingerprint changed")
+            if self.inputs is None:
+                current = snapshot(self.root, Catalog(self.root), self.nodes)
+                require(identity_hash(current) == self.digest, "child source fingerprint changed")
+                self.inputs = current
+            else:
+                compare_inputs(self.root, self.inputs)
         except (OSError, ValueError, RuntimeError):
             self.integrity_failed = True
             raise

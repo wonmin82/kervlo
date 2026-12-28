@@ -1,0 +1,52 @@
+schema = 1
+
+[package]
+version = "4.8.33"
+
+[source]
+url = "https://ftp.osuosl.org/pub/midnightcommander/mc-4.8.33.tar.xz"
+sha256 = "cae149d42f844e5185d8c81d7db3913a8fa214c65f852200a9d896b468af164c"
+provenance = "https://ftp.osuosl.org/pub/midnightcommander/mc-4.8.33.sha256"
+
+[update]
+url = "https://ftp.osuosl.org/pub/midnightcommander/"
+pattern = 'mc-([0-9]+\.[0-9]+\.[0-9]+)\.sha256"'
+
+[dependencies]
+host = ["perl"]
+build = ["pkgconf"]
+runtime = ["glib", "ncurses", "libssh2"]
+
+[build]
+system = "autotools"
+profile = "mc"
+
+[build.configure]
+with.screen = "ncursesw"
+with.search-engine = "glib"
+without = ["x", "gpm-mouse"]
+enable = ["vfs-sftp"]
+disable = ["vfs-undelfs", "nls"]
+
+[exports]
+bin = ["mc", "mcedit", "mcview"]
+man = ["share/man/man1/mc.1", "share/man/man1/mcedit.1", "share/man/man1/mcview.1"]
+helpers = ["kervlo-mc-wrapper-path"]
+
+[[tests]]
+id = "viewer"
+level = "functional"
+probe = "terminal"
+fixture = "mc-view"
+
+[[tests]]
+id = "editor"
+level = "acceptance"
+probe = "terminal"
+fixture = "mc-edit"
+
+[[tests]]
+id = "sftp"
+level = "acceptance"
+probe = "transfer"
+fixture = "mc-sftp"

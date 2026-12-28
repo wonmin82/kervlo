@@ -216,38 +216,23 @@ def effective_plan(name, data, target, digest, patches, extra_target="", registr
             where = positions[role][deps[role].index(name)]
             raise ValueError(f"{where}: dependency cycle {name} -> {name}")
     validate_inputs(name, config)
+    validate_registered(name, config, system)
     req = config["requirements"]
     external = deps["external"]
     require(not {"python", "python-embed"} <= set(external), "dependencies.external: conflicting Python providers")
     require(("perl" in external) == ("perl_min" in req), "requirements.perl_min: declare together with external Perl")
     scripts = req.get("optional_interpreters", ())
     optional = {x["script"]: x["interpreter"] for x in scripts}
-    require(not scripts or name == "vim" and len(optional) == len(scripts), "requirements: unexpected private script")
+    require(len(optional) == len(scripts), "requirements: unexpected private script")
     declared = exports(config["exports"])
     claim_exports({}, name, export_destinations(declared))
     optional_interpreters(optional, declared)
     require_cases(name, config["tests"], locations, "disabled" in package, registry)
-    require("env" not in build or name in ("zlib", "ncurses")
-            and build["env"].get("CFLAGS") == ["-fPIC"], "build.env: unsupported flag scope")
-    require("make_dir" not in build or name == "gettext", "build.make_dir: unsupported directory")
-    require("source_dir" not in build or name in ("zstd", "llvm"), "build.source_dir: unsupported directory")
-    if name == "llvm":
-        options = build.get("options", {})
-        require(build.get("source_dir") == "llvm" and options.get("projects") == ENUMS["project"]
-                and options.get("runtimes") == ENUMS["runtime"]
-                and ("use_system_debugserver" in options) == (system == "macos"),
-                "build.options: incomplete LLVM profile or debugserver policy")
-    if name == "cppcheck":
-        require(declared["wrappers"] == (["cppcheck"] if system == "macos" else []),
-                "exports.wrappers: need macOS Cppcheck wrapper only")
     rust = {"cargo", "rustc"}
     native = package.get("native", build["system"] != "files")
     if rust.intersection(deps["host"]):
         require(native, "dependencies.host: Rust tools require native inspection")
         require(rust.issubset(deps["host"]), "dependencies.host: Cargo and rustc must be paired")
-    if name == "glib":
-        require(build.get("buildtype") == "release" and build.get("default_library") == "shared",
-                "build: explicit release and shared settings required")
     if name in PUBLIC_COMMANDS:
         require(set(PUBLIC_COMMANDS[name]) <= set(declared["bin"]), "exports.bin: required command missing")
     profile = build.get("profile", "default")
@@ -259,7 +244,7 @@ def effective_plan(name, data, target, digest, patches, extra_target="", registr
         "extra": [item["url"] + " " + item["sha256"] for item in source.get("extra", [])],
         "upstream": config["update"]["url"], "tag_pattern": config["update"]["pattern"],
         "config": config, "tests": config["tests"], "test_locations": locations,
-        "source_dir": build.get("source_dir", ""), "options": build.get("options", {}) if name == "llvm" else {},
+        "source_dir": build.get("source_dir", ""), "options": build.get("options", {}) if profile == "llvm-bootstrap" else {},
     }
     if "sha256" in source:
         declaration["sha256"] = source["sha256"]
@@ -311,7 +296,7 @@ OUTPUT_DEFINES = {
     "cppcheck": {"HAVE_RULES": True, "BUILD_CLI": True},
     "expat": {"EXPAT_SHARED_LIBS": True},
     "utf8proc": {"BUILD_SHARED_LIBS": True},
-    "zstd": {"ZSTD_BUILD_STATIC": True, "ZSTD_BUILD_SHARED": False},
+    "zstd": {"ZSTD_BUILD_STATIC": True, "ZSTD_BUILD_SHARED": False, "CMAKE_POSITION_INDEPENDENT_CODE": True},
 }
 # Values and direct dependency references are constrained by the typed with table.
 REQUIRED_WITH = {
@@ -351,16 +336,74 @@ def validate_inputs(name, config):
     for role, names in INPUTS.get(name, {}).items():
         for item in names:
             require(item in deps[role], f"dependencies.{role}: missing {item}")
-    if name == "git" and config["exports"]["man"]:
-        require(config["source"].get("extra"), "source.extra[0]: Git manuals require an auxiliary archive")
-    if name == "mc":
-        require("kervlo-mc-wrapper-path" in config["exports"]["helpers"], "exports.helpers: missing MC helper")
     requirements = config["requirements"]
     if "perl" in deps["external"]:
         require("perl_min" in requirements, "requirements.perl_min missing")
         minimum = tuple(map(int, requirements["perl_min"].split(".")))
         require(minimum >= (5, 26, 0), "requirements.perl_min: need at least 5.26.0")
-    if name == "meson" or "python_min" in requirements:
+    if name in PYTHON_FLOORS or "python_min" in requirements:
         minimum = tuple(map(int, requirements.get("python_min", "3.9").split(".")))
-        floor = (3, 10) if name == "meson" else (3, 9)
+        floor = PYTHON_FLOORS.get(name, (3, 9))
         require(minimum >= floor, f"requirements.python_min: need at least 3.{floor[1]}")
+
+
+def git_manuals(config, system):
+    require(config["exports"]["man"], "exports.man: Git manuals required")
+    require(config["source"].get("extra"), "source.extra[0]: Git manuals require an auxiliary archive")
+
+
+def mc_helper(config, system):
+    require("kervlo-mc-wrapper-path" in config["exports"]["helpers"], "exports.helpers: missing MC helper")
+
+
+def cppcheck_wrapper(config, system):
+    require(config["exports"]["wrappers"] == (["cppcheck"] if system == "macos" else []),
+            "exports.wrappers: need macOS Cppcheck wrapper only")
+
+
+def llvm_settings(config, system):
+    options = config["build"].get("options", {})
+    require(options.get("projects") == ENUMS["project"] and options.get("runtimes") == ENUMS["runtime"]
+            and ("use_system_debugserver" in options) == (system == "macos"),
+            "build.options: incomplete LLVM profile or debugserver policy")
+
+
+def glib_settings(config, system):
+    build = config["build"]
+    require(build.get("buildtype") == "release" and build.get("default_library") == "shared",
+            "build: explicit release and shared settings required")
+
+
+PYTHON_FLOORS = {"meson": (3, 10)}
+AUXILIARY_ARCHIVES = {"git": 1}
+PATCHES = {"git": "cargo-worker.patch", "ninja": "bootstrap-jobs.patch"}
+PROFILE_CONFIGURE = {"vim", "zlib"}
+PRIVATE_SCRIPTS = {"vim": [{"script": "share/vim/vim92/tools/vim132", "interpreter": "/bin/csh"}]}
+BUILD_SETTINGS = {
+    "zlib": {"env": {"CFLAGS": ["-fPIC"]}},
+    "ncurses": {"env": {"CFLAGS": ["-fPIC"]}},
+    "gettext": {"make_dir": "gettext-runtime"},
+    "zstd": {"source_dir": "build/cmake"},
+    "llvm": {"source_dir": "llvm"},
+}
+VALIDATORS = {"git": git_manuals, "mc": mc_helper, "cppcheck": cppcheck_wrapper,
+              "llvm": llvm_settings, "glib": glib_settings}
+
+
+def validate_registered(name, config, system):
+    build = config["build"]
+    expected = BUILD_SETTINGS.get(name, {})
+    for field in ("env", "source_dir", "make_dir"):
+        require(build.get(field) == expected.get(field), f"build.{field}: missing or unsupported setting")
+    if name in PROFILE_CONFIGURE:
+        require("configure" not in build, "build.configure: owned by profile")
+    require(config["requirements"].get("optional_interpreters", []) == PRIVATE_SCRIPTS.get(name, []),
+            "requirements.optional_interpreters: missing or unsupported private script")
+    patch = PATCHES.get(name)
+    if patch:
+        require(patch in config["source"].get("patches", ()), f"source.patches: missing {patch}")
+    validator = VALIDATORS.get(name)
+    require(len(config["source"].get("extra", ())) == AUXILIARY_ARCHIVES.get(name, 0),
+            "source.extra: incorrect auxiliary archive count")
+    if validator:
+        validator(config, system)

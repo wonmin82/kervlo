@@ -7,7 +7,7 @@ import re
 from types import MappingProxyType
 from typing import Optional
 
-from llvm_profile import fixed_options, validate_llvm
+from llvm_profile import validate_llvm
 from resources import ResourcePolicy
 from store import NAME, identity_hash, require, token
 
@@ -125,7 +125,6 @@ class BuildPlan:
     policy: ResourcePolicy
     options: object
     host_rule: str
-    worker: bool = False
 
 
 @dataclass(frozen=True)
@@ -161,31 +160,32 @@ ADAPTERS = {
     ("bootstrap", ""): ((), ()),
     ("files", ""): ((), ()),
 }
-PROFILES = {
+TOML_PROFILES = {
+    "expat": ("cmake", "make", ""),
+    "utf8proc": ("cmake", "make", ""),
+    "zstd": ("cmake", "make", ""),
+    "gettext": ("autotools", "", ""),
+    "libevent": ("autotools", "", ""),
+    "libffi": ("autotools", "", ""),
+    "libssh2": ("autotools", "", ""),
+    "pcre2": ("autotools", "", ""),
+    "pkgconf": ("autotools", "", ""),
+    "tmux": ("autotools", "", ""),
+    "wget": ("autotools", "", ""),
+    "glib": ("meson", "ninja", ""),
     "llvm": ("cmake", "ninja", "llvm-bootstrap"),
     "ncurses": ("autotools", "", "ncurses"),
     "openssl": ("make", "", "openssl"),
     "cmake": ("bootstrap", "", "cmake-bootstrap"),
     "ninja": ("bootstrap", "", "ninja-bootstrap"),
-    "meson": ("files", "", "meson"),
-    "repo": ("files", "", "repo"),
-}
-# N05 will retire the old bindings with the shell worker. Keep its
-# translation separate from the closed TOML profile registry until then.
-TOML_PROFILES = {
-    **PROFILES,
     "meson": ("files", "", "python-app"), "repo": ("files", "", "python-launcher"),
     "zlib": ("autotools", "", "zlib"), "cppcheck": ("cmake", "make", "cppcheck"),
     "lua": ("make", "", "lua"), "git": ("make", "", "git"),
     "libcurl": ("autotools", "", "libcurl"), "mc": ("autotools", "", "mc"),
     "vim": ("autotools", "", "vim"),
 }
-# Explicit integration bindings for the trusted pre-cutover worker. No retry on planning errors.
-WORKERS = {"git": "make", "gettext": "make", "lua": "make", "libcurl": "autotools",
-           "mc": "autotools", "vim": "autotools", "wget": "autotools", "cppcheck": "cmake",
-           "zlib": "make", "zstd": "cmake"}
 PROFILE_HOST = {"openssl": ("perl",), "cmake-bootstrap": ("make",)}
-PROFILE_RUNTIME = {"cmake-bootstrap": ("openssl",), "repo": ("git",), "python-launcher": ("git",)}
+PROFILE_RUNTIME = {"cmake-bootstrap": ("openssl",), "python-launcher": ("git",)}
 OPENSSL_TARGETS = {
     ("Darwin", "arm64"): "darwin64-arm64-cc", ("Darwin", "x86_64"): "darwin64-x86_64-cc",
     ("Linux", "arm64"): "linux-aarch64", ("Linux", "x86_64"): "linux-x86_64",
@@ -227,22 +227,22 @@ class Profile:
         if recipe.profile == "llvm-bootstrap":
             validate_llvm(recipe, inputs["os"])
             return LLVM_STAGES
-        return (BuildStage("build", "build", True),)
+        return (BuildStage("build", "build", True, source=recipe.declaration["source_dir"]),)
 
 
-def plan(recipe, platform, extra_target="", *, worker=False):
+def plan(recipe, platform, extra_target=""):
     name = token(NAME, recipe.name, "package")
     require(platform.get("os") in ("Linux", "Darwin") and platform.get("arch") in ("arm64", "x86_64"),
             f"{name}: unsupported platform")
     if recipe.system == "cmake" and not recipe.generator:
         recipe = replace(recipe, generator="make")
     combo = (recipe.system, recipe.generator, recipe.profile)
-    registry = TOML_PROFILES if "schema" in recipe.declaration else PROFILES
+    registry = TOML_PROFILES
     require(combo[:2] in ADAPTERS and combo == registry.get(name, (*combo[:2], "")),
             f"{name}: unsupported system/generator/profile {combo}")
     require(recipe.system not in ("bootstrap", "files") or recipe.profile, f"{name}: missing profile")
     require(recipe.native is (recipe.system != "files") and recipe.source_kind ==
-            ("file" if recipe.profile in ("repo", "python-launcher") else "archive"),
+            ("file" if recipe.profile in ("python-launcher",) else "archive"),
             f"{name}: incompatible native or source capability")
     data = recipe.declaration
     for field in ("host", "build", "runtime"):
@@ -256,21 +256,20 @@ def plan(recipe, platform, extra_target="", *, worker=False):
     require(not set(data["build"]) & {"python", "python3"} and not set(data["host"]) & {"python", "python3"},
             f"{name}: Python commands are reserved by the engine")
     require(name not in data["build"] + data["runtime"], f"{name}: self dependency")
-    require(not worker or WORKERS.get(name) == recipe.system, f"{name}: no registered worker")
     validate_arguments(recipe)
     if recipe.profile == "ncurses":
         require({"--enable-widec", "--enable-pc-files", "--with-normal", "--without-shared",
                  "--disable-db-install"} <= set(recipe.arguments), "incomplete ncurses features")
-    inputs = {**platform, "extra_target": extra_target, "worker": worker}
+    inputs = {**platform, "extra_target": extra_target}
     stages = validate_stages(Profile.create_plan(recipe, inputs))
     rule = "apple-debugserver" if recipe.profile == "llvm-bootstrap" else ""
     if platform["os"] == "Linux":
         rule = {"openssl": "linux-certificate-directory", "llvm-bootstrap": "linux-gcc"}.get(recipe.profile, "")
     if len(stages) > 1:
-        require(recipe.system == "cmake" and not worker, "private stages require direct CMake installation")
+        require(recipe.system == "cmake", "private stages require direct CMake installation")
     return BuildPlan(recipe, freeze(platform), stages,
                      Profile.requirements(recipe, platform), Profile.resource_policy(recipe),
-                     Profile.resolve_options(recipe, inputs), rule, worker)
+                     Profile.resolve_options(recipe, inputs), rule)
 
 
 PREFIX_OPTIONS = {"--with-libssl-prefix": "openssl", "--with-libz-prefix": "zlib"}
@@ -335,27 +334,6 @@ def validate_argument(system, value):
     if system in ("cmake", "meson"):
         return value.partition("=")[0]
     return value
-
-
-def current_recipe(name, data):
-    """Translate only current catalog metadata. The TOML loader will construct Recipe directly."""
-    system = WORKERS.get(name, {"glib": "meson"}.get(name, data["adapter"]))
-    default = {"cmake": "make", "meson": "ninja"}.get(system, "")
-    system, generator, profile = PROFILES.get(name, (system, default, ""))
-    args = tuple(data["features"]) if name not in WORKERS else ()
-    if name == "libssh2":
-        args = ("--with-crypto=openssl", ("--with-libssl-prefix", DependencyPrefix("openssl")),
-                "--with-libz", ("--with-libz-prefix", DependencyPrefix("zlib")), "--disable-examples-build")
-    return Recipe(name, system, generator, profile, data.get("native", "yes") == "yes" and
-                  data["adapter"] != "script", "file" if data["adapter"] == "script" else "archive",
-                  data, args)
-
-
-def current_plan(name, data, platform, extra_target=""):
-    recipe = current_recipe(name, data)
-    if recipe.profile == "llvm-bootstrap":
-        recipe = replace(recipe, declaration={**data, "source_dir": "llvm", "options": fixed_options(platform["os"])})
-    return plan(recipe, platform, extra_target, worker=name in WORKERS)
 
 
 INSTALL_TOOLS = {"bash", "cat", "chmod", "cp", "install", "mkdir", "sh"}

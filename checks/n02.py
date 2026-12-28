@@ -66,8 +66,13 @@ def review(sources):
     )""").body[0].value
     check(structure(binding(engine, "LLVM_STAGES")) == structure(stages), "stage order")
     check(contains(function(engine, "create_plan"), 'validate_llvm(recipe, inputs["os"])')
-          and contains(function(engine, "plan"), 'not worker')
-          and contains(function(cli, "run_stage"), "not plan.worker and plan.stages == LLVM_STAGES"),
+          and contains(function(engine, "plan"), 'recipe.system == "cmake"')
+          and contains(function(cli, "run_stage"), "commands(context)")
+          and not any(isinstance(n, ast.Attribute) and n.attr == "worker"
+                      for n in ast.walk(cli))
+          and not any(isinstance(n, ast.Name) and n.id in ("WORKERS", "worker")
+                      for n in ast.walk(engine))
+          and contains(function(cli, "run_stage"), "plan.stages == LLVM_STAGES"),
           "registered plan")
     ordered(cli, "build", "self.environment", "parallelism", "self.run_stage", "inventory",
             "self.store.export_targets", "inspect_build", "self.store.publish")

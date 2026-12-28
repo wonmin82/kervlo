@@ -21,10 +21,11 @@ import tarfile
 from pathlib import Path
 
 from apple_server import select_server
-from adapters import Command, before_command, check_openssl_directory, commands
-from planner import offline
+from build_profiles import finish_install
+from adapters import before_command, check_openssl_directory, commands, operation_path
+from planner import Catalog, offline, resolve
 from engine import PYTHON_COMMANDS, shared_tools, reserved_commands
-from engine import LLVM_STAGES, BuildContext, BuildIdentity, Paths, Profile, current_plan, current_recipe, freeze, providers
+from engine import LLVM_STAGES, BuildContext, BuildIdentity, Paths, freeze, providers
 from audit import (LLVM_TARGET_READELF, READELF_REQUIRED, Audit, VerifiedBuild, audit_policy, check_readelf, output,
                    readelf_common, readelf_missing, readelf_tool)
 from build_diagnostics import ERRORS as DIAGNOSTIC_ERRORS, UNCHANGED, FailureDiagnostics, redact
@@ -40,11 +41,11 @@ from llvm_profile import driver_configs, finish_stage
 from removal import PRIVATE_NOTICE, clean, exact_build, release_history, remove_installations, select_exact
 from resources import DEFAULT_LINK_JOBS, MAX_JOBS, detect_resources, parallelism, print_parallelism
 from rust_tools import RUST_TOOLS, check_cargo_config, rust_toolchain
-from source import archive, digest, engine_digests, extract, https, metadata, patch_path
+from source import archive, digest, engine_digests, extract, metadata, patch_path
 from store import (
     ID, NAME, RECORD, VERSION, CommonError, Store, StoreBoundary, store_snapshot, checked, claim_exports, confined, directory, exists,
-    export_destinations, exports, external_requirements, inventory, lookup, matches,
-    mode_safe_home, optional_interpreters, public, public_paths, ref, require, token, writable_directory, write_data,
+    export_destinations, external_requirements, inventory, lookup, matches,
+    mode_safe_home, public, public_paths, ref, require, token, writable_directory, write_data,
 )
 
 
@@ -55,10 +56,6 @@ TARGET_COMMANDS = ("install", "upgrade", "activate", "deactivate", "rollback", "
 NAME_COMMANDS = ("install", "upgrade", "deactivate", "rollback", "doctor")
 ALL_COMMANDS = ("install", "upgrade", "deactivate", "remove", "verify")
 VERIFY_ERRORS = (OSError, ValueError, RuntimeError, subprocess.SubprocessError)
-RECIPE_FIELDS = {"version", "url", "sha256", "adapter", "upstream", "tag_pattern",
-                 "disabled", "python_min", "perl_min", "native", "provenance"}
-RECIPE_LISTS = {"features", "build", "runtime", "external", "optional_interpreters", "host",
-                "bin", "man", "helpers", "wrappers", "patch", "extra"}
 SHELLS = ("sh", "bash", "zsh")
 # Evaluated by the caller's shell. It prepends each public path only when no component equals it exactly.
 # `test` string equality and prefix/suffix removal stay case-sensitive under Bash nocasematch, unlike `case`.
@@ -151,7 +148,7 @@ def toolchain(host, *, fingerprint=True, timeout=None, env=None):
             "python": [sys.executable, platform.python_version()]}
 
 
-def build_test_host(host, overrides, plan, environment, checkpoint, resources_by_name=None):
+def build_test_host(host, overrides, plan, environment, checkpoint, resources_by_name):
     details = {**host, "kernel_version": platform.release(), "python": [sys.executable, platform.python_version()],
                "os_version": None, "toolchain": None, "linker_version": None, "native_job_settings": None,
                "warnings": []}
@@ -176,8 +173,8 @@ def build_test_host(host, overrides, plan, environment, checkpoint, resources_by
     def job_settings():
         resources = detect_resources(host["os"])
         settings = {}
-        for name, item in plan.items():
-            policy = resources_by_name[name] if resources_by_name else Profile.resource_policy(current_recipe(name, item))
+        for name in plan:
+            policy = resources_by_name[name]
             value = parallelism(resources, policy, overrides)
             settings[name] = {"jobs": value.jobs, "link_jobs": value.link_jobs, "nested_jobs": value.nested_jobs,
                               "jobs_source": value.jobs_source, "link_source": value.link_source}
@@ -200,75 +197,23 @@ def build_test_host(host, overrides, plan, environment, checkpoint, resources_by
     return details
 
 
-def recipe(name):
-    token(NAME, name, "package name")
-    path = ROOT / "packages" / f"{name}.sh"
-    require(path.is_file() and path.resolve(strict=True) == path, f"no trusted recipe for {name}")
-    recipe_digest = digest(path)
-    try:
-        raw = subprocess.check_output(["/bin/bash", "-p", str(ROOT / "lib/build.sh"), "describe", name],
-                                      env={**os.environ, "KERVLO_OS": platform.system()})
-    except OSError as error:
-        raise CommonError(f"cannot run the recipe interpreter /bin/bash: {error}") from error
-    require(digest(path) == recipe_digest, f"recipe changed during planning: {name}")
-    require(raw.endswith(b"\x00"), f"malformed recipe data: {name}")
-    fields = raw[:-1].decode().split("\0")
-    require(len(fields) % 2 == 0, f"malformed recipe data: {name}")
-    result = {key: [] for key in RECIPE_LISTS}
-    for key, value in zip(fields[::2], fields[1::2]):
-        if key in RECIPE_LISTS:
-            require(value not in result[key], f"duplicate recipe field {key}: {name}")
-            result[key].append(value)
-        else:
-            require(key in RECIPE_FIELDS and key not in result, f"invalid recipe field {key}: {name}")
-            result[key] = value
-    require(result.keys() >= (RECIPE_LISTS | {"version", "url", "adapter", "upstream", "tag_pattern", "provenance"}),
-            f"incomplete recipe: {name}")
-    token(VERSION, result["version"], "version")
-    for field in ("url", "upstream", "provenance"):
-        https(result[field], f"{name}.{field}")
-    re.compile(result["tag_pattern"])
-    if "disabled" not in result:
-        token(ID, result.get("sha256"), "source SHA-256")
-    if "python_min" in result:
-        require(re.fullmatch(r"3\.[0-9]+", result["python_min"]), f"invalid Python minimum: {name}")
-    require(set(result["external"]) <= {"python", "python-embed", "perl"}
-            and not {"python", "python-embed"} <= set(result["external"]),
-            f"invalid external runtime declarations: {name}")
-    require(("perl" in result["external"]) == ("perl_min" in result)
-            and ("perl_min" not in result or re.fullmatch(r"5\.[0-9]+\.[0-9]+", result["perl_min"])),
-            f"external Perl requires a valid minimum version: {name}")
-    require(result["adapter"] in ("make", "autotools", "cmake", "bootstrap", "custom", "script"),
-            f"unrecognized build adapter: {name}")
-    declared = exports(declared_exports(result))
-    optional = {}
-    for item in result["optional_interpreters"]:
-        script, _, interpreter = item.partition(":")
-        require(script not in optional, f"duplicate optional script path for {name}: {script}")
-        optional[script] = interpreter
-    result["optional_interpreters"] = optional_interpreters(optional, declared)
-    for dependency in result["build"] + result["runtime"]:
-        token(NAME, dependency, "dependency name")
-    require(not set(result["build"]) & set(result["runtime"]), f"duplicate build/runtime dependency: {name}")
-    require(result.get("native", "yes") in ("yes", "no"), f"invalid native field: {name}")
-    for tool in result["host"]:
-        token(NAME, tool, "host tool")
-    require(not set(PYTHON_COMMANDS).intersection(result["host"] + result["build"]),
-            f"recipe claims a reserved Python worker command: {name}")
-    for patch in result["patch"]:
-        require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*\.patch", patch), f"invalid patch name: {patch}")
-    for index, extra in enumerate(result["extra"]):
-        url, separator, checksum = extra.rpartition(" ")
-        field = f"{name}.extra[{index}]"
-        require(separator, f"{field}: missing source checksum")
-        https(url, field)
-        require(matches(ID, checksum), f"{field}: invalid source SHA-256")
-    result["digest"] = recipe_digest
-    return result
+class Packages(dict):
+    """Keep declarations, validated plans and their pinned sources together."""
+
+    def __init__(self, index, plans, names):
+        super().__init__((name, plans[name].recipe.declaration) for name in names)
+        self.index = index
+        self.plans = plans
 
 
-def catalog():
-    return {path.stem: recipe(path.stem) for path in sorted((ROOT / "packages").glob("*.sh"))}
+def catalog(host, roots=(), extra_target="", index=None):
+    index = index or Catalog(ROOT)
+    target = ("macos" if host["os"] == "Darwin" else "linux", host["arch"])
+    if not roots:
+        require(index.entries and len(index.names()) == len(index.entries), "empty or malformed catalog")
+    graph = resolve(index, target, roots or index.names(), validate=not roots, extra_target=extra_target)
+    index.recheck()
+    return Packages(index, graph.nodes, graph.primary if roots else index.names())
 
 
 def dependency_order(names, lookup):
@@ -329,7 +274,7 @@ def bounded(items, limit=16):
 
 
 def declared_exports(package):
-    return {key: package[key] for key in EXPORT_FIELDS}
+    return {key: list(package[key]) for key in EXPORT_FIELDS}
 
 
 def dependents(packages, roots, name):
@@ -618,7 +563,6 @@ class Builder:
         self.diagnostics = diagnostics
         self.failure = failure
         self.progress = progress
-        self.extra_target = llvm_extra_target(host)
         self.engine = engine_digests(ROOT)
         self.plans = {}
         self.headers = {}
@@ -653,13 +597,11 @@ class Builder:
         return packages
 
     def plan_build(self, name, package):
-        plan = current_plan(name, package, self.host, self.extra_target)
+        plan = self.recipes.plans[name]
         self.plans[name] = plan
         dependencies = {kind: [self.plan[item].build for item in package[kind]]
                         for kind in ("build", "runtime")}
-        patches = {}
-        for patch in package["patch"]:
-            patches[patch] = digest(patch_path(ROOT, name, package["version"], patch))
+        patches = dict(package["patch_digests"])
         sources = [(package["url"], package["sha256"]), *(item.rsplit(" ", 1) for item in package["extra"])]
         build_host = {**self.host, "python": [sys.executable, platform.python_version()]}
         if needs_native(package):
@@ -676,7 +618,7 @@ class Builder:
             build_host = {**build_host, "python_embed": embed}
         external = external_requirements(captured)
         build_options = dict(plan.options)
-        identity = {"schema": 4, "external": external, "optional_interpreters": package["optional_interpreters"],
+        identity = {"schema": 4, "external": external, "optional_interpreters": dict(package["optional_interpreters"]),
                     "name": name, "version": package["version"], "source": sources,
                     "recipe": package["digest"], "patches": patches,
                     "engine": self.engine, "host": build_host, "options": build_options,
@@ -848,14 +790,11 @@ class Builder:
             if self.test_child:
                 self.test_child.compare()
             require(self.engine == engine_digests(ROOT), "engine changed after planning")
+            self.recipes.index.recheck()
             for value in self.plan.values():
-                build = value.build
-                path = ROOT / "packages" / f"{build[0]}.sh"
-                require(path.resolve(strict=True) == path and digest(path) == value.recipe_digest,
-                        f"recipe changed after planning: {path}")
-                for patch, expected in value.patch_digests:
-                    path = patch_path(ROOT, build[0], build[1], patch)
-                    require(digest(path) == expected, f"patch changed after planning: {path}")
+                _, digest_pin, patches = self.recipes.index.load(value.build[0])
+                require(digest_pin == value.recipe_digest and tuple(patches.items()) == value.patch_digests,
+                        f"identity input mismatch: {value.build[0]}")
                 for tool, selected, checksum in value.tool_digests:
                     require(checked_tool_digest(Path(selected), tool_cache) == checksum,
                             f"compiler tool changed after planning: {tool}")
@@ -943,8 +882,8 @@ class Builder:
         image = dest / prefix.relative_to("/")
         unpack = work / "source"
         unpack.mkdir()
-        source = inputs[0] if package["adapter"] == "script" else extract(inputs[0], unpack)
         plan = self.plans[build[0]]
+        source = inputs[0] if plan.recipe.source_kind == "file" else extract(inputs[0], unpack)
         self.failure.search_roots = tuple(step.output for step in plan.stages)
         completed = {}
         dependencies = freeze({item[0]: self.store.prefix(item)
@@ -980,8 +919,6 @@ class Builder:
                            RUSTC=tools["rustc"])
             env.update(KERVLO_SOURCE=str(src), KERVLO_DESTDIR=str(paths.dest),
                        KERVLO_IMAGE=str(paths.image), KERVLO_PREFIX=str(logical), KERVLO_WORK=str(location))
-            if plan.recipe.profile == "ncurses":
-                env["CFLAGS"] += " -fPIC"
             if "openssldir" in identity["host"]:
                 env["KERVLO_OPENSSLDIR"] = identity["host"]["openssldir"]
             if not completed:
@@ -1005,8 +942,6 @@ class Builder:
                 env["CMAKE_BUILD_PARALLEL_LEVEL"] = str(settings.nested_jobs)
             self.progress.step("worker_setup", build, identity, env, settings=settings)
             provenance = self.provenance(identity, tools, settings, rust)
-            if plan.worker:
-                self.failure.prepare_worker(location, env)
             context = BuildContext(self.plan[build[0]], plan, step, paths, dependencies, tuple(runtime),
                                    freeze(env), freeze(tools), settings)
             self.run_stage(context)
@@ -1055,20 +990,17 @@ class Builder:
     def run_stage(self, context):
         plan = context.plan
         recipe = plan.recipe
-        if plan.worker:
-            operations = (Command("worker", context.paths.work,
-                                  ("/bin/bash", "-p", str(ROOT / "lib/build.sh"), "build", recipe.name)),)
-        else:
-            operations = commands(context)
+        operations = commands(context)
         label = f"{recipe.name}/{recipe.profile or recipe.system}/{context.stage.name}"
         self.progress.step(f"{label}/prepare {context.paths.work}")
         bootstrap = recipe.profile == "llvm-bootstrap"
         if bootstrap:
-            require(not plan.worker and plan.stages == LLVM_STAGES, "unregistered LLVM bootstrap")
+            require(plan.stages == LLVM_STAGES, "unregistered LLVM bootstrap")
             context.paths.output.mkdir()
             driver_configs(context, context.paths.output)
         for command in operations:
-            self.progress.step(f"{label}/{command.operation} cwd={command.cwd} output={context.paths.output}")
+            location = operation_path(context, command)
+            self.progress.step(f"{label}/{command.operation} cwd={command.cwd} output={location}")
             self.check_inputs()
             self.check_development_inputs(context.identity.record())
             if bootstrap:
@@ -1077,10 +1009,16 @@ class Builder:
                     driver_configs(context, Path(context.environment["CC"]).parent.parent, verify=True)
                 self.check_server(context.identity.build, context.identity.record()["host"])
             before_command(context, command)
-            spawn(command.argv, {**context.environment, **dict(command.environment)}, command.cwd)
+            environment = {**context.environment, **dict(command.environment)}
+            self.failure.checkpoint(command.operation, location, environment)
+            spawn(command.argv, environment, command.cwd)
+        self.progress.step(f"{label}/postprocess {context.paths.image}")
+        self.check_inputs()
+        self.check_development_inputs(context.identity.record())
         if bootstrap:
-            self.progress.step(f"{label}/postprocess {context.paths.image}")
             finish_stage(context)
+        else:
+            finish_install(context)
 
     def provenance(self, identity, paths, settings, rust):
         host = identity["host"]
@@ -1301,12 +1239,11 @@ def shellenv(home):
 
 
 def needs_native(package):
-    return package["adapter"] != "script" and package.get("native") != "no"
+    return package["config"]["build"]["system"] != "files"
 
 
-def requirements(name, package, host, plan=None):
-    plan = plan or current_plan(name, package, host)
-    require(plan.recipe.profile != "llvm-bootstrap" or (not plan.worker and plan.stages == LLVM_STAGES),
+def requirements(name, package, host, plan):
+    require(plan.recipe.profile != "llvm-bootstrap" or (plan.stages == LLVM_STAGES),
             "LLVM requires the registered three-stage plan")
     require(plan.recipe.name == name, "mismatched prerequisite plan")
     if plan.host_rule == "linux-certificate-directory":
@@ -1359,7 +1296,7 @@ def doctor(host, names, overrides):
     """Report prerequisites for the catalog, or for the named packages and their dependencies only.
 
     A root whose plan is invalid fails without blocking independent roots. A failed check marks every root
-    that needs it. A failure of the recipe interpreter or another common trust check stops the command.
+    that needs it. A failure of a common trust check stops the command.
     """
     status = 0
     root_graphs = {}
@@ -1394,24 +1331,14 @@ def doctor(host, names, overrides):
     except (OSError, ValueError, RuntimeError) as error:
         print(f"Core storage prerequisite: {error}", file=sys.stderr)
         fail("core storage prerequisite", names)
+    package_plans = {}
     if names:
-        loaded = {}
-
-        def lookup_recipe(name):
-            # Load each requested recipe and dependency once. Unrelated recipes are never read.
-            if name not in loaded:
-                try:
-                    loaded[name] = recipe(name)
-                except CommonError:
-                    raise
-                except (OSError, ValueError, subprocess.SubprocessError) as error:
-                    loaded[name] = str(error)
-            require(not isinstance(loaded[name], str), loaded[name])
-            return loaded[name]
-
+        index = Catalog(ROOT)
         for root in names:
             try:
-                root_graphs[root] = dependency_order([root], lookup_recipe)
+                graph = catalog(host, [root], index=index)
+                root_graphs[root] = graph
+                package_plans.update((name, graph.plans[name]) for name in graph)
             except CommonError:
                 raise
             except ValueError as error:
@@ -1421,7 +1348,7 @@ def doctor(host, names, overrides):
         for graph in root_graphs.values():
             selected.update(graph)
     else:
-        recipes = catalog()
+        recipes = catalog(host)
         roots = []
         for item_name, item in recipes.items():
             if "disabled" in item:
@@ -1429,6 +1356,7 @@ def doctor(host, names, overrides):
             else:
                 roots.append(item_name)
         selected = dependency_order(roots, recipes.get)
+        package_plans = {name: recipes.plans[name] for name in selected}
     native = [root for root, graph in root_graphs.items()
               if any(needs_native(item) for item in graph.values())]
     resources = detect_resources(host["os"])
@@ -1452,18 +1380,7 @@ def doctor(host, names, overrides):
     print(f"  LLVM link jobs: {DEFAULT_LINK_JOBS}")
     print("Effective build parallelism for selected recipes")
     groups = {}
-    package_plans = {}
-    plan_errors = {}
-    for name, item in selected.items():
-        try:
-            plan = current_plan(name, item, host)
-        except CommonError:
-            raise
-        except ValueError as error:
-            # Report in prerequisite order, once for all roots using the package.
-            plan_errors[name] = str(error)
-            continue
-        package_plans[name] = plan
+    for name, plan in package_plans.items():
         groups.setdefault(plan.policy, []).append(name)
     for policy, group in groups.items():
         print_parallelism(", ".join(group), parallelism(resources, policy, overrides), sys.stdout)
@@ -1525,15 +1442,9 @@ def doctor(host, names, overrides):
                                   + ("" if "-wN" in supported else " (compatibility mode)")))
     for item_name, item in selected.items():
         try:
-            if item_name in plan_errors:
-                raise ValueError(plan_errors[item_name])
             plan = package_plans[item_name]
             _, rust = requirements(item_name, item, host, plan=plan)
-            adapter = item["adapter"]
-            if plan.worker:
-                adapter = f"Bash worker ({adapter} adapter, {plan.recipe.system} plan)"
-            elif adapter != plan.recipe.system:
-                adapter = f"{plan.recipe.system} engine (Bash adapter {adapter})"
+            adapter = plan.recipe.profile or plan.recipe.system
             print(f"Build prerequisites ({item_name}, {adapter}): available")
             if rust:
                 print(f"  Rust toolchain ({rust.origin}) | {rust.target}")
@@ -1738,7 +1649,7 @@ def main():
     if command == "doctor":
         return doctor(host, [name for name, _ in args.targets], overrides)
     if command == "check":
-        return check_updates(catalog())
+        return check_updates(catalog(host))
     home = mode_safe_home()
     if command not in ("build-test", "install-cli"):
         args.store_snapshot = store_snapshot(home / ".local", allow_empty=command == "install")
@@ -1748,13 +1659,14 @@ def main():
             return run_build_test(ROOT, home, host, args, overrides, None, plan, excluded,
                                   lambda env, checkpoint: build_test_host(host, overrides, plan, env, checkpoint,
                                                                           request.resources), request=request)
-        recipes = catalog()
+        recipes = catalog(host, args.names, llvm_extra_target(host))
         excluded = {name: item for name, item in recipes.items() if "disabled" in item} if not args.names else {}
         targets = args.names or [name for name in recipes if name not in excluded]
         plan = dependency_order(targets, recipes.get)
         require(plan, "build-test has no executable targets")
         return run_build_test(ROOT, home, host, args, overrides, recipes, plan, excluded,
-                              lambda env, checkpoint: build_test_host(host, overrides, plan, env, checkpoint))
+                              lambda env, checkpoint: build_test_host(host, overrides, plan, env, checkpoint,
+                                  {name: recipes.plans[name].policy for name in plan}))
     if command == "install-cli":
         install_cli(home)
         return 0
@@ -1796,7 +1708,7 @@ def install_packages(args, home, host, overrides):
     recipes = {}
     if command == "install" or not args.all:
         # Resolve and reject unavailable requests before creating any managed directories.
-        recipes = catalog()
+        recipes = catalog(host, roots, llvm_extra_target(host))
         if args.all:
             roots = public_roots(recipes)
         else:
@@ -1811,7 +1723,6 @@ def install_packages(args, home, host, overrides):
         if command == "install":
             # Reject an invalid dependency graph or build setting before a new store can be created.
             dependency_order(roots, recipes.get)
-            llvm_extra_target(host)
             check_build_python()
         try:
             child_target = roots[0] if command == "install" and single else None
@@ -1839,7 +1750,7 @@ def update_packages(args, home, host, recipes, roots, overrides, failure, progre
                     # An empty selection needs no catalog, cache, download tool or build tool.
                     print("no active packages; nothing to upgrade")
                     return 0
-                recipes = catalog()
+                recipes = catalog(host, roots, llvm_extra_target(host))
                 available(recipes, roots, "no current recipe for active package")
             inactive = [name for name in roots if name not in selected]
             require(not inactive, f"{bounded(inactive)} {'is' if len(inactive) == 1 else 'are'} not active; "
@@ -1853,6 +1764,7 @@ def update_packages(args, home, host, recipes, roots, overrides, failure, progre
         progress.roots = roots
         print(f"{command} {'--all' if args.all else 'request'}: {len(roots)} package(s): {bounded(roots, 64)}",
               file=sys.stderr)
+        recipes.index.recheck()
         builder = Builder(store, host, recipes, overrides, diagnostics=args.diagnostics, failure=failure,
                           progress=progress)
         builder.test_child = child
@@ -1945,7 +1857,7 @@ def rollback_candidates(store, active, selected, names):
 
 def operate(args, home, host):
     command = args.command
-    recipes = catalog() if command == "list" else {}
+    recipes = catalog(host) if command == "list" else {}
     store = Store(home, cache=command == "clean" and not args.release_rollback, expected=args.store_snapshot)
     if command == "clean" and lookup(store.root) is None:
         return 0

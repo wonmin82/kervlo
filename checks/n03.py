@@ -173,6 +173,13 @@ def accepts(value, spec):
         accepts(value, child) for child in spec.get("allOf", ()))
 
 
+catalog = {}
+for path in sorted(Path("packages").glob("*.toml")):
+    check(path.is_file() and not path.is_symlink(), f"unsafe recipe: {path}")
+    catalog[path.stem] = tomllib.loads(path.read_bytes().decode("utf-8"))
+    check(accepts(catalog[path.stem], editor), f"invalid declaration: {path}")
+check(set(catalog) == {row[0] for row in contracts.values()}, "catalog and test registry disagree")
+
 examples = {p.stem: tomllib.loads(p.read_text()) for p in Path("checks/examples").glob("*.toml")}
 check(set(examples) == {"libssh2", "tmux", "llvm"}, "missing design examples")
 for package, data in examples.items():
@@ -288,9 +295,25 @@ check(set(inputs["git"]["host"]) == {"cargo", "rustc", "perl"}
 includes("recipe", "effective_plan", "validate_inputs(name, config)", "name in deps[role]",
          "positions[role][deps[role].index(name)]")
 includes("recipe", "validate_inputs", "item in deps[role]", "minimum >= (5, 26, 0)", "minimum >= floor",
-         '"kervlo-mc-wrapper-path" in config["exports"]["helpers"]')
-includes("recipe", "validate_inputs", 'name == "git" and config["exports"]["man"]',
+         "PYTHON_FLOORS.get(name, (3, 9))")
+includes("recipe", "mc_helper", '"kervlo-mc-wrapper-path" in config["exports"]["helpers"]')
+includes("recipe", "git_manuals", 'require(config["exports"]["man"], "exports.man: Git manuals required")',
          'require(config["source"].get("extra"), "source.extra[0]: Git manuals require an auxiliary archive")')
+includes("recipe", "effective_plan", "validate_registered(name, config, system)")
+includes("recipe", "validate_registered", "validator(config, system)", "VALIDATORS.get(name)",
+         "build.get(field) == expected.get(field)", 'patch in config["source"].get("patches", ())',
+         'config["requirements"].get("optional_interpreters", []) == PRIVATE_SCRIPTS.get(name, [])')
+validators, = (n.value for n in tree("recipe").body if isinstance(n, ast.Assign)
+               and ast.unparse(n.targets[0]) == "VALIDATORS")
+check({k.value: v.id for k, v in zip(validators.keys, validators.values, strict=True)}
+      == dict(git="git_manuals", mc="mc_helper", cppcheck="cppcheck_wrapper",
+              llvm="llvm_settings", glib="glib_settings"), "missing profile validation")
+for function in tree("recipe").body:
+    if isinstance(function, ast.FunctionDef) and function.name in ("effective_plan", "validate_inputs", "validate_registered"):
+        for node in ast.walk(function):
+            if isinstance(node, ast.Compare) and ast.unparse(node.left) == "name":
+                check(not any(isinstance(item, ast.Constant) and item.value in catalog for item in ast.walk(node)),
+                      "package-name branch in common planning")
 cases, = (n for n in tree("test_contracts").body if isinstance(n, ast.FunctionDef) and n.name == "require_cases")
 loops = [n for n in cases.body if isinstance(n, ast.For)]
 check("actual[key] = location" in ast.unparse(loops[0]) and "validate_case" not in ast.unparse(loops[0])
@@ -324,8 +347,8 @@ includes("recipe", "validate_outputs", "REQUIRED_FEATURES.get(name)",
 features = literal("recipe", "REQUIRED_FEATURES")
 for name, feature in (("pcre2", "jit"), ("mc", "vfs-sftp"), ("tmux", "utf8proc")):
     check(features.get(name) == feature, f"R15 missing required {name} feature")
-    original = Path("packages", name + ".sh").read_text()
-    check(f"--enable-{feature}" in original and f"--disable-{feature}" not in original,
+    options = catalog[name]["build"]["configure"]
+    check(feature in options["enable"] and feature not in options.get("disable", []),
           f"R15 {name} feature baseline")
 includes("recipe", "validate_outputs", "REQUIRED_WITH.get(name, ())",
          'option in configure.get("with", {}) and option not in configure.get("without", ())')
@@ -351,4 +374,4 @@ for module in ("planner", "recipe"):
                 "run", "Popen", "exec", "eval", "system", "Store", "catalog", "current_plan", "metadata",
                 "write_text", "write_bytes", "mkdir", "host_platform", "openssl_directory",
             }, f"unexpected side effect in {module}")
-print(f"N03: editor schema, {len(contracts)} contracts, {len(examples)} examples, {len(controls)} negative controls")
+print(f"N03: editor schema, {len(catalog)} recipes, {len(contracts)} contracts, {len(examples)} examples, {len(controls)} negative controls")

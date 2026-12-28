@@ -117,4 +117,5 @@ jobs:
             "$python" -I -S -B checks/n02.py
             "$python" -I -S -B checks/n03.py
             "$python" -I -S -B checks/n04.py
+            "$python" -I -S -B checks/n05.py
           done

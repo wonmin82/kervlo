@@ -1,10 +1,11 @@
-"""Source-only checks for the Bash integration window. Never import the product."""
+"""Source-only checks for the integrated TOML catalog. Never import the product."""
 
 import ast
 from copy import deepcopy
 from pathlib import Path
 import re
 import subprocess
+import tomllib
 
 
 def check(condition, reason):
@@ -28,25 +29,34 @@ def ordered(module, function, *tokens):
 
 
 matrix = Path("docs/n01-baseline.md").read_text()
-recipes = sorted(Path("packages").glob("*.sh"))
+recipes = sorted(Path("packages").glob("*.toml"))
 counts = [len(recipes), 0, 0, 0, 0]
 names = {path.stem for path in recipes}
 for path in recipes:
-    source = path.read_text()
+    check(not path.is_symlink() and path.is_file(), f"unsafe recipe: {path}")
+    data = tomllib.loads(path.read_bytes().decode("utf-8"))
+    source = data["source"]
     row = next(line for line in matrix.splitlines() if line.startswith(f"| [{path.stem}]("))
     columns = [v.strip() for v in row.split("|")]
     for i, (field, column) in enumerate((("bin", 6), ("build", 4), ("runtime", 5), ("patch", 7)), 1):
-        match = re.search(r"^" + field + r"=\(([^)]*)\)", source, re.M)
-        values = match[1].split() if match else []
+        if field == "bin":
+            values = data.get("exports", {}).get("bin", [])
+            if path.stem == "llvm":
+                check(values[-1:] == ["lldb"], "missing common LLDB addition")
+                values = values[:-1]  # Platform-specific tails checked by N05.
+        elif field == "patch":
+            values = source.get("patches", [])
+        else:
+            values = data.get("dependencies", {}).get(field, [])
         check((" ".join(values) or "–") == columns[column], f"{path}: baseline differs for {field}")
         counts[i] += int(bool(values)) if field == "bin" else len(values)
         if field in ("build", "runtime"):
             check(set(values) <= names - {path.stem}, f"{path}: unknown dependency")
         if field == "patch":
-            version = re.search(r"^version=(.+)$", source, re.M)[1]
+            version = data["package"]["version"]
             for value in values:
                 check(Path("patches", path.stem, version, value).is_file(), f"missing {value}")
-    check(re.search(r"^sha256=[a-f0-9]{64}$", source, re.M), f"invalid pin in {path}")
+    check(re.fullmatch(r"[a-f0-9]{64}", source["sha256"]), f"invalid pin in {path}")
 check(counts == [26, 10, 17, 30, 2], f"baseline changed: {counts}")
 print("catalog", counts)
 
@@ -65,8 +75,8 @@ ordered("adapters", "before_command", 'command.operation == "Configure"', "check
 ordered("adapters", "check_openssl_directory", "openssl_directory()", '["openssldir"]')
 ordered("build_diagnostics", "capture", "self.save(", "print_diagnostic_error(", "raise")
 ordered("source", "engine_digests", "lstat()", "S_ISLNK", "collect(child)", "sorted(files.items())")
-ordered("build_test", "source_inputs", "engine_digests(")
-ordered("kervlo", "check_inputs", "engine_digests(", "digest(path)")
+ordered("test_install", "snapshot", "index.source_inputs(", "engine_digests(")
+ordered("kervlo", "check_inputs", "engine_digests(", "self.recipes.index.recheck(")
 for function in ("plan", "validate_stages", "create_plan", "resolve_options"):
     tree = ast.parse(body("engine", function))
     for node in ast.walk(tree):
@@ -218,9 +228,9 @@ check(contains(build, '(("CC", "clang"), ("CXX", "clang++"))')
           isinstance(n, ast.Assign) and ast.unparse(n.targets[0]) == "compilers[key.lower()]"
           and ast.dump(n.value) == expression("str(invocation)") for n in ast.walk(build)),
       "stage driver invocation must survive validation")
-requires("kervlo.requirements", 'plan.recipe.profile != "llvm-bootstrap" or (not plan.worker and plan.stages == LLVM_STAGES)')
+requires("kervlo.requirements", 'plan.recipe.profile != "llvm-bootstrap" or (plan.stages == LLVM_STAGES)')
 check(contains(function("adapters.commands"), '("CXX_COMPILER", "CXX")'), "missing CMake C++ binding")
-requires("kervlo.run_stage", "not plan.worker and plan.stages == LLVM_STAGES")
+requires("kervlo.run_stage", "plan.stages == LLVM_STAGES")
 print("R08 compiler names and registered LLVM execution guard")
 
 sequence("engine.plan", "validate_arguments", "Profile.create_plan")
@@ -386,12 +396,30 @@ check(statements(function("engine.plan"), "validate_arguments(recipe)")
       and calls(commands, "validate_arguments")[0].lineno < min(n.lineno for n in ast.walk(commands)
                                                                if isinstance(n, (ast.Yield, ast.YieldFrom))),
       "validate before planning and command emission")
-autotools = branch(commands, 'recipe.system == "autotools"')
+autotools = ast.Module(body=branch(commands, 'recipe.system == "autotools"').body, type_ignores=[])
 check(statements(autotools, 'args += tuple(f"{key}={paths.prefix / value if isinstance(value, Path) else value}" '
                  'for key, value in generated)')
       and len(calls(autotools, "Command")) == 1
       and ast.unparse(calls(autotools, "Command")[0].args[2].elts[-1]) == "*args",
       "materialize the ordered profile argv once using the logical prefix")
+check(statements(branch(commands, 'recipe.profile == "openssl"'),
+                 'host = context.identity.record()["host"]',
+                 'cert = host["openssldir"] if host["os"] == "Linux" else "/etc/ssl"')
+      and contains(configure[0], 'OPENSSL_TARGETS[host["os"], host["arch"]]')
+      and statements(branch(function("kervlo.plan_build"), 'plan.host_rule == "linux-certificate-directory"'),
+                     'build_host = {**build_host, "openssldir": openssl_directory()}')
+      and contains(branch(function("engine.plan"), 'platform["os"] == "Linux"'),
+                   '{"openssl": "linux-certificate-directory", "llvm-bootstrap": "linux-gcc"}.get(recipe.profile, "")')
+      and statements(branch(function("planner.describe"), 'node.host_rule == "linux-certificate-directory"'),
+                     'options["openssldir_rule"] = {"if_directory": "/etc/pki/tls", "otherwise": "/etc/ssl"}'),
+      "OpenSSL must use the identified host and the same rule as offline planning")
+certificate = function("host_tools.openssl_directory")
+check(statements(certificate, 'preferred = Path("/etc/pki/tls")')
+      and statements(certificate, 'info = preferred.stat()')
+      and statements(branch(certificate, "stat.S_ISDIR(info.st_mode)"),
+                     "host_directory(preferred)", "return str(preferred)")
+      and statements(certificate, 'fallback = Path("/etc/ssl")', "host_directory(fallback)", "return str(fallback)"),
+      "OpenSSL preferred and fallback directories")
 print("R17 shared profile option ownership and rendering")
 
 # Follow the preflight anchor through primary and extra sources, including exceptional exits.
@@ -665,22 +693,30 @@ check(contains(spawn_scope.body[spawn_index - 2], "validate()")
 print("R21 isolated marker continuity and child gate")
 
 doctor = function("kervlo.doctor")
-planning = next(n for n in doctor.body if isinstance(n, ast.For) and calls(n, "current_plan"))
-check(ast.dump(planning.iter) == expression("selected.items()") and contains(doctor, "selected.update(graph)")
-      and len(calls(doctor, "current_plan")) == 1 and not calls(doctor, "current_recipe")
-      and len(calls(function("engine.current_plan"), "current_recipe")) == 1
-      and statements(planning, "plan = current_plan(name, item, host)")
-      and statements(planning, "plan_errors[name] = str(error)", "continue")
-      and statements(planning, "package_plans[name] = plan", "groups.setdefault(plan.policy, []).append(name)")
+cached_plan = function("planner.effective")
+check(statements(cached_plan, "key = name, target, extra_target")
+      and contains(branch(cached_plan, "key in self.errors"), "self.errors[key]")
+      and statements(branch(cached_plan, "key not in self.plans"),
+                     "self.plans[key] = effective_plan(name, data, target, digest, patches, extra_target, self.registry)")
+      and statements(cached_plan, "self.errors[key] = str(error)", "raise")
+      and statements(cached_plan, "return self.plans[key]")
+      and len(calls(modules["planner"], "effective_plan")) == 1
+      and contains(function("planner.resolve"), "catalog.effective(name, target, extra_target)")
+      and statements(doctor, "index = Catalog(ROOT)")
+      and statements(doctor, "graph = catalog(host, [root], index=index)", "root_graphs[root] = graph",
+                     "package_plans.update((name, graph.plans[name]) for name in graph)")
+      and contains(doctor, 'fail("invalid dependency plan", [root])')
+      and contains(doctor, "selected.update(graph)")
+      and statements(doctor, "package_plans = {name: recipes.plans[name] for name in selected}")
+      and contains(doctor, "groups.setdefault(plan.policy, []).append(name)")
       and contains(doctor, '[name for name, plan in package_plans.items() if plan.host_rule == "linux-gcc"]')
       and statements(doctor, "plan = package_plans[item_name]",
-                     "_, rust = requirements(item_name, item, host, plan=plan)")
-      and statements(branch(doctor, "item_name in plan_errors"), "raise ValueError(plan_errors[item_name])")
+                     "_, rust = requirements(item_name, item, host, plan=plan)",
+                     "adapter = plan.recipe.profile or plan.recipe.system")
       and contains(doctor, 'fail(f"build prerequisite of {item_name}", needing(item_name))')
-      and contains(doctor, "[root for root, graph in root_graphs.items() if item_name in graph]")
-      and contains(branch(doctor, "plan.worker"), "plan.recipe.system"),
-      "one request-local plan or failure per selected package with root attribution")
-print("R22 doctor plan reuse and worker distinction")
+      and contains(doctor, "[root for root, graph in root_graphs.items() if item_name in graph]"),
+      "doctor must reuse the selected plans and attribute failures to affected roots")
+print("R22 doctor plan reuse and registered profile distinction")
 
 https = function("source.https")
 parse = next(n for n in https.body if isinstance(n, ast.Try))
@@ -698,11 +734,11 @@ check(statements(parse, "parts = urlsplit(url)", "host = parts.hostname", "port 
       and contains(parse, "parts.username is not None") and contains(parse, "port not in (443, None)")
       and contains(parse, 'parts.scheme != "https"') and statements(parse, "return url"),
       "URL rejection must use safe labels and fixed reasons outside parser errors")
-recipe_reader = function("kervlo.recipe")
-check(contains(recipe_reader, '("url", "upstream", "provenance")')
-      and contains(recipe_reader, 'https(result[field], f"{name}.{field}")')
-      and statements(recipe_reader, 'field = f"{name}.extra[{index}]"')
-      and contains(recipe_reader, "https(url, field)")
+recipe_reader = function("recipe.decode")
+check(contains(recipe_reader, '("url", "provenance")')
+      and contains(recipe_reader, 'https(source[key], f"source.{key}")')
+      and contains(recipe_reader, 'https(data["update"]["url"], "update.url")')
+      and contains(recipe_reader, 'https(extra["url"], f"source.extra[{index}].url")')
       and statements(function("store.validate_identity"), 'field = f"{name}.source[{index}]"')
       and contains(function("store.validate_identity"), "https(source[0], field)")
       and contains(function("source.curl"), "https(url)"), "use field labels for recipe and record URL errors")
@@ -751,7 +787,7 @@ check(statements(function("kervlo.common"), "self.current = None", "self.outcome
       "R28 request checks must precede build attribution and activation")
 reset_context = branch(function("build_diagnostics.step"), "build != self.build or build is None")
 save = function("build_diagnostics.save")
-check(statements(reset_context, "self.environment = None", "self.identity = {}", "self.audit_info = None",
+check(statements(reset_context, "self.environment = None", "self.last_command = None", "self.identity = {}", "self.audit_info = None",
                  "self.search_roots = ()", "self.warnings = []")
       and contains(save, "None if isinstance(error, CommonError) else self.build")
       and contains(save, "self.phase") and not calls(inputs, "self.progress.common"),
@@ -823,10 +859,19 @@ check(contains(identity_type.decorator_list[0], "dataclass(frozen=True)")
 check(not any(isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr in ("record", "loads")
               for n in ast.walk(inputs))
       and [ast.unparse(n.iter) for n in ast.walk(inputs) if isinstance(n, ast.For)] ==
-      ["self.plan.values()", "value.patch_digests", "value.tool_digests"]
-      and contains(inputs, "patch_path(ROOT, build[0], build[1], patch)")
-      and contains(inputs, "path.resolve(strict=True) == path")
-      and contains(inputs, "digest(path) == value.recipe_digest") and contains(inputs, "digest(path) == expected")
+      ["self.plan.values()", "value.tool_digests"]
+      and statements(inputs, "self.recipes.index.recheck()")
+      and statements(inputs, "_, digest_pin, patches = self.recipes.index.load(value.build[0])")
+      and any(contains(call.args[0], "digest_pin == value.recipe_digest and tuple(patches.items()) == value.patch_digests")
+              for call in calls(inputs, "require"))
+      and contains(function("planner.recheck"), "current.entries == self.entries")
+      and contains(function("planner.recheck"), "current.read(relative) == raw")
+      and contains(function("planner.load"), "sha256(raw).hexdigest()")
+      and contains(function("planner.load"), "sha256(self.read(relative)).hexdigest()")
+      and contains(function("planner.read_input"), "path.resolve(strict=True) == path")
+      and contains(function("kervlo.plan_build"), 'package["digest"]')
+      and statements(function("kervlo.plan_build"), 'patches = dict(package["patch_digests"])')
+      and contains(build, "patch_path(ROOT, build[0], build[1], patch)")
       and contains(inputs, "self.engine == engine_digests(ROOT)")
       and any(isinstance(n, ast.For) and ast.dump(n.iter) == expression('identity["patches"].items()')
               and contains(n, "digest(path) == expected") for n in ast.walk(build))

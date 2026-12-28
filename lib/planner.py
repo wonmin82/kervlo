@@ -56,6 +56,8 @@ class Catalog:
         self.inputs = {}
         self.recipes = {}
         self.failures = {}
+        self.plans = {}
+        self.errors = {}
 
     def names(self):
         return tuple(name for name in self.entries if matches(NAME, name))
@@ -90,6 +92,19 @@ class Catalog:
                 raise
         return self.recipes[name]
 
+    def effective(self, name, target, extra_target):
+        key = name, target, extra_target
+        if key in self.errors:
+            raise ValueError(f"secondary: {self.errors[key]}")
+        if key not in self.plans:
+            data, digest, patches = self.load(name)
+            try:
+                self.plans[key] = effective_plan(name, data, target, digest, patches, extra_target, self.registry)
+            except (ValueError, OSError, RuntimeError) as error:
+                self.errors[key] = str(error)
+                raise
+        return self.plans[key]
+
     def recheck(self, nodes=None):
         current = Catalog(self.root, example=self.registry is EXAMPLE)
         require(current.entries == self.entries, "catalog inventory changed")
@@ -121,6 +136,7 @@ class Resolution:
     primary: object
     auxiliary: object
     disabled: object
+    nodes: object
 
 
 def resolve(catalog, target, roots, *, validate=False, extra_target=""):
@@ -139,8 +155,7 @@ def resolve(catalog, target, roots, *, validate=False, extra_target=""):
             return False
         if name not in nodes:
             try:
-                data, digest, patches = catalog.load(name)
-                node = effective_plan(name, data, target, digest, patches, extra_target, catalog.registry)
+                node = catalog.effective(name, target, extra_target)
                 if "disabled" not in node.recipe.declaration:
                     claim_exports(owners, name, export_destinations(node.recipe.declaration))
                 nodes[name] = node
@@ -200,7 +215,7 @@ def resolve(catalog, target, roots, *, validate=False, extra_target=""):
     primary = ordered(roots)
     tools = (tool for node in primary.values() for case in node.recipe.declaration["tests"]
              for tool in case.get("tools", ()))
-    return Resolution(primary, ordered(tools), MappingProxyType(disabled))
+    return Resolution(primary, ordered(tools), MappingProxyType(disabled), MappingProxyType(nodes))
 
 
 def as_dict(value):
