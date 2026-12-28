@@ -72,7 +72,8 @@ class TestPlan:
 def test_plan(targets, level, declarations, grants, *, example=False):
     registry = EXAMPLE if example else FIXTURES
     require(level in LEVELS and targets and len(set(targets)) == len(targets), "invalid test selection")
-    cases, tools, exclusions = [], {}, []
+    groups = {name: [] for name in LEVELS}
+    exclusions = []
     for package in targets:
         token(NAME, package, "test package")
         seen, levels = set(), set()
@@ -98,15 +99,17 @@ def test_plan(targets, level, declarations, grants, *, example=False):
             if level == "functional" and level != case["level"]:
                 exclusions.append((package, key, "acceptance only"))
                 continue
-            tools.update(dict.fromkeys(fixture.tools))
             permissions = tuple(grants.get((package, key, scope), Authorization(scope, "", 0, False))
                                 for scope in fixture.scopes)
             require(len(set(fixture.scopes)) == len(fixture.scopes)
                     and all(valid_grant(permissions[i], scope) for i, scope in enumerate(fixture.scopes)),
                     f"invalid initial authorization for {package}/{key}")
-            cases.append((package, key, freeze(case), fixture, permissions))
+            groups[case["level"]].append((package, key, freeze(case), fixture, permissions))
         require(levels == set(LEVELS), f"{package}: both test levels required")
-    return TestPlan(tuple(targets), level, tuple(cases), tuple(tools), tuple(exclusions))
+    # Preserve dependency and declaration order within each level, including first use of helpers.
+    cases = tuple(case for name in LEVELS for case in groups[name])
+    tools = tuple(dict.fromkeys(tool for _, _, _, fixture, _ in cases for tool in fixture.tools))
+    return TestPlan(tuple(targets), level, cases, tools, tuple(exclusions))
 
 
 def intersect_permissions(case, current, now, remaining, *, blocked):
