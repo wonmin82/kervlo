@@ -187,7 +187,19 @@ sequence("test_probes_terminal", "verify_socket", "socket_path=self.socket", "de
 sequence("test_probes_terminal", "confirm_server", "raise Unsafe(", "verified_socket=self.socket",
          "owned_server=self.process.pid")
 sequence("test_runtime", "pty", "pty.openpty()", "terminal=os.ttyname(slave)", "self.foreground(")
+sequence("test_native", "consumer", "remote_basename=env['REMOTE']", "def confirm_unlink()",
+         "remote_cleanup_unconfirmed=True", "rt.defer(confirm_unlink)", "rt.run([program]")
+sequence("test_probes_transfer", "loopback", "rt.defer(confirm_shutdown)", "worker.start()")
+sequence("test_runner", "run_tests", "for name in plan.targets", "os.dup(package_fd)", "journal.directories[name] = held",
+         "journals.append(journal)", "dispatch(")
+sequence("test_runner", "log", "self.validate_directories()", "self.directories[package]", "save_file(")
+sequence("test_runner", "check_log", "self.validate_directories()", "self.directories[package]", "regular_file(")
 controls = [
+    ("test_runner", "validate_directories", "os.path.samestat(info, os.fstat(fd))"),
+    ("test_runner", "validate_directories", "not root.st_mode & 0o7077"),
+    ("test_runtime", "boundary", "private_root(self.fd)"),
+    ("test_native", "consumer", "(rt.work / 'pending').lstat()"),
+    ("test_probes_transfer", "loopback", "not worker.is_alive() and listener.fileno() == -1"),
     ("test_probes_terminal", "verify_socket", "info.st_ino"),
     ("build_test", "publish_reports", "reader.read(len(expected) + 1) == expected"),
     ("test_runtime", "start", "self.check_expiry()"),

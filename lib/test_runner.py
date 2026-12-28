@@ -229,6 +229,16 @@ class Journal:
         self.refs = {}
         self.error = None
         self.stamp = None
+        self.directories = {}
+
+    def validate_directories(self):
+        root = os.fstat(self.fd)
+        require(same_directory(self.run / "tests", self.fd) and root.st_uid == UID
+                and not root.st_mode & 0o7077, "test directory changed")
+        for name, fd in self.directories.items():
+            info = os.stat(name, dir_fd=self.fd, follow_symlinks=False)
+            require(os.path.samestat(info, os.fstat(fd)) and info.st_uid == UID
+                    and not info.st_mode & 0o7077, "test package directory changed")
 
     def inspect_files(self):
         def unchanged(fd, name, expected):
@@ -237,11 +247,10 @@ class Journal:
                     and info.st_ctime_ns == expected.st_ctime_ns and info.st_mtime_ns == expected.st_mtime_ns,
                     "test evidence changed")
 
-        require(same_directory(self.run / "tests", self.fd), "test directory changed")
+        self.validate_directories()
         unchanged(self.fd, "events.jsonl", self.stamp)
         for (package, key), (info, _) in self.logs.items():
-            with child_directory(self.fd, package, private=True) as fd:
-                unchanged(fd, key + ".log", info)
+            unchanged(self.directories[package], key + ".log", info)
 
     def fail(self, reason):
         self.error = self.error or reason
@@ -269,17 +278,19 @@ class Journal:
         package, key = case[:2]
         data = line(evidence)
         guard(len(data) <= LIMITS["log"], "case log exceeded limit")
-        with child_directory(self.fd, package, private=True) as fd:
-            save_file(fd, key + ".log", data)
-            info = os.stat(key + ".log", dir_fd=fd, follow_symlinks=False)
-            self.logs[package, key] = info, data
+        self.validate_directories()
+        fd = self.directories[package]
+        save_file(fd, key + ".log", data)
+        info = os.stat(key + ".log", dir_fd=fd, follow_symlinks=False)
+        self.logs[package, key] = info, data
 
     def check_log(self, package, key):
-        with child_directory(self.fd, package, private=True) as fd:
-            info, data = self.logs[package, key]
-            with regular_file(fd, key + ".log", info) as stream:
-                file_info(fd, key + ".log", stream)
-                guard(data == stream.read(LIMITS["log"] + 1), "invalid case evidence")
+        self.validate_directories()
+        fd = self.directories[package]
+        info, data = self.logs[package, key]
+        with regular_file(fd, key + ".log", info) as stream:
+            file_info(fd, key + ".log", stream)
+            guard(data == stream.read(LIMITS["log"] + 1), "invalid case evidence")
 
     def reconcile(self, plan):
         """Count only unique, matching terminal records read after writer close."""
@@ -559,6 +570,12 @@ def run_tests(run, run_fd, plan, policy, installed, primary, verify, install_aux
             with exclusive_file(fd, "events.jsonl") as events:
                 journal.events = events
                 journal.stamp = os.fstat(events.fileno())
+                for name in plan.targets:
+                    journal.validate_directories()
+                    with child_directory(fd, name, create=True, private=True) as package_fd:
+                        held = os.dup(package_fd)
+                        handles.callback(os.close, held)
+                        journal.directories[name] = held
                 journals.append(journal)
                 dispatch(journal, plan, policy, installed, primary, verify, install_aux, validate, stop, runner_error)
         except (Exception, KeyboardInterrupt):
@@ -571,11 +588,8 @@ def run_tests(run, run_fd, plan, policy, installed, primary, verify, install_aux
 
 
 def dispatch(journal, plan, policy, installed, primary, verify, install_aux, validate, stop, runner_error):
-    fd = journal.fd
     if runner_error:
         journal.fail("stopped during installation")
-    for name in plan.targets:
-        os.mkdir(name, 0o700, dir_fd=fd)
     permissions = Permissions(plan, policy, journal)
     for case in plan.cases:
         reason = permissions.reasons.get(case[:2])

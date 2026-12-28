@@ -189,11 +189,19 @@ def consumer(rt):
         loaded = images(output)
     else:
         codes = (0, 77) if fixture == "terminfo-lookup" else (0,)
-        try:
-            result = rt.run([program], env=env, codes=codes)
-        finally:
-            if fixture == "ssh-sftp" and (rt.work / "pending").exists():
+        if fixture == "ssh-sftp":
+            rt.record(remote_basename=env["REMOTE"])
+
+            def confirm_unlink():
+                try:
+                    (rt.work / "pending").lstat()
+                except FileNotFoundError:
+                    return
+                rt.record(remote_cleanup_unconfirmed=True)
                 raise Unsafe("remote SFTP cleanup unconfirmed")
+
+            rt.defer(confirm_unlink)
+        result = rt.run([program], env=env, codes=codes)
         if result.returncode == 77:
             raise Unavailable("system terminfo unavailable")
         if fixture == "curl-https":

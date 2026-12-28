@@ -122,8 +122,13 @@ def workspace(parent_fd, path):
                 guard(path.name not in os.listdir(parent_fd), "workspace removal incomplete")
 
 
+def private_root(fd):
+    info = os.fstat(fd)
+    return info.st_uid == UID and not info.st_mode & 0o7077
+
+
 def check_workspace(path, fd, anchors, inputs):
-    guard(same_directory(path, fd), "workspace replaced")
+    guard(same_directory(path, fd) and private_root(fd), "workspace replaced or exposed")
     direct = {entry.name for entry in (*anchors, *inputs) if entry.parent == path}
     guard(set(os.listdir(fd)) == direct, "unexpected workspace entry")
     for child, stamp in anchors.items():
@@ -428,7 +433,7 @@ class Runtime:
         return left
 
     def boundary(self):
-        guard(same_directory(self.home.parent, self.fd), "case directory changed")
+        guard(same_directory(self.home.parent, self.fd) and private_root(self.fd), "case directory changed")
         for path, pinned in (*self.inputs.items(), *self.pinned.items()):
             try:
                 info = path.lstat()
