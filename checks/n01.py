@@ -624,3 +624,26 @@ check(isinstance(part, ast.BinOp) and isinstance(part.op, ast.Add) and part.left
       and ast.dump(managed.value) == expression(r'matches(ID, item.name) or re.fullmatch(r"\.part-[a-z0-9_]{8}", item.name)')
       and statements(cleanup, "preserved.append(item)", "continue"), "temporary names must match cleanup policy")
 print("R24 open-stream checksum rejection, publication gates and cleanup names")
+
+
+execute = function("kervlo.execute")
+pending_loop = next(n for n in execute.body if isinstance(n, ast.For))
+install_try = next(n for n in pending_loop.body if isinstance(n, ast.Try))
+check(statements(function("kervlo.common"), "self.current = None", "self.outcome = None", "self.step(phase, None)")
+      and statements(pending_loop, 'self.progress.common("input_revalidation")', "self.check_inputs()",
+                     "self.progress.current = build", 'self.progress.step("build_start", build)')
+      and calls(execute, "self.check_inputs")[0].lineno < calls(execute, "print")[0].lineno < install_try.lineno
+      and not calls(install_try, "self.check_inputs") and calls(install_try, "self.install")
+      and calls(install_try.handlers[0], "self.installation_state")
+      and statements(function("kervlo.update_packages"), "builder.execute(pending, prepared)",
+                     'progress.common("input_revalidation")', "builder.check_inputs()",
+                     'progress.common("store_revalidation")', "store.structure()", 'progress.stage = "activation"'),
+      "R28 request checks must precede build attribution and activation")
+reset_context = branch(function("build_diagnostics.step"), "build != self.build or build is None")
+save = function("build_diagnostics.save")
+check(statements(reset_context, "self.environment = None", "self.identity = {}", "self.audit_info = None",
+                 "self.search_roots = ()", "self.warnings = []")
+      and contains(save, "None if isinstance(error, CommonError) else self.build")
+      and contains(save, "self.phase") and not calls(inputs, "self.progress.common"),
+      "R28 discard previous build evidence only at context changes")
+print("R28 request-wide input and store revalidation phases")

@@ -524,6 +524,7 @@ class Progress:
     def common(self, phase):
         """Record a step shared by the whole request. It has no current or failing build."""
         self.current = None
+        self.outcome = None
         self.step(phase, None)
 
     def note_audit(self, inspector, image, error):
@@ -851,11 +852,12 @@ class Builder:
         """Build pending installations one at a time in plan order. Each one verifies before the next starts."""
         self.progress.stage = "execution"
         for index, build in enumerate(pending, 1):
+            self.progress.common("input_revalidation")
+            self.check_inputs()
             self.progress.current = build
-            self.progress.outcome = None
+            self.progress.step("build_start", build)
             print(f"[{index}/{len(pending)}] new build {exact(build)} ({build[1]})", file=sys.stderr)
             try:
-                self.check_inputs()
                 self.install(build, *prepared[build])
             except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, tarfile.TarError, KeyboardInterrupt) as original:
                 # The normal and evidence-collecting paths both report the observed store state and the shared
@@ -1792,7 +1794,9 @@ def update_packages(args, home, host, recipes, roots, overrides, failure, progre
                          if name not in changes]
         prepared = builder.preflight(pending, declarations)
         builder.execute(pending, prepared)
+        progress.common("input_revalidation")
         builder.check_inputs()
+        progress.common("store_revalidation")
         store.structure()
         progress.stage = "activation"
         progress.common("activation_preparation")

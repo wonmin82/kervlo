@@ -324,6 +324,7 @@ class FailureDiagnostics:
                 self.environment = None
                 self.identity = {}
                 self.audit_info = None
+                self.search_roots = ()
                 self.warnings = []
             self.build = build
             if build is None:
