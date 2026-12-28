@@ -927,10 +927,16 @@ class Builder:
             compilers = {}
             if step.toolchain:
                 previous = completed[step.toolchain.stage]
+                directory(previous)
+                require(previous.resolve(strict=True) == previous, f"replaced stage prefix: {previous}")
+                directory(previous / "bin")
                 for key, binary in (("CC", "clang"), ("CXX", "clang++")):
-                    path = confined(previous / "bin" / binary, previous)
-                    require(checked(path, stat.S_ISREG).st_mode & 0o100, f"invalid stage compiler: {path}")
-                    compilers[key.lower()] = str(path)
+                    invocation = previous / "bin" / binary
+                    target = confined(invocation, previous)
+                    require(checked(target, stat.S_ISREG).st_mode & 0o100 and os.access(invocation, os.X_OK),
+                            f"invalid stage compiler: {invocation}")
+                    # Clang selects the C++ driver using the invocation name.
+                    compilers[key.lower()] = str(invocation)
             env = self.environment(identity, logical, runtime, location, tools, compilers)
             if rust:
                 env.update(CARGO_HOME=str(location / "home" / ".cargo"), CARGO_NET_OFFLINE="true",
