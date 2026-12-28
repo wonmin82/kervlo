@@ -479,8 +479,10 @@ def run_case(case, installed, tools, permissions, verify, validate, stop):
                 try:
                     phase = "prerequisites"
                     runtime.authorize()
+                    info = os.fstat(fd)
+                    runtime.record(platform=runtime.system, arch=runtime.arch, workspace=path,
+                                   device=info.st_dev, inode=info.st_ino)
                     runtime.equipment = bind_equipment(runtime, equipment)
-                    runtime.record(platform=runtime.system, arch=runtime.arch, workspace=path)
                     phase = "execution"
                     execute(runtime, declaration)
                     status = "PASS"

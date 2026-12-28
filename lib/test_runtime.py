@@ -592,6 +592,8 @@ class Runtime:
                 raise Unavailable("PTY unavailable") from error
             stack.callback(os.close, master)
             with os.fdopen(slave, "rb", buffering=0) as device:
+                info = os.fstat(slave)
+                self.record(terminal=os.ttyname(slave), device=info.st_dev, inode=info.st_ino)
                 fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 32, 100, 0, 0))
                 child = stack.enter_context(self.foreground(argv, env, cwd, tty=True,
                                                             stdin=device, stdout=device, stderr=device))

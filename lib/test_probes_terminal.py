@@ -84,7 +84,10 @@ class Server:
         guard(stat.S_ISSOCK(info.st_mode) and info.st_uid == os.getuid()
               and (self.identity is None or os.path.samestat(info, self.identity))
               and self.process.poll() is None, "unconfirmed tmux socket ownership")
-        self.identity = info
+        if self.identity is None:
+            self.rt.record(socket_path=self.socket, device=info.st_dev, inode=info.st_ino,
+                           expected_server=self.process.pid)
+            self.identity = info
 
     def confirm_server(self, cleaning=False):
         guard(not self.rejected, "tmux ownership previously lost")
@@ -97,6 +100,7 @@ class Server:
         if reply.stdout.strip() != str(self.process.pid).encode():
             self.rejected = True
             raise Unsafe("unowned tmux server")
+        self.rt.record(verified_socket=self.socket, owned_server=self.process.pid)
 
     def call(self, *args, cleaning=False):
         self.confirm_server(cleaning)
@@ -143,6 +147,7 @@ def tmux(rt):
         root.rmdir()
 
     rt.defer(remove)
+    rt.record(socket_directory=root, device=stamp.st_dev, inode=stamp.st_ino)
     control = Server(rt, root, stamp, "control", env)
     # Cleanup is LIFO, so verify the control after the target's shutdown,
     # including when setup, a command, or the case itself is interrupted.

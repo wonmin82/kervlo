@@ -46,20 +46,32 @@ def registrations(module):
                   and len(value.args) == 2 and not value.keywords and value.args[1].id in functions,
                   "unexpected controller spread")
             table = assignment(module, value.args[0].id)
-            yield from (ast.literal_eval(item) for item in table.keys)
+            yield from ((ast.literal_eval(item), value.args[1].id) for item in table.keys)
             continue
         check(isinstance(value, ast.Name) and value.id in functions, f"unregistered controller in {module}")
-        yield ast.literal_eval(key)
+        yield ast.literal_eval(key), value.id
 
 
 def registry_valid(keys):
     return Counter(keys) == Counter(contracts.keys())
 
 
-keys = [*registrations("test_probes"), *registrations("test_native")]
+bindings = [*registrations("test_probes"), *registrations("test_native")]
+keys = [key for key, _ in bindings]
 check(registry_valid(keys), "missing, duplicate or unregistered handler")
 for malformed in (keys[1:], [*keys, keys[0]], [*keys[1:], "unregistered"]):
     check(not registry_valid(malformed), "registry mutation accepted")
+
+
+def correct_bindings(pairs):
+    # Ordered independently of declaration order. The digest pins the reviewed
+    # fixture to function associations, including both consumer table spreads.
+    return sha256(json.dumps(sorted(pairs)).encode()).hexdigest() == "b7496621d6365120bb3eb2a2c710758c5299a20323ad275cb4672f9cbeeb1b14"
+
+
+check(correct_bindings(bindings), "wrong fixture controller")
+swapped = [(key, "git_local" if key == "git-ssh" else handler) for key, handler in bindings]
+check(not correct_bindings(swapped), "wrong existing handler accepted")
 
 
 def function(module, name):
@@ -169,7 +181,14 @@ sequence("build_test", "attempt", "failed_counts(", "if result['integrity_failed
 sequence("test_runtime", "pty", "self.authorize()", "os.write(master, reply)")
 sequence("build_test", "publish_reports", "os.link(", "remove_own_file(", "validate()", "for name, writer in published",
          "regular_file(fd, name, os.fstat(writer.fileno()))", "expected = files[name]", "reader.read(", "checkpoint()")
+sequence("test_probes_terminal", "tmux", "rt.defer(remove)", "rt.record(socket_directory=root", "Server(")
+sequence("test_probes_terminal", "verify_socket", "socket_path=self.socket", "device=info.st_dev",
+         "inode=info.st_ino", "expected_server=self.process.pid", "self.identity = info")
+sequence("test_probes_terminal", "confirm_server", "raise Unsafe(", "verified_socket=self.socket",
+         "owned_server=self.process.pid")
+sequence("test_runtime", "pty", "pty.openpty()", "terminal=os.ttyname(slave)", "self.foreground(")
 controls = [
+    ("test_probes_terminal", "verify_socket", "info.st_ino"),
     ("build_test", "publish_reports", "reader.read(len(expected) + 1) == expected"),
     ("test_runtime", "start", "self.check_expiry()"),
     ("test_runner", "authorize", "phase == 'use'"),
@@ -236,4 +255,4 @@ for module, method, expression in controls:
     target = ast.unparse(ast.parse(expression, mode="eval").body)
     mutated = ast.parse(original.replace(target, "False"))
     check(not contains(mutated, expression), f"mutation undetected: {expression}")
-print(f"N04: {len(keys)} registrations, 6 probes, 3 invalid registries and {len(controls)} guard mutations")
+print(f"N04: {len(keys)} registrations, 6 probes, 3 invalid registries, 1 wrong binding and {len(controls)} guard mutations")
