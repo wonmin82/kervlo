@@ -428,6 +428,18 @@ def drain_worker(child):
     raise RuntimeError("live worker group after escalation")
 
 
+def confirm_group_exit(group):
+    # After reaping, only probe existence. A reused ID fails closed.
+    until = time.monotonic() + 2
+    while True:
+        try:
+            os.killpg(group, 0)
+        except ProcessLookupError:
+            return
+        require(time.monotonic() < until, "worker group disappearance not confirmed")
+        time.sleep(.05)
+
+
 def spawn(command, environment, work, store):
     deferred = False
 
@@ -457,13 +469,16 @@ def spawn(command, environment, work, store):
                     time.sleep(.2)
             drain_worker(child)
             status = child.wait(timeout=2)
+            confirm_group_exit(child.pid)
         except BaseException as error:
             store.reject()
             print(f"kervlo: worker cleanup unconfirmed, retaining scratch: {error}", file=sys.stderr)
+            if exited and child.returncode is None:
+                child.wait(timeout=2)
+            if exited and child.returncode:
+                raise subprocess.CalledProcessError(child.returncode, command) from error
             if deferred:
                 raise KeyboardInterrupt from error
-            if exited and (status := child.wait(timeout=2)):
-                raise subprocess.CalledProcessError(status, command) from error
             raise
         if deferred:
             raise KeyboardInterrupt

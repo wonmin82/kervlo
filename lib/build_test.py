@@ -198,10 +198,11 @@ def stop_child(child, selector, log):
         else:
             time.sleep(0.2)
     # The worker can have its own session. Escalation here cannot guarantee its cleanup.
-    with contextlib.suppress(ProcessLookupError):
-        os.killpg(child.pid, signal.SIGKILL)
-    with contextlib.suppress(subprocess.TimeoutExpired):
-        child.wait(timeout=OUTPUT_GRACE)
+    if child.poll() is None:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(child.pid, signal.SIGKILL)
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            child.wait(timeout=OUTPUT_GRACE)
     return RuntimeError("child shutdown or output drain timed out; worker cleanup may be incomplete")
 
 

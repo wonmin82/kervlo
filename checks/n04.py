@@ -215,7 +215,13 @@ sequence("kervlo", "build", "inspect_build(", "self.store.publish(")
 sequence("kervlo", "verify_builds", "store.record(", "inspect_build(")
 sequence("kervlo", "operate", "recipes.items()", "if not present:", "return 0", "store.active()", "store.builds()")
 sequence("kervlo", "spawn", "start_new_session=True", "os.WNOWAIT", "drain_worker(child)", "child.wait(",
-         "store.reject()", "CalledProcessError(status, command)")
+         "confirm_group_exit(child.pid)", "store.reject()", "CalledProcessError(child.returncode, command)")
+sequence("build_test", "stop_child", "while time.monotonic()", "if child.poll() is None:", "os.killpg(")
+sequence("kervlo", "confirm_group_exit", "os.killpg(group, 0)", "except ProcessLookupError:", "return")
+shutdown = function("build_test", "stop_child")
+signals = [n for n in ast.walk(shutdown) if isinstance(n, ast.Call) and ast.unparse(n.func) == "os.killpg"]
+check(len(signals) == 1 and any(isinstance(n, ast.If) and ast.unparse(n.test) == "child.poll() is None"
+      and not n.orelse and signals[0] in ast.walk(n) for n in shutdown.body), "reaped group signal")
 sequence("kervlo", "drain_worker", "signal.SIGTERM", "signal.SIGKILL", "worker_state(child)", "os.killpg(",
          "worker_state(child)", "raise RuntimeError")
 sequence("kervlo", "build", "detect_resources(", "parallelism(", "stage_settings(step.name, settings)",
