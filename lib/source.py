@@ -14,10 +14,14 @@ from urllib.parse import urlsplit
 
 
 def digest(path):
-    sha = hashlib.sha256()
     with path.open("rb") as stream:
-        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-            sha.update(chunk)
+        return stream_digest(stream)
+
+
+def stream_digest(stream):
+    sha = hashlib.sha256()
+    for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+        sha.update(chunk)
     return sha.hexdigest()
 
 

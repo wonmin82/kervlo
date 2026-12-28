@@ -22,7 +22,8 @@ from audit import (LLVM_TARGET_READELF, READELF_REQUIRED, Audit, check_readelf, 
 from build_diagnostics import ERRORS as DIAGNOSTIC_ERRORS, UNCHANGED, FailureDiagnostics, redact
 from build_test import run_build_test
 from gcc_tools import check_gcc_inputs, gcc_development
-from host_tools import (SYSTEM_PATH, capture_runtime, check_fingerprint, fingerprint, host_directory, host_file,
+from host_tools import (SYSTEM_PATH, capture_runtime, check_fingerprint, checked_tool_digest, fingerprint,
+                        host_directory, host_file,
                         openssl_directory, perl_version, probe, python_library,
                         runtime_context, verify_external)
 from removal import PRIVATE_NOTICE, clean, exact_build, release_history, remove_installations, select_exact
@@ -829,6 +830,7 @@ class Builder:
         verify_external(identity["external"], self.host)
 
     def check_inputs(self):
+        tool_cache = {}
         require(self.engine == engine_digests(ROOT), "engine changed after planning")
         for value in self.plan.values():
             build, identity = value.build, value.record()
@@ -840,7 +842,7 @@ class Builder:
                 require(digest(path) == expected, f"patch changed after planning: {path}")
             host = identity["host"]
             for tool, checksum in host.get("tool_digests", {}).items():
-                require(digest(host_file(Path(host["tools"][tool]), executable=True)) == checksum,
+                require(checked_tool_digest(Path(host["tools"][tool]), tool_cache) == checksum,
                         f"compiler tool changed after planning: {tool}")
 
     def execute(self, pending, prepared):

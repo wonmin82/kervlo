@@ -12,7 +12,7 @@ from collections import deque
 from contextlib import contextmanager
 from pathlib import Path
 
-from source import digest
+from source import digest, stream_digest
 from store import SYSTEM_TOOL_DIRS, require
 
 
@@ -122,6 +122,28 @@ def host_file(path, *, executable=False):
     if executable and not os.access(path, os.X_OK):
         raise host_path_error(resolved, info, "runtime/tool file", "host tool is not executable", path)
     return resolved
+
+
+def checked_tool_digest(path, cache):
+    """Reuse bytes only for a stable file during one input check. Validate every alias."""
+    def key(info):
+        return (info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_gid, info.st_nlink,
+                info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+    resolved = host_file(path, executable=True)
+    expected = key(resolved.lstat())
+    fd = os.open(resolved, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(fd)
+        check_host_permissions(resolved, info, selected=path)
+        require(key(info) == expected, f"tool replaced before hashing: {path}")
+        actual = cache.get(expected)
+        if actual is None:
+            actual = stream_digest(stream)
+        require(host_file(path, executable=True) == resolved and key(os.fstat(fd)) == expected
+                and key(resolved.lstat()) == expected, f"tool changed during input check: {path}")
+        cache[expected] = actual
+        return actual
 
 
 def host_directory(path):
