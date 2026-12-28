@@ -92,3 +92,13 @@ Reviewed head 3751693520d7045b662ddfd124ad259888141ff7, tree b339e55086c63b2534e
 | R08 P2 · AC03/50 | The editor accepted incompatible tools, probes or expectations. | Generate case variants from CONTRACTS, TOOLS and EXPECTED. Reject invalid mutations, including the correct output for a different example. |
 | R09 P2 · AC03/06 | Linux planning could overlook a missing macOS parent table in LLVM. | Inspect the complete raw path in recipe.decode. Remove parent tables in schema controls. |
 | R10 P2 · AC28 | Plans omitted expected artifacts for private packages and LLVM. | Check planner.artifacts for private paths, OpenMP library and header and optional llvm-lit. Text and JSON expose conditions only. Native existence and load checks remain separate. |
+
+## PR 19 second review
+
+Reviewed dfacb2d8a7ad70fb5d8dcb390f20d1db580a26f4, tree 8331d3320aa6de73ced921f21af52d9877269d34. Changes below are in ae494fa5a94b0b9194ddf506f78d9b8a240921af, tree a8ece5ffe16fdb1d9ed02e00a7b6737e51b73648. PASS with exit 0 for the reproduction block and `git diff --check dfacb2d8a7ad70fb5d8dcb390f20d1db580a26f4 HEAD` on that implementation. The host, supplemental Python versions, three example digests, 23 mutations and first review limitations remain unchanged.
+
+| Finding | Condition and correction | Review location and control |
+|---|---|---|
+| R06 residual P2 | Rechecking selected nodes of an isolated example would lose the example registry and reject valid inputs. | Catalog.recheck propagates the original registry choice. checks/n03.py checks the fresh constructor and selected input comparison. |
+| R10 residual P2 | Output expectations could contradict disabled library builds or omit required LLVM files. | recipe.validate_outputs checks merged settings including Expat, utf8proc and Zstandard definitions. planner.artifacts includes both libc++ inputs, libcxx.cfg and the Linux native CRT and Clang configuration paths. Compared against N02 6345c07 audit.check_libcxx, Audit.llvm_outputs, gcc_tools and llvm_profile.driver_configs. Static controls inspect option values and path construction. Actual installations remain unverified. |
+| R11 new P2 | The dependency visitor embedded a package-specific version condition in shared planning code. | recipe.DEPENDENCY_VERSIONS registers the Git requirement for libcurl 8.24.0. checks/n03.py checks generic lookup and comparison, the policy entry and absence of those constants in the visitor. |
