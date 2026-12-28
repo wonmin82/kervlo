@@ -233,7 +233,24 @@ for expression in ("resource.getrlimit(resource.RLIMIT_FSIZE)",
     check(contains(child, expression), expression)
     altered = ast.unparse(child).replace(ast.unparse(ast.parse(expression, mode="eval")), "False")
     check(not contains(ast.parse(altered), expression), "launcher mutation survived")
+sequence("test_native", "consumer", "rt.run([config, '--libs'])", "report ==", "'--vernum'", "flags += [search, library_flag]")
+sequence("test_probes_terminal", "terminal_env", "get('term', 'xterm')", "re.fullmatch(pattern, term)",
+         "if not wide:", "'longname'", "return env", "get('locale'")
+observer_tree = ast.parse(ast.literal_eval(assignment("test_probes_transfer", "VERIFY_OBSERVER")))
+for expression in ("os.path.samefile(provider, git)", "hashlib.sha256(payload + signature).hexdigest()",
+                   "subprocess.run([gpg, *args], input=payload)", "os.getppid() != parent"):
+    check(contains(observer_tree, expression), "missing verification observer check")
+sequence("test_probes_transfer", "repo_init", "expected = verify(client, ref)", "run_launcher(",
+         "verified_release(", "verify(checkout, ref) == expected", "'HEAD'")
 controls = [
+    ("test_probes_transfer", "verified_release", "(device, inode, digest_seen) != (repo.st_dev, repo.st_ino, expected)"),
+    ("test_probes_transfer", "verified_release", "session != sid or child is not None or exited or '--verify' not in event['argv']"),
+    ("test_probes_transfer", "verified_release", "exited or not finished or event['code'] != 0"),
+    ("test_probes_transfer", "repo_init", "verify(checkout, ref) == expected"),
+    ("test_native", "consumer", """report == f'-L{lib} -lcurl\\n'.encode()"""),
+    ("test_native", "consumer", """rt.run([config, '--vernum']).stdout == b'081800\\n'"""),
+    ("test_native", "consumer", "terminal_env(rt, wide=fixture == 'ncurses-wide')"),
+    ("test_probes_terminal", "terminal_env", "rt.equipment.get('term', 'xterm')"),
     ("test_probes", "ninja", "build((['one','two','final'],['two','one','final']), b'AB')"),
     ("test_probes", "ninja", "build(([],), b'AB')"),
     ("test_probes", "ninja", "build((['one','final'],), b'XB')"),

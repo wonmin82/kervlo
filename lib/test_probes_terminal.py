@@ -13,12 +13,20 @@ from test_runtime import Unavailable, Unsafe, check, guard
 from test_probes_transfer import endpoint, required, user_name
 
 
-def terminal_env(rt):
-    name = rt.equipment.get("locale", "en_US.UTF-8")
+def terminal_env(rt, *, wide=True):
     term = rt.equipment.get("term", "xterm")
-    if any(not isinstance(v, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.+-]{0,63}", v)
-           for v in (name, term)):
-        raise Unavailable("invalid locale or terminal name")
+    pattern = r"[A-Za-z0-9][A-Za-z0-9_.+-]{0,63}"
+    if not isinstance(term, str) or not re.fullmatch(pattern, term):
+        raise Unavailable("invalid terminal name")
+    if not wide:
+        env = {"TERM": term}
+        entry = rt.run([rt.host("tput"), "-T", term, "longname"], env=env, codes=range(256))
+        if entry.returncode:
+            raise Unavailable("terminal entry unavailable")
+        return env
+    name = rt.equipment.get("locale", "en_US.UTF-8")
+    if not isinstance(name, str) or not re.fullmatch(pattern, name):
+        raise Unavailable("invalid locale name")
     env = {"LANG": name, "LC_CTYPE": name, "TERM": term}
     command = [sys.executable, "-ISB", "-c",
                "import locale, sys; print(locale.setlocale(locale.LC_CTYPE, sys.argv[1])); "

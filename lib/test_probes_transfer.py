@@ -1,6 +1,7 @@
 """Restricted transfer fixtures. Only the operator can supply test endpoints."""
 
 import gzip
+import hashlib
 import ipaddress
 import json
 import os
@@ -341,21 +342,73 @@ def git_remote(rt):
         rt.record(clone_commit_match=True, fetch_commit_match=True)
 
 
-def verified_release(trace, tag):
-    """Match the launcher's Git verification call to its own successful exit."""
-    verifiers = set()
+# Git's start event may lack repository data. Observe the detached signature
+# and signed bytes at gpg.program while the invoking Git is still alive.
+VERIFY_OBSERVER = r"""
+import ctypes, hashlib, json, os, subprocess, sys
+from pathlib import Path
+
+git, gpg, proof, *args = sys.argv[1:]
+if "--verify" not in args or args[-1] != "-":
+    sys.exit(2)
+parent = os.getppid()
+if sys.platform == "darwin":
+    buf = ctypes.create_string_buffer(4096)
+    if ctypes.CDLL("/usr/lib/libproc.dylib").proc_pidpath(parent, buf, len(buf)) <= 0:
+        sys.exit(2)
+    provider = os.fsdecode(buf.value)
+else:
+    provider = f"/proc/{parent}/exe"
+if not os.path.samefile(provider, git):
+    sys.exit(2)
+env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_TRACE")}
+directory = subprocess.check_output([git, "rev-parse", "--absolute-git-dir"], env=env)
+repo = os.stat(os.fsdecode(directory.removesuffix(b"\n")))
+payload = sys.stdin.buffer.read()
+signature = Path(args[-2]).read_bytes()
+result = subprocess.run([gpg, *args], input=payload)
+if result.returncode or os.getppid() != parent:
+    sys.exit(2)
+with open(proof, "x") as stream:
+    json.dump([parent, repo.st_dev, repo.st_ino, hashlib.sha256(payload + signature).hexdigest()], stream)
+"""
+
+
+def verified_release(trace, tag, proof, checkout, expected, observer):
+    """Require one successful verification and reject contradictory sessions."""
+    pid, device, inode, digest_seen = json.loads(proof.read_bytes())
+    repo = checkout.stat()
+    if (device, inode, digest_seen) != (repo.st_dev, repo.st_ino, expected):
+        return False
+    session = child = None
+    finished = exited = False
     with trace.open("rb") as events:
         for line in events:
             event = json.loads(line)
-            sid = event["sid"]
-            if event["event"] == "start":
+            sid, kind = event["sid"], event["event"]
+            if kind == "start":
                 args = event["argv"][1:]
-                if (args and args[-1] in (tag, "refs/tags/" + tag)
-                        and args[:-1] in (["tag", "-v"], ["verify-tag"], ["verify-tag", "--raw"])):
-                    verifiers.add(sid)
-            elif event["event"] == "exit" and sid in verifiers:
-                return event.get("code") == 0
-    return False
+                if "verify-tag" in args or ("tag" in args and ("-v" in args or "--verify" in args)):
+                    if (session is not None or not sid.endswith(f"-P{pid:08x}")
+                            or args[-1] not in (tag, "refs/tags/" + tag)
+                            or args[:-1] not in (["tag", "-v"], ["verify-tag"], ["verify-tag", "--raw"])):
+                        return False
+                    session = sid
+            if kind == "child_start" and str(observer) in event["argv"]:
+                if session != sid or child is not None or exited or "--verify" not in event["argv"]:
+                    return False
+                child = event["child_id"]
+            if sid != session:
+                continue
+            if kind == "child_exit" and event["child_id"] == child:
+                if finished or event["code"] != 0:
+                    return False
+                finished = True
+            if kind == "exit":
+                if exited or not finished or event["code"] != 0:
+                    return False
+                exited = True
+    return exited
 
 
 def run_launcher(rt, argv, *, cwd=None, **options):
@@ -433,16 +486,28 @@ def repo_init(rt):
         check(b"[GNUPG:] VALIDSIG " + signer.encode() + b" " in result.stderr, "wrong release signer")
         head = rt.run([*args, "rev-parse", ref + "^{commit}"], env=env)
         check(head.stdout.strip() == commit.encode(), "signed tag points to wrong commit")
+        raw = rt.run([*args, "cat-file", "tag", ref], env=env).stdout
+        return hashlib.sha256(raw).hexdigest()
 
     ref = "refs/tags/" + tag
-    verify(client, ref)
+    expected = verify(client, ref)
+    proof = rt.work / "verification.json"
+    helper = tools / "observe.py"
+    observer = tools / "verify-release"
+    rt.pin_file(helper, VERIFY_OBSERVER.encode())
+    argv = [python, "-I", "-S", "-B", helper, git, isolated, proof]
+    wrapper = '#!/bin/sh\nexec ' + shlex.join(list(map(str, argv))) + ' "$@"\n'
+    rt.pin_file(observer, wrapper.encode(), executable=True)
     trace = rt.work / "git-events"
     run_launcher(rt, [launcher, "init", "--repo-url", client.as_uri(), "--repo-rev", tag,
             "--no-clone-bundle", "-u", manifest.as_uri(), "-b", "main"],
-           env={**env, "GIT_TRACE2_EVENT": str(trace)})
-    check(trace.is_file() and verified_release(trace, tag), "missing launcher release verification")
+           env={**env, "GIT_CONFIG_VALUE_3": str(observer), "GIT_TRACE2_EVENT": str(trace)})
     checkout = rt.work / ".repo/repo/.git"
-    verify(checkout, ref)
+    guard(checkout.resolve(strict=True) == checkout and checkout.is_dir(), "unsafe Repo checkout")
+    check(trace.is_file() and proof.is_file()
+          and verified_release(trace, tag, proof, checkout, expected, observer),
+          "missing or inconsistent launcher release verification")
+    check(verify(checkout, ref) == expected, "signed release object changed")
     final = rt.run([git, "--git-dir", checkout, "rev-parse", "HEAD"], env=env)
     check(final.stdout.strip() == commit.encode(), "final Repo checkout differs from release")
-    rt.record(managed_git=True, recorded_python=True, verified_tag=tag, commit_match=True, signer_match=True)
+    rt.record(managed_git=True, recorded_python=True, verified_tag=tag, signed_object_match=True, checkout_match=True, commit_match=True, signer_match=True)

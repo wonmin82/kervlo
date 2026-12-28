@@ -137,10 +137,8 @@ def consumer(rt):
         flags += ["-I", inc / "glib-2.0", "-I", lib / "glib-2.0/include"]
     if include.startswith("ncursesw/"):
         flags += ["-I", inc / "ncursesw", "-D_XOPEN_SOURCE_EXTENDED=1"]
-        env = {"TERM": "xterm"}
-        if fixture == "ncurses-wide":
-            from test_probes_terminal import terminal_env
-            env.update(terminal_env(rt))
+        from test_probes_terminal import terminal_env
+        env = terminal_env(rt, wide=fixture == "ncurses-wide")
     if fixture == "lua-embed":
         root = rt.prefix / "share/lua/5.5"
         env = {"EXPECTED_PATH": f"{root}/?.lua;{root}/?/init.lua",
@@ -149,17 +147,17 @@ def consumer(rt):
         env = transfer_environment(rt)
     if fixture == "curl-https":
         config = rt.command("curl-config")
-        libs = shlex.split(rt.run([config, "--libs"]).stdout.decode())
-        check(libs.count("-lcurl") == 1 and [v for v in libs if v.startswith("-L")] == [f"-L{lib}"],
-              "unexpected curl-config provider")
-        # Consume only the validated shared link arguments.
-        flags += [f"-L{lib}", "-lcurl"]
-        rt.record(curl_config=str(config), search=str(lib), requested="-lcurl")
+        report = rt.run([config, "--libs"]).stdout
+        check(report == f"-L{lib} -lcurl\n".encode(), "unexpected curl-config link report")
+        check(rt.run([config, "--vernum"]).stdout == b"081800\n", "unexpected curl-config version")
+        search, library_flag = report[:-1].decode().rsplit(" ", 1)
+        flags += [search, library_flag]
+        rt.record(curl_config=str(config), search=str(lib), requested=library_flag, version="081800")
     suffix = ".dylib" if rt.system == "Darwin" else ".so"
     libraries = [lib / ("lib" + name + ("" if name.endswith(".a") else suffix)) for name in names]
     for path in libraries:
         native_path(rt, path)
-    if fixture == "terminfo-lookup":
+    if fixture in ("terminfo-lookup", "ncurses-wide"):
         search = "/usr/share/terminfo:/lib/terminfo:/etc/terminfo"
         check(search.encode() + b"\0" in libraries[0].read_bytes(), "wrong terminfo search order")
         rt.record(terminfo_search=search, term=env["TERM"])
@@ -203,7 +201,7 @@ def consumer(rt):
             rt.defer(confirm_unlink)
         result = rt.run([program], env=env, codes=codes)
         if result.returncode == 77:
-            raise Unavailable("system terminfo unavailable")
+            check(False, "setupterm rejected available system entry")
         if fixture == "curl-https":
             digest = hashlib.sha256(result.stdout).hexdigest()
             check(digest == rt.equipment["sha256"], "wrong HTTPS body")
