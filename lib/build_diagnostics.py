@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tarfile
 import time
+from resources import stage_settings
 from pathlib import Path
 
 from audit import readelf_common, readelf_tool
@@ -313,7 +314,7 @@ class FailureDiagnostics:
             directory(path, private=True)
         require(same_directory(self.path, fd), "inherited diagnostic directory was replaced")
 
-    def step(self, phase, build=UNCHANGED, identity=None, env=None, *, settings=None):
+    def step(self, phase, build=UNCHANGED, identity=None, env=None, *, settings=None, stage=None):
         """Record the phase. A different build, or None for a common stage, discards the previous build context."""
         if self.fd is None:
             return
@@ -338,6 +339,8 @@ class FailureDiagnostics:
                                   ("compiler_target", "sdk", "sdk_version", "gcc_installation", "python_embed")
                                   if key in host})
             if settings:
+                if stage is not None:
+                    self.identity.setdefault("stages", []).append(stage_settings(stage, settings))
                 self.identity["jobs"] = {
                     "compile": settings.jobs, "link": settings.link_jobs, "nested": settings.nested_jobs,
                     "jobs_source": settings.jobs_source, "link_source": settings.link_source,

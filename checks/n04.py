@@ -218,7 +218,11 @@ sequence("kervlo", "spawn", "start_new_session=True", "os.WNOWAIT", "drain_worke
          "store.reject()", "CalledProcessError(status, command)")
 sequence("kervlo", "drain_worker", "signal.SIGTERM", "signal.SIGKILL", "worker_state(child)", "os.killpg(",
          "worker_state(child)", "raise RuntimeError")
+sequence("kervlo", "build", "detect_resources(", "parallelism(", "stage_settings(step.name, settings)",
+         "KERVLO_JOBS=", "stage=step.name", "self.provenance(", "self.run_stage(")
 controls = [
+    ("build_diagnostics", "step", "self.identity.setdefault('stages', []).append(stage_settings(stage, settings))"),
+    ("kervlo", "build", "stage_settings(step.name, settings)"),
     ("kervlo", "worker_state", "int(parent) == os.getpid() and int(group) == child.pid"),
     ("kervlo", "drain_worker", "worker_state(child) == (True, False)"),
     ("kervlo", "spawn", "store.reject()"),

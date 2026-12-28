@@ -40,7 +40,7 @@ from host_tools import (SYSTEM_PATH, capture_runtime, check_fingerprint, checked
                         runtime_context, verify_external)
 from llvm_profile import driver_configs, finish_stage
 from removal import PRIVATE_NOTICE, clean, exact_build, release_history, remove_installations, select_exact
-from resources import DEFAULT_LINK_JOBS, MAX_JOBS, detect_resources, parallelism, print_parallelism
+from resources import DEFAULT_LINK_JOBS, MAX_JOBS, detect_resources, parallelism, print_parallelism, stage_settings
 from rust_tools import RUST_TOOLS, check_cargo_config, rust_toolchain
 from source import archive, digest, engine_digests, extract, metadata, patch_path
 from store import (
@@ -496,12 +496,12 @@ class Progress:
         # Requested packages whose required builds were fully resolved. Others in needs are partly analyzed.
         self.analyzed = set()
 
-    def step(self, phase, build=UNCHANGED, identity=None, env=None, *, settings=None):
+    def step(self, phase, build=UNCHANGED, identity=None, env=None, *, settings=None, stage=None):
         self.phase = phase
         if build is not UNCHANGED:
             self.build = build
         if self.diagnostics is not None:
-            self.diagnostics.step(phase, build, identity, env, settings=settings)
+            self.diagnostics.step(phase, build, identity, env, settings=settings, stage=stage)
 
     def common(self, phase):
         """Record a step shared by the whole request. It has no current or failing build."""
@@ -966,13 +966,16 @@ class Builder:
             print(f"build {exact(build)} stage {step.name}", file=sys.stderr)
             resources = detect_resources(self.host["os"])
             settings = parallelism(resources, plan.policy, self.overrides)
-            print_parallelism("Build parallelism", settings, sys.stderr)
+            print_parallelism(f"Build parallelism ({step.name})", settings, sys.stderr)
+            if plan.recipe.profile == "llvm-bootstrap":
+                print("LLVM_STAGE " + json.dumps(stage_settings(step.name, settings), sort_keys=True),
+                      file=sys.stderr, flush=True)
             for message in resources.diagnostics:
                 print(f"    Note: {message}", file=sys.stderr)
             env.update(KERVLO_JOBS=str(settings.jobs), KERVLO_LINK_JOBS=str(settings.link_jobs))
             if settings.nested_jobs is not None:
                 env["CMAKE_BUILD_PARALLEL_LEVEL"] = str(settings.nested_jobs)
-            self.progress.step("worker_setup", build, identity, env, settings=settings)
+            self.progress.step("worker_setup", build, identity, env, settings=settings, stage=step.name)
             provenance = self.provenance(identity, tools, settings, rust)
             context = BuildContext(self.plan[build[0]], plan, step, paths, dependencies, tuple(runtime),
                                    freeze(env), freeze(tools), settings)
