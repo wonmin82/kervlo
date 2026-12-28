@@ -89,15 +89,12 @@ class Policy:
         require(not history.lost, "dedicated host permission lost")
         try:
             current = self.load()
-            require(current.identifier == self.identifier and self.now() < min(self.expires, current.expires),
-                    "dedicated test authorization changed or expired")
         except ValueError:
-            history.lost = True
-            for key in history.pending:
-                history.block(key, "dedicated host permission lost", phase, self.now())
+            history.lose_host(phase, self.now())
             raise
-        history.observe(current, phase)
-        return current
+        now = self.now()
+        history.observe(current, phase, now)
+        return current, now
 
     def selection(self, plan):
         handlers = registry()
@@ -185,7 +182,9 @@ class Permissions:
         self.pending = {case[:2]: case for case in plan.cases}
         self.blocked, self.reasons, self.first = set(), {}, {}
         self.lost = False
-        self.observe(policy, "planning")
+        self.host_expires = policy.expires
+        self.denials = set()
+        self.observe(policy, "planning", policy.now())
 
     def block(self, key, reason, phase, now, current=None):
         self.blocked.add(key)
@@ -201,9 +200,22 @@ class Permissions:
             self.first[key] = dict(reason=reason, phase=phase, checked=now, policy=self.policy.identifier,
                                    initial={g.scope: g.target for g in case[4]}, current=targets)
 
-    def observe(self, current, phase):
+    def lose_host(self, phase, now, current=None):
+        self.lost = True
+        for key in self.pending:
+            self.block(key, "dedicated host permission lost", phase, now, current)
+        if self.journal is not None:
+            self.journal.fail("dedicated host permission lost")
+
+    def check_host(self, current, phase, now):
+        if self.lost or current.identifier != self.policy.identifier or now >= self.host_expires:
+            self.lose_host(phase, now, current)
+            raise ValueError("dedicated host permission lost")
+
+    def observe(self, current, phase, now):
         policy = self.policy
-        now = policy.now()
+        self.host_expires = min(self.host_expires, current.expires)
+        self.check_host(current, phase, now)
         for key, case in self.pending.items():
             if key in self.blocked:
                 continue
@@ -216,14 +228,19 @@ class Permissions:
     def authorize(self, case, phase, remaining, *, bind=None):
         key = case[:2]
         policy = self.policy
+        def deny():
+            loss = self.first[key]
+            if key not in self.denials:
+                self.denials.add(key)
+                self.journal.emit("authorization", case, granted=False, **loss)
+            raise Denied(loss["reason"])
+
         try:
-            current = policy.check(phase)
-        except ValueError as error:
-            self.journal.fail("dedicated host permission lost")
-            self.journal.emit("authorization", case, policy=policy.identifier, phase=phase, checked=policy.now(),
-                              granted=False, reason=self.reasons[key])
-            raise Denied(self.reasons[key]) from error
-        now = policy.now()
+            current, now = policy.check(phase)
+        except ValueError:
+            deny()
+        if remaining <= 0:
+            raise TimeoutError("case deadline exceeded")
         event = {"policy": policy.identifier, "phase": phase, "checked": now,
                  "initial": [g.target for g in case[4]],
                  "current": [g.target for g in (current.grants.get((*key, s)) for s in case[3].scopes) if g]}
@@ -235,20 +252,20 @@ class Permissions:
                 result = intersect_permissions(case, current.grants, now, remaining, blocked=self.blocked)
         except ValueError as error:
             self.block(key, str(error), phase, now, current)
-            reason = self.reasons[key]
-            self.journal.emit("authorization", case, **event, granted=False, reason=reason)
-            raise Denied(reason) from error
+            deny()
         self.journal.emit("authorization", case, **event, granted=True)
         grants = result.permissions if bind else result[0]
-        expires = min(policy.expires, current.expires, *(grant.expires for grant in grants))
+        expires = min((grant.expires for grant in grants), default=self.host_expires)
 
         def check_expiry():
-            if policy.now() >= expires:
-                self.block(key, "authorization expired before use", phase, policy.now(), current)
-                reason = self.reasons[key]
-                self.journal.emit("authorization", case, **{**event, "checked": policy.now()},
-                                  granted=False, reason=reason)
-                raise Denied(reason)
+            checked = policy.now()
+            try:
+                self.check_host(current, phase, checked)
+            except ValueError:
+                deny()
+            if checked >= expires:
+                self.block(key, "authorization expired before use", phase, checked, current)
+                deny()
 
         check_expiry()
         if phase == "use":

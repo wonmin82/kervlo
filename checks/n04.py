@@ -113,7 +113,7 @@ sequence("test_runner", "run_tests", "dispatch(", "journal.reconcile(")
 sequence("test_install", "prepare", "test_plan(", "policy.watch(tests)", "Request(policy, tests")
 sequence("test_runner", "watch", "self.permissions = Permissions(plan, self)")
 sequence("build_test", "run_build_test", "request.policy.check")
-sequence("test_runner", "check", "self.load()", "history.observe(current, phase)", "return current")
+sequence("test_runner", "check", "self.load()", "history.observe(current, phase, now)", "return (current, now)")
 sequence("test_runner", "observe", "self.pending.items()", "intersect_permissions(", "self.block(")
 sequence("test_runner", "dispatch", "permissions = policy.permissions", "prepare_tools(", "for case in plan.cases", "run_case(", "permissions.pending.pop(")
 sequence("test_runner", "prepare_tools", "for name in plan.tools", "if name in primary", "installed.get(name)",
@@ -369,7 +369,7 @@ controls = [
     ("audit", "artifacts", "info.st_size > 68 and stream.read(8) == b'!<arch>\\n'"),
     ("audit", "artifacts", "relative in contract['optional'] and lookup(path) is None"),
     ("audit", "artifacts", "info.st_mode & 0o100 and os.access(path, os.X_OK)"),
-    ("test_runner", "check", "history.observe(current, phase)"),
+    ("test_runner", "check", "history.observe(current, phase, now)"),
     ("test_runner", "observe", "self.pending.items()"),
     ("test_runner", "authorize", "policy.check(phase)"),
     ("test_runner", "run_case", "permissions.first.get(case[:2])"),
@@ -419,7 +419,7 @@ controls = [
     ("build_test", "seal", "hashlib.file_digest(stream, 'sha256').digest() == log.digest.digest()"),
     ("build_test", "check_files", "info.st_size == stamp.st_size"),
     ("build_test", "install_child", "active is None and authorize"),
-    ("test_runner", "authorize", "policy.now() >= expires"),
+    ("test_runner", "authorize", "checked >= expires"),
     ("test_runner", "authorize", "result.permissions if bind else result[0]"),
     ("test_runtime", "close", "self.descendants.finish()"),
     ("test_runtime", "finish", "account_processes() <= self.baseline"),
@@ -510,3 +510,20 @@ contract("kervlo", "worker_state", "child.pid if leader_only else None", "None",
 contract("kervlo", "process_snapshot", "['-p', str(target)]", "['-ax']",
          lambda tree: matches_statement(tree.body[0], "selection = ['-ax'] if target is None else ['-p', str(target)]")
          and contains(tree, "[system_tool('ps'), *selection, '-o', 'uid=,pid=,ppid=,pgid=,stat=']"))
+contract("test_runner", "observe", "min(self.host_expires, current.expires)", "current.expires",
+         lambda tree: matches_statement(tree.body[1], "self.host_expires = min(self.host_expires, current.expires)")
+         and matches_statement(tree.body[2], "self.check_host(current, phase, now)"))
+contract("test_runner", "check_host", "now >= self.host_expires", "False",
+         lambda tree: branch_has(tree, "self.lost or current.identifier != self.policy.identifier or now >= self.host_expires",
+                                 "self.lose_host(phase, now, current)"))
+contract("test_runner", "lose_host", "self.pending:", "self.blocked:",
+         lambda tree: matches_statement(tree.body[0], "self.lost = True") and any(
+             isinstance(n, ast.For) and ast.unparse(n.iter) == "self.pending"
+             and contains(n, "self.block(key, 'dedicated host permission lost', phase, now, current)") for n in tree.body))
+contract("test_runner", "authorize", "self.check_host(current, phase, checked)", "pass",
+         lambda tree: any(isinstance(n, ast.FunctionDef) and n.name == "check_expiry"
+                          and matches_statement(n.body[0], "checked = policy.now()")
+                          and contains(n.body[1], "self.check_host(current, phase, checked)")
+                          and branch_has(n, "checked >= expires",
+                                         "self.block(key, 'authorization expired before use', phase, checked, current)")
+                          for n in tree.body))
