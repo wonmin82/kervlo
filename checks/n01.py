@@ -1,6 +1,7 @@
 """Source-only checks for the Bash integration window. Never import the product."""
 
 import ast
+from copy import deepcopy
 from pathlib import Path
 import re
 import subprocess
@@ -411,16 +412,128 @@ check(isinstance(archive.body[0], ast.With)
                    'transfer(url, stream, f"download {field}", "--max-time", "3600")')
       and len(calls(archive, "transfer")) == 1 and not calls(archive, "subprocess.run")
       and not calls(archive, "os.rename") and not calls(archive, "os.unlink"), "unguarded acquisition path")
+
+
+def only(nodes, reason):
+    found = list(nodes)
+    check(len(found) == 1, reason)
+    return found[0]
+
+
+def assigned(node, reason):
+    check(isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name), reason)
+    return node.targets[0].id
+
+
+def matches_block(nodes, *lines):
+    expected = ast.parse("\n".join(lines), feature_version=(3, 9)).body
+    return len(nodes) == len(expected) and all(ast.dump(a) == ast.dump(b) for a, b in zip(nodes, expected))
+
+
+def executable_body(node):
+    return node.body[1:] if ast.get_docstring(node, clean=False) is not None else node.body
+
+
+def check_verification(node):
+    label = "Store.verify_download: "
+    check(not node.decorator_list and len(node.args.args) == 5 and not node.args.posonlyargs,
+          label + "expected receiver, path, stream, file state and checksum")
+    receiver, path, stream, expected, pin = [arg.arg for arg in node.args.args]
+    body = executable_body(node)
+    check(not any(isinstance(n, ast.Return) for stmt in body[:-1] for n in ast.walk(stmt)),
+          label + "return before successful verification")
+    check(len(body) == 6, label + "expected six executable statements")
+    before, rewind, hashed, stable, mismatch, success = body
+    initial, actual, verified = [assigned(n, label + "expected simple file and digest bindings")
+                                 for n in (before, hashed, stable)]
+    check(len({receiver, path, stream, expected, pin, initial, actual, verified}) == 8,
+          label + "overlapping input and result bindings")
+    check(ast.dump(before.value) == expression(f"{receiver}.check_download({path}, {stream}, {expected})")
+          and matches_block([rewind], f"{stream}.seek(0)")
+          and ast.dump(hashed.value) == expression(f"stream_digest({stream})")
+          and ast.dump(stable.value) == expression(
+              f"{receiver}.check_download({path}, {stream}, {initial}, stable=True)"),
+          label + "expected stable file checks around the open-stream digest")
+    check(isinstance(mismatch, ast.If) and ast.dump(mismatch.test) == expression(f"{actual} != {pin}"),
+          label + "expected digest inequality against the supplied checksum")
+    check(len(mismatch.body) == 2 and not mismatch.orelse, label + "expected two mismatch exits")
+    cached, fresh = mismatch.body
+    check(isinstance(cached, ast.If) and ast.dump(cached.test) == expression(f"{path}.name == {pin}")
+          and not cached.orelse and len(cached.body) == 1, label + "expected cache mismatch branch")
+    for rejection in (cached.body[0], fresh):
+        check(isinstance(rejection, ast.Raise) and isinstance(rejection.exc, ast.Call)
+              and ast.dump(rejection.exc.func) == expression("ValueError"),
+              label + "both mismatch paths must raise ValueError")
+    check(matches_block([success], f"return {verified}"), label + "expected verified file state as sole return")
+
+
+def check_stream(node):
+    label = "download_stream: "
+    check([arg.arg for arg in node.args.args] == ["handle", "path", "mode"]
+          and len(node.decorator_list) == 1 and ast.dump(node.decorator_list[0]) == expression("contextlib.contextmanager"),
+          label + "expected a plain context manager for handle, path and mode")
+    body = executable_body(node)
+    check(len(body) == 2 and isinstance(body[1], ast.Try), label + "expected guarded stream lifetime")
+    setup, scope = body
+    original = assigned(setup, label + "expected primary error binding")
+    check(ast.dump(setup.value) == expression("None") and len(scope.body) == 1
+          and isinstance(scope.body[0], ast.With) and len(scope.body[0].items) == 1,
+          label + "expected a single open stream")
+    opened = scope.body[0]
+    item = opened.items[0]
+    check(ast.dump(item.context_expr) == expression("os.fdopen(handle, mode, buffering=0, closefd=False)")
+          and isinstance(item.optional_vars, ast.Name)
+          and matches_block(opened.body, f"yield {item.optional_vars.id}"), label + "yield the opened handle directly")
+    handler = only(scope.handlers, label + "expected one primary error handler")
+    check(isinstance(handler.type, ast.Name) and handler.type.id == "BaseException" and handler.name
+          and matches_block(handler.body, f"{original} = {handler.name}", "raise")
+          and not scope.orelse and not any(isinstance(n, ast.Return) for n in ast.walk(scope)),
+          label + "propagate the primary verification exception")
+    close = only(scope.finalbody, label + "expected descriptor cleanup")
+    check(isinstance(close, ast.Try) and matches_block(close.body, "os.close(handle)")
+          and not close.finalbody and not close.orelse and len(close.handlers) == 1
+          and statements(close.handlers[0], f"if {original} is None:\n    raise"),
+          label + "close the descriptor without suppressing verification")
+
+
+def check_hit(node):
+    label = "Store.download: "
+    hit = only((stmt for stmt in node.body if isinstance(stmt, ast.If)
+                and ast.dump(stmt.test) == expression("lookup(target, fd) is not None")),
+               label + "expected one direct cache hit branch")
+    check(len(hit.body) == 4 and not hit.orelse, label + "expected cache open, verification, yield and return")
+    opening, reading, result, end = hit.body
+    check(isinstance(opening, ast.With) and len(opening.items) == 1
+          and ast.dump(opening.items[0].context_expr) == expression("self.download_boundary(target)")
+          and opening.items[0].optional_vars is None and len(opening.body) == 2,
+          label + "expected a guarded cache open")
+    expected, handle = [assigned(n, label + "expected cache state and handle bindings") for n in opening.body]
+    check(matches_block(opening.body, f"{expected} = checked(target, stat.S_ISREG, private=True, fd=fd)",
+                        f"{handle} = os.open(target.name, os.O_RDONLY | flags, dir_fd=fd)"),
+          label + "open only the checked cache target for reading")
+    check(isinstance(reading, ast.With) and len(reading.items) == 1,
+          label + "cache verification requires exactly one context")
+    item = reading.items[0]
+    check(ast.dump(item.context_expr) == expression(f'download_stream({handle}, target, "rb")')
+          and isinstance(item.optional_vars, ast.Name), label + "bind the exact read-only download_stream")
+    stream = item.optional_vars.id
+    check(len({expected, handle, stream, "target", "checksum", "self", "fd", "flags"}) == 8
+          and matches_block(reading.body, f"self.verify_download(target, {stream}, {expected}, checksum)"),
+          label + "verify the bound cache stream with the original pin")
+    check(matches_block([result, end], "yield target, None", "return"),
+          label + "yield the verified cache target once and stop")
+
+
 download = function("store.download")
-hit = branch(download, "lookup(target, fd) is not None")
-check(contains(hit, 'checked(target, stat.S_ISREG, private=True, fd=fd)')
-      and contains(hit, "self.verify_download(target, stream, expected, checksum)")
-      and not calls(hit, "os.unlink") and isinstance(hit.body[-1], ast.Return), "verify and preserve cache hits")
+verify = function("store.verify_download")
+scoped_stream = function("store.download_stream")
+check_verification(verify)
+check_stream(scoped_stream)
+check_hit(download)
 check(statements(download, "self.guard_write()",
                  "handle = os.open(temporary.name, os.O_RDWR | os.O_CREAT | os.O_EXCL | flags, 0o600, dir_fd=fd)")
       and contains(download, "os.O_NOFOLLOW | os.O_NONBLOCK")
       and contains(function("store.download_stream"), "os.close(handle)"), "exclusive scoped temporary file")
-sequence("store.verify_download", "self.check_download", "stream.seek", "stream_digest", "self.check_download")
 requires("store.check_download", "same_entry(expected, current)", "same_entry(current, named)",
          "current.st_size == expected.st_size", "current.st_mtime_ns == expected.st_mtime_ns",
          "current.st_ctime_ns == expected.st_ctime_ns")
@@ -429,22 +542,53 @@ check(contains(function("store.check_download"), "self.download_boundary(path)")
                    "stat.S_ISREG, private=True)") and contains(function("store.download_boundary"), "self.guard_write()")
       and statements(function("store.download_boundary"), "self.reject()", "raise"),
       "descriptor and current entry must share the write boundary")
-transfer = next(n for n in ast.walk(download) if isinstance(n, ast.Try) and calls(n, "os.link"))
-receipt = next(n for n in transfer.body if isinstance(n, ast.Assign) and calls(n, "self.verify_download"))
-receipt_name = ast.unparse(receipt.targets[0])
-check(statements(transfer, f"{receipt_name} = self.verify_download(temporary, stream, initial, checksum)",
-                 "publication.enter_context(defer_download_interrupts())",
-                 f"self.check_download(temporary, stream, {receipt_name}, stable=True)",
-                 "os.link(temporary.name, target.name, src_dir_fd=fd, dst_dir_fd=fd, follow_symlinks=False)")
-      and not transfer.finalbody and not calls(transfer, "self.finish_download")
-      and calls(download, "self.finish_download")[0].lineno > transfer.end_lineno,
-      "publish without replacement and never repeat failure cleanup on success")
-check([ast.unparse(h.type) for h in transfer.handlers] == ["StoreBoundary", "BaseException"]
-      and not calls(transfer.handlers[0], "os.unlink") and isinstance(transfer.handlers[0].body[-1], ast.Raise)
-      and statements(transfer.handlers[1], "self.check_download(temporary, stream, initial)",
-                     "os.unlink(temporary.name, dir_fd=fd)")
-      and statements(transfer.handlers[1], "raise original from violation"),
-      "preserve rejection, cleanup identity and primary exception")
+
+
+def check_publication(node):
+    label = "Store.download: "
+    publication = only((n for n in node.body if isinstance(n, ast.With) and calls(n, "os.link")),
+                       label + "expected one direct publication scope")
+    check(len(publication.items) == 2 and len(publication.body) == 3 and publication is node.body[-1],
+          label + "expected stream, cancellation stack and separate finalization")
+    stream_item, stack_item = publication.items
+    check(ast.dump(stream_item.context_expr) == expression('download_stream(handle, temporary, "r+b")')
+          and ast.dump(stack_item.context_expr) == expression("contextlib.ExitStack()")
+          and isinstance(stream_item.optional_vars, ast.Name) and isinstance(stack_item.optional_vars, ast.Name),
+          label + "expected transfer stream and publication stack bindings")
+    stream, stack = stream_item.optional_vars.id, stack_item.optional_vars.id
+    anchor, transfer, finish = publication.body
+    check(isinstance(anchor, ast.With) and len(anchor.items) == 1
+          and ast.dump(anchor.items[0].context_expr) == expression("self.download_boundary(temporary)")
+          and matches_block(anchor.body, "initial = os.fstat(handle)"), label + "anchor the exclusive temporary file")
+    check(isinstance(transfer, ast.Try) and not transfer.finalbody and not transfer.orelse
+          and len(transfer.body) == 6 and len(transfer.handlers) == 2,
+          label + "expected verification and link before separate finalization")
+    receipt = assigned(transfer.body[2], label + "bind the verified file state")
+    check(len({stream, stack, receipt, "initial", "temporary", "checksum", "target", "fd", "self"}) == 9
+          and matches_block(transfer.body, f"self.check_download(temporary, {stream}, initial)",
+                            f"yield target, {stream}",
+                            f"{receipt} = self.verify_download(temporary, {stream}, initial, checksum)",
+                            f"{stack}.enter_context(defer_download_interrupts())",
+                            f"self.check_download(temporary, {stream}, {receipt}, stable=True)",
+                            "os.link(temporary.name, target.name, src_dir_fd=fd, dst_dir_fd=fd, follow_symlinks=False)")
+          and len(calls(node, "os.link")) == 1 and len(calls(node, "self.verify_download")) == 2
+          and len(calls(node, f"{stack}.enter_context")) == 1,
+          label + "require the transferred stream and checksum before the sole link")
+    rejected, failed = transfer.handlers
+    check(isinstance(rejected.type, ast.Name) and rejected.type.id == "StoreBoundary"
+          and not calls(rejected, "os.unlink") and matches_block(rejected.body[-1:], "raise")
+          and isinstance(failed.type, ast.Name) and failed.type.id == "BaseException"
+          and statements(failed, f"self.check_download(temporary, {stream}, initial)", "os.unlink(temporary.name, dir_fd=fd)")
+          and statements(failed, "raise original from violation") and matches_block(failed.body[-1:], "raise")
+          and len(calls(node, "os.unlink")) == 1, label + "preserve rejection, cleanup identity and primary exception")
+    check(isinstance(finish, ast.Try) and not finish.finalbody and not finish.orelse
+          and matches_block(finish.body, f"self.finish_download(temporary, target, {stream}, {receipt})")
+          and len(calls(node, "self.finish_download")) == 1 and finish.handlers
+          and all(matches_block(h.body[-1:], "raise") for h in finish.handlers),
+          label + "finish once within deferred cancellation outside failure cleanup")
+
+
+check_publication(download)
 requires("store.finish_download", "same_entry(verified, current)", "current.st_nlink == 2",
          "named.st_nlink == 2", "same_entry(current, named)")
 sequence("store.finish_download", "self.download_boundary", "os.fstat", "lookup", "os.unlink", "self.check_download")
@@ -473,28 +617,20 @@ print("R19 CMake and Meson variable keys and original argv")
 # Inspect the lifetime of the deferred signal handlers, not just the order of calls.
 defer = function("store.defer_download_interrupts")
 request = function("store.request")
-restore = next(n for n in defer.body if isinstance(n, ast.With))
-signals = next(n for n in restore.body if isinstance(n, ast.For))
-check(contains(restore.items[0], "contextlib.ExitStack()")
+restore = only((n for n in defer.body if isinstance(n, ast.With)),
+               "defer_download_interrupts: expected one restoration scope")
+signals = only((n for n in restore.body if isinstance(n, ast.For)),
+               "defer_download_interrupts: expected one signal loop")
+check(len(restore.items) == 1 and ast.dump(restore.items[0].context_expr) == expression("contextlib.ExitStack()")
+      and isinstance(restore.items[0].optional_vars, ast.Name) and restore.items[0].optional_vars.id == "restore"
       and ast.dump(signals.iter) == expression("(signal.SIGINT, signal.SIGTERM)")
-      and statements(signals, "restore.callback(signal.signal, signum, signal.getsignal(signum))",
-                     "signal.signal(signum, request)")
-      and statements(request, "nonlocal pending", "pending = True") and len(request.body) == 2
-      and isinstance(restore.body[-1].value, ast.Yield)
+      and matches_block(signals.body, "restore.callback(signal.signal, signum, signal.getsignal(signum))",
+                        "signal.signal(signum, request)")
+      and matches_block(request.body, "nonlocal pending", "pending = True")
+      and matches_block(restore.body[-1:], "yield")
       and defer.body[-1] is branch(defer, "pending")
-      and statements(defer.body[-1], "raise KeyboardInterrupt"), "restore before successful cancellation delivery")
-publication = next(n for n in ast.walk(download) if isinstance(n, ast.With) and transfer in n.body)
-finish = publication.body[-1]
-check(isinstance(finish, ast.Try) and publication.body[-2] is transfer
-      and any(contains(i, "contextlib.ExitStack()") and ast.unparse(i.optional_vars) == "publication"
-              for i in publication.items)
-      and isinstance(transfer.body[-1], ast.Expr) and calls(transfer.body[-1], "os.link")
-      and not transfer.orelse and len(calls(download, "publication.enter_context")) == 1
-      and len(finish.body) == 1 and isinstance(finish.body[0], ast.Expr)
-      and ast.dump(finish.body[0].value) == expression(
-          f"self.finish_download(temporary, target, stream, {receipt_name})")
-      and not calls(finish, "os.unlink") and all(isinstance(h.body[-1], ast.Raise) for h in finish.handlers)
-      and not finish.finalbody, "keep link and finalization in one scope outside repeated cleanup")
+      and statements(defer.body[-1], "raise KeyboardInterrupt"),
+      "defer_download_interrupts: restore before successful cancellation delivery")
 print("R20 deferred publication cancellation and restoration")
 
 paths = next(n for n in modules["build_test"].body if isinstance(n, ast.ClassDef) and n.name == "TestStorePaths")
@@ -571,43 +707,9 @@ check(contains(recipe_reader, '("url", "upstream", "provenance")')
       and contains(function("source.curl"), "https(url)"), "use field labels for recipe and record URL errors")
 print("R23 URL parser errors and field-only validation diagnostics")
 
-# Trace the open stream, digest result and caller-supplied pin through both success paths.
-verify = function("store.verify_download")
-_, path_arg, stream_arg, expected_arg, pin_arg = [a.arg for a in verify.args.args]
-before, rewind, hashed, stable, mismatch, success = verify.body
-check(all(isinstance(n, ast.Assign) and len(n.targets) == 1 and isinstance(n.targets[0], ast.Name)
-          for n in (before, hashed, stable)), "expected straight-line download verification")
-before_name, actual_name, stable_name = [n.targets[0].id for n in (before, hashed, stable)]
-check(ast.dump(before.value) == expression(f"self.check_download({path_arg}, {stream_arg}, {expected_arg})")
-      and ast.dump(rewind.value) == expression(f"{stream_arg}.seek(0)")
-      and ast.dump(hashed.value) == expression(f"stream_digest({stream_arg})")
-      and ast.dump(stable.value) == expression(
-          f"self.check_download({path_arg}, {stream_arg}, {before_name}, stable=True)")
-      and len({actual_name, pin_arg, stable_name}) == 3
-      and mismatch is branch(verify, f"{actual_name} != {pin_arg}")
-      and len(mismatch.body) == 2 and not mismatch.orelse
-      and mismatch.body[0] is branch(mismatch, f"{path_arg}.name == {pin_arg}")
-      and all(isinstance(n, ast.Raise) and isinstance(n.exc, ast.Call) and ast.unparse(n.exc.func) == "ValueError"
-              for n in (mismatch.body[0].body[0], mismatch.body[-1]))
-      and isinstance(success, ast.Return) and ast.dump(success.value) == expression(stable_name)
-      and sum(isinstance(n, ast.Return) for n in ast.walk(verify)) == 1,
-      "reject the actual open-stream digest mismatch before the only verified return")
-hit_open, hit_stream, hit_yield, hit_end = hit.body
-check(hit in download.body and isinstance(hit_open, ast.With)
-      and statements(hit_open, "handle = os.open(target.name, os.O_RDONLY | flags, dir_fd=fd)")
-      and isinstance(hit_stream, ast.With) and contains(hit_stream.items[0], 'download_stream(handle, target, "rb")')
-      and len(hit_stream.body) == 1 and isinstance(hit_stream.body[0], ast.Expr)
-      and ast.dump(hit_stream.body[0].value) == expression("self.verify_download(target, stream, expected, checksum)")
-      and isinstance(hit_yield.value, ast.Yield) and ast.dump(hit_yield.value.value) == expression("(target, None)")
-      and isinstance(hit_end, ast.Return)
-      and all(not calls(hit, op) for op in ("os.link", "os.rename", "os.replace", "os.unlink"))
-      and len(calls(download, "os.link")) == 1 and len(calls(download, "self.verify_download")) == 2
-      and contains(publication.items[0], 'download_stream(handle, temporary, "r+b")')
-      and statements(transfer, "yield target, stream", ast.unparse(receipt))
-      and isinstance(transfer.handlers[-1].body[-1], ast.Raise),
-      "verified hit before yield and verified transfer before the sole publication")
 pair = function("store.finish_download")
-pair_check = next(n for n in ast.walk(pair) if isinstance(n, ast.For))
+pair_check = only((n for n in ast.walk(pair) if isinstance(n, ast.For)),
+                  "Store.finish_download: expected one pair check")
 check(ast.dump(pair_check.iter) == expression("(target, temporary)") and contains(pair_check, "lookup(path, fd)")
       and contains(pair_check, "named.st_nlink == 2") and contains(pair_check, "same_entry(current, named)")
       and statements(pair, "os.unlink(temporary.name, dir_fd=fd)")
@@ -615,16 +717,21 @@ check(ast.dump(pair_check.iter) == expression("(target, temporary)") and contain
       and contains(branch(function("store.entry_policy"), "kind is stat.S_ISREG"), "info.st_nlink == 1"),
       "the exact verified pair must return to a single final link")
 # Match the declared suffix width and alphabet to the cleanup pattern without evaluating a generator.
-part = calls(download, "target.with_name")[0].args[0]
+part_call = only(calls(download, "target.with_name"), "Store.download: expected one temporary name")
+part = only(part_call.args, "Store.download: expected one name argument")
 cleanup = branch(function("removal.cleanup_plan"), "not managed")
-managed = next(n for n in ast.walk(function("removal.cleanup_plan")) if isinstance(n, ast.Assign)
-               and ast.unparse(n.targets[0]) == "managed" and calls(n, "matches"))
-check(isinstance(part, ast.BinOp) and isinstance(part.op, ast.Add) and part.left.value == ".part-"
+managed = only((n for n in ast.walk(function("removal.cleanup_plan")) if isinstance(n, ast.Assign)
+                and len(n.targets) == 1 and ast.unparse(n.targets[0]) == "managed" and calls(n, "matches")),
+               "removal.cleanup_plan: expected download recognition rule")
+check(isinstance(part, ast.BinOp) and isinstance(part.op, ast.Add)
+      and isinstance(part.left, ast.Constant) and part.left.value == ".part-"
       and isinstance(part.right, ast.Subscript) and isinstance(part.right.slice, ast.Slice)
-      and part.right.slice.lower is None and part.right.slice.step is None and part.right.value.attr == "hex"
-      and part.right.slice.upper.value == 8
+      and part.right.slice.lower is None and part.right.slice.step is None
+      and isinstance(part.right.value, ast.Attribute) and part.right.value.attr == "hex"
+      and isinstance(part.right.slice.upper, ast.Constant) and part.right.slice.upper.value == 8
       and ast.dump(managed.value) == expression(r'matches(ID, item.name) or re.fullmatch(r"\.part-[a-z0-9_]{8}", item.name)')
-      and statements(cleanup, "preserved.append(item)", "continue"), "temporary names must match cleanup policy")
+      and statements(cleanup, "preserved.append(item)", "continue"),
+      "Store.download: temporary names must match cleanup policy")
 print("R24 open-stream checksum rejection, publication gates and cleanup names")
 
 
@@ -728,3 +835,63 @@ check(not any(isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and 
       and len(calls(function("kervlo.update_packages"), "planned.record")) == 1,
       "R30 check every live input against captured expectations and share each root export read")
 print("R30 immutable planned pins and live input checks")
+
+# Exercise the same inspectors against private AST copies. Only an exact check failure counts.
+def expect_rejection(inspect, changed, reason):
+    try:
+        inspect(changed)
+    except SystemExit as error:
+        check(error.code == reason, f"unexpected checker rejection for {reason}: {error.code}")
+    else:
+        check(False, f"checker accepted invalid input: {reason}")
+
+
+documented = deepcopy(verify)
+documented.body = [ast.Expr(value=ast.Constant(value="Verify the supplied pin.")), *executable_body(documented)]
+check_verification(documented)
+changed = deepcopy(download)
+cached = branch(changed, "lookup(target, fd) is not None")
+cached.body[1].items.append(ast.withitem(context_expr=ast.parse("contextlib.suppress(ValueError)", mode="eval").body))
+expect_rejection(check_hit, changed, "Store.download: cache verification requires exactly one context")
+changed = deepcopy(download)
+cached = branch(changed, "lookup(target, fd) is not None")
+item = cached.body[1].items[0]
+item.context_expr = ast.Call(func=ast.Name(id="wrapper", ctx=ast.Load()), args=[item.context_expr], keywords=[])
+expect_rejection(check_hit, changed, "Store.download: bind the exact read-only download_stream")
+changed = deepcopy(download)
+cached = branch(changed, "lookup(target, fd) is not None")
+cached.body[1].items[0].optional_vars.id += "_other"
+expect_rejection(check_hit, changed, "Store.download: verify the bound cache stream with the original pin")
+changed = deepcopy(scoped_stream)
+executable_body(changed)[1].handlers[0].body[-1] = ast.Pass()
+expect_rejection(check_stream, changed, "download_stream: propagate the primary verification exception")
+changed = deepcopy(download)
+publication = only((n for n in changed.body if isinstance(n, ast.With) and calls(n, "os.link")),
+                   "Store.download: missing transfer contrast")
+publication.body[1].body[2].value = ast.Constant(value=None)
+expect_rejection(check_publication, changed, "Store.download: require the transferred stream and checksum before the sole link")
+print("R25 single cache context, bound stream and exception propagation")
+
+changed = deepcopy(verify)
+changed.body.insert(0, ast.Return(value=None))
+expect_rejection(check_verification, changed, "Store.verify_download: return before successful verification")
+for index, replacement, reason in (
+        (4, ast.Pass(), "expected digest inequality against the supplied checksum"),
+        (2, ast.Pass(), "expected simple file and digest bindings"),
+        (1, ast.Pass(), "expected stable file checks around the open-stream digest")):
+    changed = deepcopy(verify)
+    executable_body(changed)[index] = replacement
+    expect_rejection(check_verification, changed, "Store.verify_download: " + reason)
+for cached_case in (True, False):
+    changed = deepcopy(verify)
+    exits = executable_body(changed)[4].body
+    if cached_case:
+        exits[0].body[0] = ast.Pass()
+    else:
+        exits[1] = ast.Pass()
+    expect_rejection(check_verification, changed, "Store.verify_download: both mismatch paths must raise ValueError")
+for extra in (ast.Pass(), ast.Expr(value=ast.Constant(value="not a docstring"))):
+    changed = deepcopy(documented)
+    changed.body.insert(1, extra)
+    expect_rejection(check_verification, changed, "Store.verify_download: expected six executable statements")
+print("R27 leading documentation accepted and malformed verification rejected with specific reasons")
