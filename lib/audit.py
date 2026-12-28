@@ -996,9 +996,10 @@ class Audit:
             print(f"LLVM private bin/llvm-lit present: {present}", file=sys.stderr)
         self.subject = (None, "package_inspection")
 
-    def inspect(self, image, forbidden, exports, *, diagnostics=False):
+    def inspect(self, image, forbidden, exports, contract, *, diagnostics=False):
         try:
             self.inspect_files(image, forbidden, exports, diagnostics=diagnostics)
+            self.artifacts(image, contract)
             if self.policy.llvm:
                 self.llvm_outputs(image, exports, diagnostics=diagnostics)
         except CommonError as error:

@@ -271,6 +271,7 @@ sequence("test_probes_transfer", "repo_init", "expected = verify(client, ref)", 
 sequence("audit", "inspection_command", "audit_checkpoint('tool wait')", "child.communicate(", "finally:",
          "child.poll() is None", "child.kill()", "child.wait(")
 sequence("test_runtime", "start", "while not selector.select(", "if not cleanup:", "self.checkpoint()", "self.check_expiry()")
+sequence("audit", "inspect", "try:", "self.inspect_files(", "self.artifacts(", "except CommonError", "raise AuditFailure(")
 controls = [
     ("audit", "inspection_command", "child.communicate(timeout=0.2)"),
     ("audit", "inspection_command", "audit_checkpoint('tool wait')"),
@@ -306,7 +307,8 @@ controls = [
     ("kervlo", "drain_worker", "worker_state(child) == (True, False)"),
     ("kervlo", "spawn", "store.reject()"),
     ("kervlo", "inspect_build", "artifact_contract(audit.package, declared, audit.os, audit.arch, audit.policy.llvm)"),
-    ("kervlo", "inspect_build", "audit.artifacts(image, contract)"),
+    ("kervlo", "inspect_build", "audit.inspect(image, forbidden_build_roots(store), declared, contract, diagnostics=diagnostics)"),
+    ("audit", "inspect", "self.artifacts(image, contract)"),
     ("audit", "artifacts", "confined(path, image)"),
     ("audit", "artifacts", "checked(target, stat.S_ISREG)"),
     ("audit", "artifacts", "target.parent == image / 'lib'"),

@@ -1183,8 +1183,7 @@ def forbidden_build_roots(store):
 def inspect_build(audit, image, store, declared, *, diagnostics=False, failure=None):
     try:
         contract = artifact_contract(audit.package, declared, audit.os, audit.arch, audit.policy.llvm)
-        audit.inspect(image, forbidden_build_roots(store), declared, diagnostics=diagnostics)
-        audit.artifacts(image, contract)
+        audit.inspect(image, forbidden_build_roots(store), declared, contract, diagnostics=diagnostics)
     except DIAGNOSTIC_ERRORS as error:
         if failure is not None:
             failure.note_audit(audit, image, error)
