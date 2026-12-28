@@ -348,7 +348,7 @@ def check_updates(recipes):
     failed = False
     for name, package in recipes.items():
         try:
-            data = metadata(package["upstream"])
+            data = metadata(package["upstream"], name)
             if package["upstream"].startswith(("https://api.github.com/", "https://gitlab.gnome.org/api/")):
                 release = json.loads(data)
                 if isinstance(release, dict):
@@ -888,7 +888,8 @@ class Builder:
         prefix = self.store.prefix(build)
         self.store.guard_write()
         directory(prefix.parent, True, private=True)
-        inputs = [archive(self.store, url, sha) for url, sha in identity["source"]]
+        inputs = [archive(self.store, url, sha, f"{build[0]}.source[{index}]")
+                  for index, (url, sha) in enumerate(identity["source"])]
 
         def verify_published():
             # Staging checks cannot establish the integrity of a published build.

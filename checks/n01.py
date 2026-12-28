@@ -401,13 +401,15 @@ check(contains(prepare, 'root / "downloads"') and contains(prepare, "self.downlo
       "pin one scoped downloads directory")
 requires("store.structure", "same_entry(pinned, named)", "same_entry(named, os.fstat(downloads_fd))")
 check(contains(branch(structure, "self._downloads is not None"), 'directory(self.cache / "downloads", private=True)')
-      and contains(function("kervlo.install"), '[archive(self.store, url, sha) for url, sha in identity["source"]]'),
+      and contains(function("kervlo.install"), '[archive(self.store, url, sha, f"{build[0]}.source[{index}]") '
+                   'for index, (url, sha) in enumerate(identity["source"])]'),
       "recheck the named directory and acquire every source through the store")
 archive = function("source.archive")
 check(isinstance(archive.body[0], ast.With)
       and contains(archive.body[0].items[0], "store.download(checksum)")
       and contains(branch(archive, "stream is not None"),
-                   'subprocess.run(curl(url, "--max-time", "3600"), stdout=stream, check=True)')
+                   'transfer(url, stream, f"download {field}", "--max-time", "3600")')
+      and len(calls(archive, "transfer")) == 1 and not calls(archive, "subprocess.run")
       and not calls(archive, "os.rename") and not calls(archive, "os.unlink"), "unguarded acquisition path")
 download = function("store.download")
 hit = branch(download, "lookup(target, fd) is not None")
@@ -671,3 +673,30 @@ check(contains(same_root, 'require(snapshot[2] == stamp, "store markers changed 
                    'write_stdout(shellenv(mode_safe_home()).encode("ascii"))'),
       "R29 reject changed markers on the same inode before shell output")
 print("R29 bounded shellenv retries and immediate marker rejection")
+
+transport = function("source.transfer")
+launch = next(n for n in transport.body if isinstance(n, ast.Try))
+metadata = function("source.metadata")
+check(contains(function("kervlo.check_updates"), 'metadata(package["upstream"], name)')
+      and statements(metadata, 'transfer(url, output, f"metadata {name}.upstream", "--max-time", "40", '
+                     '"--max-filesize", "1048576")', "output.seek(0)", "data = output.read(1048577)")
+      and not calls(metadata, "subprocess.run") and contains(metadata, 'data.decode("utf-8")')
+      and statements(transport, "command = curl(url, *limits)")
+      and len(calls(transport, "subprocess.run")) == 1
+      and statements(launch, "status = subprocess.run(command, stdout=output, stderr=subprocess.DEVNULL, "
+                     "check=False).returncode")
+      and statements(function("source.curl"), 'return ["curl", "-q", "--fail", "--silent", "--show-error", '
+                     '"--location", "--proto", "=https", "--proto-redir", "=https", "--tlsv1.2", '
+                     '"--max-redirs", "5", "--connect-timeout", "20", *args, "--", https(url)]'),
+      "R26 transfer limits, original argv and isolated curl stderr")
+check(len(launch.handlers) == 1 and ast.dump(launch.handlers[0].type) ==
+      expression("(OSError, ValueError, subprocess.SubprocessError)")
+      and len(launch.handlers[0].body) == 1 and isinstance(launch.handlers[0].body[0], ast.Pass)
+      and launch.orelse[0] is branch(transport, "status")
+      and statements(launch.orelse[0], 'raise subprocess.CalledProcessError(status, f"curl {operation}")')
+      and statements(transport, 'raise OSError(f"could not run curl for {operation}")')
+      and isinstance(transport.body[-1], ast.Raise)
+      and contains(function("kervlo.report_failure"), "error.returncode")
+      and contains(save, 'getattr(error, "returncode", 130 if interrupted else 1)'),
+      "R26 safe failure identifiers, detached launch errors and actual curl status")
+print("R26 shared transport and safe failure reporting")

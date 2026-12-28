@@ -99,21 +99,39 @@ def curl(url, *args):
             "--max-redirs", "5", "--connect-timeout", "20", *args, "--", https(url)]
 
 
-def metadata(url):
-    args = curl(url, "--max-time", "40", "--max-filesize", "1048576")
+def transfer(url, output, operation, *limits):
+    """Only the caller's package and field label may reach logs, never curl's argv or stderr."""
+    command = curl(url, *limits)
+    try:
+        status = subprocess.run(command, stdout=output, stderr=subprocess.DEVNULL, check=False).returncode
+    except (OSError, ValueError, subprocess.SubprocessError):
+        # Discard any launch exception before constructing a public error.
+        pass
+    else:
+        if status:
+            raise subprocess.CalledProcessError(status, f"curl {operation}")
+        return
+    raise OSError(f"could not run curl for {operation}")
+
+
+def metadata(url, name):
     with tempfile.TemporaryFile() as output:
-        subprocess.run(args, stdout=output, check=True)
+        transfer(url, output, f"metadata {name}.upstream", "--max-time", "40", "--max-filesize", "1048576")
         output.seek(0)
         data = output.read(1048577)
     if len(data) > 1048576:
         raise ValueError("upstream metadata exceeds 1 MiB")
-    return data.decode("utf-8")
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        pass
+    raise ValueError(f"{name}.upstream: invalid UTF-8 metadata")
 
 
-def archive(store, url, checksum):
+def archive(store, url, checksum, field):
     with store.download(checksum) as (target, stream):
         if stream is not None:
-            subprocess.run(curl(url, "--max-time", "3600"), stdout=stream, check=True)
+            transfer(url, stream, f"download {field}", "--max-time", "3600")
     return target
 
 
