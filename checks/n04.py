@@ -475,7 +475,7 @@ def contract(module, method, before, after, predicate):
 
 
 def branch_has(tree, test, statement):
-    return any(isinstance(n, ast.If) and ast.unparse(n.test) == test
+    return any(isinstance(n, ast.If) and ast.dump(n.test) == ast.dump(ast.parse(test, mode="eval").body)
                and any(matches_statement(s, statement) for s in n.body) for n in ast.walk(tree))
 
 
@@ -514,12 +514,19 @@ contract("kervlo", "worker_state", "child.pid if leader_only else None", "None",
 contract("kervlo", "process_snapshot", "['-p', str(target)]", "['-ax']",
          lambda tree: matches_statement(tree.body[0], "selection = ['-ax'] if target is None else ['-p', str(target)]")
          and contains(tree, "[system_tool('ps'), *selection, '-o', 'uid=,pid=,ppid=,pgid=,stat=']"))
-contract("test_runner", "observe", "min(self.host_expires, current.expires)", "current.expires",
-         lambda tree: matches_statement(tree.body[1], "self.host_expires = min(self.host_expires, current.expires)")
-         and matches_statement(tree.body[2], "self.check_host(current, phase, now)"))
-contract("test_runner", "check_host", "now >= self.host_expires", "False",
-         lambda tree: branch_has(tree, "self.lost or current.identifier != self.policy.identifier or now >= self.host_expires",
-                                 "self.lose_host(phase, now, current)"))
+def timely_renewal(tree):
+    return (matches_statement(tree.body[1], "self.check_host(current, phase, now)")
+            and matches_statement(tree.body[2], "self.host_expires = min(policy.expires, current.expires)"))
+
+
+for replacement in ("min(self.host_expires, current.expires)", "current.expires"):
+    contract("test_runner", "observe", "min(policy.expires, current.expires)", replacement, timely_renewal)
+contract("test_runner", "observe", "self.check_host(current, phase, now)", "pass", timely_renewal)
+for deadline in ("self.host_expires", "current.expires"):
+    contract("test_runner", "check_host", f"now >= {deadline}", f"now > {deadline}",
+             lambda tree: branch_has(tree, "self.lost or current.identifier != self.policy.identifier "
+                                     "or now >= self.host_expires or now >= current.expires",
+                                     "self.lose_host(phase, now, current)"))
 contract("test_runner", "lose_host", "self.pending:", "self.blocked:",
          lambda tree: matches_statement(tree.body[0], "self.lost = True") and any(
              isinstance(n, ast.For) and ast.unparse(n.iter) == "self.pending"

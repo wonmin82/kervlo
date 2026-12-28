@@ -209,14 +209,15 @@ class Permissions:
             self.journal.fail("dedicated host permission lost")
 
     def check_host(self, current, phase, now):
-        if self.lost or current.identifier != self.policy.identifier or now >= self.host_expires:
+        if self.lost or current.identifier != self.policy.identifier or now >= self.host_expires or now >= current.expires:
             self.lose_host(phase, now, current)
             raise ValueError("dedicated host permission lost")
 
     def observe(self, current, phase, now):
         policy = self.policy
-        self.host_expires = min(self.host_expires, current.expires)
+        # Only a still-live authorization can be renewed.
         self.check_host(current, phase, now)
+        self.host_expires = min(policy.expires, current.expires)
         for key, case in self.pending.items():
             if key in self.blocked:
                 continue
@@ -245,7 +246,7 @@ class Permissions:
             deny()
         if remaining <= 0:
             raise TimeoutError("case deadline exceeded")
-        # A renewed policy cannot postpone the next running-resource check.
+        # Schedule within both the case budget and the current host authorization.
         remaining = min(remaining, self.host_expires - now)
         event = {"policy": policy.identifier, "phase": phase, "checked": now,
                  "initial": [g.target for g in case[4]],

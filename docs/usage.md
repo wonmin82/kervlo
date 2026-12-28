@@ -471,7 +471,7 @@ Use an optional per-case `equipment` object containing strings and integers only
 
 Terminal checks read one compiled entry in `/usr/share/terminfo`, `/lib/terminfo`, then `/etc/terminfo` order. The probe supports character and hexadecimal leaf directories and 16-bit or 32-bit little-endian terminfo numbers. It checks positive columns and cursor addressing for lookup, or a clear-screen string for wide and interactive cases. Missing capabilities in the first entry, ambiguous layouts, hashed databases and unsupported formats are unavailable. Unsafe paths fail. No host fallback or search override is used. An inaccessible entry is unavailable. The managed ncurses probes compare the selected capability bytes and, for lookup, the unadjusted column count. A rejection or mismatch fails the case.
 
-The earliest observed dedicated host expiry applies to all pending cases, including during approval logging and resource setup. Restoring the policy cannot undo a loss. Individual grant expiry blocks only that case.
+A same-identity renewal observed strictly before the previous host deadline can extend it up to the original plan expiry. Reaching the deadline, including during approval logging or resource setup, blocks all pending cases. Restoring the policy cannot undo a loss. Individual grant expiry blocks only that case.
 
 Each installation child reports worker cleanup separately from input integrity and build counts. An unconfirmed cleanup or invalid child message stops new primary installations, auxiliary work and cases. The parent retains the observed exit and evidence. An ordinary build failure with confirmed cleanup allows independent work to continue. A successful receipt requires affirmative cleanup evidence.
 
