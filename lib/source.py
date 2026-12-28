@@ -21,6 +21,11 @@ def digest(path):
     return sha.hexdigest()
 
 
+def valid_input_path(key):
+    return (isinstance(key, str) and all(part not in (".", "..") and re.fullmatch(r"[A-Za-z0-9_+.-]+", part)
+                                         for part in key.split("/")))
+
+
 def engine_digests(root):
     """Hash the complete executable tree, including unused policies and fixture data."""
     if root.resolve(strict=True) != root:
@@ -35,6 +40,8 @@ def engine_digests(root):
         if path.name in ("__pycache__", ".pytest_cache", ".mypy_cache", ".DS_Store", "docs", ".vscode") or (
                 path.name.endswith((".pyc", ".pyo", "~", ".swp", ".tmp", ".md", ".rst", ".schema.json"))):
             return
+        if not valid_input_path(relative):
+            raise ValueError(f"invalid engine input path: {relative!r}")
         if stat.S_ISDIR(info.st_mode):
             for child in path.iterdir():
                 collect(child)

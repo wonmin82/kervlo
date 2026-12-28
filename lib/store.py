@@ -13,7 +13,7 @@ import tempfile
 import uuid
 from pathlib import Path
 
-from source import digest, https
+from source import digest, https, valid_input_path
 
 
 NAME = re.compile(r"[a-z][a-z0-9-]{0,47}\Z")
@@ -328,8 +328,7 @@ def validate_identity(identity):
     for field in ("engine", "patches"):
         values = identity[field]
         require(isinstance(values, dict) and all(
-            re.fullmatch(r"[A-Za-z0-9_+.-]+(?:/[A-Za-z0-9_+.-]+)*", key)
-            and not {"..", "."}.intersection(key.split("/")) and matches(ID, value)
+            valid_input_path(key) and matches(ID, value)
             for key, value in values.items()), f"invalid {field} digests")
     require({"bin/kervlo", "lib/kervlo.py"} <= identity["engine"].keys()
             and matches(ID, identity["recipe"]) and identity["signature"] is None
