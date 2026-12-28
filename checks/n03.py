@@ -325,7 +325,20 @@ for name, feature in (("pcre2", "jit"), ("mc", "vfs-sftp"), ("tmux", "utf8proc")
     original = Path("packages", name + ".sh").read_text()
     check(f"--enable-{feature}" in original and f"--disable-{feature}" not in original,
           f"R15 {name} feature baseline")
+includes("recipe", "validate_outputs", "REQUIRED_WITH.get(name, ())",
+         'option in configure.get("with", {}) and option not in configure.get("without", ())')
+selectors = literal("recipe", "REQUIRED_WITH")
+check(set(selectors["libssh2"]) == set(examples["libssh2"]["build"]["configure"]["with"])
+      and set(selectors["wget"]) == {"ssl", "libssl-prefix"}
+      and set(selectors["mc"]) == {"screen", "search-engine"}, "R15 required provider selectors")
+for key, kind in (("ssl", "openssl"), ("crypto", "openssl"), ("libssl-prefix", "sslref"),
+                  ("libz-prefix", "zref"), ("libz", "true")):
+    check(tables["with"][key] == kind, f"R15 untyped {key}")
+check(tables["sslref"] == {"dependency!": "openssl"} and tables["zref"] == {"dependency!": "zlib"},
+      "R15 prefix provider identity")
 outputs = literal("recipe", "OUTPUT_DEFINES")
+check(outputs["cppcheck"].get("HAVE_RULES") is True and outputs["cppcheck"].get("BUILD_CLI") is True,
+      "R15 Cppcheck case prerequisites")
 check(outputs["expat"]["EXPAT_SHARED_LIBS"] is True and outputs["utf8proc"]["BUILD_SHARED_LIBS"] is True
       and outputs["zstd"]["ZSTD_BUILD_STATIC"] is True and outputs["zstd"]["ZSTD_BUILD_SHARED"] is False,
       "R10 conflicting artifact flags")
