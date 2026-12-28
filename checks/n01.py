@@ -171,7 +171,9 @@ sequence("host_tools.verify_external", "check_fingerprint", "check_fingerprint",
          "check_fingerprint", "embedding_abi")
 abi = function("host_tools.embedding_abi")
 check(contains(abi, 'os.path.samefile(sys.executable, spec["file"]["resolved"])') and
-      contains(abi, "ast.parse(data)") and not any(calls(abi, fn) for fn in ("exec", "eval", "probe")),
+      contains(abi, "literal_abi(data, version)") and contains(function("host_tools.literal_abi"), "ast.parse(data)")
+      and not any(calls(node, fn) for node in (abi, function("host_tools.literal_abi"))
+                  for fn in ("exec", "eval", "probe")),
       "pinned Python aliases and static metadata")
 print("R04 pinned ABI and verified aliases")
 

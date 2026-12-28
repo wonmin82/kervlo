@@ -244,29 +244,54 @@ def embedding_abi(spec):
         require(platform.python_version() == spec["version"], "pinned CPython version changed")
         return sysconfig.get_config_var("SOABI")
 
-    # CPython generates a literal build_time_vars mapping. Accept only an unambiguous
-    # ABI for this Python version. Never execute assignments from a host file.
+    # Only aliases of one configuration file within this pinned standard library are admissible.
+    stdlib = host_directory(marker.parent.parent)
+    require(stdlib == Path(spec["stdlib"]["resolved"]).parent.parent, "ambiguous pinned standard library")
     version = ".".join(spec["version"].split(".")[:2])
-    candidates = set()
-    for path in marker.parent.parent.glob("_sysconfigdata_*.py"):
+    candidates = {}
+    for path in stdlib.iterdir():
+        if not path.match("_sysconfigdata_*.py"):
+            continue
         resolved = host_file(path)
-        with resolved.open("rb") as stream:
-            data = stream.read(1024 * 1024 + 1)
+        require(stdlib in resolved.parents, f"Python configuration escapes the pinned library: {path}")
+        info = resolved.lstat()
+        candidates[(info.st_dev, info.st_ino)] = resolved
+    require(len(candidates) == 1, f"missing or ambiguous pinned CPython configuration under {stdlib}")
+    expected, resolved = candidates.popitem()
+    with os.fdopen(os.open(resolved, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+        info = os.fstat(stream.fileno())
+        check_host_permissions(resolved, info)
+        require(expected == (info.st_dev, info.st_ino), "Python configuration replaced")
+        data = stream.read(1024 * 1024 + 1)
         require(len(data) <= 1024 * 1024, "oversized Python configuration")
-        try:
-            statements = ast.parse(data).body
-        except (SyntaxError, RecursionError) as error:
-            raise ValueError("invalid Python configuration") from error
-        for node in statements:
-            if (isinstance(node, ast.Assign) and len(node.targets) == 1
-                    and isinstance(node.targets[0], ast.Name) and node.targets[0].id == "build_time_vars"
-                    and isinstance(node.value, ast.Dict)):
-                fields = {k.value: v.value for k, v in zip(node.value.keys, node.value.values)
-                          if isinstance(k, ast.Constant) and isinstance(v, ast.Constant)}
-                if fields.get("VERSION") == version and isinstance(fields.get("SOABI"), str):
-                    candidates.add(fields["SOABI"])
-    require(len(candidates) == 1, f"cannot identify pinned CPython ABI under {marker.parent.parent}")
-    return candidates.pop()
+        current = host_file(resolved).lstat()
+        require(os.path.samestat(info, current) and info.st_ctime_ns == current.st_ctime_ns
+                and info.st_mtime_ns == current.st_mtime_ns, "Python configuration changed")
+    return literal_abi(data, version)
+
+
+def literal_abi(data, version):
+    """Accept one assignment to a literal mapping, with no later code or ambiguous keys."""
+    try:
+        statements = ast.parse(data).body
+    except (SyntaxError, RecursionError) as error:
+        raise ValueError("invalid Python configuration") from error
+    require(len(statements) == 1, "expected only one Python configuration assignment")
+    node = statements[0]
+    require(isinstance(node, ast.Assign) and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name) and node.targets[0].id == "build_time_vars"
+            and isinstance(node.value, ast.Dict), "expected a literal build_time_vars dictionary")
+    fields = {}
+    for key, value in zip(node.value.keys, node.value.values):
+        require(isinstance(key, ast.Constant) and isinstance(key.value, str),
+                "dynamic or unpacked Python configuration key")
+        require(key.value not in fields, f"duplicate Python configuration key: {key.value!r}")
+        require(isinstance(value, ast.Constant), "nonliteral Python configuration value")
+        fields[key.value] = value.value
+    require(fields.get("VERSION") == version, "missing or mismatched pinned Python VERSION")
+    abi = fields.get("SOABI")
+    require(isinstance(abi, str) and abi, "missing or invalid pinned Python SOABI")
+    return abi
 
 
 def verify_external(requirements, host):
