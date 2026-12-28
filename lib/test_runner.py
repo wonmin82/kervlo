@@ -187,10 +187,19 @@ class Permissions:
         self.lost = False
         self.observe(policy, "planning")
 
-    def block(self, key, reason, phase, now):
+    def block(self, key, reason, phase, now, current=None):
         self.blocked.add(key)
         self.reasons.setdefault(key, reason)
-        self.first.setdefault(key, dict(reason=reason, phase=phase, checked=now))
+        if key not in self.first:
+            case = self.pending[key]
+            # Only public identifiers from validated grants, never equipment.
+            targets = {}
+            if current is not None:
+                for scope in case[3].scopes:
+                    grant = current.grants.get((*key, scope))
+                    targets[scope] = grant.target if grant else None
+            self.first[key] = dict(reason=reason, phase=phase, checked=now, policy=self.policy.identifier,
+                                   initial={g.scope: g.target for g in case[4]}, current=targets)
 
     def observe(self, current, phase):
         policy = self.policy
@@ -202,7 +211,7 @@ class Permissions:
                 require(current.equipment.get(key, {}) == policy.equipment.get(key, {}), "equipment changed")
                 intersect_permissions(case, current.grants, now, LIMITS["seconds"], blocked=self.blocked)
             except ValueError as error:
-                self.block(key, str(error), phase, now)
+                self.block(key, str(error), phase, now, current)
 
     def authorize(self, case, phase, remaining, *, bind=None):
         key = case[:2]
@@ -225,7 +234,7 @@ class Permissions:
             else:
                 result = intersect_permissions(case, current.grants, now, remaining, blocked=self.blocked)
         except ValueError as error:
-            self.block(key, str(error), phase, now)
+            self.block(key, str(error), phase, now, current)
             reason = self.reasons[key]
             self.journal.emit("authorization", case, **event, granted=False, reason=reason)
             raise Denied(reason) from error
@@ -235,7 +244,7 @@ class Permissions:
 
         def check_expiry():
             if policy.now() >= expires:
-                self.block(key, "authorization expired before use", phase, policy.now())
+                self.block(key, "authorization expired before use", phase, policy.now(), current)
                 reason = self.reasons[key]
                 self.journal.emit("authorization", case, **{**event, "checked": policy.now()},
                                   granted=False, reason=reason)

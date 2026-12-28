@@ -280,6 +280,10 @@ sequence("kervlo", "abort_pinned_worker", "if child.returncode is not None:", "r
 sequence("kervlo", "abort_pinned_worker", "os.waitid(", "os.WNOWAIT", "child.poll() is not None",
          "return", "os.getpgid(", "os.killpg(")
 controls = [
+    ("test_runner", "observe", "self.block(key, str(error), phase, now, current)"),
+    ("test_runner", "block", "key not in self.first"),
+    ("test_runner", "block", "grant.target if grant else None"),
+    ("test_runner", "block", "{g.scope: g.target for g in case[4]}"),
     ("kervlo", "spawn", "child.pid not in live_sessions()"),
     ("kervlo", "live_sessions", "sessions.add(os.getsid(pid))"),
     ("kervlo", "check_worker_support", "os.getsid(0) in live_sessions()"),
