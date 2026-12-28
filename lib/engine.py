@@ -7,6 +7,7 @@ import re
 from types import MappingProxyType
 from typing import Optional
 
+from llvm_profile import fixed_options, validate_llvm
 from resources import ResourcePolicy
 from store import NAME, identity_hash, require, token
 
@@ -62,6 +63,7 @@ class BuildStage:
     final: bool
     toolchain: Optional[StageToolchain] = None
     source: str = ""
+    private_prefix: str = ""
 
 
 def relative(path):
@@ -79,6 +81,13 @@ def validate_stages(stages):
         require(stage.output not in {"home", "tmp", "tools", "source", "dest", "prefix"}
                 and stage.output not in paths and stage.name not in previous, "duplicate or reserved stage path")
         require(stage.final is (index == len(stages) - 1), "only the last stage may publish")
+        require(stage.final is (not stage.private_prefix), "invalid stage destination")
+        if stage.private_prefix:
+            token(NAME, stage.private_prefix, "private prefix")
+            require(stage.private_prefix not in paths and stage.private_prefix != stage.output
+                    and stage.private_prefix.startswith("bootstrap-"), "overlapping private prefix")
+            paths.add(stage.private_prefix)
+        require(not stage.output.startswith(("worker-", "extra")), "reserved stage directory")
         if stage.toolchain is not None:
             require(stage.toolchain.stage in previous, "stage needs an earlier toolchain")
         if stage.source:
@@ -164,10 +173,15 @@ PROFILES = {
 # Explicit integration bindings for the trusted pre-cutover worker. No retry on planning errors.
 WORKERS = {"git": "make", "gettext": "make", "lua": "make", "libcurl": "autotools",
            "mc": "autotools", "vim": "autotools", "wget": "autotools", "cppcheck": "cmake",
-           "zlib": "make", "llvm": "cmake", "zstd": "cmake"}
+           "zlib": "make", "zstd": "cmake"}
 PROFILE_HOST = {"openssl": ("perl",), "cmake-bootstrap": ("make",)}
 PROFILE_RUNTIME = {"cmake-bootstrap": ("openssl",), "repo": ("git",)}
 LLVM = ResourcePolicy(True, True, True)
+LLVM_STAGES = (
+    BuildStage("stage-1", "stage-1", False, source="llvm", private_prefix="bootstrap-1"),
+    BuildStage("stage-2", "stage-2", False, StageToolchain("stage-1"), "llvm", "bootstrap-2"),
+    BuildStage("stage-3", "stage-3", True, StageToolchain("stage-2"), "llvm"),
+)
 
 
 class Profile:
@@ -196,11 +210,9 @@ class Profile:
 
     @staticmethod
     def create_plan(recipe, inputs):
-        # The existing worker owns its internal stages until #11 supplies stage operations.
-        if recipe.profile == "llvm-bootstrap" and not inputs["worker"]:
-            return (BuildStage("stage-1", "build-1", False, source="llvm"),
-                    BuildStage("stage-2", "build-2", False, StageToolchain("stage-1"), "llvm"),
-                    BuildStage("stage-3", "build-3", True, StageToolchain("stage-2"), "llvm"))
+        if recipe.profile == "llvm-bootstrap":
+            validate_llvm(recipe, inputs["os"])
+            return LLVM_STAGES
         return (BuildStage("build", "build", True),)
 
 
@@ -223,8 +235,7 @@ def plan(recipe, platform, extra_target="", *, worker=False):
         for item in values:
             token(NAME, item, field)
     require(not set(data["build"]) & set(data["runtime"]), f"{name}: overlapping dependency roles")
-    require(not data.get("options") or recipe.profile == "llvm-bootstrap" and
-            set(data["options"]) == {"extra_target"} and data["options"]["extra_target"] == extra_target,
+    require(not data.get("options") or recipe.profile == "llvm-bootstrap",
             f"{name}: unsupported options")
     require(not set(data["build"]) & {"python", "python3"} and not set(data["host"]) & {"python", "python3"},
             f"{name}: Python commands are reserved by the engine")
@@ -236,7 +247,7 @@ def plan(recipe, platform, extra_target="", *, worker=False):
                  "--disable-db-install"} <= set(recipe.arguments), "incomplete ncurses features")
     inputs = {**platform, "extra_target": extra_target, "worker": worker}
     stages = validate_stages(Profile.create_plan(recipe, inputs))
-    rule = ""
+    rule = "apple-debugserver" if recipe.profile == "llvm-bootstrap" else ""
     if platform["os"] == "Linux":
         rule = {"openssl": "linux-certificate-directory", "llvm-bootstrap": "linux-gcc"}.get(recipe.profile, "")
     if len(stages) > 1:
@@ -322,7 +333,10 @@ def current_recipe(name, data):
 
 
 def current_plan(name, data, platform, extra_target=""):
-    return plan(current_recipe(name, data), platform, extra_target, worker=name in WORKERS)
+    recipe = current_recipe(name, data)
+    if recipe.profile == "llvm-bootstrap":
+        recipe = replace(recipe, declaration={**data, "source_dir": "llvm", "options": fixed_options(platform["os"])})
+    return plan(recipe, platform, extra_target, worker=name in WORKERS)
 
 
 def providers(build_plan, shared, reserved):

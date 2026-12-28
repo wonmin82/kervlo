@@ -70,7 +70,7 @@ if [[ $command == describe ]]; then
     exit 0
 fi
 
-if [[ $command != build || -n ${disabled-} ]]; then
+if [[ $command != build || -n ${disabled-} || $name == llvm ]]; then
     printf '%s\n' "kervlo: unsupported build request for $name" >&2
     exit 1
 fi
