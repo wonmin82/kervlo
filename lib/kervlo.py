@@ -394,19 +394,33 @@ def external_inputs(name, package, host):
     return embed, capture_runtime(name, package, host, embed), headers
 
 
+def process_snapshot():
+    table = subprocess.check_output([system_tool("ps"), "-ax", "-o", "pid=,ppid=,pgid=,stat="],
+                                    env={"LC_ALL": "C", "PATH": SYSTEM_PATH}, timeout=2)
+    for row in table.splitlines():
+        pid, parent, group, state = row.split()
+        yield int(pid), int(parent), int(group), state
+
+
+def check_worker_support():
+    try:
+        require(signal.getsignal(signal.SIGCHLD) == signal.SIG_DFL, "cannot pin worker leader")
+        require(any(pid == os.getpid() and group == os.getpgrp()
+                    for pid, _, group, _ in list(process_snapshot())), "incomplete process snapshot")
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        raise CommonError(f"worker supervision requires compatible host ps: {error}") from error
+
+
 def worker_state(child):
     """Inspect a still-pinned session without consuming its exit status."""
     require(child.returncode is None, "worker already reaped")
-    table = subprocess.check_output([system_tool("ps"), "-ax", "-o", "pid=,ppid=,pgid=,stat="],
-                                    env={"LC_ALL": "C", "PATH": SYSTEM_PATH}, timeout=2)
     leader = None
     others = False
-    for row in table.splitlines():
-        pid, parent, group, state = row.split()
-        if int(pid) == child.pid:
-            require(int(parent) == os.getpid() and int(group) == child.pid, "worker ownership lost")
+    for pid, parent, group, state in process_snapshot():
+        if pid == child.pid:
+            require(parent == os.getpid() and group == child.pid, "worker ownership lost")
             leader = state.startswith(b"Z")
-        elif int(group) == child.pid and not state.startswith(b"Z"):
+        elif group == child.pid and not state.startswith(b"Z"):
             others = True
     require(leader is not None, "worker leader missing from process snapshot")
     return leader, others
@@ -426,6 +440,24 @@ def drain_worker(child):
                 return
             time.sleep(.05)
     raise RuntimeError("live worker group after escalation")
+
+
+def abort_pinned_worker(child):
+    # Snapshot failure cannot establish success. Keep both scratch roots,
+    # but still try to stop the session before releasing its leader PID.
+    if child.returncode is not None:
+        return
+    for action in (signal.SIGTERM, signal.SIGKILL):
+        try:
+            if os.getpgid(child.pid) != child.pid:
+                return
+            os.killpg(child.pid, action)
+        except OSError:
+            break
+        if action == signal.SIGTERM:
+            time.sleep(.2)
+    with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+        child.wait(timeout=2)
 
 
 def confirm_group_exit(group):
@@ -474,8 +506,7 @@ def spawn(command, environment, work, store):
             store.reject()
             with contextlib.suppress(OSError):
                 print(f"kervlo: worker cleanup unconfirmed, retaining scratch: {error}", file=sys.stderr)
-            if exited and child.returncode is None:
-                child.wait(timeout=2)
+            abort_pinned_worker(child)
             if exited and child.returncode:
                 raise subprocess.CalledProcessError(child.returncode, command) from error
             if deferred:
@@ -750,6 +781,8 @@ class Builder:
         device = None
         if pending:
             # A build is staged here and renamed into its package directory on the same filesystem.
+            self.progress.common("worker_preflight")
+            check_worker_support()
             self.progress.common("path_preflight")
             device = writable_directory(self.store.state / "staging").st_dev
             if any(lookup(self.store.prefix(build).parent) is None for build in pending):
@@ -1374,6 +1407,11 @@ def doctor(host, names, overrides):
             return f"{users[0]} dependency {item_name}"
         return f"{item_name}, needed by {bounded(users)}"
 
+    try:
+        check_worker_support()
+    except CommonError as error:
+        print(f"Core worker prerequisite: {error}", file=sys.stderr)
+        fail("core worker prerequisite", names)
     print(f"Core: Bash 3.2+ | Python {platform.python_version()} | {host['os']} {host['arch']}")
     try:
         system_tool("curl")

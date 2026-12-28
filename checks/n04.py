@@ -273,7 +273,14 @@ sequence("audit", "inspection_command", "audit_checkpoint('tool wait')", "child.
          "child.poll() is None", "child.kill()", "child.wait(")
 sequence("test_runtime", "start", "while not selector.select(", "if not cleanup:", "self.checkpoint()", "self.check_expiry()")
 sequence("audit", "inspect", "try:", "self.inspect_files(", "self.artifacts(", "except CommonError", "raise AuditFailure(")
+sequence("kervlo", "preflight", "if pending:", "check_worker_support()", "for build in pending:")
+sequence("kervlo", "doctor", "check_worker_support()", "requirements(")
+sequence("kervlo", "abort_pinned_worker", "if child.returncode is not None:", "return", "os.getpgid(",
+         "os.killpg(", "child.wait(")
 controls = [
+    ("kervlo", "spawn", "abort_pinned_worker(child)"),
+    ("kervlo", "abort_pinned_worker", "os.getpgid(child.pid) != child.pid"),
+    ("kervlo", "check_worker_support", "list(process_snapshot())"),
     ("kervlo", "spawn", "contextlib.suppress(OSError)"),
     ("audit", "inspection_command", "child.communicate(timeout=0.2)"),
     ("audit", "inspection_command", "audit_checkpoint('tool wait')"),
@@ -305,7 +312,7 @@ controls = [
     ("audit", "inspect_files", "python['launcher'] == python_launcher(self.package)"),
     ("build_diagnostics", "step", "self.identity.setdefault('stages', []).append(stage_settings(stage, settings))"),
     ("kervlo", "build", "stage_settings(step.name, settings)"),
-    ("kervlo", "worker_state", "int(parent) == os.getpid() and int(group) == child.pid"),
+    ("kervlo", "worker_state", "parent == os.getpid() and group == child.pid"),
     ("kervlo", "drain_worker", "worker_state(child) == (True, False)"),
     ("kervlo", "spawn", "store.reject()"),
     ("kervlo", "inspect_build", "artifact_contract(audit.package, declared, audit.os, audit.arch, audit.policy.llvm)"),
