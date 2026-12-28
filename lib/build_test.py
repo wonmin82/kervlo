@@ -19,7 +19,7 @@ from build_diagnostics import FD_KEY, diagnostic_result, exclusive_file, file_in
 from host_tools import SYSTEM_PATH
 from source import AUDIT_METER, audit_checkpoint
 from test_install import CHANNEL, compare_inputs, delivery, failed_counts, read_installation, receipt, snapshot
-from test_runner import describe, run_tests
+from test_runner import describe, remember_failure, run_tests
 from store import (GENERATION, MARKER, cache_snapshot, directory, identity_hash, lookup, observed_entry,
                    opened_directory, require, same_directory, store_snapshot)
 
@@ -792,7 +792,7 @@ def extended(root, home, host, run, run_fd, validate, storage, compare, request,
         require(audited(item.home, item.build, phase) == item,
                 "verified test installation changed")
 
-    def install_aux(name, authorize):
+    def install_aux(name, authorize, outcome):
         require(name not in plan and name in request.tests.tools and name not in prepared,
                 "unplanned or repeated auxiliary installation")
         item = request.auxiliary[name]
@@ -830,12 +830,26 @@ def extended(root, home, host, run, run_fd, validate, storage, compare, request,
                             result, item, stop, compare, None, None, pins, request, authorize,
                             audits=audits, receipt_phase="auxiliary_receipt",
                             nodes=request.nodes, fingerprint=identity_hash(request.inputs))
+        if result.get("receipt_status") == "INTERRUPTED":
+            outcome["interrupted_at"] = "receipt"
+        if result.get("receipt_status") == "PASS":
+            outcome["receipt"] = dict(build_id=result["build"][2], version=result["version"], prefix=result["prefix"])
+        if error:
+            outcome["failure"] = ("auxiliary worker cleanup unconfirmed" if result.get("cleanup_confirmed") is False
+                                  else "auxiliary installation evidence failed")
         require(not error, error)
         stop.check()
         validate_all()
         if result["status"] != "PASS":
             return None
-        return audited(path / "home", result["build"], "auxiliary")
+        try:
+            return audited(path / "home", result["build"], "auxiliary")
+        except KeyboardInterrupt:
+            outcome["interrupted_at"] = "audit"
+            raise
+        except Exception:
+            outcome["failure"] = "auxiliary installation audit failed"
+            raise
 
     try:
         if not runner_error:
@@ -857,5 +871,6 @@ def extended(root, home, host, run, run_fd, validate, storage, compare, request,
         validate_all()
     except RUN_ERRORS as error:
         report["success"] = False
-        report["runner_error"] = report.get("runner_error") or str(error)
+        reason = "final test validation failed: " + type(error).__name__
+        report["runner_error"] = remember_failure(report["runner_errors"], reason)
     return report

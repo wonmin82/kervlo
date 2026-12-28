@@ -280,6 +280,12 @@ class Permissions:
         return result
 
 
+def remember_failure(errors, reason):
+    if reason not in errors:
+        errors.append(reason)
+    return errors[0]
+
+
 class Journal:
     def __init__(self, run, fd, events):
         self.run, self.fd, self.events = run, fd, events
@@ -312,9 +318,7 @@ class Journal:
             unchanged(self.directories[package], key + ".log", info)
 
     def fail(self, reason):
-        if reason not in self.errors:
-            self.errors.append(reason)
-        self.error = self.error or reason
+        self.error = remember_failure(self.errors, reason)
 
     def emit(self, kind, case=None, **fields):
         event = {"schema": 1, "run_id": self.run.name, "event": kind, "time": time.time(), **fields}
@@ -358,6 +362,7 @@ class Journal:
         expected = {case[:2]: case[2]["level"] for case in plan.cases}
         rows, invalid, starts, cleanups = {}, set(), {}, {}
         written = set(self.expected)
+        observed_tools = []
         guard(same_directory(self.run / "tests", self.fd), "test journal replaced")
         with regular_file(self.fd, "events.jsonl", self.stamp) as source:
             file_info(self.fd, "events.jsonl", source)
@@ -375,6 +380,8 @@ class Journal:
                     kind = item["event"]
                     if kind == "tool":
                         guard(encoded in written, "unknown tool record")
+                        observed_tools.append({k: v for k, v in item.items()
+                                               if k not in ("schema", "run_id", "event", "time")})
                         continue
                     pair = item["package"], item["id"]
                     guard(expected.get(pair) == item["level"] and pair in expected, "unplanned event")
@@ -406,6 +413,8 @@ class Journal:
                         invalid.add(key)
             if source.tell() != sum(map(len, self.expected)) or source.read(1):
                 self.fail("incomplete event stream")
+        if observed_tools != self.tools:
+            self.fail("tool evidence mismatch")
         return self.summary(plan, {k: v for k, v in rows.items() if k not in invalid})
 
     def summary(self, plan, rows):
@@ -437,38 +446,52 @@ def prepare_tools(plan, primary, installed, install_aux, permissions, validate, 
         stop.check()
         if journal.error:
             break
-        validate()
-        if name in primary:
-            tool = installed.get(name)
-            reason = "verified primary installation" if tool else "primary installation failed"
-        else:
-            def authorize():
-                stop.check()
-                for case in plan.cases:
-                    if name in case[3].tools and case[0] in installed:
-                        try:
-                            permissions.authorize(case, "preparation", LIMITS["seconds"])
-                            return
-                        except Denied:
-                            if journal.error:
-                                raise
-                            continue
-                raise Denied("no authorized installed consumer")
+        result = {"name": name, "installation": reference(None), "available": False}
+        try:
+            validate()
+            if name in primary:
+                tool = installed.get(name)
+                result["reason"] = "verified primary installation" if tool else "primary installation failed"
+            else:
+                def authorize():
+                    stop.check()
+                    for case in plan.cases:
+                        if name in case[3].tools and case[0] in installed:
+                            try:
+                                permissions.authorize(case, "preparation", LIMITS["seconds"])
+                                return
+                            except Denied:
+                                if journal.error:
+                                    raise
+                    raise Denied("no authorized installed consumer")
 
-            try:
                 authorize()
-                tool = install_aux(name, authorize)
-                reason = "verified auxiliary installation" if tool else "auxiliary installation failed"
-            except Denied as error:
-                tool, reason = None, str(error)
-        result = {"name": name, "reason": reason, "installation": reference(tool)}
-        if tool:
-            guard(tool.build[0] == name, "wrong managed test tool")
-            tools[name] = tool
-            inputs = tool.record["identity"]
-            result.update(source=inputs["source"], patches=inputs["patches"])
-        journal.emit("tool", **result)
-        journal.tools.append(result)
+                tool = install_aux(name, authorize, result)
+                result["reason"] = "verified auxiliary installation" if tool else "auxiliary installation failed"
+            if tool:
+                guard(tool.build[0] == name, "wrong managed test tool")
+                inputs = tool.record["identity"]
+                result.update(installation=reference(tool), source=inputs["source"], patches=inputs["patches"],
+                              available=True)
+                tools[name] = tool
+        except Denied as error:
+            result["reason"] = failure(error)
+        except KeyboardInterrupt:
+            result["reason"] = "tool preparation interrupted"
+            if stop.signal is None:
+                journal.fail("unexpected tool preparation interruption")
+            raise
+        except Exception as error:
+            result["reason"] = result.get("failure", "tool preparation error: " + failure(error))
+            journal.fail(result["reason"])
+            raise
+        finally:
+            journal.tools.append(result)
+            try:
+                journal.emit("tool", **result)
+            except (Exception, KeyboardInterrupt):
+                # Never retry a possibly partial write or mask an earlier exception.
+                journal.fail("tool evidence publication failed")
     return tools
 
 
@@ -678,7 +701,8 @@ def dispatch(journal, plan, policy, installed, primary, verify, install_aux, val
             if stop.signal is None:
                 journal.fail("unexpected tool preparation interruption")
         except Exception as error:
-            journal.fail("tool preparation error: " + failure(error))
+            if not journal.error:
+                journal.fail("tool preparation error: " + failure(error))
     for case in plan.cases:
         try:
             run_case(case, installed, tools, permissions, verify, validate, stop)

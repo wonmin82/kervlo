@@ -117,7 +117,7 @@ sequence("test_runner", "check", "self.load()", "history.observe(current, phase,
 sequence("test_runner", "observe", "self.pending.items()", "intersect_permissions(", "self.block(")
 sequence("test_runner", "dispatch", "permissions = policy.permissions", "prepare_tools(", "for case in plan.cases", "run_case(", "permissions.pending.pop(")
 sequence("test_runner", "prepare_tools", "for name in plan.tools", "if name in primary", "installed.get(name)",
-         "permissions.authorize(", "install_aux(name, authorize)")
+         "permissions.authorize(", "install_aux(name, authorize, result)")
 sequence("test_runner", "run_case", "recheck()", "permissions.authorize(", "workspace(", "execute(",
          "runtime.close()", "recheck()", "journal.log(", "'terminal'")
 sequence("test_runtime", "start", "self.checkpoint(force=True)", "subprocess.Popen(", "start_new_session=True")
@@ -677,6 +677,38 @@ for comparison in ('verify_cap("clear");', 'verify_cap("cup");', 'tigetnum("cols
                    "assert(*expected++ == digits[*value >> 4]);", "assert(*expected++ == digits[*value & 15]);"):
     check(not native_terminal_contract(fixture_source.replace(comparison, "1")), "native terminal mutation accepted")
     follow_up.append(("CURSES", comparison))
+
+def recorded_tool(tree):
+    loop = next(n for n in tree.body if isinstance(n, ast.For))
+    scope = loop.body[-1]
+    return (isinstance(scope, ast.Try)
+            and contains(scope.body[1], "install_aux(name, authorize, result)")
+            and all(isinstance(h.body[-1], ast.Raise) for h in scope.handlers
+                    if ast.unparse(h.type) in ("KeyboardInterrupt", "Exception"))
+            and matches_statement(scope.finalbody[0], "journal.tools.append(result)")
+            and matches_statement(scope.finalbody[1].body[0], "journal.emit('tool', **result)")
+            and contains(scope.finalbody[1].handlers[0], "journal.fail('tool evidence publication failed')")
+            and sum(isinstance(n, ast.Call) and ast.unparse(n.func) == "journal.emit" for n in ast.walk(tree)) == 1)
+
+
+for statement in ("journal.tools.append(result)", "journal.emit('tool', **result)",
+                  "journal.fail('tool evidence publication failed')"):
+    contract("test_runner", "prepare_tools", statement, "pass", recorded_tool)
+contract("test_runner", "prepare_tools", "install_aux(name, authorize, result)", "install_aux(name, authorize, {})",
+         recorded_tool)
+contract("test_runner", "reconcile", "observed_tools != self.tools", "False",
+         lambda tree: branch_has(tree, "observed_tools != self.tools", "self.fail('tool evidence mismatch')"))
+contract("test_runner", "remember_failure", "reason not in errors", "True",
+         lambda tree: branch_has(tree, "reason not in errors", "errors.append(reason)")
+         and matches_statement(tree.body[-1], "return errors[0]"))
+contract("test_runner", "fail", "remember_failure(self.errors, reason)", "reason",
+         lambda tree: matches_statement(tree.body[0], "self.error = remember_failure(self.errors, reason)"))
+contract("build_test", "extended", "remember_failure(report['runner_errors'], reason)", "str(error)",
+         lambda tree: any(isinstance(n, ast.Try) and matches_statement(n.body[0], "validate_all()")
+                          and matches_statement(n.handlers[0].body[0], "report['success'] = False")
+                          and matches_statement(n.handlers[0].body[-1],
+                                                "report['runner_error'] = remember_failure(report['runner_errors'], reason)")
+                          for n in tree.body))
 
 print(f"N04: {len(keys)} registrations, 6 probes, 3 invalid registries, 1 wrong binding, "
       f"{len(controls)} guard mutations and {len(follow_up)} PR follow-up mutations")
