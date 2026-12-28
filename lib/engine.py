@@ -223,10 +223,6 @@ def plan(recipe, platform, extra_target="", *, worker=False):
     require(name not in data["build"] + data["runtime"], f"{name}: self dependency")
     require(not worker or WORKERS.get(name) == recipe.system, f"{name}: no registered worker")
     validate_arguments(recipe)
-    if recipe.system == "autotools":
-        features = [a.split("-", 3)[-1] for a in recipe.arguments if isinstance(a, str)
-                    and a.startswith(("--enable-", "--disable-"))]
-        require(len(set(features)) == len(features), f"{name}: conflicting feature switches")
     if recipe.profile == "ncurses":
         require({"--enable-widec", "--enable-pc-files", "--with-normal", "--without-shared",
                  "--disable-db-install"} <= set(recipe.arguments), "incomplete ncurses features")
@@ -245,6 +241,15 @@ def plan(recipe, platform, extra_target="", *, worker=False):
 PREFIX_OPTIONS = {"--with-libssl-prefix": "openssl", "--with-libz-prefix": "zlib"}
 
 
+def autotools_key(value):
+    name = value.partition("=")[0]
+    if name.startswith("--without-"):
+        return "--with-" + name[len("--without-"):]
+    if name.startswith("--disable-"):
+        return "--enable-" + name[len("--disable-"):]
+    return name
+
+
 def validate_arguments(recipe):
     seen = set()
     for arg in recipe.arguments:
@@ -256,8 +261,7 @@ def validate_arguments(recipe):
                     and ref.path == "" and ref.tool is False and ref.name in recipe.declaration["runtime"],
                     f"{recipe.name}: invalid prefix reference for {flag}")
         else:
-            validate_argument(recipe.system, arg)
-            flag = arg
+            flag = validate_argument(recipe.system, arg)
         require(flag not in seen, f"{recipe.name}: duplicate argument {flag}")
         seen.add(flag)
 
@@ -271,6 +275,11 @@ def validate_argument(system, value):
     }
     require(system in switches and isinstance(value, str) and re.fullmatch(switches[system], value),
             f"unsupported {system} feature: {value!r}")
+    if system == "autotools":
+        key = autotools_key(value)
+        require(key not in PREFIX_OPTIONS, f"reserved dependency prefix option: {value}")
+        return key
+    return value
 
 
 def current_recipe(name, data):
