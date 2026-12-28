@@ -18,23 +18,91 @@ from test_probes_transfer import endpoint, required, user_name
 TERMINFO_DIRS = "/usr/share/terminfo:/lib/terminfo:/etc/terminfo"
 
 
+ENTRY_LIMIT = 32768
+LEGACY_LIMIT = 4096
+NAME_LIMIT = 128
+
+
+def valid_fields(data, start, flags, numbers, width):
+    numeric = (start + flags + 1) & ~1
+    if numeric + numbers * width > len(data) or any(data[start + flags:numeric]):
+        return False
+    if any(flag not in (0, 1, 254) for flag in data[start:start + flags]):
+        return False
+    fmt = "<h" if width == 2 else "<i"
+    return all(value >= -2 for value, in struct.iter_unpack(fmt, data[numeric:numeric + numbers * width]))
+
+
+def valid_extension(data, end, width):
+    # term(5) extended storage is independent of the numeric width.
+    start = (end + 1) & ~1
+    if start + 10 > len(data) or any(data[end:start]):
+        return False
+    flags, numbers, strings, items, size = struct.unpack_from("<5h", data, start)
+    count = flags + numbers + strings
+    if min(flags, numbers, strings, items, size) < 0 or not count:
+        return False
+    start += 10
+    offsets = ((start + flags + 1) & ~1) + numbers * width
+    table = offsets + 2 * (strings + count)
+    if table + size != len(data) or not valid_fields(data, start, flags, numbers, width):
+        return False
+    # Value offsets start at the table. Name offsets restart at the end
+    # of the packed values. Cancelled strings occupy no table item.
+    cursor = table
+    used = 0
+    for offset, in struct.iter_unpack("<h", data[offsets:offsets + 2 * strings]):
+        if offset in (-1, -2):
+            continue
+        if offset != cursor - table:
+            return False
+        cursor = data.find(b"\0", cursor) + 1
+        if not cursor:
+            return False
+        used += 1
+    if items != count + used:
+        return False
+    names = cursor
+    for offset, in struct.iter_unpack("<h", data[offsets + 2 * strings:table]):
+        if offset != cursor - names:
+            return False
+        end = data.find(b"\0", cursor)
+        if end <= cursor:
+            return False
+        cursor = end + 1
+    return cursor == len(data)
+
+
 def entry_capabilities(data, wide):
-    # Compiled terminfo has a six-short header and aligned numeric section.
-    # The extended numeric format widens numbers but not string offsets.
-    if not 12 <= len(data) <= 65536:
+    if not 12 <= len(data) <= ENTRY_LIMIT:
         return None
-    magic, names, flags, numbers, strings, size = struct.unpack_from("<6H", data)
-    if magic not in (0x011A, 0x021E) or not names or data[12:12 + names][-1:] != b"\0":
+    magic, names, flags, numbers, strings, size = struct.unpack_from("<6h", data)
+    if magic not in (0x011A, 0x021E) or not 2 <= names <= NAME_LIMIT or min(flags, numbers, strings, size) < 0:
         return None
-    if any(flag == 1 for flag in data[12 + names:12 + names + flags][6:8]):
-        return None  # Generic or hardcopy terminal.
+    start = 12 + names
+    if start > len(data) or data.find(b"\0", 12, start) != start - 1:
+        return None
     width = 2 if magic == 0x011A else 4
-    numeric = (12 + names + flags + 1) & ~1
+    if not valid_fields(data, start, flags, numbers, width):
+        return None
+    if any(flag == 1 for flag in data[start:start + flags][6:8]):
+        return None  # Generic or hardcopy terminal.
+    numeric = (start + flags + 1) & ~1
     offsets = numeric + numbers * width
     table = offsets + strings * 2
     # clear_screen (5) for interactive use, cursor_address (10) for lookup.
     index = 5 if wide else 10
     if table + size > len(data) or strings <= index:
+        return None
+    base_end = table + size
+    if base_end == len(data):
+        if magic == 0x011A and base_end > LEGACY_LIMIT:
+            return None
+    elif not valid_extension(data, base_end, width):
+        return None
+    if not size or data[base_end - 1] != 0:
+        return None
+    if any(value < -2 or value >= size for value, in struct.iter_unpack("<h", data[offsets:table])):
         return None
     if not wide and (not numbers or int.from_bytes(data[numeric:numeric + width], "little", signed=True) <= 0):
         return None
@@ -79,8 +147,8 @@ def read_terminal(rt, root, base, entries, observed):
             raise Unavailable("system terminal entry inaccessible") from error
         try:
             validate(fd)
-            data = os.read(fd, 32769)
-            guard(len(data) == min(expected.st_size, 32769), "short terminal database read")
+            data = os.read(fd, ENTRY_LIMIT + 1)
+            guard(len(data) == min(expected.st_size, ENTRY_LIMIT + 1), "short terminal database read")
             validate(fd)
         finally:
             os.close(fd)

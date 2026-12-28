@@ -747,7 +747,7 @@ def terminal_descriptor(tree):
             and contains(verification, "check_host_permissions(path, actual)")
             and contains(verification, "terminal_stamp(actual) == terminal_stamp(expected)")
             and matches_statement(read.body[0], "validate(fd)")
-            and matches_statement(read.body[1], "data = os.read(fd, 32769)")
+            and matches_statement(read.body[1], "data = os.read(fd, ENTRY_LIMIT + 1)")
             and matches_statement(read.body[-1], "validate(fd)")
             and matches_statement(read.finalbody[0], "os.close(fd)")
             and contains(scope.body[3], "rt.pinned.setdefault(component, stamp)")
@@ -759,6 +759,50 @@ for original, replacement in (("os.O_NOFOLLOW", "0"), ("os.O_NONBLOCK", "0"), ("
                               ("check_host_permissions(path, actual)", "pass"), ("terminal_stamp(actual)", "terminal_stamp(expected)"),
                               ("os.close(fd)", "pass"), ("rt.pinned.setdefault(component, stamp)", "stamp")):
     contract("test_probes_terminal", "read_terminal", original, replacement, terminal_descriptor)
+
+# Check inclusive ceilings in source together with the declared boundaries.
+for key, limit in (("ENTRY_LIMIT", 32768), ("LEGACY_LIMIT", 4096), ("NAME_LIMIT", 128)):
+    check(ast.literal_eval(assignment("test_probes_terminal", key)) == limit, f"wrong terminfo {key}")
+
+
+def storage_kind(tree):
+    return any(isinstance(node, ast.If) and ast.unparse(node.test) == "base_end == len(data)"
+               and branch_has(node.body[0], "magic == 282 and base_end > LEGACY_LIMIT", "return None")
+               and branch_has(node.orelse[0], "not valid_extension(data, base_end, width)", "return None")
+               for node in tree.body)
+
+
+for original, changed in (("base_end > LEGACY_LIMIT", "base_end >= LEGACY_LIMIT"),
+                          ("base_end == len(data)", "magic == 282"),
+                          ("not valid_extension(data, base_end, width)", "False")):
+    contract("test_probes_terminal", "entry_capabilities", original, changed, storage_kind)
+contract("test_probes_terminal", "entry_capabilities", "2 if magic == 282 else 4", "2",
+         lambda tree: any(matches_statement(n, "width = 2 if magic == 0x011A else 4") for n in tree.body))
+for method, condition, token, change in (
+    ("entry_capabilities", "not 12 <= len(data) <= ENTRY_LIMIT", "<= ENTRY_LIMIT", "< ENTRY_LIMIT"),
+    ("entry_capabilities", "magic not in (282, 542) or not 2 <= names <= NAME_LIMIT or min(flags, numbers, strings, size) < 0",
+     "<= NAME_LIMIT", "< NAME_LIMIT"),
+    ("entry_capabilities", "start > len(data) or data.find(b'\\0', 12, start) != start - 1", "!= start - 1", "> start - 1"),
+    ("entry_capabilities", "any(value < -2 or value >= size for value, in struct.iter_unpack('<h', data[offsets:table]))",
+     "value >= size", "value > size"),
+    ("valid_fields", "any(flag not in (0, 1, 254) for flag in data[start:start + flags])",
+     "(0, 1, 254)", "(0, 1, 254, 255)"),
+    ("valid_fields", "numeric + numbers * width > len(data) or any(data[start + flags:numeric])",
+     "any(data[start + flags:numeric])", "False"),
+    ("valid_extension", "start + 10 > len(data) or any(data[end:start])", "start + 10", "start + 8"),
+    ("valid_extension", "table + size != len(data) or not valid_fields(data, start, flags, numbers, width)",
+     "table + size != len(data)", "table + size > len(data)"),
+    ("valid_extension", "items != count + used", "count + used", "count"),
+    ("valid_extension", "offset != cursor - table", "offset != cursor - table", "False"),
+    ("valid_extension", "offset != cursor - names", "offset != cursor - names", "False"),
+    ("valid_extension", "end <= cursor", "end <= cursor", "end < cursor"),
+):
+    contract("test_probes_terminal", method, token, change,
+             lambda tree: branch_has(tree, condition, "return None" if method == "entry_capabilities" else "return False"))
+contract("test_probes_terminal", "valid_extension", "cursor == len(data)", "True",
+         lambda tree: matches_statement(tree.body[-1], "return cursor == len(data)"))
+contract("test_probes_terminal", "read_terminal", "os.read(fd, ENTRY_LIMIT + 1)", "os.read(fd, ENTRY_LIMIT)",
+         terminal_descriptor)
 
 print(f"N04: {len(keys)} registrations, 6 probes, 3 invalid registries, 1 wrong binding, "
       f"{len(controls)} guard mutations and {len(follow_up)} PR follow-up mutations")
