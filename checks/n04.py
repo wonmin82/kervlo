@@ -498,3 +498,15 @@ contract("build_test", "extended", "require(not error, error)", "pass",
          lambda tree: any(isinstance(n, ast.FunctionDef) and n.name == "install_aux"
                           and any(matches_statement(s, "require(not error, error)") for s in n.body)
                           for n in ast.walk(tree)))
+contract("kervlo", "spawn", "leader_only=True", "leader_only=False",
+         lambda tree: any(isinstance(n, ast.While) and contains(n, "time.sleep(0.2)")
+                          and contains(n, "worker_state(child, leader_only=True)[0]")
+                          and not any(contains(n, call) for call in ("worker_state(child)", "process_snapshot()",
+                                                                     "child.poll()", "child.wait()"))
+                          for n in ast.walk(tree)))
+contract("kervlo", "worker_state", "child.pid if leader_only else None", "None",
+         lambda tree: any(isinstance(n, ast.For) and ast.unparse(n.iter) ==
+                          "process_snapshot(child.pid if leader_only else None)" for n in ast.walk(tree)))
+contract("kervlo", "process_snapshot", "['-p', str(target)]", "['-ax']",
+         lambda tree: matches_statement(tree.body[0], "selection = ['-ax'] if target is None else ['-p', str(target)]")
+         and contains(tree, "[system_tool('ps'), *selection, '-o', 'uid=,pid=,ppid=,pgid=,stat=']"))

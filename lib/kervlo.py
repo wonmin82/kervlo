@@ -394,11 +394,19 @@ def external_inputs(name, package, host):
     return embed, capture_runtime(name, package, host, embed), headers
 
 
-def process_snapshot():
-    table = subprocess.check_output([system_tool("ps"), "-ax", "-o", "uid=,pid=,ppid=,pgid=,stat="],
+def process_snapshot(target=None):
+    selection = ["-ax"] if target is None else ["-p", str(target)]
+    table = subprocess.check_output([system_tool("ps"), *selection, "-o", "uid=,pid=,ppid=,pgid=,stat="],
                                     env={"LC_ALL": "C", "PATH": SYSTEM_PATH}, timeout=2)
+    seen = set()
     for row in table.splitlines():
         uid, pid, parent, group, state = row.split()
+        require(all(field.isdigit() for field in (uid, pid, parent, group))
+                and state[:1] in b"DISRTtXZUWIKxP", "malformed process snapshot")
+        require(int(pid) not in seen, "duplicate process in snapshot")
+        seen.add(int(pid))
+        if target is not None and (int(pid) != target or int(uid) != os.getuid()):
+            raise ChildProcessError("unexpected worker identity")
         if int(uid) == os.getuid():
             yield int(pid), int(parent), int(group), state
 
@@ -424,18 +432,19 @@ def check_worker_support():
     try:
         require(signal.getsignal(signal.SIGCHLD) == signal.SIG_DFL, "cannot pin worker leader")
         require(hasattr(os, "getsid") and os.getsid(0) in live_sessions(), "cannot inspect worker sessions")
+        require(list(process_snapshot(os.getpid())), "missing targeted process snapshot")
         require(any(pid == os.getpid() and group == os.getpgrp()
                     for pid, _, group, _ in list(process_snapshot())), "incomplete process snapshot")
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         raise CommonError(f"worker supervision requires compatible host ps: {error}") from error
 
 
-def worker_state(child):
+def worker_state(child, *, leader_only=False):
     """Inspect a still-pinned session without consuming its exit status."""
     require(child.returncode is None, "worker already reaped")
     leader = None
     others = False
-    for pid, parent, group, state in process_snapshot():
+    for pid, parent, group, state in process_snapshot(child.pid if leader_only else None):
         if pid == child.pid:
             if parent != os.getpid() or group != child.pid:
                 raise ChildProcessError("worker ownership lost")
@@ -532,7 +541,7 @@ def spawn(command, environment, work, store, progress):
                     time.sleep(.05)
             else:
                 while not deferred:
-                    if worker_state(child)[0]:
+                    if worker_state(child, leader_only=True)[0]:
                         exited = True
                         break
                     time.sleep(.2)
