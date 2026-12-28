@@ -33,7 +33,7 @@ EXAMPLE = MappingProxyType({
     "compress": Fixture("cli", ("compression-tool",), "functional", ("text",), ("archive",),
                         ("exit-zero", "archive-format")),
     "round-trip": Fixture("cli", ("compression-tool",), "acceptance", ("binary",), ("restored",),
-                          ("exit-zero", "byte-equality", "exact-provider")),
+                          ("exit-zero", "byte-equality", "exact-provider", "reject-corrupt-input")),
 })
 # package, required ID, level, probe and mandatory outcome. Keys dispatch
 # only to reviewed engine procedures. No recipe supplies a path or module.
@@ -169,11 +169,12 @@ CONTRACTS = {
     "lldb-attach-detach": ("llvm", "lldb-attach", "acceptance", "debugger",
                             "Attach to a separate authorized test process, inspect the stack, detach, and confirm continued execution"),
 }
+TOOLS = {"meson-ninja": ("ninja",)}
 EXPECTED = {"zstd-buffer": "roundtrip-ok\n", "zlib-buffer": "roundtrip-ok\n", "clang-add": "30\n"}
 
 
 def contract(name, package, level, probe, outcome):
-    tools = ("ninja",) if name == "meson-ninja" else ()
+    tools = TOOLS.get(name, ())
     # All extended runs need case authorization. Equipment scopes are
     # checked in addition to the grant for this installation and case.
     scopes = ("case",)
@@ -228,9 +229,8 @@ def test_plan(targets, level, declarations, grants, *, example=False):
     exclusions = []
     for package in targets:
         token(NAME, package, "test package")
-        if not example:
-            require_cases(package, declarations[package],
-                          tuple(f"tests[{i}]" for i in range(len(declarations[package]))), False)
+        require_cases(package, declarations[package],
+                      tuple(f"tests[{i}]" for i in range(len(declarations[package]))), False, registry)
         seen, levels = set(), set()
         for case in declarations[package]:
             require({"id", "probe", "fixture", "level"} <= case.keys() <=
@@ -318,20 +318,23 @@ def validate_case(package, case, registry=FIXTURES):
     return fixture
 
 
-def require_cases(package, cases, locations, disabled):
+def require_cases(package, cases, locations, disabled, registry=FIXTURES):
     actual = {}
     for case, location in zip(cases, locations, strict=True):
         key = case["id"]
         require(key not in actual, f"{location}.id duplicates {actual.get(key)}")
+        actual[key] = location
+    for case, location in zip(cases, locations, strict=True):
         try:
-            validate_case(package, case)
+            validate_case(package, case, registry)
         except ValueError as error:
             raise ValueError(f"{location}: {error}") from error
-        actual[key] = location
     declared = {case["id"]: (case["fixture"], case["level"]) for case in cases}
     for fixture, (target, key, level, _, _) in CONTRACTS.items():
         if target == package and (not disabled or key in declared):
             require(declared.get(key) == (fixture, level),
                     f"{actual.get(key, 'tests')}: need {package}/{key} = {fixture} ({level})")
+    if not disabled and registry is EXAMPLE:
+        require(set(registry) <= {case["fixture"] for case in cases}, "tests: missing compression behavior")
     if not disabled:
         require({case["level"] for case in cases} == set(LEVELS), "tests: both test levels required")

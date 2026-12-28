@@ -963,6 +963,334 @@
         "level",
         "probe",
         "fixture"
+      ],
+      "oneOf": [
+        {
+          "properties": {
+            "fixture": {
+              "enum": [
+                "xml-events",
+                "event-timer",
+                "ffi-add",
+                "pcre2-match",
+                "unicode-nfc",
+                "ssh-session",
+                "glib-hash",
+                "terminfo-lookup",
+                "openssl-digest",
+                "curl-url"
+              ]
+            },
+            "probe": {
+              "const": "consumer"
+            },
+            "tools": {
+              "const": []
+            },
+            "expect": false
+          },
+          "required": []
+        },
+        {
+          "properties": {
+            "fixture": {
+              "enum": [
+                "xml-chunks",
+                "event-socket-pair",
+                "ffi-mixed-abi",
+                "pcre2-jit",
+                "unicode-boundaries",
+                "zstd-stream",
+                "glib-signals",
+                "zlib-stream",
+                "lua-embed",
+                "openssl-tls"
+              ]
+            },
+            "probe": {
+              "const": "consumer"
+            },
+            "tools": {
+              "const": []
+            },
+            "level": {
+              "const": "acceptance"
+            },
+            "expect": false
+          },
+          "required": []
+        },
+        {
+          "properties": {
+            "fixture": {
+              "enum": [
+                "pc-library",
+                "gettext-fallback",
+                "cppcheck-sample",
+                "repo-help",
+                "lua-arithmetic",
+                "git-local",
+                "vim-batch"
+              ]
+            },
+            "probe": {
+              "const": "cli"
+            },
+            "tools": {
+              "const": []
+            },
+            "expect": false
+          },
+          "required": []
+        },
+        {
+          "properties": {
+            "fixture": {
+              "enum": [
+                "pc-deps",
+                "gettext-catalog",
+                "cppcheck-rules",
+                "git-bare",
+                "vim-embed",
+                "vim-diff"
+              ]
+            },
+            "probe": {
+              "const": "cli"
+            },
+            "tools": {
+              "const": []
+            },
+            "level": {
+              "const": "acceptance"
+            },
+            "expect": false
+          },
+          "required": []
+        },
+        {
+          "properties": {
+            "fixture": {
+              "enum": [
+                "tmux-session",
+                "mc-view"
+              ]
+            },
+            "probe": {
+              "const": "terminal"
+            },
+            "tools": {
+              "const": []
+            },
+            "expect": false
+          },
+          "required": []
+        },
+        {
+          "properties": {
+            "fixture": {
+              "enum": [
+                "tmux-utf8",
+                "ncurses-wide",
+                "mc-edit"
+              ]
+            },
+            "probe": {
+              "const": "terminal"
+            },
+            "tools": {
+              "const": []
+            },
+            "level": {
+              "const": "acceptance"
+            },
+            "expect": false
+          },
+          "required": []
+        },
+        {
+          "properties": {
+            "fixture": {
+              "enum": [
+                "ssh-sftp",
+                "wget-https",
+                "wget-ftp",
+                "wget-warc",
+                "repo-verified-init",
+                "cmake-https",
+                "curl-https",
+                "git-https",
+                "git-ssh",
+                "mc-sftp"
+              ]
+            },
+            "probe": {
+              "const": "transfer"
+            },
+            "tools": {
+              "const": []
+            },
+            "level": {
+              "const": "acceptance"
+            },
+            "expect": false
+          },
+          "required": []
+        },
+        {
+          "properties": {
+            "fixture": {
+              "enum": [
+                "wget-http"
+              ]
+            },
+            "probe": {
+              "const": "transfer"
+            },
+            "tools": {
+              "const": []
+            },
+            "expect": false
+          },
+          "required": []
+        },
+        {
+          "properties": {
+            "fixture": {
+              "enum": [
+                "zstd-buffer",
+                "zlib-buffer"
+              ]
+            },
+            "probe": {
+              "const": "consumer"
+            },
+            "tools": {
+              "const": []
+            },
+            "expect": {
+              "properties": {
+                "stdout": {
+                  "const": "roundtrip-ok\n"
+                }
+              }
+            }
+          },
+          "required": []
+        },
+        {
+          "properties": {
+            "fixture": {
+              "enum": [
+                "meson-projectinfo",
+                "ninja-graph",
+                "cmake-c",
+                "clang-cxx"
+              ]
+            },
+            "probe": {
+              "const": "project"
+            },
+            "tools": {
+              "const": []
+            },
+            "expect": false
+          },
+          "required": []
+        },
+        {
+          "properties": {
+            "fixture": {
+              "enum": [
+                "meson-ninja"
+              ]
+            },
+            "probe": {
+              "const": "project"
+            },
+            "tools": {
+              "const": [
+                "ninja"
+              ]
+            },
+            "level": {
+              "const": "acceptance"
+            },
+            "expect": false
+          },
+          "required": [
+            "tools"
+          ]
+        },
+        {
+          "properties": {
+            "fixture": {
+              "enum": [
+                "ninja-incremental",
+                "cmake-tools",
+                "llvm-private-cxx",
+                "llvm-openmp",
+                "llvm-tools",
+                "llvm-runtimes"
+              ]
+            },
+            "probe": {
+              "const": "project"
+            },
+            "tools": {
+              "const": []
+            },
+            "level": {
+              "const": "acceptance"
+            },
+            "expect": false
+          },
+          "required": []
+        },
+        {
+          "properties": {
+            "fixture": {
+              "enum": [
+                "clang-add"
+              ]
+            },
+            "probe": {
+              "const": "project"
+            },
+            "tools": {
+              "const": []
+            },
+            "expect": {
+              "properties": {
+                "stdout": {
+                  "const": "30\n"
+                }
+              }
+            }
+          },
+          "required": []
+        },
+        {
+          "properties": {
+            "fixture": {
+              "enum": [
+                "lldb-break-step",
+                "lldb-attach-detach"
+              ]
+            },
+            "probe": {
+              "const": "debugger"
+            },
+            "tools": {
+              "const": []
+            },
+            "level": {
+              "const": "acceptance"
+            },
+            "expect": false
+          },
+          "required": []
+        }
       ]
     },
     "expect": {

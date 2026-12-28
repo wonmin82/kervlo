@@ -25,10 +25,12 @@ def snapshot(commit):
     for entry in filter(None, entries):
         header, name = entry.split(b"\t", 1)
         mode, kind, oid = header.split()
+        if not name.isascii():
+            raise ValueError("invalid source path encoding")
         path = Path(name.decode("ascii"))
         if (mode != b"100644" or kind != b"blob" or path.parent != ROOT
                 or not re.fullmatch(r"[a-z][a-z0-9-]{0,47}\.toml", path.name)):
-            raise ValueError(f"unexpected source entry {entry!r}")
+            raise ValueError("unexpected source entry")
         sources[str(path)] = git("cat-file", "blob", oid.decode("ascii"))
     if set(sources) != {str(ROOT / f"{name}.toml") for name in EXAMPLES}:
         raise ValueError("expected the three complete examples from design section 4")
@@ -41,8 +43,9 @@ def read_sources(sources):
         row = {"path": path, "sha256": hashlib.sha256(data).hexdigest()}
         try:
             tomllib.loads(data.decode("utf-8"))
-        except ValueError as error:
-            row.update(status="FAIL", error=str(error))
+        except (ValueError, RecursionError) as error:
+            location = re.search(r"at (?:line [0-9]+, column [0-9]+|end of document)\)$", str(error))
+            row.update(status="FAIL", error="invalid UTF-8 TOML", location=location[0][:-1] if location else None)
         else:
             row.update(status="PASS")
         rows.append(row)

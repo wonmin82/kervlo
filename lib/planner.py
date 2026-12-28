@@ -10,6 +10,7 @@ import sys
 from types import MappingProxyType
 
 from engine import OPENSSL_TARGETS
+from test_contracts import EXAMPLE, FIXTURES
 from recipe import TARGETS, decode, effective_plan
 from store import NAME, claim_exports, export_destinations, matches, require
 
@@ -43,7 +44,8 @@ def read_input(root, relative):
 class Catalog:
     """List names once. Read only the selected closure, including separate test inputs."""
 
-    def __init__(self, root):
+    def __init__(self, root, *, example=False):
+        self.registry = EXAMPLE if example else FIXTURES
         require(root.resolve(strict=True) == root, "noncanonical catalog root")
         self.root = root
         safe_entry(root, directory=True)
@@ -63,17 +65,21 @@ class Catalog:
             self.inputs[path] = read_input(self.root, path)
         return self.inputs[path]
 
+    def raw_recipe(self, name):
+        require(matches(NAME, name), "invalid recipe name")
+        names = self.entries.get(name)
+        require(names, "missing TOML file")
+        require(names == [name + ".toml"], "unsupported format, duplicate or case collision")
+        return self.read(Path("packages", name + ".toml"))
+
     def load(self, name):
         require(matches(NAME, name), "invalid recipe name")
         if name in self.failures:
             raise ValueError(f"secondary: {self.failures[name]}")
         if name not in self.recipes:
             try:
-                names = self.entries.get(name)
-                require(names, "missing TOML file")
-                require(names == [name + ".toml"], "unsupported format, duplicate or case collision")
-                raw = self.read(Path("packages", name + ".toml"))
-                data = decode(raw)
+                raw = self.raw_recipe(name)
+                data = decode(raw, self.registry)
                 patches = {}
                 for item in data["source"].get("patches", ()):
                     relative = Path("patches", name, data["package"]["version"], item)
@@ -84,9 +90,13 @@ class Catalog:
                 raise
         return self.recipes[name]
 
-    def recheck(self):
+    def recheck(self, nodes=None):
         current = Catalog(self.root)
         require(current.entries == self.entries, "catalog inventory changed")
+        if nodes is not None:
+            selected = tuple(nodes)
+            require(current.source_inputs(selected) == self.source_inputs(selected), "execution inputs changed")
+            return
         for relative, raw in self.inputs.items():
             require(current.read(relative) == raw, f"changed input: {relative}")
 
@@ -97,7 +107,7 @@ class Catalog:
         """Full recipe snapshot with patches restricted to the actual execution graph."""
         recipes, patches = {}, {}
         for name in self.names():
-            recipes[name] = self.load(name)[1]
+            recipes[name] = sha256(self.raw_recipe(name)).hexdigest()
         require(len(recipes) == len(self.entries), "invalid file in catalog")
         for name in nodes:
             data, _, hashes = self.load(name)
@@ -113,7 +123,7 @@ class Resolution:
     disabled: object
 
 
-def resolve(catalog, target, roots, *, validate=False):
+def resolve(catalog, target, roots, *, validate=False, extra_target=""):
     nodes, failed, disabled, completed = {}, set(), {}, set()
     errors, active = [], []
     owners = {}
@@ -130,7 +140,7 @@ def resolve(catalog, target, roots, *, validate=False):
         if name not in nodes:
             try:
                 data, digest, patches = catalog.load(name)
-                node = effective_plan(name, data, target, digest, patches)
+                node = effective_plan(name, data, target, digest, patches, extra_target, catalog.registry)
                 if "disabled" not in node.recipe.declaration:
                     claim_exports(owners, name, export_destinations(node.recipe.declaration))
                 nodes[name] = node
@@ -152,6 +162,10 @@ def resolve(catalog, target, roots, *, validate=False):
             for i, dependency in enumerate(declaration[field]):
                 location = declaration["dependency_locations"][field][i]
                 if not visit(dependency, f"{name}.{location}"):
+                    valid = False
+                elif name == "git" and dependency == "libcurl" and (
+                        nodes[dependency].recipe.declaration["version"] != "8.24.0"):
+                    errors.append(f"{where}: {location} needs libcurl 8.24.0 for the curl-config contract")
                     valid = False
         for location, case in zip(declaration["test_locations"], declaration["tests"], strict=True):
             for i, tool in enumerate(case.get("tools", ())):
@@ -192,12 +206,48 @@ def as_dict(value):
     return value
 
 
+# Logical installation paths. No lookup or claim of their current presence.
+PRIVATE_OUTPUTS = {
+    "gettext": ("bin/gettext",), "lua": ("bin/lua", "lib/liblua.a"),
+    "meson": ("bin/meson", "share/meson/meson.py"), "pkgconf": ("bin/pkgconf",),
+    "libcurl": ("bin/curl-config",), "ncurses": ("lib/libncursesw.a",),
+    "openssl": ("lib/libssl.a", "lib/libcrypto.a"), "zlib": ("lib/libz.a",),
+    "zstd": ("lib/libzstd.a",), "repo": ("libexec/android-repo/repo",),
+}
+SHARED_LIBRARIES = {
+    "expat": "expat", "libevent": "event", "libffi": "ffi", "pcre2": "pcre2-8",
+    "utf8proc": "utf8proc", "libssh2": "ssh2", "glib": "glib-2.0", "libcurl": "curl",
+}
+
+
+def artifacts(node):
+    data, name = node.recipe.declaration, node.recipe.name
+    mac = node.platform["os"] == "Darwin"
+    suffix = "dylib" if mac else "so"
+    required = [f"bin/{command}" for command in data["bin"]]
+    required.extend(data["man"])
+    required.extend(f"share/kervlo/{helper}" for helper in data["helpers"])
+    required.extend(PRIVATE_OUTPUTS.get(name, ()))
+    optional = []
+    if name in SHARED_LIBRARIES:
+        required.append(f"lib/lib{SHARED_LIBRARIES[name]}.{suffix}")
+    if node.recipe.profile == "llvm-bootstrap":
+        required.extend((f"lib/libomp.{suffix}", "lib/clang/23/include/omp.h", "include/kervlo-cxx/v1/vector",
+                         "lib/cmake/llvm/LLVMConfig.cmake",
+                         "lib/kervlo-cxx/libc++.1.dylib" if mac else "lib/kervlo-cxx/libc++.so.1"))
+        optional.append("bin/llvm-lit")
+        if mac:
+            optional.append("bin/lldb-server")
+    return {"required": required, "optional": optional}
+
+
 def describe(node):
     recipe = node.recipe
     data = recipe.declaration
     build = data["config"]["build"]
     options = {k: as_dict(v) for k, v in build.items() if k not in ("system", "generator", "profile", "options")}
     options.update(as_dict(build.get("options", MappingProxyType({}))))
+    options.update(node.options)
     if recipe.profile == "openssl":
         options["target"] = OPENSSL_TARGETS[node.platform["os"], node.platform["arch"]]
     if node.host_rule == "linux-certificate-directory":
@@ -208,7 +258,7 @@ def describe(node):
         "dependencies": as_dict(data["config"]["dependencies"]), "options": options,
         "stages": [{"name": stage.name, "toolchain": stage.toolchain.stage if stage.toolchain else "host",
                     "destination": "final" if stage.final else "private"} for stage in node.stages],
-        "exports": as_dict(data["config"]["exports"]),
+        "exports": as_dict(data["config"]["exports"]), "artifacts": artifacts(node),
     }
 
 
@@ -228,6 +278,7 @@ def render(roots, target, primary, machine):
             lines.append(f"{key.upper()}  {' '.join(values)}")
         lines.append("OPTIONS  " + json.dumps(options))
         lines.append("STAGES  " + json.dumps(item["stages"]))
+        lines.append("ARTIFACTS  " + json.dumps(item["artifacts"]))
         lines.append("EXPORT  " + "  ".join(export_destinations(item["exports"])))
     return "\n".join(lines) + "\n"
 
@@ -239,7 +290,9 @@ def offline(root, args):
                   "arm64" if host.machine == "aarch64" else host.machine)
         require(target in TARGETS, "unsupported OS or architecture")
         catalog = Catalog(root)
-        result = resolve(catalog, target, args.names)
+        extra = os.environ.get("KERVLO_LLVM_EXTRA_TARGET", "")
+        require(extra in ("", "X86", "AArch64"), "KERVLO_LLVM_EXTRA_TARGET must be X86 or AArch64")
+        result = resolve(catalog, target, args.names, extra_target=extra)
         catalog.recheck()
         return render(args.names, target, result.primary, args.json)
     parser = f"Python {sys.version.split()[0]} tomllib"
@@ -248,9 +301,9 @@ def offline(root, args):
         roots = catalog.names() if args.all else args.names
         errors, disabled = [], {}
         if args.all:
-            for name, entries in catalog.entries.items():
+            for name in catalog.entries:
                 if not matches(NAME, name):
-                    errors.append(f"invalid catalog filename: {ascii(entries[0])}")
+                    errors.append("packages/: invalid catalog filename")
         require(roots, "\n".join(errors) or "no TOML recipes in packages/")
         for target in TARGETS:
             try:

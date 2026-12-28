@@ -17,7 +17,7 @@ ARCHES = ("arm64", "x86_64")
 TARGETS = tuple((system, arch) for system in SYSTEMS for arch in ARCHES)
 
 
-def fields(adapter):
+def fields(adapter, registry):
     """Allow only adapter-specific common and child fields."""
     generator, profiles, settings = ADAPTER_FIELDS[adapter]
     build = {"system!": "system", "profile" + ("!" if "default" not in profiles else ""): "profile", **settings}
@@ -38,19 +38,24 @@ def fields(adapter):
         tables["mac_build"] = {**child_settings, "options": "mac_options"}
         tables["mac_options"] = {**tables["child_llvm"], "use_system_debugserver!": "true"}
     return tables, {**ENUMS, "profile": profiles, "system": ["cmake" if adapter == "llvm" else adapter],
-                    "fixture": FIXTURES}
+                    "fixture": registry}
 
 
-def structure(value, kind, location, tables, enums):
+def structure(value, kind, location, tables, enums, origins=None):
     def check(valid, reason):
         require(valid, f"{location}: {reason}")
 
     if kind.endswith("[]"):
         check(type(value) is list, "array required")
+        seen = {}
+        positions = (origins or {}).get(location)
         for i, item in enumerate(value):
             structure(item, kind[:-2], f"{location}[{i}]", tables, enums)
             if kind != "case[]":
-                check(item not in value[:i], f"duplicate element at index {i}")
+                key = tuple(sorted(item.items())) if type(item) is dict else item
+                here = positions[i] if positions else f"{location}[{i}]"
+                check(key not in seen, f"{here} duplicates {seen.get(key)}")
+                seen[key] = here
     elif kind in tables:
         check(type(value) is dict, "table required")
         if kind == "expect":
@@ -61,10 +66,10 @@ def structure(value, kind, location, tables, enums):
                 check(key[:-1] in value, f"missing {key[:-1]}")
         for key, item in value.items():
             sub = allowed.get(key) or allowed.get(key + "!")
-            check(sub is not None and not key.endswith("!"), f"unknown field {ascii(key)[:64]}")
+            check(sub is not None and not key.endswith("!"), "unknown field")
             if key.startswith("append_"):
                 check(key[7:] not in value, f"{key} conflicts with replacement")
-            structure(item, sub, f"{location}.{key}", tables, enums)
+            structure(item, sub, f"{location}.{key}", tables, enums, origins)
     elif kind in ("version1", "zero"):
         check(type(value) is int and value == (1 if kind == "version1" else 0), f"expected integer {kind}")
     elif kind in ("true", "false", "boolean"):
@@ -79,7 +84,7 @@ def structure(value, kind, location, tables, enums):
             check(kind == "string", "unregistered field type")
 
 
-def decode(raw):
+def decode(raw, registry=FIXTURES):
     try:
         data = tomllib.loads(raw.decode("utf-8"))
     except (ValueError, RecursionError) as error:
@@ -95,7 +100,10 @@ def decode(raw):
     require(type(build) is dict, "build: table required")
     adapter = "llvm" if build.get("profile") == "llvm-bootstrap" else build.get("system")
     require(type(adapter) is str and adapter in ADAPTER_FIELDS, "build.system: unsupported adapter")
-    structure(data, "recipe", "recipe", *fields(adapter))
+    structure(data, "recipe", "recipe", *fields(adapter, registry))
+    if adapter == "llvm":
+        require("use_system_debugserver" in data.get("platform", {}).get("macos", {}).get(
+            "build", {}).get("options", {}), "platform.macos.build.options.use_system_debugserver required")
     source = data["source"]
     require("disabled" in package or "sha256" in source, "source.sha256 required")
     for key in ("url", "provenance"):
@@ -123,32 +131,41 @@ def merge(destination, layer):
             destination[key] = deepcopy(value)
 
 
-def dependency_sources(layers):
-    """Keep exact source indices across replacements and appends."""
-    positions = {}
+def array_sources(layers):
+    """Map each effective array index to its original table and operation."""
+    origins = {}
+
+    def record(layer, prefix, destination):
+        for key, value in layer.items():
+            if key == "platform" or key in ARCHES:
+                continue
+            field = destination + "." + key.removeprefix("append_")
+            if isinstance(value, list):
+                if not key.startswith("append_"):
+                    origins[field] = []
+                origins.setdefault(field, []).extend(f"{prefix}{key}[{i}]" for i in range(len(value)))
+            elif isinstance(value, dict):
+                record(value, prefix + key + ".", field)
+
     for prefix, layer in layers:
-        for key, items in layer.get("dependencies", {}).items():
-            field = key.removeprefix("append_")
-            if key == field:
-                positions[field] = []
-            positions.setdefault(field, []).extend(f"{prefix}dependencies.{key}[{i}]" for i in range(len(items)))
-    return positions
+        record(layer, prefix, "effective")
+    return origins
 
 
-def compose(data, system, arch):
+def compose(data, system, arch, registry):
     result = deepcopy({k: v for k, v in data.items() if k != "platform"})
-    tests = [f"tests[{i}]" for i in range(len(result.get("tests", ())))]
     os = data.get("platform", {}).get(system, {})
     layers = ((f"platform.{system}.", os), (f"platform.{system}.{arch}.", os.get(arch, {})))
-    for path, layer in layers:
+    for _, layer in layers:
         merge(result, layer)
-        tests.extend(f"{path}append_tests[{i}]" for i in range(len(layer.get("append_tests", ()))))
     for table in ("dependencies", "exports"):
         for key in TABLES[table]:
             result.setdefault(table, {}).setdefault(key, [])
     result.setdefault("requirements", {})
     result.setdefault("tests", [])
-    positions = dependency_sources((("", data), *layers))
+    origins = array_sources((("", data), *layers))
+    tests = origins.get("effective.tests", [])
+    positions = {role: origins.get(f"effective.dependencies.{role}", []) for role in result["dependencies"]}
     seen = {}
     for role, entries in result["dependencies"].items():
         for i, name in enumerate(entries):
@@ -156,17 +173,17 @@ def compose(data, system, arch):
             location = positions[role][i]
             require(key not in seen, f"{location} duplicates {seen.get(key)} ({name})")
             seen[key] = location
-    structure(result, "recipe", "effective", *effective_fields(result["build"], system))
+    structure(result, "recipe", "effective", *effective_fields(result["build"], system, registry), origins)
     return result, tests, positions
 
 
-def effective_fields(build, system):
+def effective_fields(build, system, registry):
     if build.get("profile") == "llvm-bootstrap":
-        tables, enums = fields("llvm")
+        tables, enums = fields("llvm", registry)
         if system == "macos":
             tables["llvm"] = {**TABLES["llvm"], "use_system_debugserver!": "true"}
         return tables, enums
-    return fields(build["system"])
+    return fields(build["system"], registry)
 
 
 def arguments(build):
@@ -189,11 +206,16 @@ def arguments(build):
             yield f"-D{key}={str(value).lower()}"
 
 
-def effective_plan(name, data, target, digest, patches, extra_target=""):
+def effective_plan(name, data, target, digest, patches, extra_target="", registry=FIXTURES):
     system, arch = target
-    config, locations, positions = compose(data, system, arch)
+    config, locations, positions = compose(data, system, arch, registry)
     package, source = config["package"], config["source"]
     build, deps = config["build"], config["dependencies"]
+    for role in ("build", "runtime"):
+        if name in deps[role]:
+            where = positions[role][deps[role].index(name)]
+            raise ValueError(f"{where}: dependency cycle {name} -> {name}")
+    validate_inputs(name, config)
     req = config["requirements"]
     external = deps["external"]
     require(not {"python", "python-embed"} <= set(external), "dependencies.external: conflicting Python providers")
@@ -204,7 +226,7 @@ def effective_plan(name, data, target, digest, patches, extra_target=""):
     declared = exports(config["exports"])
     claim_exports({}, name, export_destinations(declared))
     optional_interpreters(optional, declared)
-    require_cases(name, config["tests"], locations, "disabled" in package)
+    require_cases(name, config["tests"], locations, "disabled" in package, registry)
     require("env" not in build or name in ("zlib", "ncurses")
             and build["env"].get("CFLAGS") == ["-fPIC"], "build.env: unsupported flag scope")
     require("make_dir" not in build or name == "gettext", "build.make_dir: unsupported directory")
@@ -253,3 +275,40 @@ PUBLIC_COMMANDS = {
     "llvm": ("clang", "lldb", "kervlo-clang-libc++"), "mc": ("mc", "mcedit", "mcview"),
     "ninja": ("ninja",), "repo": ("repo",), "tmux": ("tmux",), "vim": ("vim", "vimdiff"), "wget": ("wget",),
 }
+
+# Required inputs to registered operations, in addition to adapter and
+# profile tools resolved in engine.plan. Applies to disabled entries too.
+INPUTS = {
+    "git": {"host": ("perl", "cargo", "rustc"), "external": ("perl",), "build": ("pkgconf",),
+            "runtime": ("libcurl", "expat", "zlib", "pcre2", "openssl")},
+    "cppcheck": {"runtime": ("pcre2",)},
+    "meson": {"external": ("python",)},
+    "repo": {"external": ("python",)},
+    "vim": {"host": ("perl",), "external": ("python-embed",), "build": ("pkgconf",), "runtime": ("ncurses", "lua")},
+    "mc": {"host": ("perl",), "build": ("pkgconf",), "runtime": ("glib", "ncurses", "libssh2")},
+    "libcurl": {"host": ("perl",), "build": ("pkgconf",), "runtime": ("openssl", "zlib", "zstd")},
+    "libssh2": {"build": ("pkgconf",), "runtime": ("openssl", "zlib")},
+    "glib": {"build": ("pkgconf",), "runtime": ("pcre2", "libffi", "zlib", "gettext")},
+    "ncurses": {"build": ("pkgconf",)},
+    "tmux": {"host": ("bison",), "build": ("pkgconf",), "runtime": ("libevent", "ncurses", "utf8proc")},
+    "wget": {"host": ("perl", "pod2man"), "build": ("pkgconf",), "runtime": ("openssl", "zlib", "pcre2")},
+    "llvm": {"runtime": ("zlib", "zstd")},
+}
+
+
+def validate_inputs(name, config):
+    deps = config["dependencies"]
+    for role, names in INPUTS.get(name, {}).items():
+        for item in names:
+            require(item in deps[role], f"dependencies.{role}: missing {item}")
+    if name == "mc":
+        require("kervlo-mc-wrapper-path" in config["exports"]["helpers"], "exports.helpers: missing MC helper")
+    requirements = config["requirements"]
+    if "perl" in deps["external"]:
+        require("perl_min" in requirements, "requirements.perl_min missing")
+        minimum = tuple(map(int, requirements["perl_min"].split(".")))
+        require(minimum >= (5, 26, 0), "requirements.perl_min: need at least 5.26.0")
+    if name == "meson" or "python_min" in requirements:
+        minimum = tuple(map(int, requirements.get("python_min", "3.9").split(".")))
+        floor = (3, 10) if name == "meson" else (3, 9)
+        require(minimum >= floor, f"requirements.python_min: need at least 3.{floor[1]}")

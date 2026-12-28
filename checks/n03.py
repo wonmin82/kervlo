@@ -55,6 +55,24 @@ def table(fields, *, append=False):
     return result
 
 
+def case_variants():
+    tools = literal("test_contracts", "TOOLS")
+    expected = literal("test_contracts", "EXPECTED")
+    groups = {}
+    for fixture, (_, _, level, probe, _) in contracts.items():
+        policy = (level, probe, tools.get(fixture, ()), expected.get(fixture))
+        groups.setdefault(policy, []).append(fixture)
+    for (minimum, probe, required, stdout), fixtures in groups.items():
+        fields = {"fixture": {"enum": fixtures}, "probe": {"const": probe}, "tools": {"const": list(required)}}
+        if minimum == "acceptance":
+            fields["level"] = {"const": minimum}
+        if stdout is None:
+            fields["expect"] = False
+        else:
+            fields["expect"] = {"properties": {"stdout": {"const": stdout}}}
+        yield {"properties": fields, "required": ["tools"] if required else []}
+
+
 def schema():
     definitions = {
         "string": {"type": "string"}, "boolean": {"type": "boolean"},
@@ -69,6 +87,7 @@ def schema():
         if key != "recipe":
             definitions[key] = table(fields)
     definitions["expect"]["minProperties"] = 1
+    definitions["case"]["oneOf"] = list(case_variants())
     for name in ("dependencies", "exports", "llvm", "configure"):
         definitions["child_" + name] = table(tables[name], append=True)
     definitions["mac_options"] = table({**tables["llvm"], "use_system_debugserver!": "true"}, append=True)
@@ -123,6 +142,8 @@ check(tuple(enums["probe"]) == literal("test_contracts", "PROBES")
 
 def accepts(value, spec):
     """Structural subset used by these checks. Use exact TOML integer types."""
+    if spec is False:
+        return False
     if "$ref" in spec:
         return accepts(value, editor["$defs"][spec["$ref"].split("/")[-1]])
     if "type" in spec and type(value) is not {
@@ -184,6 +205,9 @@ for system, count in (("macos", 28), ("linux", 29)):
           and ("lldb-server" in commands) == (system == "linux"), "LLVM example exports")
 
 controls = [
+    (["platform"], {}), (["platform", "macos"], {}), (["platform", "macos", "build"], {}),
+    (["tests", 0, "expect", "stdout"], "roundtrip-ok\n"), (["tests", 0, "tools"], ["ninja"]),
+    (["tests", 7, "level"], "functional"), (["tests", 0, "probe"], "cli"),
     (["schema"], True), (["schema"], 1.0), (["schema"], 2), (["package", "version"], 23),
     (["tests", 0, "expect", "exit_code"], 0.0), (["tests", 0, "expect", "exit_code"], False),
     (["tests", 0, "level"], "skip"), (["tests", 0, "fixture"], "../test"),
@@ -200,6 +224,14 @@ for path, bad in controls:
         table_value = table_value[key]
     table_value[path[-1]] = bad
     check(not accepts(copy, editor), f"missed invalid declaration: {path}")
+
+
+meson = {"fixture": "meson-ninja", "level": "acceptance", "probe": "project", "id": "build"}
+case_schema = editor["$defs"]["case"]
+check(accepts(dict(meson, tools=["ninja"]), case_schema) and not accepts(meson, case_schema)
+      and not accepts(dict(meson, tools=[]), case_schema)
+      and not accepts(dict(examples["tmux"]["tests"][0], expect={"exit_code": 0}), case_schema),
+      "fixture-specific tool and expectation policies")
 
 
 def includes(module, method, *expressions):
@@ -224,14 +256,47 @@ includes("recipe", "merge", "destination.setdefault(key[7:], []).extend(deepcopy
 includes("recipe", "arguments", 'DependencyPrefix(value["dependency"])')
 includes("planner", "read_input", "os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK",
          "os.path.samestat(before, opened)", "before.st_ctime_ns == final.st_ctime_ns")
-includes("planner", "load", "decode(raw)", "sha256(raw).hexdigest()", 'names == [name + ".toml"]')
+includes("planner", "raw_recipe", 'names == [name + ".toml"]')
+includes("planner", "load", "decode(raw, self.registry)", "sha256(raw).hexdigest()")
 includes("planner", "visit", 'declaration["dependency_locations"][field][i]',
          'case.get("tools", ())', 'name in active', 'direct and validate')
+includes("planner", "visit", 'nodes[dependency].recipe.declaration["version"] != "8.24.0"')
 includes("planner", "add", 'data["build"] + data["runtime"]')
 includes("planner", "resolve", "ordered(roots)", "ordered(tools)", "name in active", "name in completed")
 includes("planner", "describe", '{"if_directory": "/etc/pki/tls", "otherwise": "/etc/ssl"}')
 includes("kervlo", "main", 'write_stdout(offline(ROOT, args).encode("utf-8"))')
 includes("test_contracts", "require_cases", "key not in actual", "declared.get(key) == (fixture, level)")
+inputs = literal("recipe", "INPUTS")
+check(set(inputs["git"]["host"]) == {"cargo", "rustc", "perl"}
+      and "libcurl" in inputs["git"]["runtime"] and inputs["git"]["external"] == ("perl",)
+      and all(inputs[k]["external"] == ("python",) for k in ("meson", "repo"))
+      and inputs["vim"]["external"] == ("python-embed",) and inputs["cppcheck"]["runtime"] == ("pcre2",),
+      "R01 profile requirements")
+includes("recipe", "effective_plan", "validate_inputs(name, config)", "name in deps[role]",
+         "positions[role][deps[role].index(name)]")
+includes("recipe", "validate_inputs", "item in deps[role]", "minimum >= (5, 26, 0)", "minimum >= floor",
+         '"kervlo-mc-wrapper-path" in config["exports"]["helpers"]')
+cases, = (n for n in tree("test_contracts").body if isinstance(n, ast.FunctionDef) and n.name == "require_cases")
+loops = [n for n in cases.body if isinstance(n, ast.For)]
+check("actual[key] = location" in ast.unparse(loops[0]) and "validate_case" not in ast.unparse(loops[0])
+      and "validate_case(package, case, registry)" in ast.unparse(loops[1]), "R02 duplicate ids first")
+includes("recipe", "structure", "key not in seen", "positions[i]", "seen.get(key)")
+includes("recipe", "compose", "array_sources((('', data), *layers))")
+includes("planner", "recheck", "current.source_inputs(selected) == self.source_inputs(selected)")
+includes("planner", "source_inputs", "sha256(self.raw_recipe(name)).hexdigest()")
+check("self.load(name)[1]" not in Path("lib/planner.py").read_text(), "R04 unrelated patch reads")
+for path in ("lib/recipe.py", "lib/planner.py", "checks/toml_versions.py"):
+    source = Path(path).read_text()
+    check(not any(pattern in source for pattern in ("ascii(key)", "ascii(entries", "entry!r", "error=str(error)")),
+          "R05 untrusted diagnostic content")
+includes("planner", "__init__", "EXAMPLE if example else FIXTURES")
+includes("recipe", "effective_plan", 'require_cases(name, config["tests"], locations, "disabled" in package, registry)')
+includes("planner", "offline", 'extra in ("", "X86", "AArch64")',
+         'resolve(catalog, target, args.names, extra_target=extra)')
+includes("planner", "describe", "options.update(node.options)", "artifacts(node)")
+includes("recipe", "decode", '"use_system_debugserver" in data.get("platform", {}).get("macos", {}).get("build", {}).get("options", {})')
+includes("planner", "artifacts", 'optional.append("bin/llvm-lit")', '"lib/clang/23/include/omp.h"',
+         'f"lib/libomp.{suffix}"', 'PRIVATE_OUTPUTS.get(name, ())')
 for module in ("planner", "recipe"):
     for node in ast.walk(tree(module)):
         if isinstance(node, ast.Call):
