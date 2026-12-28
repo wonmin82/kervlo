@@ -1,6 +1,8 @@
 """Check test registration and safety gates from source only. No Kervlo imports."""
 
 import ast
+from copy import deepcopy
+import re
 from collections import Counter
 from hashlib import sha256
 import json
@@ -81,6 +83,82 @@ def function(module, name):
     return node
 
 
+# Match statement lists within their actual owner. An ellipsis allows
+# intervening work, never a jump over a direct exit from that suite.
+def exits(node):
+    if isinstance(node, ast.If):
+        if isinstance(node.test, ast.Constant):
+            return any(map(exits, node.body if node.test.value else node.orelse))
+        return any(map(exits, node.body)) and any(map(exits, node.orelse))
+    return isinstance(node, (ast.Return, ast.Raise, ast.Break, ast.Continue))
+
+
+def structure(actual, expected):
+    if isinstance(expected, list):
+        remaining = iter(actual)
+        gap = False
+        for item in expected:
+            if isinstance(item, ast.Expr) and isinstance(item.value, ast.Constant) and item.value.value is ...:
+                gap = True
+                continue
+            for node in remaining:
+                if structure(node, item):
+                    break
+                if not gap or exits(node):
+                    return False
+            else:
+                return False
+            gap = False
+        return gap or not list(remaining)
+    if isinstance(expected, ast.AST):
+        return type(actual) is type(expected) and all(
+            structure(getattr(actual, key), value) for key, value in ast.iter_fields(expected))
+    return type(actual) is type(expected) and actual == expected
+
+
+def suite(tree, source):
+    return structure(tree.body, ast.parse(source).body)
+
+
+def normalized(tree):
+    result = deepcopy(tree)
+    for node in ast.walk(result):
+        for field, body in ast.iter_fields(node):
+            if field in ("body", "orelse", "finalbody") and isinstance(body, list):
+                body[:] = [s for s in body if not isinstance(s, ast.Pass) and not (
+                    isinstance(s, ast.Expr) and isinstance(s.value, ast.Constant) and isinstance(s.value.value, str))]
+    return result
+
+
+def calls_to(tree, name):
+    return [n for n in ast.walk(tree) if isinstance(n, ast.Call)
+            and isinstance(n.func, ast.Name) and n.func.id == name]
+
+
+def matches_in(tree, target):
+    return [node for node in ast.walk(tree) if type(node) is type(target) and structure(node, target)]
+
+
+def substitute(tree, before, after):
+    # Select one complete statement or expression, including its context.
+    target, = ast.parse(before).body
+    replacement, = ast.parse(after).body
+    if isinstance(target, ast.Expr) and isinstance(replacement, ast.Expr):
+        target, replacement = target.value, replacement.value
+    matches = matches_in(tree, target)
+    check(len(matches) == 1, f"{before}: expected one mutation site, got {len(matches)}")
+
+    replace_node(tree, matches[0], replacement)
+
+
+def replace_node(tree, target, replacement):
+    class Replace(ast.NodeTransformer):
+        def visit(self, node):
+            return replacement if node is target else super().visit(node)
+
+    Replace().visit(tree)
+
+
 def sequence(module, name, *tokens):
     text = ast.unparse(function(module, name))
     for token in tokens:
@@ -100,18 +178,23 @@ sequence("test_install", "prepare", "resolve(", "selected =", "test_plan(", "for
 sequence("test_install", "snapshot", "index.source_inputs(nodes)", "engine_digests(root)")
 sequence("build_test", "run_build_test", "execution_digest(", "execution_digest(", "new_run(", "request.selection()",
          "'run.json'", "'results.jsonl'", "attempt(", "extended(", "finalize_run(")
-sequence("build_test", "extended", "name not in plan", "name not in prepared", "attempt(", "read_installation(",
+sequence("build_test", "extended", "name not in plan", "name not in prepared", "attempt(", "audited(", "audited(",
          "run_tests(")
 sequence("build_test", "install_child", "channel.fileno()", "check_paths(active=bool(active))",
          "authorize()", "validate()", "stop.check()", "Popen(")
 sequence("kervlo", "update_packages", "store.locked(True)", "builder.execute(", "apply_selection(", "child.confirm(")
-sequence("test_install", "receipt", "receive(", "ref(", "store.locked(False)", "verify=True", "result.update(")
+sequence("test_install", "receipt", "receive(", "ref(", "store.locked(False)", "verify=True", "fields = dict(", "return (fields,")
 sequence("test_install", "read_installation", "store.locked(False)", "request.audit(", "store.active()",
          "build in store.profile(", "Installation(")
 sequence("test_runner", "run_tests", "dispatch(", "journal.reconcile(")
-sequence("test_runner", "dispatch", "Permissions(", "prepare_tools(", "for case in plan.cases", "run_case(")
+sequence("test_install", "prepare", "test_plan(", "policy.watch(tests)", "Request(policy, tests")
+sequence("test_runner", "watch", "self.permissions = Permissions(plan, self)")
+sequence("build_test", "run_build_test", "request.policy.check")
+sequence("test_runner", "check", "self.load()", "history.observe(current, phase, now)", "return (current, now)")
+sequence("test_runner", "observe", "self.pending.items()", "intersect_permissions(", "self.block(")
+sequence("test_runner", "dispatch", "permissions = policy.permissions", "prepare_tools(", "for case in plan.cases", "run_case(", "permissions.pending.pop(")
 sequence("test_runner", "prepare_tools", "for name in plan.tools", "if name in primary", "installed.get(name)",
-         "permissions.authorize(", "install_aux(name, authorize)")
+         "permissions.authorize(", "install_aux(name, authorize, result)")
 sequence("test_runner", "run_case", "recheck()", "permissions.authorize(", "workspace(", "execute(",
          "runtime.close()", "recheck()", "journal.log(", "'terminal'")
 sequence("test_runtime", "start", "self.checkpoint(force=True)", "subprocess.Popen(", "start_new_session=True")
@@ -206,7 +289,167 @@ sequence("test_runner", "run_tests", "for name in plan.targets", "os.dup(package
          "journals.append(journal)", "dispatch(")
 sequence("test_runner", "log", "self.validate_directories()", "self.directories[package]", "save_file(")
 sequence("test_runner", "check_log", "self.validate_directories()", "self.directories[package]", "regular_file(")
+sequence("kervlo", "build", "inspect_build(", "self.store.publish(")
+sequence("kervlo", "verify_builds", "store.record(", "inspect_build(")
+def absent_list_safe(branch):
+    for index, statement in enumerate(branch.body):
+        if isinstance(statement, ast.If) and ast.unparse(statement.test) == "not present":
+            return ast.unparse(statement.body) == "return 0" and index > 0
+        if any(isinstance(n, ast.Name) and n.id == "store" for n in ast.walk(statement)):
+            return False
+    return False
+
+
+listing, = (n for n in ast.walk(function("kervlo", "operate"))
+            if isinstance(n, ast.If) and ast.unparse(n.test) == "command == 'list'")
+check(absent_list_safe(listing), "unguarded store lookup")
+for read in ("store.active()", "store.builds()", "store.record(build)"):
+    altered = deepcopy(listing)
+    rows, = (n for n in altered.body if isinstance(n, ast.For) and ast.unparse(n.iter) == "recipes.items()")
+    rows.body.extend(ast.parse(read).body)
+    check(not absent_list_safe(altered), "unlocked read during TSV output")
+
+
+sequence("kervlo", "operate", "recipes.items()", "if not present:", "return 0", "store.active()", "store.builds()")
+sequence("kervlo", "spawn", "start_new_session=True", "os.WNOWAIT", "drain_worker(child)", "child.pid not in live_sessions()",
+         "child.wait(", "confirm_group_exit(child.pid)", "child.pid not in live_sessions()", "store.reject()", "with contextlib.suppress(OSError, ValueError):", "print(",
+         "CalledProcessError(child.returncode, command)")
+sequence("build_test", "stop_child", "while time.monotonic()", "if child.poll() is None:", "os.killpg(")
+sequence("kervlo", "confirm_group_exit", "os.killpg(group, 0)", "except ProcessLookupError:", "return")
+shutdown = function("build_test", "stop_child")
+signals = [n for n in ast.walk(shutdown) if isinstance(n, ast.Call) and ast.unparse(n.func) == "os.killpg"]
+check(len(signals) == 1 and any(isinstance(n, ast.If) and ast.unparse(n.test) == "child.poll() is None"
+      and not n.orelse and signals[0] in ast.walk(n) for n in shutdown.body), "reaped group signal")
+sequence("kervlo", "drain_worker", "signal.SIGTERM", "signal.SIGKILL", "worker_state(child)", "os.killpg(",
+         "worker_state(child)", "raise RuntimeError")
+sequence("kervlo", "build", "detect_resources(", "parallelism(", "stage_settings(step.name, settings)",
+         "KERVLO_JOBS=", "stage=step.name", "self.provenance(", "self.run_stage(")
+sequence("build_test", "measured", "AUDIT_METER.set(", "yield", "audit_checkpoint('completion')",
+         "totals['completed'] += 1", "AUDIT_METER.reset(")
+sequence("build_test", "extended", "with measured(audits, stop, phase)", "read_installation(", "report['integrity_audits']")
+sequence("test_runtime", "start", "os.pipe()", "pass_fds=(writer,)", "os.close(writer)", "for expected in (b'R', b'')", "os.read(reader, 1)")
+child_source = ast.literal_eval(assignment("test_runtime", "_CHILD"))
+for expression in ("resource.getrlimit(resource.RLIMIT_FSIZE)",
+                   "limit if hard == resource.RLIM_INFINITY else min(hard, limit)",
+                   "hard if soft == resource.RLIM_INFINITY else min(soft, hard)",
+                   "resource.setrlimit(resource.RLIMIT_FSIZE, (soft, hard))",
+                   "os.set_inheritable(ready, False)", "os.write(ready, b'E')"):
+    child = ast.parse(child_source)
+    check(contains(child, expression), expression)
+    altered = deepcopy(child)
+    substitute(altered, expression, "False")
+    check(not contains(ast.parse(ast.unparse(altered)), expression), "embedded mutation survived")
+sequence("test_native", "consumer", "rt.run([config, '--libs'])", "report ==", "'--vernum'", "flags += [search, library_flag]")
+sequence("test_probes_terminal", "terminal_env", "get('term', 'xterm')", "re.fullmatch(pattern, term)",
+         "terminal_entry(rt, term, wide)", "if not wide:", "return {'TERM': term, **extra}", "get('locale'",
+         "env = {'LANG': name, 'LC_CTYPE': name, 'TERM': term}", "return {**env, **extra}")
+observer_tree = ast.parse(ast.literal_eval(assignment("test_probes_transfer", "VERIFY_OBSERVER")))
+for expression in ("os.path.samefile(provider, git)", "hashlib.sha256(payload + signature).hexdigest()",
+                   "subprocess.run([gpg, *args], input=payload)", "os.getppid() != parent"):
+    check(contains(observer_tree, expression), "missing verification observer check")
+    altered = deepcopy(observer_tree)
+    substitute(altered, expression, "False")
+    check(not contains(ast.parse(ast.unparse(altered)), expression), "embedded mutation survived")
+sequence("test_probes_transfer", "repo_init", "expected = verify(client, ref)", "run_launcher(",
+         "verified_release(", "verify(checkout, ref) == expected", "'HEAD'")
+sequence("audit", "inspection_command", "audit_checkpoint('tool wait')", "child.communicate(", "finally:",
+         "child.poll() is None", "child.kill()", "child.wait(")
+sequence("test_runtime", "start", "while not selector.select(", "if not cleanup:", "self.checkpoint()", "self.check_expiry()")
+sequence("audit", "inspect", "try:", "self.inspect_files(", "self.artifacts(", "except CommonError", "raise AuditFailure(")
+sequence("kervlo", "preflight", "if pending:", "check_worker_support()", "for build in pending:")
+sequence("kervlo", "doctor", "check_worker_support()", "requirements(")
+sequence("kervlo", "abort_pinned_worker", "if child.returncode is not None:", "return", "os.getpgid(",
+         "os.killpg(", "child.wait(")
+sequence("kervlo", "abort_pinned_worker", "os.waitid(", "os.WNOWAIT", "child.poll() is not None",
+         "return", "os.getpgid(", "os.killpg(")
+search_list = ast.literal_eval(assignment("test_probes_terminal", "TERMINFO_DIRS")).encode()
+check(search_list == b"/usr/share/terminfo:/lib/terminfo:/etc/terminfo", "system database order")
+needle = rb"(?<![ -~])" + re.escape(search_list) + b"\0"
+for boundary in (b"", b"header\0", b"code\xc3"):
+    for prefix in (b"", b"/opt", b"/other:", b"x"):
+        sample = boundary + prefix + search_list + b"\0tail"
+        check(bool(re.search(needle, sample)) == (not prefix), "database list start boundary")
+check(not re.search(needle, b"\0" + search_list + b":/other\0"), "database list end boundary")
+sequence("audit", "llvm_outputs", "commands = list(exports['bin'])", "commands.append('lldb-server')",
+         "for command in commands:", "target = artifact(", "'executable'")
 controls = [
+    ("audit", "llvm_outputs", "self.os == 'Darwin' and lookup(image / 'bin/lldb-server') is not None"),
+    ("audit", "llvm_outputs", "commands.append('lldb-server')"),
+    ("audit", "artifacts", "self.binary_types.get(target) != 'executable'"),
+    ("kervlo", "spawn", "deferred and exited and child.returncode"),
+    ("kervlo", "spawn", "WorkerInterrupted(child.returncode)"),
+    ("kervlo", "spawn", "WorkerInterrupted(status)"),
+    ("test_native", "consumer", "rb'(?<![ -~])' + re.escape(search.encode()) + b'\\0'"),
+    ("test_native", "consumer", "check(re.search(report, archive), 'wrong terminfo search order')"),
+    ("test_probes_terminal", "terminal_env", "{'TERM': term, **extra}"),
+    ("test_probes_terminal", "terminal_env", "{'LANG': name, 'LC_CTYPE': name, 'TERM': term}"),
+    ("test_probes_terminal", "entry_capabilities", "int.from_bytes(data[numeric:numeric + width], 'little', signed=True) <= 0"),
+    ("test_probes_terminal", "entry_capabilities", "5 if wide else 10"),
+    ("test_runner", "observe", "self.block(key, str(error), phase, now, current)"),
+    ("test_runner", "block", "key not in self.first"),
+    ("test_runner", "block", "grant.target if grant else None"),
+    ("test_runner", "block", "{g.scope: g.target for g in case[4]}"),
+    ("kervlo", "spawn", "child.pid not in live_sessions()"),
+    ("kervlo", "live_sessions", "sessions.add(os.getsid(pid))"),
+    ("kervlo", "check_worker_support", "os.getsid(0) in live_sessions()"),
+    ("kervlo", "spawn", "not isinstance(error, ChildProcessError)"),
+    ("kervlo", "spawn", "child.returncode and (exited or (child.returncode > 0 and not deferred))"),
+    ("kervlo", "abort_pinned_worker", "action == signal.SIGTERM and child.poll() is not None"),
+    ("test_native", "consumer", "config.resolve(strict=True) == config == rt.prefix / 'bin/curl-config'"),
+    ("test_probes_terminal", "entry_capabilities", "not 0 <= offset < size"),
+    ("kervlo", "spawn", "abort_pinned_worker(child)"),
+    ("kervlo", "abort_pinned_worker", "os.getpgid(child.pid) != child.pid"),
+    ("kervlo", "check_worker_support", "list(process_snapshot())"),
+    ("kervlo", "spawn", "contextlib.suppress(OSError, ValueError)"),
+    ("audit", "inspection_command", "child.communicate(timeout=0.2)"),
+    ("audit", "inspection_command", "audit_checkpoint('tool wait')"),
+    ("test_probes_transfer", "verified_release", "(device, inode, digest_seen) != (repo.st_dev, repo.st_ino, expected)"),
+    ("test_probes_transfer", "verified_release", "event['argv'][0] != str(observer)"),
+    ("test_probes_transfer", "verified_release", "event['child_id'] != child or event['pid'] != child_pid"),
+    ("test_probes_transfer", "verified_release", "order in (required, required + ['atexit'])"),
+    ("test_probes_transfer", "evidence_bytes", "os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK"),
+    ("test_probes_terminal", "terminal_entry", "TERMINFO_DIRS.split(':')"),
+    ("test_probes_transfer", "repo_init", "verify(checkout, ref) == expected"),
+    ("test_native", "consumer", """report == f'-L{lib} -lcurl\\n'.encode()"""),
+    ("test_native", "consumer", """rt.run([config, '--vernum']).stdout == b'081800\\n'"""),
+    ("test_native", "consumer", "terminal_env(rt, wide=fixture == 'ncurses-wide', consumer=True)"),
+    ("test_probes_terminal", "terminal_env", "rt.equipment.get('term', 'xterm')"),
+    ("test_probes", "ninja", "build((['one','two','final'],['two','one','final']), b'AB')"),
+    ("test_probes", "ninja", "build(([],), b'AB')"),
+    ("test_probes", "ninja", "build((['one','final'],), b'XB')"),
+    ("test_probes", "ninja", "observed in expected and (rt.work / 'final').read_bytes() == body"),
+    ("test_probes", "ninja", "rt.record(steps=observed)"),
+    ("source", "stream_digest", "audit_checkpoint('hash', len(chunk))"),
+    ("store", "walk", "audit_checkpoint('walk')"),
+    ("build_test", "extended", "stop.check()"),
+    ("test_runner", "run_case", "verify(installation, boundary)"),
+    ("test_runtime", "start", "expected == b'' and response == b'E'"),
+    ("test_runtime", "start", "Mismatch('test program exec failed')"),
+    ("test_runtime", "start", "guard(response == expected, 'launcher setup or protocol failed')"),
+    ("recipe", "validate_inputs", "source.get('kind') != 'file' or not source.get('patches')"),
+    ("recipe", "validate_inputs", "python_launcher(name, config['build'].get('profile', 'default'))"),
+    ("engine", "python_launcher", "system == 'files' and registered in ('python-app', 'python-launcher') and (profile is None or profile == registered)"),
+    ("host_tools", "capture_runtime", "python_launcher(name, package['config']['build']['profile'])"),
+    ("audit", "inspect_files", "python['launcher'] == python_launcher(self.package)"),
+    ("build_diagnostics", "step", "self.identity.setdefault('stages', []).append(stage_settings(stage, settings))"),
+    ("kervlo", "build", "stage_settings(step.name, settings)"),
+    ("kervlo", "worker_state", "parent != os.getpid() or group != child.pid"),
+    ("kervlo", "drain_worker", "worker_state(child) == (True, False)"),
+    ("kervlo", "spawn", "store.reject()"),
+    ("kervlo", "inspect_build", "artifact_contract(audit.package, declared, audit.os, audit.arch, audit.policy.llvm)"),
+    ("kervlo", "inspect_build", "audit.inspect(image, forbidden_build_roots(store), declared, contract, diagnostics=diagnostics)"),
+    ("audit", "inspect", "self.artifacts(image, contract)"),
+    ("audit", "artifacts", "confined(path, image)"),
+    ("audit", "artifacts", "checked(target, stat.S_ISREG)"),
+    ("audit", "artifacts", "target.parent == image / 'lib'"),
+    ("audit", "artifacts", "self.binary_types.get(target) == 'library'"),
+    ("audit", "artifacts", "info.st_size > 68 and stream.read(8) == b'!<arch>\\n'"),
+    ("audit", "artifacts", "relative in contract['optional'] and lookup(path) is None"),
+    ("audit", "artifacts", "info.st_mode & 0o100 and os.access(path, os.X_OK)"),
+    ("test_runner", "check", "history.observe(current, phase, now)"),
+    ("test_runner", "observe", "self.pending.items()"),
+    ("test_runner", "authorize", "policy.check(phase)"),
+    ("test_runner", "run_case", "permissions.first.get(case[:2])"),
     ("kervlo", "main", 'Policy.load() if command == "build-test" and args.level else None'),
     ("build_test", "run_build_test", "compare_inputs(root, inputs)"),
     ("build_test", "run_build_test", "request.nodes if request else tuple(plan)"),
@@ -253,7 +496,7 @@ controls = [
     ("build_test", "seal", "hashlib.file_digest(stream, 'sha256').digest() == log.digest.digest()"),
     ("build_test", "check_files", "info.st_size == stamp.st_size"),
     ("build_test", "install_child", "active is None and authorize"),
-    ("test_runner", "authorize", "policy.now() >= expires"),
+    ("test_runner", "authorize", "checked >= expires"),
     ("test_runner", "authorize", "result.permissions if bind else result[0]"),
     ("test_runtime", "close", "self.descendants.finish()"),
     ("test_runtime", "finish", "account_processes() <= self.baseline"),
@@ -270,7 +513,7 @@ controls = [
     ("test_install", "read_installation", "identity['patches'] == expected"),
     ("test_install", "receipt", 'entry["identity"]["recipe"] == package["digest"]'),
     ("test_runner", "authorize", "key not in self.blocked"),
-    ("test_runner", "authorize", "current.equipment.get(key, {}) == policy.equipment.get(key, {})"),
+    ("test_runner", "observe", "current.equipment.get(key, {}) == policy.equipment.get(key, {})"),
     ("test_runner", "reconcile", "item['run_id'] == self.run.name"),
     ("test_runner", "reconcile", "key not in rows"),
     ("test_runner", "summary", "passed == len(cases) > 0"),
@@ -279,11 +522,1013 @@ controls = [
     ("test_runtime", "checkpoint", "usage(self.fd) <= LIMITS['disk']"),
     ("test_runtime", "collect", "self.output <= LIMITS['output']"),
 ]
+
+def case_boundaries(tree):
+    return (len(calls_to(tree, "recheck")) == 2 and len(calls_to(tree, "validate")) == 2
+            and len(calls_to(tree, "verify")) == 2 and suite(tree, """
+...
+installation = installed.get(package)
+...
+active, cleaned = False, True
+...
+def recheck():
+    boundary = "after" if active else "before"
+    if installation:
+        guard(installation.build[0] == package, "wrong test installation")
+        verify(installation, boundary)
+    else:
+        validate()
+    for name in fixture.tools:
+        if name in tools:
+            verify(tools[name], boundary)
+def before_use(left):
+    try:
+        validate()
+    except (OSError, ValueError, RuntimeError) as error:
+        raise Unsafe("test inputs changed before resource use") from error
+    return permissions.authorize(case, "use", left)
+try:
+    if stop.signal is not None:
+        reason = "interrupted before case"
+    elif journal.error:
+        reason = "runner stopped"
+    elif not installation:
+        reason = "target installation failed"
+    elif case[:2] in permissions.blocked:
+        reason = permissions.reasons[case[:2]]
+    elif any(name not in tools for name in fixture.tools):
+        reason = "required managed tool not installed"
+    else:
+        phase = "integrity"
+        recheck()
+        stop.check()
+        ...
+        context = permissions.authorize(case, phase, deadline - time.monotonic(), bind=(installation.build, programs, path))
+        ...
+        active, cleaned = True, False
+        with workspace(journal.fd, path) as (fd, anchors, inputs):
+            runtime = Runtime(context, installation, declaration["fixture"], equipment, fd, anchors, inputs, deadline, before_use, stop)
+            ...
+            try:
+                ...
+                runtime.authorize()
+                ...
+                execute(runtime, declaration)
+                status = "PASS"
+            except Denied as error:
+                ...
+            except Unavailable as error:
+                ...
+            except Unsafe as error:
+                ...
+            except Exception as error:
+                ...
+            finally:
+                runtime.close()
+        cleaned = True
+except Denied as error:
+    ...
+except KeyboardInterrupt:
+    ...
+except Exception as error:
+    ...
+finally:
+    if active:
+        try:
+            recheck()
+            post_audit = "PASS"
+        except KeyboardInterrupt:
+            post_audit = "INTERRUPTED"
+            if stop.signal is None:
+                journal.fail("unexpected post-test audit interruption")
+                ...
+        except Exception:
+            post_audit = "FAIL"
+            journal.fail("post-test integrity check failed")
+            ...
+        if stop.signal is not None:
+            status, reason = "INTERRUPTED", reason or "interrupted during case"
+    if not cleaned:
+        journal.fail("unconfirmed case cleanup")
+        ...
+...
+"""))
+
+
+def extended_checks(tree):
+    if (len(calls_to(tree, "run_tests")) != 1 or len(calls_to(tree, "validate_all")) != 5
+            or len(calls_to(tree, "validation_failure")) != 1):
+        return False
+    return suite(tree, """
+...
+def audited(home, build, phase):
+    with measured(audits, stop, phase):
+        return read_installation(home, build, host, request)
+def validate_all(*, final_report=None):
+    stage = "run evidence"
+    try:
+        validate()
+        stage = "installation store"
+        storage.validate()
+        stage = "source inputs"
+        compare()
+        stage = "auxiliary store"
+        for path, fd, auxiliary in auxiliary_stores:
+            directory(path, private=True)
+            require(same_directory(path, fd), "auxiliary workspace changed")
+            auxiliary.validate()
+    except RUN_ERRORS as error:
+        if final_report is None:
+            raise
+        validation_failure(final_report, stage, error)
+def verify(item, phase):
+    validate_all()
+    require(audited(item.home, item.build, phase) == item, "verified test installation changed")
+...
+try:
+    if not runner_error:
+        for row in results:
+            stop.check()
+            if row["status"] == "PASS" and row["package"] in (*request.tests.targets, *request.tests.tools):
+                validate_all()
+                installed[row["package"]] = audited(run / "home", row["build"], "attachment")
+except KeyboardInterrupt:
+    ...
+except RUN_ERRORS as error:
+    ...
+report = run_tests(run, run_fd, request.tests, request.policy, installed, tuple(plan), verify,
+                   install_aux, validate_all, stop, runner_error, results, handles, journals)
+report["integrity_audits"] = audits
+report["auxiliary_installs"] = prepared
+validate_all(final_report=report)
+return report
+""")
+
+
+def forwarded(tree):
+    return len(calls_to(tree, "dispatch")) == 1 and suite(tree, """
+...
+try:
+    ...
+    try:
+        with exclusive_file(fd, "events.jsonl") as events:
+            ...
+            dispatch(journal, plan, policy, installed, primary, verify, install_aux, validate, stop, runner_error)
+    except (Exception, KeyboardInterrupt):
+        ...
+    ...
+except (Exception, KeyboardInterrupt):
+    ...
+return journal.summary(plan, {})
+""")
+
+
+def dispatched(tree):
+    return len(calls_to(tree, "run_case")) == 1 and suite(tree, """
+...
+for case in plan.cases:
+    try:
+        run_case(case, installed, tools, permissions, verify, validate, stop)
+        permissions.pending.pop(case[:2])
+    except (Exception, KeyboardInterrupt):
+        journal.fail("test evidence publication failed")
+""")
+
+
+def nested(tree, name):
+    child, = (n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == name)
+    return child
+
+
+def reject(original, predicate, change, label):
+    altered = deepcopy(original)
+    change(altered)
+    check(ast.dump(original) != ast.dump(altered), f"ineffective mutation: {label}")
+    # Require a syntactically valid round trip. Never count an exception as rejection.
+    parsed, = ast.parse(ast.unparse(altered), feature_version=(3, 11)).body
+    check(ast.dump(normalized(original)) != ast.dump(normalized(parsed)), f"unchanged contract input: {label}")
+    check(not predicate(normalized(parsed)), f"accepted mutation: {label}")
+
+
+def miswire_validation(tree):
+    call, = calls_to(tree, "run_tests")
+    argument, = (n for n in call.args if isinstance(n, ast.Name) and n.id == "validate_all")
+    argument.id = "validate"
+
+
+def case_call(tree, post):
+    outer, = (n for n in tree.body if isinstance(n, ast.Try))
+    scope = outer.finalbody if post else outer.body
+    call, = calls_to(ast.Module(body=scope, type_ignores=[]), "recheck")
+    call.func.id = "omitted"
+
+
+boundaries = [
+    ("test_runner", "run_case", case_boundaries, (
+        lambda t: nested(t, "recheck").body.insert(0, ast.parse("validate()").body[0]),
+        lambda t: substitute(nested(t, "recheck"), "validate()", "pass"),
+        lambda t: substitute(nested(t, "recheck"), "verify(installation, boundary)", "pass"),
+        lambda t: substitute(nested(t, "recheck"), "verify(tools[name], boundary)", "pass"),
+        lambda t: substitute(nested(t, "before_use"), "validate()", "pass"),
+        lambda t: case_call(t, False),
+        lambda t: case_call(t, True),
+        lambda t: substitute(t, "not installation", "False"),
+        lambda t: substitute(t, "installation.build[0] == package", "True"),
+    )),
+    ("build_test", "extended", extended_checks, (
+        lambda t: substitute(nested(t, "verify"), "validate_all()", "pass"),
+        lambda t: substitute(nested(t, "verify"), "audited(item.home, item.build, phase)", "item"),
+        lambda t: substitute(nested(t, "validate_all"), "compare()", "pass"),
+        miswire_validation,
+    )),
+    ("test_runner", "run_tests", forwarded, (
+        lambda t: substitute(t, "dispatch(journal, plan, policy, installed, primary, verify, install_aux, validate, stop, runner_error)", "pass"),
+    )),
+    ("test_runner", "dispatch", dispatched, (
+        lambda t: substitute(t, "run_case(case, installed, tools, permissions, verify, validate, stop)", "pass"),
+    )),
+]
+for method, parameters in (
+    ("run_tests", "run run_fd plan policy installed primary verify install_aux validate stop runner_error results handles journals"),
+    ("dispatch", "journal plan policy installed primary verify install_aux validate stop runner_error"),
+    ("run_case", "case installed tools permissions verify validate stop"),
+):
+    args = function("test_runner", method).args
+    check([a.arg for a in args.posonlyargs + args.args] == parameters.split(), f"miswired {method}")
+
+
+request, = (n for n in modules["test_install"].body if isinstance(n, ast.ClassDef) and n.name == "Request")
+check(suite(normalized(nested(request, "compare")), "compare_inputs(root, self.inputs)"), "wrong input callback")
+check(suite(normalized(nested(modules["test_install"], "compare_inputs")), """
+index = Catalog(root)
+recipes, _ = index.source_inputs(())
+require(recipes == inputs["recipes"] and engine_digests(root) == inputs["engine"], "build-test inputs changed")
+for path, digest in inputs["patches"].items():
+    require(sha256(index.read(Path(path))).hexdigest() == digest, "build-test patch changed")
+"""), "incomplete input comparison")
+
+boundary_count = 0
+for module, method, predicate, changes in boundaries:
+    original = nested(modules[module], method)
+    check(predicate(normalized(original)), f"invalid boundary: {method}")
+    for change in changes:
+        reject(original, predicate, change, method)
+        boundary_count += 1
+print(f"N04: {boundary_count} case boundary mutations")
+
+
+# A few guards recur intentionally at distinct boundaries. Mutate each
+# occurrence on its own copy, checking both the original and remaining count.
+repeated = {
+    ("kervlo", "spawn", "child.pid not in live_sessions()"): 2,
+    ("build_test", "extended", "stop.check()"): 3,
+    ("kervlo", "drain_worker", "worker_state(child) == (True, False)"): 2,
+    ("test_runtime", "start", "self.check_expiry()"): 2,
+    ("test_runtime", "check_workspace", "child.parent == path or child.parent in anchors"): 2,
+}
+
+
+guard_count = 0
 for module, method, expression in controls:
     tree = function(module, method)
-    check(contains(tree, expression), f"missing {module}.{method} guard: {expression}")
-    original = ast.unparse(tree)
-    target = ast.unparse(ast.parse(expression, mode="eval").body)
-    mutated = ast.parse(original.replace(target, "False"))
-    check(not contains(mutated, expression), f"mutation undetected: {expression}")
-print(f"N04: {len(keys)} registrations, 6 probes, 3 invalid registries, 1 wrong binding and {len(controls)} guard mutations")
+    target = ast.parse(expression, mode="eval").body
+    count = repeated.get((module, method, expression), 1)
+    check(len(matches_in(tree, target)) == count, f"{module}.{method}: wrong count for {expression}")
+    for occurrence in range(count):
+        altered = deepcopy(tree)
+        replace_node(altered, matches_in(altered, target)[occurrence], ast.Constant(value=False))
+        parsed, = ast.parse(ast.unparse(altered), feature_version=(3, 11)).body
+        check(len(matches_in(parsed, target)) == count - 1, f"ineffective mutation: {expression}")
+        guard_count += 1
+
+
+follow_up = []
+predicates = {}
+
+
+def contract(module, method, pattern, changes, *, extra=None):
+    owners = {"Permissions": {"observe", "check_host", "lose_host", "authorize"},
+              "Journal": {"reconcile", "fail"}, "Child": {"confirm", "incomplete"}}
+    owner = next((name for name, methods in owners.items() if method in methods), None)
+    scope = modules[module]
+    if owner:
+        scope, = (n for n in scope.body if isinstance(n, ast.ClassDef) and n.name == owner)
+    original = nested(scope, method)
+
+    expected = ast.parse(pattern, feature_version=(3, 11)).body
+
+    def predicate(tree):
+        return structure(tree.body, expected) and (extra is None or extra(tree))
+
+    predicates[module, method] = predicate
+    check(predicate(normalized(original)), f"invalid {module}.{method} contract")
+    padded = deepcopy(original)
+    for node in list(ast.walk(padded)):
+        if isinstance(node, ast.FunctionDef):
+            node.body[:0] = ast.parse('"""Documentation."""\n# comment\n\npass').body
+        for field, body in ast.iter_fields(node):
+            if field in ("body", "orelse", "finalbody") and isinstance(body, list) and body:
+                body[:] = [item for stmt in body for item in (stmt, ast.Pass())]
+    documented, = ast.parse("# comment\n\n" + ast.unparse(padded), feature_version=(3, 11)).body
+    check(predicate(normalized(documented)), f"rejected harmless edits to {method}")
+    for change in changes:
+        if callable(change):
+            mutate = change
+            label = change.__name__
+        else:
+            before, after = change
+            label = before
+            def mutate(tree):
+                substitute(tree, before, after)
+        reject(original, predicate, mutate, f"{method}: {label}")
+        follow_up.append((method, label))
+
+
+contract("kervlo", "spawn", """
+...
+with contextlib.ExitStack() as handlers:
+    ...
+    try:
+        if hasattr(os, "waitid") and hasattr(os, "WNOWAIT"):
+            ...
+        else:
+            while not deferred:
+                if worker_state(child, leader_only=True)[0]:
+                    exited = True
+                    break
+                time.sleep(.2)
+        drain_worker(child)
+        ...
+    except BaseException as error:
+        progress.cleanup_confirmed = False
+        store.reject()
+        ...
+if deferred:
+    if exited and status:
+        raise WorkerInterrupted(status)
+    raise KeyboardInterrupt
+if status:
+    raise subprocess.CalledProcessError(status, command)
+""", [
+    ("progress.cleanup_confirmed = False", "pass"),
+    ("worker_state(child, leader_only=True)", "worker_state(child, leader_only=False)"),
+])
+contract("test_install", "incomplete", """
+if not self.sent:
+    require(type(progress.cleanup_confirmed) is bool, "invalid worker cleanup state")
+    counts = {"started": progress.new_builds, "completed": len(progress.completed),
+              "integrity_failed": self.integrity_failed, "cleanup_confirmed": progress.cleanup_confirmed}
+    self.channel.sendall(json.dumps(counts).encode("ascii"))
+    ...
+""", [
+    ("type(progress.cleanup_confirmed) is bool", "True"),
+    ("{'started': progress.new_builds, 'completed': len(progress.completed), "
+     "'integrity_failed': self.integrity_failed, 'cleanup_confirmed': progress.cleanup_confirmed}",
+     "{'started': progress.new_builds, 'completed': len(progress.completed), 'integrity_failed': self.integrity_failed}"),
+])
+contract("test_install", "failed_counts", """
+message = receive(stream)
+require(isinstance(message, dict) and set(message) == {"started", "completed", "integrity_failed", "cleanup_confirmed"}
+        and type(message["cleanup_confirmed"]) is bool and type(message["integrity_failed"]) is bool
+        and type(message["started"]) is int and type(message["completed"]) is int
+        and 0 <= message["completed"] <= message["started"], "invalid failed installation counts")
+result.update(new_builds=message["started"], completed_builds=message["completed"],
+              integrity_failed=message["integrity_failed"], cleanup_confirmed=message["cleanup_confirmed"])
+""", [("type(message['cleanup_confirmed']) is bool", "True")])
+contract("test_install", "confirm", """
+require(progress.cleanup_confirmed is True, "worker cleanup unconfirmed")
+self.compare()
+...
+""", [("progress.cleanup_confirmed is True", "True")])
+contract("test_install", "receipt", """
+message = receive(stream)
+require(isinstance(message, list) and len(message) == 3 and message[2] is True,
+        "invalid child receipt or unconfirmed cleanup")
+...
+""", [("message[2] is True", "True")])
+
+contract("build_test", "attempt", """
+...
+try:
+    ...
+    with exclusive_file(logs_fd, name) as stream, delivery(nodes, fingerprint) as (parent, child):
+        ...
+        if result["child_started"]:
+            ...
+            if result["status"] == "PASS" and not result.get("runner_error"):
+                try:
+                    with measured(audits, stop, receipt_phase):
+                        fields, observed = receipt(parent, run / "home", result, package, request)
+                    result.update(fields, receipt_status="PASS")
+                    ...
+                except KeyboardInterrupt:
+                    result["receipt_status"] = "INTERRUPTED"
+                    if stop.signal is None:
+                        add_runner_error(result, "unexpected receipt interruption")
+                except RUN_ERRORS as error:
+                    result["receipt_status"] = "FAIL"
+                    add_runner_error(result, error)
+            elif result["status"] != "PASS":
+                try:
+                    failed_counts(parent, result)
+                    if not result["cleanup_confirmed"]:
+                        add_runner_error(result, "child worker cleanup unconfirmed")
+                    ...
+                except RUN_ERRORS:
+                    ...
+        ...
+        if start_recorded:
+            ...
+            record_event(events, run_fd, result, "finish", evidence, **details)
+        ...
+except ATTEMPT_ERRORS as error:
+    add_runner_error(result, error)
+return result.get("runner_error")
+""", [
+    ("not result['cleanup_confirmed']", "False"),
+    ("measured(audits, stop, receipt_phase)", "contextlib.nullcontext()"),
+    ("result['receipt_status'] = 'INTERRUPTED'", "return"),
+    ("start_recorded", "False"),
+])
+contract("build_test", "measured", """
+...
+token = AUDIT_METER.set(checkpoint)
+try:
+    audit_checkpoint("start")
+    yield
+    audit_checkpoint("completion")
+    totals["completed"] += 1
+finally:
+    AUDIT_METER.reset(token)
+    ...
+""", [("AUDIT_METER.reset(token)", "pass")])
+
+contract("build_test", "run_build_test", """
+...
+def compare():
+    if request is not None:
+        request.compare(root)
+    else:
+        compare_inputs(root, inputs)
+...
+with contextlib.ExitStack() as stack:
+    ...
+    with new_run(home) as (run, run_fd, logs_fd, validate), contextlib.ExitStack() as diagnostic_dirs:
+        ...
+        try:
+            ...
+            with exclusive_file(run_fd, "results.jsonl") as events:
+                ...
+                for result in results[:len(plan)]:
+                    ...
+                    runner_error = attempt(command, env, cwd, run, run_fd, logs_fd, validate_run, storage, events,
+                                           result, plan[name], stop, compare, diagnostics_fd, diagnostic_warning,
+                                           evidence, request, request.policy.check if request else None,
+                                           audits=audits, receipt_phase="primary_receipt",
+                                           nodes=request.nodes if request else tuple(plan), fingerprint=source_fingerprint)
+                    if runner_error or stop.signal is not None:
+                        break
+            ...
+        except KeyboardInterrupt:
+            ...
+        except RUN_ERRORS as error:
+            runner_error = str(error)
+        if request is not None:
+            tests = extended(root, home, host, run, run_fd, validate_run, storage, compare, request, results,
+                             plan, flags, stop, runner_error, diagnostic_dirs, auxiliary_evidence, journals, audits)
+            initial["tests"] = tests
+            runner_error = runner_error or tests.get("runner_error")
+        try:
+            validate_run()
+        except RUN_ERRORS as error:
+            if request is not None:
+                validation_failure(tests, "run evidence", error)
+                runner_error = runner_error or tests["runner_error"]
+            else:
+                runner_error = runner_error or str(error)
+        return finalize_run(run, run_fd, initial, results, started, runner_error, stop,
+                            validate if runner_error else validate_run)
+""", [
+    ("runner_error or stop.signal is not None", "stop.signal is not None"),
+    ("'primary_receipt'", "'attachment'"),
+    ("validation_failure(tests, 'run evidence', error)", "pass"),
+])
+contract("build_test", "extended", """
+...
+def install_aux(name, authorize, outcome):
+    ...
+    with exclusive_file(fd, "results.jsonl") as events:
+        ...
+        error = attempt(command, env, Path.cwd(), path, fd, child_fd, check_auxiliary, local, events,
+                        result, item, stop, compare, None, None, pins, request, authorize,
+                        audits=audits, receipt_phase="auxiliary_receipt",
+                        nodes=request.nodes, fingerprint=identity_hash(request.inputs))
+    if result.get("receipt_status") == "INTERRUPTED":
+        outcome["interrupted_at"] = "receipt"
+    if result.get("receipt_status") == "PASS":
+        outcome["receipt"] = dict(build_id=result["build"][2], version=result["version"], prefix=result["prefix"])
+    ...
+    require(not error, error)
+    stop.check()
+    validate_all()
+    if result["status"] != "PASS":
+        return None
+    try:
+        return audited(path / "home", result["build"], "auxiliary")
+    except KeyboardInterrupt:
+        outcome["interrupted_at"] = "audit"
+        raise
+    except Exception:
+        ...
+        raise
+...
+""", [
+    ("require(not error, error)", "pass"),
+    ("'auxiliary_receipt'", "'attachment'"),
+    ("validation_failure(final_report, stage, error)", "pass"),
+    ("validate_all(final_report=report)", "validate_all()"),
+    ("outcome['receipt'] = dict(build_id=result['build'][2], version=result['version'], prefix=result['prefix'])", "pass"),
+    ("outcome['interrupted_at'] = 'receipt'", "pass"),
+    ("outcome['interrupted_at'] = 'audit'", "pass"),
+], extra=extended_checks)
+
+contract("test_runner", "run_case", "...", [
+    ("post_audit = 'INTERRUPTED'", "journal.fail('post-test integrity check failed')"),
+], extra=case_boundaries)
+contract("test_runner", "run_tests", """
+...
+for row in results:
+    ...
+    if stop.signal is None or runner_error:
+        journal.fail("missing final installation audit")
+...
+""", [("stop.signal is None or runner_error", "True")], extra=forwarded)
+
+contract("test_runner", "observe", """
+policy = self.policy
+self.check_host(current, phase, now)
+self.host_expires = min(policy.expires, current.expires)
+for key, case in self.pending.items():
+    if key in self.blocked:
+        continue
+    try:
+        require(current.equipment.get(key, {}) == policy.equipment.get(key, {}), "equipment changed")
+        require(key not in self.case_expires or now < self.case_expires[key], "authorization expired")
+        grants, _ = intersect_permissions(case, current.grants, now, LIMITS["seconds"], blocked=self.blocked)
+        self.case_expires[key] = min((grant.expires for grant in grants), default=self.host_expires)
+    except ValueError as error:
+        self.block(key, str(error), phase, now, current)
+""", [
+    ("min(policy.expires, current.expires)", "min(self.host_expires, current.expires)"),
+    ("min(policy.expires, current.expires)", "current.expires"),
+    ("self.check_host(current, phase, now)", "pass"),
+    ("now < self.case_expires[key]", "True"),
+])
+contract("test_runner", "check_host", """
+if self.lost or current.identifier != self.policy.identifier or now >= self.host_expires or now >= current.expires:
+    self.lose_host(phase, now, current)
+    raise ValueError("dedicated host permission lost")
+""", [(f"now >= {deadline}", f"now > {deadline}") for deadline in ("self.host_expires", "current.expires")])
+contract("test_runner", "lose_host", """
+self.lost = True
+for key in self.pending:
+    self.block(key, "dedicated host permission lost", phase, now, current)
+...
+""", [("self.pending", "self.blocked")])
+contract("test_runner", "authorize", """
+...
+try:
+    current, now = policy.check(phase)
+except ValueError:
+    deny()
+if remaining <= 0:
+    raise TimeoutError("case deadline exceeded")
+remaining = min(remaining, self.host_expires - now)
+...
+try:
+    require(key not in self.blocked, "authorization already blocked")
+    if bind:
+        result = TestContext.bind(case, *bind, current.grants, now, remaining, blocked=self.blocked)
+    else:
+        result = intersect_permissions(case, current.grants, now, remaining, blocked=self.blocked)
+except ValueError as error:
+    self.block(key, str(error), phase, now, current)
+    deny()
+...
+grants = result.permissions if bind else result[0]
+expires = min((grant.expires for grant in grants), default=self.host_expires)
+def check_expiry():
+    checked = policy.now()
+    try:
+        self.check_host(current, phase, checked)
+    except ValueError:
+        deny()
+    if checked >= expires:
+        self.block(key, "authorization expired before use", phase, checked, current)
+        deny()
+check_expiry()
+if phase == "use":
+    return result, check_expiry
+return result
+""", [
+    ("self.check_host(current, phase, checked)", "pass"),
+    ("min(remaining, self.host_expires - now)", "remaining"),
+])
+
+contract("test_runner", "prepare_tools", """
+...
+for name in plan.tools:
+    ...
+    result = {"name": name, "installation": reference(None), "available": False}
+    try:
+        validate()
+        if name in primary:
+            tool = installed.get(name)
+            ...
+        else:
+            ...
+            authorize()
+            tool = install_aux(name, authorize, result)
+            ...
+        if tool:
+            guard(tool.build[0] == name, "wrong managed test tool")
+            ...
+            tools[name] = tool
+    except Denied as error:
+        ...
+    except KeyboardInterrupt:
+        ...
+        raise
+    except Exception as error:
+        ...
+        raise
+    finally:
+        journal.tools.append(result)
+        try:
+            journal.emit("tool", **result)
+        except (Exception, KeyboardInterrupt):
+            journal.fail("tool evidence publication failed")
+...
+""", [
+    ("journal.tools.append(result)", "pass"),
+    ("journal.emit('tool', **result)", "pass"),
+    ("journal.fail('tool evidence publication failed')", "pass"),
+    ("install_aux(name, authorize, result)", "install_aux(name, authorize, {})"),
+    ("{'name': name, 'installation': reference(None), 'available': False}",
+     "{'name': name, 'installation': reference(None), 'available': True}"),
+], extra=lambda t: sum(isinstance(n, ast.Call) and structure(n.func, ast.parse("journal.emit", mode="eval").body)
+                       for n in ast.walk(t)) == 1)
+contract("test_runner", "reconcile", """
+...
+if observed_tools != self.tools:
+    self.fail("tool evidence mismatch")
+return self.summary(plan, {k: v for k, v in rows.items() if k not in invalid})
+""", [("observed_tools != self.tools", "False")])
+contract("test_runner", "remember_failure", """
+if reason not in errors:
+    errors.append(reason)
+return errors[0]
+""", [("reason not in errors", "True")])
+contract("test_runner", "fail", "self.error = remember_failure(self.errors, reason)",
+         [("remember_failure(self.errors, reason)", "reason")])
+contract("build_test", "validation_failure", """
+report["success"] = False
+reason = f"final {stage} validation failed: {type(error).__name__}"
+report["runner_error"] = remember_failure(report["runner_errors"], reason)
+""", [
+    ("remember_failure(report['runner_errors'], reason)", "str(error)"),
+    ("stage", "'test'"),
+])
+contract("test_runner", "failure", """
+if type(error) is TimeoutError and error.args == ("case deadline exceeded",):
+    return "case deadline exceeded"
+...
+return type(error).__name__
+""", [("error.args == ('case deadline exceeded',)", "True")])
+
+contract("kervlo", "process_snapshot", """
+selection = ["-ax"] if target is None else ["-p", str(target)]
+table = subprocess.check_output([system_tool("ps"), *selection, "-o", "uid=,pid=,ppid=,pgid=,stat="],
+                                env={"LC_ALL": "C", "PATH": SYSTEM_PATH}, timeout=2)
+seen = set()
+for row in table.splitlines():
+    uid, pid, parent, group, state = row.split()
+    require(all(field.isdigit() for field in (uid, pid, parent, group)), "malformed process snapshot")
+    require(int(pid) not in seen, "duplicate process in snapshot")
+    seen.add(int(pid))
+    if target is not None and (int(pid) != target or int(uid) != os.getuid()):
+        raise ChildProcessError("unexpected worker identity")
+    if int(uid) != os.getuid():
+        continue
+    pattern = DARWIN_STATE if sys.platform == "darwin" else LINUX_STATE
+    require(re.fullmatch(pattern, state), "invalid process state")
+    if target is not None:
+        require(not state.startswith(b"?"), "unknown targeted process state")
+    yield int(pid), int(parent), int(group), state
+""", [
+    ("['-p', str(target)]", "['-ax']"),
+    ("re.fullmatch", "re.match"),
+    ("require(re.fullmatch(pattern, state), 'invalid process state')", "re.fullmatch(pattern, state)"),
+    ("continue", "pass"), ("int(pid) != target", "False"),
+    ("int(pid) not in seen", "True"), ("not state.startswith(b'?')", "True"),
+])
+contract("kervlo", "worker_state", """
+...
+for pid, parent, group, state in process_snapshot(child.pid if leader_only else None):
+    if pid == child.pid:
+        ...
+        require(not state.startswith(b"?"), "unknown worker leader state")
+        leader = state.startswith(b"Z")
+    elif group == child.pid and not state.startswith(b"Z"):
+        others = True
+...
+""", [
+    ("child.pid if leader_only else None", "None"),
+    ("not state.startswith(b'?')", "True"),
+])
+for field, valid, invalid in (
+    ("DARWIN_STATE", (b"H", b"?", b"HE", b"?E", b"Z+", b"R<s+", b"UE"), (b"Q", b"EH", b"Zbad")),
+    ("LINUX_STATE", (b"Ssl+", b"R<", b"Z", b"t", b"I"), (b"H", b"?E", b"ZR", b"Zbad")),
+):
+    pattern = ast.literal_eval(assignment("kervlo", field))
+    check(all(re.fullmatch(pattern, value) for value in valid), "valid process state rejected")
+    check(not any(re.fullmatch(pattern, value) for value in (*invalid, b"", b"+")), "invalid process state")
+
+
+def native_terminal_contract(source):
+    # Check the literal fixture only. Keep lookup and screen checks in their
+    # respective preprocessor branches and reject commented-out comparisons.
+    helper, _, branches = source.partition("#ifdef EXTENDED")
+    screen, _, lookup = branches.partition("#else")
+    lookup = lookup.partition("#endif")[0]
+    return ("/*" not in source and "//" not in source
+            and 'const char *expected = getenv("EXPECTED_CAP");' in helper
+            and "assert(*expected++ == digits[*value >> 4]);" in helper
+            and "assert(*expected++ == digits[*value & 15]);" in helper
+            and 'verify_cap("clear");' in screen
+            and "use_env(FALSE);" in lookup and "setupterm(NULL,1,&status)" in lookup
+            and 'tigetnum("cols")==atoi(getenv("EXPECTED_COLS"))' in lookup
+            and 'verify_cap("cup");' in lookup)
+
+
+fixture_source = ast.literal_eval(assignment("test_native_sources", "CURSES"))
+check(native_terminal_contract(fixture_source), "native terminfo comparison missing")
+for comparison in ('verify_cap("clear");', 'verify_cap("cup");', 'tigetnum("cols")==atoi(getenv("EXPECTED_COLS"))',
+                   "assert(*expected++ == digits[*value >> 4]);", "assert(*expected++ == digits[*value & 15]);"):
+    check(fixture_source.count(comparison) == 1, "ambiguous native terminal control")
+    check(not native_terminal_contract(fixture_source.replace(comparison, "1")), "native terminal mutation accepted")
+    follow_up.append(("CURSES", comparison))
+
+# Check inclusive ceilings in source together with the declared boundaries.
+for key, limit in (("ENTRY_LIMIT", 32768), ("LEGACY_LIMIT", 4096), ("NAME_LIMIT", 128)):
+    check(ast.literal_eval(assignment("test_probes_terminal", key)) == limit, f"wrong terminfo {key}")
+
+
+contract("audit", "readelf_query", """
+...
+try:
+    result = inspection_command([path, option], cwd="/", env=PROBE_ENV, capture_output=True, text=True,
+                                encoding="utf-8", errors="replace", timeout=20)
+except (OSError, subprocess.SubprocessError) as error:
+    ...
+...
+""", [("inspection_command", "subprocess.run")])
+contract("host_tools", "resolve_host_path", """
+...
+while remaining:
+    ...
+    if stat.S_ISLNK(info.st_mode):
+        ...
+        try:
+            target = Path(os.readlink(entry))
+        except OSError as error:
+            if observe is not None:
+                raise ValueError("observed host alias changed") from error
+            raise
+        ...
+    elif remaining:
+        ...
+    else:
+        return entry
+...
+""", [("raise ValueError('observed host alias changed') from error", "pass")])
+
+contract("test_probes_terminal", "terminal_env", """
+...
+rt.authorize()
+try:
+    expected = terminal_entry(rt, term, wide)
+except PermissionError as error:
+    ...
+except ValueError as error:
+    ...
+extra = expected if consumer else {}
+...
+""", [("expected if consumer else {}", "{}")])
+contract("test_probes_terminal", "terminal_entry", """
+...
+for directory in TERMINFO_DIRS.split(":"):
+    ...
+    for leaf in (term[0], f"{ord(term[0]):02x}"):
+        ...
+        try:
+            path = host_file(candidate, observe=observe)
+        except FileNotFoundError:
+            ...
+            continue
+        ...
+        guard(base in (root, aliases.get(directory)) and path.is_relative_to(base),
+              "terminal entry escaped system database")
+        entries[candidate] = path
+    ...
+    data = read_terminal(rt, root, base, entries, observed)
+    values = entry_capabilities(data, wide)
+    if values is None:
+        raise Unavailable("required system terminal capabilities unavailable")
+    rt.record(terminal_database=directory)
+    return values
+raise Unavailable("system terminal entry unavailable")
+""", [
+    ("path.is_relative_to(base)", "True"),
+    ("raise Unavailable('required system terminal capabilities unavailable')", "continue"),
+    ("aliases.get(directory)", "base"),
+], extra=lambda t: not any(isinstance(n, ast.Call) and structure(n.func, ast.parse("rt.run", mode="eval").body)
+                           for n in ast.walk(t)))
+
+
+def omit_pre_read(tree):
+    # Select the descriptor check by its relation to the read, not by its index.
+    check_call, = ast.parse("validate(fd)").body
+    read, = ast.parse("data = os.read(fd, ENTRY_LIMIT + 1)").body
+    block, = (n for n in ast.walk(tree) if isinstance(n, ast.Try) and any(structure(s, read) for s in n.body))
+    operation, = (s for s in block.body if structure(s, read))
+    first, = (s for s in block.body if structure(s, check_call) and s.lineno < operation.lineno)
+    replace_node(block, first, ast.Pass())
+
+
+contract("test_probes_terminal", "read_terminal", """
+path = next(iter(entries.values()))
+expected = observed[path]
+def validate(fd=None):
+    guard(resolve_host_path(root) == base and all(host_file(alias) == target for alias, target in entries.items()),
+          "terminal database alias changed")
+    for component, stamp in observed.items():
+        guard(terminal_stamp(component.lstat()) == terminal_stamp(stamp), "terminal database path changed")
+    if fd is not None:
+        actual = os.fstat(fd)
+        check_host_permissions(path, actual)
+        guard(terminal_stamp(actual) == terminal_stamp(expected), "terminal database file changed")
+rt.authorize()
+try:
+    validate()
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except PermissionError as error:
+        validate()
+        raise Unavailable("system terminal entry inaccessible") from error
+    try:
+        validate(fd)
+        data = os.read(fd, ENTRY_LIMIT + 1)
+        guard(len(data) == min(expected.st_size, ENTRY_LIMIT + 1), "short terminal database read")
+        validate(fd)
+    finally:
+        os.close(fd)
+    for component, stamp in observed.items():
+        prior = rt.pinned.setdefault(component, stamp)
+        guard(terminal_stamp(prior) == terminal_stamp(stamp), "changed terminal input")
+    rt.boundary()
+    return data
+except (ValueError, OSError) as error:
+    raise Unsafe("terminal database changed during verification") from error
+""", [
+    ("os.O_NOFOLLOW", "0"), ("os.O_NONBLOCK", "0"), omit_pre_read,
+    ("host_file(alias) == target", "True"), ("terminal_stamp(component.lstat())", "terminal_stamp(stamp)"),
+    ("check_host_permissions(path, actual)", "pass"), ("terminal_stamp(actual)", "terminal_stamp(expected)"),
+    ("os.close(fd)", "pass"), ("rt.pinned.setdefault(component, stamp)", "stamp"),
+    ("os.read(fd, ENTRY_LIMIT + 1)", "os.read(fd, ENTRY_LIMIT)"),
+])
+contract("test_probes_terminal", "entry_capabilities", r"""
+if not 12 <= len(data) <= ENTRY_LIMIT:
+    return None
+...
+if magic not in (282, 542) or not 2 <= names <= NAME_LIMIT or min(flags, numbers, strings, size) < 0:
+    return None
+start = 12 + names
+if start > len(data) or data.find(b"\0", 12, start) != start - 1:
+    return None
+width = 2 if magic == 282 else 4
+...
+if table + size > len(data) or strings <= index:
+    return None
+base_end = table + size
+if base_end == len(data):
+    if magic == 282 and base_end > LEGACY_LIMIT:
+        return None
+elif not valid_extension(data, base_end, width):
+    return None
+...
+if any(value < -2 or value >= size for value, in struct.iter_unpack("<h", data[offsets:table])):
+    return None
+...
+if end <= table + offset:
+    return None
+values = {"EXPECTED_CAP": data[table + offset:end].hex()}
+...
+return values
+""", [
+    ("strings <= index", "False"), ("end <= table + offset", "False"),
+    ("base_end > LEGACY_LIMIT", "base_end >= LEGACY_LIMIT"),
+    ("base_end == len(data)", "magic == 282"),
+    ("not valid_extension(data, base_end, width)", "False"),
+    ("2 if magic == 282 else 4", "2"),
+    ("12 <= len(data) <= ENTRY_LIMIT", "12 <= len(data) < ENTRY_LIMIT"),
+    ("2 <= names <= NAME_LIMIT", "2 <= names < NAME_LIMIT"),
+    (r"data.find(b'\0', 12, start) != start - 1", r"data.find(b'\0', 12, start) > start - 1"),
+    ("value >= size", "value > size"),
+])
+contract("test_probes_terminal", "valid_fields", """
+...
+if numeric + numbers * width > len(data) or any(data[start + flags:numeric]):
+    return False
+if any(flag not in (0, 1, 254) for flag in data[start:start + flags]):
+    return False
+...
+""", [
+    ("(0, 1, 254)", "(0, 1, 254, 255)"),
+    ("any(data[start + flags:numeric])", "False"),
+])
+contract("test_probes_terminal", "valid_extension", r"""
+...
+if start + 10 > len(data) or any(data[end:start]):
+    return False
+...
+if table + size != len(data) or not valid_fields(data, start, flags, numbers, width):
+    return False
+...
+for offset, in struct.iter_unpack("<h", data[offsets:offsets + 2 * strings]):
+    if offset in (-1, -2):
+        continue
+    if offset != cursor - table:
+        return False
+    ...
+if items != count + used:
+    return False
+names = cursor
+for offset, in struct.iter_unpack("<h", data[offsets + 2 * strings:table]):
+    if offset != cursor - names:
+        return False
+    end = data.find(b"\0", cursor)
+    if end <= cursor:
+        return False
+    cursor = end + 1
+return cursor == len(data)
+""", [
+    ("start + 10", "start + 8"), ("table + size != len(data)", "table + size > len(data)"),
+    ("count + used", "count"), ("offset != cursor - table", "False"),
+    ("offset != cursor - names", "False"), ("end <= cursor", "end < cursor"),
+    ("cursor == len(data)", "True"),
+])
+
+
+def move_statement(tree, source, destination):
+    statement, = ast.parse(source).body
+    match, = (n for n in tree.body if structure(n, statement))
+    tree.body.remove(match)
+    if destination == "after return":
+        tree.body.append(match)
+    else:
+        check(destination in ("def decoy():", "if False:", "string"), "unknown destination")
+        decoy = repr(source) if destination == "string" else f"{destination}\n    {source}"
+        tree.body[:0] = ast.parse(decoy).body
+
+
+def reverse_renewal(tree):
+    check_host, = ast.parse("self.check_host(current, phase, now)").body
+    renew, = ast.parse("self.host_expires = min(policy.expires, current.expires)").body
+    first, = (i for i, n in enumerate(tree.body) if structure(n, check_host))
+    second, = (i for i, n in enumerate(tree.body) if structure(n, renew))
+    tree.body[first], tree.body[second] = tree.body[second], tree.body[first]
+
+
+final_check = "validate_all(final_report=report)"
+ordering = [
+    ("test_runner", "observe", reverse_renewal),
+    ("test_runner", "observe", lambda t: move_statement(t, "self.check_host(current, phase, now)", "def decoy():")),
+    ("test_runner", "remember_failure", lambda t: substitute(t, "errors.append(reason)", "pass")),
+    ("build_test", "validation_failure", lambda t: substitute(
+        t, "report['runner_error'] = remember_failure(report['runner_errors'], reason)", "pass")),
+    ("build_test", "extended", lambda t: substitute(t, final_check, "pass")),
+    ("build_test", "extended", lambda t: move_statement(t, final_check, "after return")),
+    ("build_test", "extended", lambda t: move_statement(t, final_check, "def decoy():")),
+    ("build_test", "extended", lambda t: move_statement(t, final_check, "if False:")),
+    ("build_test", "extended", lambda t: move_statement(t, final_check, "string")),
+    ("build_test", "extended", lambda t: t.body.insert(0, ast.parse("if True: return None").body[0])),
+    ("test_runner", "observe", lambda t: t.body.extend(ast.parse("self.check_host(current, phase, now)").body)),
+]
+for module, method, change in ordering:
+    reject(function(module, method), predicates[module, method], change, method)
+
+check(len(controls) == 148 and len(follow_up) == 93, "missing regression controls")
+print(f"N04: {len(keys)} registrations, 6 probes, 3 invalid registries, 1 wrong binding, "
+      f"{len(controls)} guards ({guard_count} mutations), {len(follow_up)} PR follow-up mutations, "
+      f"{len(ordering)} ordering and scope mutations, {len(predicates)} positive controls")

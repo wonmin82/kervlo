@@ -17,8 +17,9 @@ from pathlib import Path
 
 from build_diagnostics import FD_KEY, diagnostic_result, exclusive_file, file_info, json_payload, redact, regular_file, save_file
 from host_tools import SYSTEM_PATH
+from source import AUDIT_METER, audit_checkpoint
 from test_install import CHANNEL, compare_inputs, delivery, failed_counts, read_installation, receipt, snapshot
-from test_runner import describe, run_tests
+from test_runner import describe, remember_failure, run_tests
 from store import (GENERATION, MARKER, cache_snapshot, directory, identity_hash, lookup, observed_entry,
                    opened_directory, require, same_directory, store_snapshot)
 
@@ -197,10 +198,11 @@ def stop_child(child, selector, log):
         else:
             time.sleep(0.2)
     # The worker can have its own session. Escalation here cannot guarantee its cleanup.
-    with contextlib.suppress(ProcessLookupError):
-        os.killpg(child.pid, signal.SIGKILL)
-    with contextlib.suppress(subprocess.TimeoutExpired):
-        child.wait(timeout=OUTPUT_GRACE)
+    if child.poll() is None:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(child.pid, signal.SIGKILL)
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            child.wait(timeout=OUTPUT_GRACE)
     return RuntimeError("child shutdown or output drain timed out; worker cleanup may be incomplete")
 
 
@@ -406,8 +408,31 @@ def validate_diagnostics(run, fd):
     require(same_directory(path, fd), f"test diagnostics directory changed: {path}")
 
 
+@contextlib.contextmanager
+def measured(audits, stop, phase):
+    totals = audits.setdefault(phase, dict(attempts=0, completed=0, hashed_bytes=0, elapsed_ns=0))
+    totals["attempts"] += 1
+    started = time.monotonic_ns()
+
+    def checkpoint(location, size):
+        totals["hashed_bytes"] += size
+        if stop.signal is not None:
+            totals["interrupted_at"] = location
+            stop.check()
+
+    token = AUDIT_METER.set(checkpoint)
+    try:
+        audit_checkpoint("start")
+        yield
+        audit_checkpoint("completion")
+        totals["completed"] += 1
+    finally:
+        AUDIT_METER.reset(token)
+        totals["elapsed_ns"] += time.monotonic_ns() - started
+
+
 def attempt(command, env, cwd, run, run_fd, logs_fd, validate, storage, events, result, package, stop, compare,
-            diagnostics_fd, diagnostic_warning, evidence, request=None, authorize=None, *, nodes, fingerprint):
+            diagnostics_fd, diagnostic_warning, evidence, request=None, authorize=None, *, audits, receipt_phase, nodes, fingerprint):
     name = result["package"] + ".log"
     log_path = "logs/" + name
     start_recorded = False
@@ -461,22 +486,31 @@ def attempt(command, env, cwd, run, run_fd, logs_fd, validate, storage, events, 
                 result.update(new_builds=None, completed_builds=None)
                 if result["status"] == "PASS" and not result.get("runner_error"):
                     try:
-                        observed = receipt(parent, run / "home", result, package, request)
+                        with measured(audits, stop, receipt_phase):
+                            fields, observed = receipt(parent, run / "home", result, package, request)
+                        result.update(fields, receipt_status="PASS")
                         if request is None:
                             rust = {k: v for k, v in observed["tools"].items() if k in ("cargo", "rustc")}
                             observed = {k: observed[k] for k in ("build_id", "jobs", "link_jobs")}
                             observed["rust"] = rust
                         result["installed_provenance"] = observed
+                    except KeyboardInterrupt:
+                        result["receipt_status"] = "INTERRUPTED"
+                        if stop.signal is None:
+                            add_runner_error(result, "unexpected receipt interruption")
                     except RUN_ERRORS as error:
+                        result["receipt_status"] = "FAIL"
                         add_runner_error(result, error)
-                elif result["status"] == "FAIL":
+                elif result["status"] != "PASS":
                     try:
                         failed_counts(parent, result)
+                        if not result["cleanup_confirmed"]:
+                            add_runner_error(result, "child worker cleanup unconfirmed")
                         if result["integrity_failed"]:
                             add_runner_error(result, "child observed changed or inaccessible inputs")
                     except RUN_ERRORS:
                         result["counts_error"] = "child build counts unavailable"
-                        add_runner_error(result, "cannot establish child input integrity")
+                        add_runner_error(result, "cannot establish child input integrity or worker cleanup")
 
             if result["child_started"] and result["status"] != "PASS":
                 try:
@@ -635,6 +669,7 @@ def run_build_test(root, home, host, args, overrides, recipes, plan, excluded, h
                     "status": "SKIPPED", "child_started": False,
                     "diagnostics": diagnostics_status("not_applicable")} for item in exclusions)
     cwd = Path.cwd()
+    audits = {}
     stop = Interruption()
     started = time.monotonic()
     runner_error = None
@@ -708,6 +743,7 @@ def run_build_test(root, home, host, args, overrides, recipes, plan, excluded, h
                         runner_error = attempt(command, env, cwd, run, run_fd, logs_fd, validate_run, storage, events,
                                                result, plan[name], stop, compare, diagnostics_fd, diagnostic_warning,
                                                evidence, request, request.policy.check if request else None,
+                                               audits=audits, receipt_phase="primary_receipt",
                                                nodes=request.nodes if request else tuple(plan), fingerprint=source_fingerprint)
                         if runner_error or stop.signal is not None:
                             break
@@ -721,38 +757,61 @@ def run_build_test(root, home, host, args, overrides, recipes, plan, excluded, h
                 runner_error = str(error)
             if request is not None:
                 tests = extended(root, home, host, run, run_fd, validate_run, storage, compare, request, results,
-                                 plan, flags, stop, runner_error, diagnostic_dirs, auxiliary_evidence, journals)
+                                 plan, flags, stop, runner_error, diagnostic_dirs, auxiliary_evidence, journals, audits)
                 initial["tests"] = tests
                 runner_error = runner_error or tests.get("runner_error")
             try:
                 validate_run()
             except RUN_ERRORS as error:
-                runner_error = runner_error or str(error)
+                if request is not None:
+                    validation_failure(tests, "run evidence", error)
+                    runner_error = runner_error or tests["runner_error"]
+                else:
+                    runner_error = runner_error or str(error)
             return finalize_run(run, run_fd, initial, results, started, runner_error, stop,
                                 validate if runner_error else validate_run)
 
 
+def validation_failure(report, stage, error):
+    report["success"] = False
+    reason = f"final {stage} validation failed: {type(error).__name__}"
+    report["runner_error"] = remember_failure(report["runner_errors"], reason)
+
+
 def extended(root, home, host, run, run_fd, validate, storage, compare, request, results,
-             plan, flags, stop, runner_error, handles, auxiliary_evidence, journals):
+             plan, flags, stop, runner_error, handles, auxiliary_evidence, journals, audits):
     installed = {}
     prepared = {}
     auxiliary_stores = []
 
-    def validate_all():
-        validate()
-        storage.validate()
-        compare()
-        for path, fd, auxiliary in auxiliary_stores:
-            directory(path, private=True)
-            require(same_directory(path, fd), "auxiliary workspace changed")
-            auxiliary.validate()
+    def audited(home, build, phase):
+        with measured(audits, stop, phase):
+            return read_installation(home, build, host, request)
 
-    def verify(item):
+    def validate_all(*, final_report=None):
+        stage = "run evidence"
+        try:
+            validate()
+            stage = "installation store"
+            storage.validate()
+            stage = "source inputs"
+            compare()
+            stage = "auxiliary store"
+            for path, fd, auxiliary in auxiliary_stores:
+                directory(path, private=True)
+                require(same_directory(path, fd), "auxiliary workspace changed")
+                auxiliary.validate()
+        except RUN_ERRORS as error:
+            if final_report is None:
+                raise
+            validation_failure(final_report, stage, error)
+
+    def verify(item, phase):
         validate_all()
-        require(read_installation(item.home, item.build, host, request) == item,
+        require(audited(item.home, item.build, phase) == item,
                 "verified test installation changed")
 
-    def install_aux(name, authorize):
+    def install_aux(name, authorize, outcome):
         require(name not in plan and name in request.tests.tools and name not in prepared,
                 "unplanned or repeated auxiliary installation")
         item = request.auxiliary[name]
@@ -788,13 +847,28 @@ def extended(root, home, host, run, run_fd, validate, storage, compare, request,
             pins.append("results.jsonl", events, b"")
             error = attempt(command, env, Path.cwd(), path, fd, child_fd, check_auxiliary, local, events,
                             result, item, stop, compare, None, None, pins, request, authorize,
+                            audits=audits, receipt_phase="auxiliary_receipt",
                             nodes=request.nodes, fingerprint=identity_hash(request.inputs))
+        if result.get("receipt_status") == "INTERRUPTED":
+            outcome["interrupted_at"] = "receipt"
+        if result.get("receipt_status") == "PASS":
+            outcome["receipt"] = dict(build_id=result["build"][2], version=result["version"], prefix=result["prefix"])
+        if error:
+            outcome["failure"] = ("auxiliary worker cleanup unconfirmed" if result.get("cleanup_confirmed") is False
+                                  else "auxiliary installation evidence failed")
+        require(not error, error)
         stop.check()
         validate_all()
-        require(not error, error)
         if result["status"] != "PASS":
             return None
-        return read_installation(path / "home", result["build"], host, request)
+        try:
+            return audited(path / "home", result["build"], "auxiliary")
+        except KeyboardInterrupt:
+            outcome["interrupted_at"] = "audit"
+            raise
+        except Exception:
+            outcome["failure"] = "auxiliary installation audit failed"
+            raise
 
     try:
         if not runner_error:
@@ -802,17 +876,15 @@ def extended(root, home, host, run, run_fd, validate, storage, compare, request,
                 stop.check()
                 if row["status"] == "PASS" and row["package"] in (*request.tests.targets, *request.tests.tools):
                     validate_all()
-                    installed[row["package"]] = read_installation(run / "home", row["build"], host, request)
+                    installed[row["package"]] = audited(run / "home", row["build"], "attachment")
     except KeyboardInterrupt:
-        runner_error = "interrupted while checking test installations"
+        if stop.signal is None:
+            runner_error = "unexpected installation audit interruption"
     except RUN_ERRORS as error:
         runner_error = f"installation recheck failed: {error}"
     report = run_tests(run, run_fd, request.tests, request.policy, installed, tuple(plan), verify,
                        install_aux, validate_all, stop, runner_error, results, handles, journals)
+    report["integrity_audits"] = audits
     report["auxiliary_installs"] = prepared
-    try:
-        validate_all()
-    except RUN_ERRORS as error:
-        report["success"] = False
-        report["runner_error"] = report.get("runner_error") or str(error)
+    validate_all(final_report=report)
     return report

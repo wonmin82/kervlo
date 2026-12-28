@@ -81,11 +81,20 @@ class Policy:
     def now(self):
         return max(time.time(), self.wall + (time.monotonic() - self.started))
 
-    def check(self):
-        current = self.load()
-        require(current.identifier == self.identifier and self.now() < min(self.expires, current.expires),
-                "dedicated test authorization changed or expired")
-        return current
+    def watch(self, plan):
+        self.permissions = Permissions(plan, self)
+
+    def check(self, phase="installation"):
+        history = self.permissions
+        require(not history.lost, "dedicated host permission lost")
+        try:
+            current = self.load()
+        except ValueError:
+            history.lose_host(phase, self.now())
+            raise
+        now = self.now()
+        history.observe(current, phase, now)
+        return current, now
 
     def selection(self, plan):
         handlers = registry()
@@ -168,53 +177,102 @@ def reference(installation):
 
 
 class Permissions:
-    def __init__(self, plan, policy, journal):
-        self.policy, self.journal = policy, journal
-        self.blocked, self.reasons = set(), {}
-        for case in plan.cases:
-            if not all(g.granted for g in case[4]):
-                self.blocked.add(case[:2])
-                self.reasons[case[:2]] = "missing or expired initial authorization"
+    def __init__(self, plan, policy):
+        self.policy, self.journal = policy, None
+        self.pending = {case[:2]: case for case in plan.cases}
+        self.blocked, self.reasons, self.first = set(), {}, {}
+        self.lost = False
+        self.host_expires = policy.expires
+        self.case_expires = {}
+        self.denials = set()
+        self.observe(policy, "planning", policy.now())
+
+    def block(self, key, reason, phase, now, current=None):
+        self.blocked.add(key)
+        self.reasons.setdefault(key, reason)
+        if key not in self.first:
+            case = self.pending[key]
+            # Only public identifiers from validated grants, never equipment.
+            targets = {}
+            if current is not None:
+                for scope in case[3].scopes:
+                    grant = current.grants.get((*key, scope))
+                    targets[scope] = grant.target if grant else None
+            self.first[key] = dict(reason=reason, phase=phase, checked=now, policy=self.policy.identifier,
+                                   initial={g.scope: g.target for g in case[4]}, current=targets)
+
+    def lose_host(self, phase, now, current=None):
+        self.lost = True
+        for key in self.pending:
+            self.block(key, "dedicated host permission lost", phase, now, current)
+        if self.journal is not None:
+            self.journal.fail("dedicated host permission lost")
+
+    def check_host(self, current, phase, now):
+        if self.lost or current.identifier != self.policy.identifier or now >= self.host_expires or now >= current.expires:
+            self.lose_host(phase, now, current)
+            raise ValueError("dedicated host permission lost")
+
+    def observe(self, current, phase, now):
+        policy = self.policy
+        # Only a still-live authorization can be renewed.
+        self.check_host(current, phase, now)
+        self.host_expires = min(policy.expires, current.expires)
+        for key, case in self.pending.items():
+            if key in self.blocked:
+                continue
+            try:
+                require(current.equipment.get(key, {}) == policy.equipment.get(key, {}), "equipment changed")
+                require(key not in self.case_expires or now < self.case_expires[key], "authorization expired")
+                grants, _ = intersect_permissions(case, current.grants, now, LIMITS["seconds"], blocked=self.blocked)
+                self.case_expires[key] = min((grant.expires for grant in grants), default=self.host_expires)
+            except ValueError as error:
+                self.block(key, str(error), phase, now, current)
 
     def authorize(self, case, phase, remaining, *, bind=None):
         key = case[:2]
         policy = self.policy
+
+        def deny():
+            loss = self.first[key]
+            if key not in self.denials:
+                self.denials.add(key)
+                self.journal.emit("authorization", case, granted=False, **loss)
+            raise Denied(loss["reason"])
+
         try:
-            current = policy.check()
-        except ValueError as error:
-            self.blocked.add(key)
-            self.reasons.setdefault(key, "dedicated host permission lost")
-            self.journal.fail(self.reasons[key])
-            self.journal.emit("authorization", case, policy=policy.identifier, phase=phase, checked=policy.now(),
-                              granted=False, reason=self.reasons[key])
-            raise Denied(self.reasons[key]) from error
-        now = policy.now()
+            current, now = policy.check(phase)
+        except ValueError:
+            deny()
+        if remaining <= 0:
+            raise TimeoutError("case deadline exceeded")
+        # Schedule within both the case budget and the current host authorization.
+        remaining = min(remaining, self.host_expires - now)
         event = {"policy": policy.identifier, "phase": phase, "checked": now,
                  "initial": [g.target for g in case[4]],
                  "current": [g.target for g in (current.grants.get((*key, s)) for s in case[3].scopes) if g]}
         try:
             require(key not in self.blocked, "authorization already blocked")
-            require(current.equipment.get(key, {}) == policy.equipment.get(key, {}), "equipment changed")
             if bind:
                 result = TestContext.bind(case, *bind, current.grants, now, remaining, blocked=self.blocked)
             else:
                 result = intersect_permissions(case, current.grants, now, remaining, blocked=self.blocked)
         except ValueError as error:
-            self.blocked.add(key)
-            reason = self.reasons.setdefault(key, str(error))
-            self.journal.emit("authorization", case, **event, granted=False, reason=reason)
-            raise Denied(reason) from error
+            self.block(key, str(error), phase, now, current)
+            deny()
         self.journal.emit("authorization", case, **event, granted=True)
         grants = result.permissions if bind else result[0]
-        expires = min(policy.expires, current.expires, *(grant.expires for grant in grants))
+        expires = min((grant.expires for grant in grants), default=self.host_expires)
 
         def check_expiry():
-            if policy.now() >= expires:
-                self.blocked.add(key)
-                reason = self.reasons.setdefault(key, "authorization expired before use")
-                self.journal.emit("authorization", case, **{**event, "checked": policy.now()},
-                                  granted=False, reason=reason)
-                raise Denied(reason)
+            checked = policy.now()
+            try:
+                self.check_host(current, phase, checked)
+            except ValueError:
+                deny()
+            if checked >= expires:
+                self.block(key, "authorization expired before use", phase, checked, current)
+                deny()
 
         check_expiry()
         if phase == "use":
@@ -222,11 +280,18 @@ class Permissions:
         return result
 
 
+def remember_failure(errors, reason):
+    if reason not in errors:
+        errors.append(reason)
+    return errors[0]
+
+
 class Journal:
     def __init__(self, run, fd, events):
         self.run, self.fd, self.events = run, fd, events
         self.expected, self.logs, self.tools = [], {}, []
         self.refs = {}
+        self.errors = []
         self.error = None
         self.stamp = None
         self.directories = {}
@@ -253,7 +318,7 @@ class Journal:
             unchanged(self.directories[package], key + ".log", info)
 
     def fail(self, reason):
-        self.error = self.error or reason
+        self.error = remember_failure(self.errors, reason)
 
     def emit(self, kind, case=None, **fields):
         event = {"schema": 1, "run_id": self.run.name, "event": kind, "time": time.time(), **fields}
@@ -297,6 +362,7 @@ class Journal:
         expected = {case[:2]: case[2]["level"] for case in plan.cases}
         rows, invalid, starts, cleanups = {}, set(), {}, {}
         written = set(self.expected)
+        observed_tools = []
         guard(same_directory(self.run / "tests", self.fd), "test journal replaced")
         with regular_file(self.fd, "events.jsonl", self.stamp) as source:
             file_info(self.fd, "events.jsonl", source)
@@ -314,6 +380,8 @@ class Journal:
                     kind = item["event"]
                     if kind == "tool":
                         guard(encoded in written, "unknown tool record")
+                        observed_tools.append({k: v for k, v in item.items()
+                                               if k not in ("schema", "run_id", "event", "time")})
                         continue
                     pair = item["package"], item["id"]
                     guard(expected.get(pair) == item["level"] and pair in expected, "unplanned event")
@@ -345,6 +413,8 @@ class Journal:
                         invalid.add(key)
             if source.tell() != sum(map(len, self.expected)) or source.read(1):
                 self.fail("incomplete event stream")
+        if observed_tools != self.tools:
+            self.fail("tool evidence mismatch")
         return self.summary(plan, {k: v for k, v in rows.items() if k not in invalid})
 
     def summary(self, plan, rows):
@@ -364,7 +434,8 @@ class Journal:
             total[item["status"] or "unresolved"] += 1
         passed = sum(group["PASS"] for group in counts.values())
         return {"schema": 1, "level": plan.level, "cases": cases, "counts": counts,
-                "tools": self.tools, "runner_error": self.error, "passed": passed, "planned": len(cases),
+                "tools": self.tools, "runner_error": self.error, "runner_errors": list(self.errors),
+                "passed": passed, "planned": len(cases),
                 "success": not self.error and passed == len(cases) > 0}
 
 
@@ -375,38 +446,52 @@ def prepare_tools(plan, primary, installed, install_aux, permissions, validate, 
         stop.check()
         if journal.error:
             break
-        validate()
-        if name in primary:
-            tool = installed.get(name)
-            reason = "verified primary installation" if tool else "primary installation failed"
-        else:
-            def authorize():
-                stop.check()
-                for case in plan.cases:
-                    if name in case[3].tools and case[0] in installed:
-                        try:
-                            permissions.authorize(case, "preparation", LIMITS["seconds"])
-                            return
-                        except Denied:
-                            if journal.error:
-                                raise
-                            continue
-                raise Denied("no authorized installed consumer")
+        result = {"name": name, "installation": reference(None), "available": False}
+        try:
+            validate()
+            if name in primary:
+                tool = installed.get(name)
+                result["reason"] = "verified primary installation" if tool else "primary installation failed"
+            else:
+                def authorize():
+                    stop.check()
+                    for case in plan.cases:
+                        if name in case[3].tools and case[0] in installed:
+                            try:
+                                permissions.authorize(case, "preparation", LIMITS["seconds"])
+                                return
+                            except Denied:
+                                if journal.error:
+                                    raise
+                    raise Denied("no authorized installed consumer")
 
-            try:
                 authorize()
-                tool = install_aux(name, authorize)
-                reason = "verified auxiliary installation" if tool else "auxiliary installation failed"
-            except Denied as error:
-                tool, reason = None, str(error)
-        result = {"name": name, "reason": reason, "installation": reference(tool)}
-        if tool:
-            guard(tool.build[0] == name, "wrong managed test tool")
-            tools[name] = tool
-            inputs = tool.record["identity"]
-            result.update(source=inputs["source"], patches=inputs["patches"])
-        journal.emit("tool", **result)
-        journal.tools.append(result)
+                tool = install_aux(name, authorize, result)
+                result["reason"] = "verified auxiliary installation" if tool else "auxiliary installation failed"
+            if tool:
+                guard(tool.build[0] == name, "wrong managed test tool")
+                inputs = tool.record["identity"]
+                result.update(installation=reference(tool), source=inputs["source"], patches=inputs["patches"],
+                              available=True)
+                tools[name] = tool
+        except Denied as error:
+            result["reason"] = failure(error)
+        except KeyboardInterrupt:
+            result["reason"] = "tool preparation interrupted"
+            if stop.signal is None:
+                journal.fail("unexpected tool preparation interruption")
+            raise
+        except Exception as error:
+            result["reason"] = result.get("failure", "tool preparation error: " + failure(error))
+            journal.fail(result["reason"])
+            raise
+        finally:
+            journal.tools.append(result)
+            try:
+                journal.emit("tool", **result)
+            except (Exception, KeyboardInterrupt):
+                # Never retry a possibly partial write or mask an earlier exception.
+                journal.fail("tool evidence publication failed")
     return tools
 
 
@@ -426,7 +511,9 @@ def execute(runtime, declaration):
 def failure(error):
     # Report only registered diagnostics. Avoid copying command output,
     # policy values, paths from OSError, or arbitrary parser exceptions.
-    if type(error) in (Mismatch, Unavailable, TimeoutError, Unsafe, Denied):
+    if type(error) is TimeoutError and error.args == ("case deadline exceeded",):
+        return "case deadline exceeded"
+    if type(error) in (Mismatch, Unavailable, Unsafe, Denied):
         return redact(str(error))[:256] or type(error).__name__
     return type(error).__name__
 
@@ -439,18 +526,21 @@ def run_case(case, installed, tools, permissions, verify, validate, stop):
     started = time.monotonic()
     status, reason, phase = "NOT_RUN", None, "selection"
     active, cleaned = False, True
+    post_audit = "NOT_RUN"
     observations = []
     tool_refs = {name: reference(tools.get(name)) for name in fixture.tools}
     path = journal.run / "tests" / (".case-" + secrets.token_hex(8))
 
     def recheck():
-        validate()
+        boundary = "after" if active else "before"
         if installation:
             guard(installation.build[0] == package, "wrong test installation")
-            verify(installation)
+            verify(installation, boundary)
+        else:
+            validate()
         for name in fixture.tools:
             if name in tools:
-                verify(tools[name])
+                verify(tools[name], boundary)
 
     def before_use(left):
         try:
@@ -522,11 +612,18 @@ def run_case(case, installed, tools, permissions, verify, validate, stop):
         if active:
             try:
                 recheck()
-            except (Exception, KeyboardInterrupt):
+                post_audit = "PASS"
+            except KeyboardInterrupt:
+                post_audit = "INTERRUPTED"
+                if stop.signal is None:
+                    journal.fail("unexpected post-test audit interruption")
+                    status, reason = "FAIL", reason or journal.error
+            except Exception:
+                post_audit = "FAIL"
                 journal.fail("post-test integrity check failed")
                 status, reason = "FAIL", reason or journal.error
             if stop.signal is not None:
-                status, reason = "INTERRUPTED", "interrupted during case"
+                status, reason = "INTERRUPTED", reason or "interrupted during case"
         if not cleaned:
             journal.fail("unconfirmed case cleanup")
             if active and status != "INTERRUPTED":
@@ -534,13 +631,14 @@ def run_case(case, installed, tools, permissions, verify, validate, stop):
             reason = reason or "unconfirmed cleanup"
 
     evidence = {"installation": identity, "tools": tool_refs, "reason": reason, "phase": phase,
-                "cleanup": cleaned, "elapsed": round(time.monotonic() - started, 3), "status": status,
+                "cleanup": cleaned, "post_audit": post_audit,
+                "elapsed": round(time.monotonic() - started, 3), "status": status,
                 "fixture": declaration["fixture"], "expected": fixture.checks}
     journal.log(case, {"run_id": journal.run.name, "package": package, "id": key, **evidence,
                        "observations": observations})
     if active:
         journal.emit("cleanup", case, confirmed=cleaned)
-    journal.emit("terminal", case, **evidence, log=f"tests/{package}/{key}.log")
+    journal.emit("terminal", case, **evidence, first_denial=permissions.first.get(case[:2]), log=f"tests/{package}/{key}.log")
 
 
 def run_tests(run, run_fd, plan, policy, installed, primary, verify, install_aux, validate, stop, runner_error,
@@ -558,7 +656,8 @@ def run_tests(run, run_fd, plan, policy, installed, primary, verify, install_aux
                                   "prefix": row["prefix"], "audit": "recheck incomplete"}
         else:
             journal.refs[name]["missing"] = "installation passed without a verified receipt"
-        journal.fail("missing final installation audit")
+        if stop.signal is None or runner_error:
+            journal.fail("missing final installation audit")
     try:
         # Finish path checks inside the reporting boundary. Only descriptor
         # closure may remain after finalize_run has selected the exit code.
@@ -590,9 +689,11 @@ def run_tests(run, run_fd, plan, policy, installed, primary, verify, install_aux
 def dispatch(journal, plan, policy, installed, primary, verify, install_aux, validate, stop, runner_error):
     if runner_error:
         journal.fail("stopped during installation")
-    permissions = Permissions(plan, policy, journal)
+    permissions = policy.permissions
+    permissions.journal = journal
     for case in plan.cases:
-        reason = permissions.reasons.get(case[:2])
+        loss = permissions.first.get(case[:2])
+        reason = loss["reason"] if loss and loss["phase"] == "planning" else None
         journal.emit("authorization", case, phase="planning", policy=policy.identifier, checked=policy.wall,
                      granted=not reason, reason=reason, initial=[g.target for g in case[4]])
     tools = {}
@@ -600,12 +701,15 @@ def dispatch(journal, plan, policy, installed, primary, verify, install_aux, val
         try:
             tools = prepare_tools(plan, primary, installed, install_aux, permissions, validate, stop)
         except KeyboardInterrupt:
-            journal.fail("interrupted during tool preparation")
+            if stop.signal is None:
+                journal.fail("unexpected tool preparation interruption")
         except Exception as error:
-            journal.fail("tool preparation error: " + failure(error))
+            if not journal.error:
+                journal.fail("tool preparation error: " + failure(error))
     for case in plan.cases:
         try:
             run_case(case, installed, tools, permissions, verify, validate, stop)
+            permissions.pending.pop(case[:2])
         except (Exception, KeyboardInterrupt):
             journal.fail("test evidence publication failed")
 

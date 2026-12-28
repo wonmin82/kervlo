@@ -235,8 +235,12 @@ PRIVATE_OUTPUTS = {
 
 
 def artifacts(node):
-    data, name = node.recipe.declaration, node.recipe.name
-    mac = node.platform["os"] == "Darwin"
+    return artifact_contract(node.recipe.name, node.recipe.declaration, node.platform["os"],
+                             node.platform["arch"], node.recipe.profile == "llvm-bootstrap")
+
+
+def artifact_contract(name, data, system, arch, llvm):
+    mac = system == "Darwin"
     suffix = "dylib" if mac else "so"
     required = [f"bin/{command}" for command in data["bin"]]
     required.extend(data["man"])
@@ -245,7 +249,7 @@ def artifacts(node):
     optional = []
     if name in SHARED_LIBRARIES:
         required.append(f"lib/lib{SHARED_LIBRARIES[name]}.{suffix}")
-    if node.recipe.profile == "llvm-bootstrap":
+    if llvm:
         required.extend((f"lib/libomp.{suffix}", "lib/clang/23/include/omp.h", "include/kervlo-cxx/v1/vector",
                          "lib/cmake/llvm/LLVMConfig.cmake", "share/kervlo/libcxx.cfg",
                          f"lib/kervlo-cxx/libc++.{suffix}",
@@ -254,7 +258,7 @@ def artifacts(node):
         if mac:
             optional.append("bin/lldb-server")
         else:
-            machine = "aarch64" if node.platform["arch"] == "arm64" else "x86_64"
+            machine = "aarch64" if arch == "arm64" else "x86_64"
             required.extend(f"lib/clang/23/lib/linux/clang_rt.{obj}-{machine}.o" for obj in ("crtbegin", "crtend"))
             required.append(f"bin/{machine}-unknown-linux-gnu.cfg")
             if machine == "x86_64":

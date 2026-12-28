@@ -5,14 +5,18 @@ import platform
 import re
 import shlex
 import shutil
+import signal
 import stat
 import struct
 import subprocess
 import sys
+import time
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 
+from source import AUDIT_METER, audit_checkpoint
+from engine import python_launcher
 from host_tools import PROBE_ENV, SYSTEM_PATH, host_file, optional_host_absent
 from llvm_contract import ALIASES, LIBCXX_CONFIG, libcxx_launcher, llvm_commands
 from store import BUILD_DIR, NAME, SYSTEM_TOOL_DIRS, UID, CommonError, checked, confined, inside, lookup, require, walk
@@ -59,10 +63,43 @@ READELF_DISPLAYS = {
 }
 
 
+def inspection_command(command, *, capture_output=False, **options):
+    if AUDIT_METER.get() is None:
+        return subprocess.run(command, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE if capture_output else None, **options)
+    audit_checkpoint("tool launch")
+    timeout = options.pop("timeout", None)
+    deadline = time.monotonic() + timeout if timeout is not None else None
+    child = subprocess.Popen(command, stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE if capture_output else None, **options)
+    try:
+        while True:
+            audit_checkpoint("tool wait")
+            if deadline is not None and time.monotonic() >= deadline:
+                raise subprocess.TimeoutExpired(command, timeout)
+            try:
+                stdout, stderr = child.communicate(timeout=.2)
+                # Preserve actual tool failures even during a concurrent stop.
+                if child.returncode in (-signal.SIGINT, -signal.SIGTERM) or (not child.returncode and not stderr):
+                    audit_checkpoint("tool completion")
+                return subprocess.CompletedProcess(command, child.returncode, stdout, stderr)
+            except subprocess.TimeoutExpired:
+                continue
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait(timeout=2)
+        for pipe in (child.stdout, child.stderr):
+            if pipe:
+                pipe.close()
+
+
 def output(*command):
     """Return a host tool's output. A tool that cannot be started is a common failure, not one artifact's."""
     try:
-        return subprocess.check_output(command, text=True, encoding="utf-8", errors="replace")
+        result = inspection_command(command, text=True, encoding="utf-8", errors="replace")
+        result.check_returncode()
+        return result.stdout
     except OSError as error:
         raise CommonError(f"cannot run host tool {command[0]}: {error}") from error
 
@@ -199,6 +236,7 @@ class PrivatePrefixes:
         with file.open("rb") as stream:
             tail = b""
             while True:
+                audit_checkpoint("binary scan")
                 chunk = stream.read(1024 * 1024)
                 block = tail + chunk
                 if self.root in block:
@@ -213,7 +251,7 @@ def readelf_query(path, option):
     """Run one capability query like host_tools.probe(), but also fail on stderr or empty output."""
     heading = f"GNU readelf capability query failed: {escaped(path)} {option}"
     try:
-        result = subprocess.run([path, option], cwd="/", env=PROBE_ENV, capture_output=True, text=True,
+        result = inspection_command([path, option], cwd="/", env=PROBE_ENV, capture_output=True, text=True,
                                 encoding="utf-8", errors="replace", timeout=20)
     except (OSError, subprocess.SubprocessError) as error:
         raise CommonError(message([heading, f"  Error: {escaped(str(error))}"])) from error
@@ -304,7 +342,7 @@ def readelf(target, options, *, purpose, artifact=None, fd=None):
             "GNU readelf does not list a required inspection option in --help", *details,
             f"  Missing: {', '.join(missing)}"]))
     try:
-        result = subprocess.run(command, capture_output=True, pass_fds=() if fd is None else (fd,), text=True,
+        result = inspection_command(command, capture_output=True, pass_fds=() if fd is None else (fd,), text=True,
                                 encoding="utf-8", errors="replace", env={**os.environ, "LC_ALL": "C"})
     except OSError as error:
         raise CommonError(message(["cannot run GNU readelf for ELF inspection", *details,
@@ -671,11 +709,10 @@ class Audit:
         interpreters = re.findall(r"Requesting program interpreter: ([^\]]+)\]", info)
         if interpreters and interpreters != [ELF_LOADERS[self.arch]]:
             raise Violation("elf_interpreter", f"unexpected ELF interpreter: {file}", interpreters[:2])
-        if self.policy.llvm:
-            kind = re.search(r"^\s*Type:\s+(\w+)", info, re.M)
-            if kind:
-                self.binary_types[file] = {"REL": "object", "EXEC": "executable",
-                                           "DYN": "executable" if interpreters else "library"}.get(kind[1])
+        kind = re.search(r"^\s*Type:\s+(\w+)", info, re.M)
+        if kind:
+            self.binary_types[file] = {"REL": "object", "EXEC": "executable",
+                                       "DYN": "executable" if interpreters else "library"}.get(kind[1])
         if interpreters:
             interpreter = Path(interpreters[0])
             require(interpreter.resolve(strict=True) == self.system_elf(interpreter.name, file),
@@ -732,8 +769,7 @@ class Audit:
                 types.append(values[index].removeprefix("MH_"))
         require(len(types) == 1, f"expected a single native Mach header: {file}")
         executable = types[0] == "EXECUTE"
-        if self.policy.llvm:
-            self.binary_types[file] = {"EXECUTE": "executable", "DYLIB": "library"}.get(types[0])
+        self.binary_types[file] = {"EXECUTE": "executable", "DYLIB": "library"}.get(types[0])
         commands = output("otool", "-arch", self.arch, "-l", str(file))
         search = []
         loads = []
@@ -892,6 +928,29 @@ class Audit:
             if reference := self.effective_path(line, forbidden):
                 raise ValueError(f"{reference} in installed integration {self.package}:{relative}:{number}")
 
+    def artifacts(self, image, contract):
+        for relative in contract["required"] + contract["optional"]:
+            path = image / relative
+            if relative in contract["optional"] and lookup(path) is None:
+                continue
+            self.subject = (Path(relative), "installation_artifact")
+            target = confined(path, image)
+            info = checked(target, stat.S_ISREG)
+            require(info.st_size > 0, f"empty artifact: {relative}")
+            if relative.startswith("bin/") and not relative.endswith(".cfg"):
+                require(info.st_mode & 0o100 and os.access(path, os.X_OK), f"invalid executable: {path}")
+                if self.binary_types.get(target) != "executable":
+                    with target.open("rb") as stream:
+                        require(stream.read(2) == b"#!", f"expected executable or script: {relative}")
+            if path.parent == image / "lib" and path.suffix in (".so", ".dylib", ".a"):
+                require(target.parent == image / "lib", f"wrong library location: {relative}")
+                if path.suffix == ".a":
+                    with target.open("rb") as stream:
+                        require(info.st_size > 68 and stream.read(8) == b"!<arch>\n",
+                                f"expected static archive: {relative}")
+                else:
+                    require(self.binary_types.get(target) == "library", f"expected shared library: {relative}")
+
     def llvm_outputs(self, image, exports, *, diagnostics):
         def artifact(name, kind):
             self.subject = (Path(name), "llvm_artifact")
@@ -927,7 +986,11 @@ class Audit:
             machine = "aarch64" if self.arch == "arm64" else "x86_64"
             for obj in ("crtbegin", "crtend"):
                 artifact(f"lib/clang/23/lib/linux/clang_rt.{obj}-{machine}.o", "object")
-        for command in exports["bin"]:
+        commands = list(exports["bin"])
+        if self.os == "Darwin" and lookup(image / "bin/lldb-server") is not None:
+            # Apply the native helper policy without adding a profile export.
+            commands.append("lldb-server")
+        for command in commands:
             target = artifact(f"bin/{command}", "script" if command == "kervlo-clang-libc++" else "executable")
             if command == "kervlo-clang-libc++":
                 require(target.read_bytes() == libcxx_launcher(self.prefix).encode(), f"incorrect launcher: {target}")
@@ -945,9 +1008,10 @@ class Audit:
             print(f"LLVM private bin/llvm-lit present: {present}", file=sys.stderr)
         self.subject = (None, "package_inspection")
 
-    def inspect(self, image, forbidden, exports, *, diagnostics=False):
+    def inspect(self, image, forbidden, exports, contract, *, diagnostics=False):
         try:
             self.inspect_files(image, forbidden, exports, diagnostics=diagnostics)
+            self.artifacts(image, contract)
             if self.policy.llvm:
                 self.llvm_outputs(image, exports, diagnostics=diagnostics)
         except CommonError as error:
@@ -965,6 +1029,7 @@ class Audit:
         if exports["helpers"] or exports.get("wrappers"):
             host_file(Path("/bin/sh"), executable=True)
         if python := self.external.get("python"):
+            require(python["launcher"] == python_launcher(self.package), "wrong Python launcher provider")
             launcher = confined(image / python["launcher"], image)
             require(launcher.is_file() and os.access(launcher, os.X_OK), f"invalid installed launcher: {launcher}")
             commands = [shlex.split(line) for line in launcher.read_text().splitlines()
@@ -1072,6 +1137,7 @@ class BinaryPaths:
         with file.open("rb") as stream:
             tail = b""
             while True:
+                audit_checkpoint("binary scan")
                 chunk = stream.read(1024 * 1024)
                 if not additional:
                     data = tail + chunk

@@ -126,6 +126,8 @@ The review found libproxy and c-ares opt-in, libidn2 gated by disabled IRI, and 
 
 ## LLVM bootstrap and ABI
 
+Each LLVM stage writes an `LLVM_STAGE` JSON line to the build log before launch. Compare its stage, jobs, link_jobs, nested_jobs and sources with the command and failure metadata (`build_context.stages`). CPU detection repeats per stage. With automatic limits 8, 4 and 2, expect those three job counts. Explicit -j overrides each count. Link and nested defaults remain one. Installed provenance retains only final-stage jobs and link_jobs and needs no migration.
+
 | Stage | Compiler | Linker | Work and outputs |
 | --- | --- | --- | --- |
 | 1 | Selected host GCC/G++ or Apple Clang | Native host linker | `stage-1`, installed privately in `bootstrap-1`. Builds Clang and LLD with the initial compiler-rt support needed for bootstrap. |

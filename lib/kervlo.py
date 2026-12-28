@@ -18,12 +18,14 @@ import stat
 import subprocess
 import sysconfig
 import tarfile
+import time
 from pathlib import Path
 
+from source import audit_checkpoint
 from apple_server import select_server
 from build_profiles import finish_install
 from adapters import before_command, check_openssl_directory, commands, operation_path
-from planner import Catalog, offline, resolve
+from planner import Catalog, artifact_contract, offline, resolve
 from engine import PYTHON_COMMANDS, shared_tools, reserved_commands
 from engine import LLVM_STAGES, BuildContext, BuildIdentity, Paths, freeze, providers
 from audit import (LLVM_TARGET_READELF, READELF_REQUIRED, Audit, VerifiedBuild, audit_policy, check_readelf, output,
@@ -39,7 +41,7 @@ from host_tools import (SYSTEM_PATH, capture_runtime, check_fingerprint, checked
                         runtime_context, verify_external)
 from llvm_profile import driver_configs, finish_stage
 from removal import PRIVATE_NOTICE, clean, exact_build, release_history, remove_installations, select_exact
-from resources import DEFAULT_LINK_JOBS, MAX_JOBS, detect_resources, parallelism, print_parallelism
+from resources import DEFAULT_LINK_JOBS, MAX_JOBS, detect_resources, parallelism, print_parallelism, stage_settings
 from rust_tools import RUST_TOOLS, check_cargo_config, rust_toolchain
 from source import archive, digest, engine_digests, extract, metadata, patch_path
 from store import (
@@ -392,49 +394,193 @@ def external_inputs(name, package, host):
     return embed, capture_runtime(name, package, host, embed), headers
 
 
-def spawn(command, environment, work):
-    child = None
+DARWIN_STATE = rb"[RUSITH?Z][<NXEVLs+]*"
+LINUX_STATE = rb"[DISRTtXZUWIKxP][<NLsl+]*"
+
+
+def process_snapshot(target=None):
+    selection = ["-ax"] if target is None else ["-p", str(target)]
+    table = subprocess.check_output([system_tool("ps"), *selection, "-o", "uid=,pid=,ppid=,pgid=,stat="],
+                                    env={"LC_ALL": "C", "PATH": SYSTEM_PATH}, timeout=2)
+    seen = set()
+    for row in table.splitlines():
+        uid, pid, parent, group, state = row.split()
+        require(all(field.isdigit() for field in (uid, pid, parent, group)), "malformed process snapshot")
+        require(int(pid) not in seen, "duplicate process in snapshot")
+        seen.add(int(pid))
+        if target is not None and (int(pid) != target or int(uid) != os.getuid()):
+            raise ChildProcessError("unexpected worker identity")
+        if int(uid) != os.getuid():
+            continue
+        pattern = DARWIN_STATE if sys.platform == "darwin" else LINUX_STATE
+        require(re.fullmatch(pattern, state), "invalid process state")
+        if target is not None:
+            require(not state.startswith(b"?"), "unknown targeted process state")
+        yield int(pid), int(parent), int(group), state
+
+
+def live_sessions():
+    # Build tools may create additional process groups in the worker
+    # session. Observe these without sending signals to unpinned groups.
+    sessions = set()
+    seen_self = False
+    for pid, _, _, state in process_snapshot():
+        # Halted and unknown states still count as session members.
+        if state.startswith(b"Z"):
+            continue
+        try:
+            sessions.add(os.getsid(pid))
+        except ProcessLookupError:
+            continue
+        seen_self |= pid == os.getpid()
+    require(seen_self, "incomplete worker session snapshot")
+    return sessions
+
+
+def check_worker_support():
+    try:
+        require(signal.getsignal(signal.SIGCHLD) == signal.SIG_DFL, "cannot pin worker leader")
+        require(hasattr(os, "getsid") and os.getsid(0) in live_sessions(), "cannot inspect worker sessions")
+        if not (hasattr(os, "waitid") and hasattr(os, "WNOWAIT")):
+            require(list(process_snapshot(os.getpid())), "missing targeted process snapshot")
+        require(any(pid == os.getpid() and group == os.getpgrp()
+                    for pid, _, group, _ in list(process_snapshot())), "incomplete process snapshot")
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        raise CommonError(f"worker supervision requires compatible host ps: {error}") from error
+
+
+def worker_state(child, *, leader_only=False):
+    """Inspect a still-pinned session without consuming its exit status."""
+    require(child.returncode is None, "worker already reaped")
+    leader = None
+    others = False
+    for pid, parent, group, state in process_snapshot(child.pid if leader_only else None):
+        if pid == child.pid:
+            if parent != os.getpid() or group != child.pid:
+                raise ChildProcessError("worker ownership lost")
+            require(not state.startswith(b"?"), "unknown worker leader state")
+            leader = state.startswith(b"Z")
+        elif group == child.pid and not state.startswith(b"Z"):
+            others = True
+    require(leader is not None, "worker leader missing from process snapshot")
+    return leader, others
+
+
+def drain_worker(child):
+    # No other waiter. Even an exited session leader reserves the group ID
+    # until the final wait, including on systems without WNOWAIT.
+    for action, grace in ((signal.SIGTERM, 10), (signal.SIGKILL, 2)):
+        if worker_state(child) == (True, False):
+            return
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(child.pid, action)
+        until = time.monotonic() + grace
+        while time.monotonic() < until:
+            if worker_state(child) == (True, False):
+                return
+            time.sleep(.05)
+    raise RuntimeError("live worker group after escalation")
+
+
+def abort_pinned_worker(child):
+    # Snapshot failure cannot establish success. Keep both scratch roots,
+    # but still try to stop the session before releasing its leader PID.
+    if child.returncode is not None:
+        return
+    for action in (signal.SIGTERM, signal.SIGKILL):
+        try:
+            # A failed snapshot is not proof of ownership. Reconfirm child
+            # status through the kernel. On fallback platforms poll once,
+            # before TERM, then keep the live leader pinned through KILL.
+            if hasattr(os, "waitid") and hasattr(os, "WNOWAIT"):
+                os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+            elif action == signal.SIGTERM and child.poll() is not None:
+                return
+            if os.getpgid(child.pid) != child.pid:
+                return
+            os.killpg(child.pid, action)
+        except OSError:
+            break
+        if action == signal.SIGTERM:
+            time.sleep(.2)
+    with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+        child.wait(timeout=2)
+
+
+def confirm_group_exit(group):
+    # After reaping, only probe existence. A reused ID fails closed.
+    until = time.monotonic() + 2
+    while True:
+        try:
+            os.killpg(group, 0)
+        except ProcessLookupError:
+            return
+        require(time.monotonic() < until, "worker group disappearance not confirmed")
+        time.sleep(.05)
+
+
+class WorkerInterrupted(KeyboardInterrupt):
+    """Keep a previously observed worker failure alongside CLI exit 130."""
+
+    def __init__(self, status):
+        self.returncode = status
+        super().__init__(f"interrupted after worker exit {status}")
+
+
+def spawn(command, environment, work, store, progress):
     deferred = False
 
     def defer_interruption(_signum, _frame):
         nonlocal deferred
         deferred = True
 
-    # Keep the worker handle if a signal arrives while the isolated session starts.
     with contextlib.ExitStack() as handlers:
-        previous = {}
         for signum in (signal.SIGINT, signal.SIGTERM):
-            previous[signum] = signal.signal(signum, defer_interruption)
-            handlers.callback(signal.signal, signum, previous[signum])
+            handlers.callback(signal.signal, signum, signal.getsignal(signum))
+            signal.signal(signum, defer_interruption)
+        if deferred:
+            raise KeyboardInterrupt
+        require(signal.getsignal(signal.SIGCHLD) == signal.SIG_DFL, "cannot pin worker leader")
+        child = subprocess.Popen(command, env=environment, cwd=work, start_new_session=True)
+        exited = False
         try:
-            child = subprocess.Popen(command, env=environment, cwd=work, start_new_session=True)
-            for signum, handler in previous.items():
-                signal.signal(signum, handler)
+            if hasattr(os, "waitid") and hasattr(os, "WNOWAIT"):
+                while not deferred:
+                    if os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT):
+                        exited = True
+                        break
+                    time.sleep(.05)
+            else:
+                while not deferred:
+                    if worker_state(child, leader_only=True)[0]:
+                        exited = True
+                        break
+                    time.sleep(.2)
+            drain_worker(child)
+            require(child.pid not in live_sessions(), "live worker in a separate process group")
+            status = child.wait(timeout=2)
+            confirm_group_exit(child.pid)
+            require(child.pid not in live_sessions(), "worker session disappearance not confirmed")
+        except BaseException as error:
+            progress.cleanup_confirmed = False
+            store.reject()
+            with contextlib.suppress(OSError, ValueError):
+                print(f"kervlo: worker cleanup unconfirmed, retaining scratch: {error}", file=sys.stderr)
+            if not isinstance(error, ChildProcessError):
+                abort_pinned_worker(child)
+            if deferred and exited and child.returncode:
+                raise WorkerInterrupted(child.returncode) from error
+            if child.returncode and (exited or (child.returncode > 0 and not deferred)):
+                raise subprocess.CalledProcessError(child.returncode, command) from error
             if deferred:
-                raise KeyboardInterrupt
-            status = child.wait()
-        except BaseException:
-            for signum in previous:
-                signal.signal(signum, defer_interruption)
-            if child is not None:
-                with contextlib.suppress(ProcessLookupError):
-                    os.killpg(child.pid, signal.SIGTERM)
-                try:
-                    child.wait(timeout=10)
-                except subprocess.TimeoutExpired:
-                    with contextlib.suppress(ProcessLookupError):
-                        os.killpg(child.pid, signal.SIGKILL)
-                    try:
-                        child.wait(timeout=2)
-                    except subprocess.TimeoutExpired:
-                        print("kervlo: worker did not exit after escalation; cleanup may be incomplete",
-                              file=sys.stderr)
-                with contextlib.suppress(ProcessLookupError):
-                    os.killpg(child.pid, signal.SIGKILL)
+                raise KeyboardInterrupt from error
             raise
+    # A signal delivered while restoring handlers must still stop the build.
+    if deferred:
+        if exited and status:
+            raise WorkerInterrupted(status)
+        raise KeyboardInterrupt
     if status:
-        with contextlib.suppress(ProcessLookupError):
-            os.killpg(child.pid, signal.SIGTERM)
         raise subprocess.CalledProcessError(status, command)
 
 
@@ -459,17 +605,18 @@ class Progress:
         self.reused = {}
         self.completed = []
         self.new_builds = 0
+        self.cleanup_confirmed = True
         self.preflight_failed = {}
         self.outcome = None
         # Requested packages whose required builds were fully resolved. Others in needs are partly analyzed.
         self.analyzed = set()
 
-    def step(self, phase, build=UNCHANGED, identity=None, env=None, *, settings=None):
+    def step(self, phase, build=UNCHANGED, identity=None, env=None, *, settings=None, stage=None):
         self.phase = phase
         if build is not UNCHANGED:
             self.build = build
         if self.diagnostics is not None:
-            self.diagnostics.step(phase, build, identity, env, settings=settings)
+            self.diagnostics.step(phase, build, identity, env, settings=settings, stage=stage)
 
     def common(self, phase):
         """Record a step shared by the whole request. It has no current or failing build."""
@@ -501,7 +648,7 @@ class Progress:
         failed = set(self.preflight_failed)
         if self.preflight_failed:
             lines.append(f"  preflight failed: {bounded(map(exact, self.preflight_failed))}")
-        if isinstance(error, subprocess.CalledProcessError):
+        if isinstance(error, (subprocess.CalledProcessError, WorkerInterrupted)):
             lines[0] += f" exit={error.returncode}"
         if self.stage == "execution" and current in self.pending and current not in self.completed:
             state = self.outcome or "unknown"
@@ -701,6 +848,8 @@ class Builder:
         device = None
         if pending:
             # A build is staged here and renamed into its package directory on the same filesystem.
+            self.progress.common("worker_preflight")
+            check_worker_support()
             self.progress.common("path_preflight")
             device = writable_directory(self.store.state / "staging").st_dev
             if any(lookup(self.store.prefix(build).parent) is None for build in pending):
@@ -934,13 +1083,16 @@ class Builder:
             print(f"build {exact(build)} stage {step.name}", file=sys.stderr)
             resources = detect_resources(self.host["os"])
             settings = parallelism(resources, plan.policy, self.overrides)
-            print_parallelism("Build parallelism", settings, sys.stderr)
+            print_parallelism(f"Build parallelism ({step.name})", settings, sys.stderr)
+            if plan.recipe.profile == "llvm-bootstrap":
+                print("LLVM_STAGE " + json.dumps(stage_settings(step.name, settings), sort_keys=True),
+                      file=sys.stderr, flush=True)
             for message in resources.diagnostics:
                 print(f"    Note: {message}", file=sys.stderr)
             env.update(KERVLO_JOBS=str(settings.jobs), KERVLO_LINK_JOBS=str(settings.link_jobs))
             if settings.nested_jobs is not None:
                 env["CMAKE_BUILD_PARALLEL_LEVEL"] = str(settings.nested_jobs)
-            self.progress.step("worker_setup", build, identity, env, settings=settings)
+            self.progress.step("worker_setup", build, identity, env, settings=settings, stage=step.name)
             provenance = self.provenance(identity, tools, settings, rust)
             context = BuildContext(self.plan[build[0]], plan, step, paths, dependencies, tuple(runtime),
                                    freeze(env), freeze(tools), settings)
@@ -1011,7 +1163,7 @@ class Builder:
             before_command(context, command)
             environment = {**context.environment, **dict(command.environment)}
             self.failure.checkpoint(command.operation, location, environment)
-            spawn(command.argv, environment, command.cwd)
+            spawn(command.argv, environment, command.cwd, self.store, self.progress)
         self.progress.step(f"{label}/postprocess {context.paths.image}")
         self.check_inputs()
         self.check_development_inputs(context.identity.record())
@@ -1131,7 +1283,8 @@ def forbidden_build_roots(store):
 
 def inspect_build(audit, image, store, declared, *, diagnostics=False, failure=None):
     try:
-        audit.inspect(image, forbidden_build_roots(store), declared, diagnostics=diagnostics)
+        contract = artifact_contract(audit.package, declared, audit.os, audit.arch, audit.policy.llvm)
+        audit.inspect(image, forbidden_build_roots(store), declared, contract, diagnostics=diagnostics)
     except DIAGNOSTIC_ERRORS as error:
         if failure is not None:
             failure.note_audit(audit, image, error)
@@ -1150,6 +1303,7 @@ def verify_builds(store, builds, host, verified=None, *, diagnostics=False, fail
         store.dependencies(build for build in builds if build not in verified)
     references = {}
     for build, record in dependencies.items():
+        audit_checkpoint("closure")
         if build in verified:
             continue
         prefix = store.prefix(build)
@@ -1320,6 +1474,11 @@ def doctor(host, names, overrides):
             return f"{users[0]} dependency {item_name}"
         return f"{item_name}, needed by {bounded(users)}"
 
+    try:
+        check_worker_support()
+    except CommonError as error:
+        print(f"Core worker prerequisite: {error}", file=sys.stderr)
+        fail("core worker prerequisite", names)
     print(f"Core: Bash 3.2+ | Python {platform.python_version()} | {host['os']} {host['arch']}")
     try:
         system_tool("curl")
@@ -1806,7 +1965,7 @@ def update_packages(args, home, host, recipes, roots, overrides, failure, progre
         status = apply_selection(store, host, active, selected, changes, verified=builder.verified,
                                  diagnostics=args.diagnostics, failure=progress)
         if child and status == 0:
-            child.confirm(builder.plan[roots[0]].build, len(progress.completed))
+            child.confirm(builder.plan[roots[0]].build, progress)
         return status
 
 
@@ -1865,6 +2024,11 @@ def operate(args, home, host):
         if command == "verify":
             return verify_selection(store, args, host, present)
         if command == "list":
+            for name, item in recipes.items():
+                status = item.get("disabled", "available")
+                print(f"recipe\t{name}\t{item['version']}\t{status}")
+            if not present:
+                return 0
             list_status = 0
             try:
                 selected = active_builds(store, store.active())
@@ -1872,9 +2036,6 @@ def operate(args, home, host):
                 print(f"kervlo: {error}", file=sys.stderr)
                 selected = {}
                 list_status = 1
-            for name, item in recipes.items():
-                status = item.get("disabled", "available")
-                print(f"recipe\t{name}\t{item['version']}\t{status}")
             for build, _ in store.builds():
                 print("\t".join(["active" if selected.get(build[0]) == build else "installed", *build]))
             return list_status

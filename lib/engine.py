@@ -184,6 +184,14 @@ TOML_PROFILES = {
     "libcurl": ("autotools", "", "libcurl"), "mc": ("autotools", "", "mc"),
     "vim": ("autotools", "", "vim"),
 }
+def python_launcher(name, profile=None):
+    system, _, registered = TOML_PROFILES.get(name, ("", "", ""))
+    require(system == "files" and registered in ("python-app", "python-launcher")
+            and (profile is None or profile == registered),
+            "dependencies.external: python needs a registered file launcher")
+    return f"bin/{name}"
+
+
 PROFILE_HOST = {"openssl": ("perl",), "cmake-bootstrap": ("make",)}
 PROFILE_RUNTIME = {"cmake-bootstrap": ("openssl",), "python-launcher": ("git",)}
 OPENSSL_TARGETS = {

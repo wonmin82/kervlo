@@ -10,7 +10,7 @@ import socket
 
 from planner import Catalog, resolve
 from source import engine_digests
-from store import NAME, Store, identity_hash, public, ref, require, token
+from store import NAME, Store, identity_hash, public, ref, require, token, unique_pairs
 from test_contracts import test_plan
 
 
@@ -61,6 +61,7 @@ def prepare(root, host, args, policy, extra_target, audit):
     selected = [name for name in primary if name in roots]
     require(selected, "build-test has no executable targets")
     tests = test_plan(selected, args.level, {name: primary[name]["tests"] for name in selected}, policy.grants)
+    policy.watch(tests)
     auxiliary = {}
 
     def include(name):
@@ -104,7 +105,7 @@ def receive(stream, limit=4096):
         data.extend(chunk)
         require(len(data) <= limit, "oversized build-test message")
     try:
-        return json.loads(data)
+        return json.loads(data, object_pairs_hook=unique_pairs)
     except (ValueError, RecursionError):
         raise ValueError("missing or invalid build-test message") from None
 
@@ -139,29 +140,32 @@ class Child:
             self.integrity_failed = True
             raise
 
-    def confirm(self, build, count):
+    def confirm(self, build, progress):
+        require(progress.cleanup_confirmed is True, "worker cleanup unconfirmed")
         self.compare()
         require(build[0] == self.name, "unexpected installation receipt")
-        self.channel.sendall(json.dumps([build, count]).encode("ascii"))
+        self.channel.sendall(json.dumps([build, len(progress.completed), progress.cleanup_confirmed]).encode("ascii"))
         self.sent = True
         self.channel.shutdown(socket.SHUT_WR)
 
     def incomplete(self, progress):
         if not self.sent:
+            require(type(progress.cleanup_confirmed) is bool, "invalid worker cleanup state")
             counts = {"started": progress.new_builds, "completed": len(progress.completed),
-                      "integrity_failed": self.integrity_failed}
+                      "integrity_failed": self.integrity_failed, "cleanup_confirmed": progress.cleanup_confirmed}
             self.channel.sendall(json.dumps(counts).encode("ascii"))
             self.channel.shutdown(socket.SHUT_WR)
 
 
 def failed_counts(stream, result):
     message = receive(stream)
-    require(isinstance(message, dict) and set(message) == {"started", "completed", "integrity_failed"}
+    require(isinstance(message, dict) and set(message) == {"started", "completed", "integrity_failed", "cleanup_confirmed"}
+            and type(message["cleanup_confirmed"]) is bool
             and type(message["integrity_failed"]) is bool
             and type(message["started"]) is int and type(message["completed"]) is int
             and 0 <= message["completed"] <= message["started"], "invalid failed installation counts")
     result.update(new_builds=message["started"], completed_builds=message["completed"],
-                  integrity_failed=message["integrity_failed"])
+                  integrity_failed=message["integrity_failed"], cleanup_confirmed=message["cleanup_confirmed"])
 
 
 @contextlib.contextmanager
@@ -223,7 +227,8 @@ def read_installation(home, build, host, request):
 
 def receipt(stream, home, result, package, request):
     message = receive(stream)
-    require(isinstance(message, list) and len(message) == 2, "invalid child receipt")
+    require(isinstance(message, list) and len(message) == 3 and message[2] is True,
+            "invalid child receipt or unconfirmed cleanup")
     build, count = ref(message[0]), message[1]
     require(build[:2] == (result["package"], package["version"]) and type(count) is int and count >= 0,
             "wrong child receipt")
@@ -234,5 +239,6 @@ def receipt(stream, home, result, package, request):
         require(entry["identity"]["recipe"] == package["digest"], "wrong child recipe")
         if request is not None:
             require(entry["identity"]["engine"] == request.inputs["engine"], "wrong child engine")
-        result.update(build=build, prefix=str(store.prefix(build)), new_builds=count, completed_builds=count)
-        return {"build_id": build[2], **entry["provenance"]}
+        fields = dict(cleanup_confirmed=True, build=build, prefix=str(store.prefix(build)),
+                      new_builds=count, completed_builds=count)
+        return fields, {"build_id": build[2], **entry["provenance"]}

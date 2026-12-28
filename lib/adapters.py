@@ -6,7 +6,7 @@ from pathlib import Path
 import stat
 
 from build_profiles import cppcheck_options, curl_options, executable, git_options, lua_options, runtime, vim_options
-from engine import OPENSSL_TARGETS, DependencyPrefix, relative, validate_arguments
+from engine import OPENSSL_TARGETS, DependencyPrefix, python_launcher, relative, validate_arguments
 from llvm_profile import cmake_arguments
 from host_tools import openssl_directory
 from store import checked, confined, directory, require
@@ -193,7 +193,7 @@ def files(context):
     name = context.plan.recipe.name
     profile = context.plan.recipe.profile
     create_image(paths)
-    binary = paths.image / "bin" / name
+    binary = paths.image / python_launcher(name, profile)
     binary.parent.mkdir()
     python = context.environment["KERVLO_PYTHON"]
     if profile == "python-launcher":

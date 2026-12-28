@@ -12,6 +12,7 @@ from collections import deque
 from contextlib import contextmanager
 from pathlib import Path
 
+from engine import python_launcher
 from source import digest, stream_digest
 from store import SYSTEM_TOOL_DIRS, require
 
@@ -69,7 +70,7 @@ def optional_host_absent(path):
     return resolve_host_path(path, optional_leaf=True) is None
 
 
-def resolve_host_path(path, *, optional_leaf=False, allow_parent=False):
+def resolve_host_path(path, *, optional_leaf=False, allow_parent=False, observe=None):
     """Resolve host path components with ownership and directory checks at each hop."""
     require(path.is_absolute() and (allow_parent or ".." not in path.parts),
             f"expected stable absolute host path: {path}")
@@ -91,6 +92,8 @@ def resolve_host_path(path, *, optional_leaf=False, allow_parent=False):
                 require(str(parent) in SYSTEM_TOOL_DIRS, f"absent interpreter resolves outside system tools: {entry}")
                 return None
             raise
+        if observe is not None:
+            observe(entry, info)
         if stat.S_ISLNK(info.st_mode):
             aliases += 1
             if info.st_uid not in (0, os.getuid()) or aliases > 40:
@@ -99,7 +102,12 @@ def resolve_host_path(path, *, optional_leaf=False, allow_parent=False):
             # Once the interpreter itself is a link, a missing target is an error.
             if not remaining:
                 allow_missing_leaf = False
-            target = Path(os.readlink(entry))
+            try:
+                target = Path(os.readlink(entry))
+            except OSError as error:
+                if observe is not None:
+                    raise ValueError("observed host alias changed") from error
+                raise
             if target.is_absolute():
                 parent = Path("/")
             remaining.extendleft(reversed(target.parts[1:] if target.is_absolute() else target.parts))
@@ -111,14 +119,21 @@ def resolve_host_path(path, *, optional_leaf=False, allow_parent=False):
     return parent
 
 
-def host_file(path, *, executable=False):
+def host_file(path, *, executable=False, observe=None):
     try:
-        resolved = resolve_host_path(path)
-        info = resolved.lstat()
+        resolved = resolve_host_path(path, observe=observe)
+        try:
+            info = resolved.lstat()
+        except FileNotFoundError as error:
+            if observe is not None:
+                raise ValueError("host file disappeared after resolution") from error
+            raise
     except FileNotFoundError as error:
         raise FileNotFoundError(error.errno, f"missing host tool or runtime path while resolving {path}",
                                 error.filename or str(path)) from error
     check_host_permissions(resolved, info, selected=path)
+    if observe is not None:
+        observe(resolved, info)
     if executable and not os.access(path, os.X_OK):
         raise host_path_error(resolved, info, "runtime/tool file", "host tool is not executable", path)
     return resolved
@@ -228,7 +243,7 @@ def capture_runtime(name, package, host, embed=None):
                 spec.update(abi=sysconfig.get_config_var("SOABI"), prefix=sys.prefix)
                 require(spec["abi"] and spec["library"], "Vim requires an identifiable shared CPython ABI")
             else:
-                spec["launcher"] = f"bin/{name}"
+                spec["launcher"] = python_launcher(name, package["config"]["build"]["profile"])
             external[kind] = spec
     return external
 

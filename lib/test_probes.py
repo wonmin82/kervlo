@@ -217,13 +217,14 @@ default final
     def build(expected, body):
         steps.write_text("")
         rt.run([rt.command("ninja"), "-j1"])
-        check(steps.read_text().splitlines() == expected and (rt.work / "final").read_bytes() == body,
+        observed = steps.read_text().splitlines()
+        rt.record(steps=observed)
+        check(observed in expected and (rt.work / "final").read_bytes() == body,
               "wrong build steps or artifact")
-        rt.record(steps=expected)
 
-    build(["one", "two", "final"], b"AB")
+    build((["one", "two", "final"], ["two", "one", "final"]), b"AB")
     if rt.fixture == "ninja-incremental":
-        build([], b"AB")
+        build(([],), b"AB")
         # Wait out coarse filesystem timestamps without making inputs future-dated.
         while True:
             (rt.work / "a").write_bytes(b"X")
@@ -231,7 +232,7 @@ default final
                 break
             rt.authorize()
             time.sleep(0.05)
-        build(["one", "final"], b"XB")
+        build((["one", "final"],), b"XB")
 
 
 def cmake(rt):

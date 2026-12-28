@@ -4,21 +4,228 @@ import os
 from pathlib import Path
 import re
 import stat
+import struct
 import sys
 import tempfile
 import time
 
+from host_tools import check_host_permissions, host_file, resolve_host_path
 from source import digest
 from test_runtime import Unavailable, Unsafe, check, guard
 from test_probes_transfer import endpoint, required, user_name
 
 
-def terminal_env(rt):
-    name = rt.equipment.get("locale", "en_US.UTF-8")
+TERMINFO_DIRS = "/usr/share/terminfo:/lib/terminfo:/etc/terminfo"
+
+
+ENTRY_LIMIT = 32768
+LEGACY_LIMIT = 4096
+NAME_LIMIT = 128
+
+
+def valid_fields(data, start, flags, numbers, width):
+    numeric = (start + flags + 1) & ~1
+    if numeric + numbers * width > len(data) or any(data[start + flags:numeric]):
+        return False
+    if any(flag not in (0, 1, 254) for flag in data[start:start + flags]):
+        return False
+    fmt = "<h" if width == 2 else "<i"
+    return all(value >= -2 for value, in struct.iter_unpack(fmt, data[numeric:numeric + numbers * width]))
+
+
+def valid_extension(data, end, width):
+    # term(5) extended storage is independent of the numeric width.
+    start = (end + 1) & ~1
+    if start + 10 > len(data) or any(data[end:start]):
+        return False
+    flags, numbers, strings, items, size = struct.unpack_from("<5h", data, start)
+    count = flags + numbers + strings
+    if min(flags, numbers, strings, items, size) < 0 or not count:
+        return False
+    start += 10
+    offsets = ((start + flags + 1) & ~1) + numbers * width
+    table = offsets + 2 * (strings + count)
+    if table + size != len(data) or not valid_fields(data, start, flags, numbers, width):
+        return False
+    # Value offsets start at the table. Name offsets restart at the end
+    # of the packed values. Cancelled strings occupy no table item.
+    cursor = table
+    used = 0
+    for offset, in struct.iter_unpack("<h", data[offsets:offsets + 2 * strings]):
+        if offset in (-1, -2):
+            continue
+        if offset != cursor - table:
+            return False
+        cursor = data.find(b"\0", cursor) + 1
+        if not cursor:
+            return False
+        used += 1
+    if items != count + used:
+        return False
+    names = cursor
+    for offset, in struct.iter_unpack("<h", data[offsets + 2 * strings:table]):
+        if offset != cursor - names:
+            return False
+        end = data.find(b"\0", cursor)
+        if end <= cursor:
+            return False
+        cursor = end + 1
+    return cursor == len(data)
+
+
+def entry_capabilities(data, wide):
+    if not 12 <= len(data) <= ENTRY_LIMIT:
+        return None
+    magic, names, flags, numbers, strings, size = struct.unpack_from("<6h", data)
+    if magic not in (0x011A, 0x021E) or not 2 <= names <= NAME_LIMIT or min(flags, numbers, strings, size) < 0:
+        return None
+    start = 12 + names
+    if start > len(data) or data.find(b"\0", 12, start) != start - 1:
+        return None
+    width = 2 if magic == 0x011A else 4
+    if not valid_fields(data, start, flags, numbers, width):
+        return None
+    if any(flag == 1 for flag in data[start:start + flags][6:8]):
+        return None  # Generic or hardcopy terminal.
+    numeric = (start + flags + 1) & ~1
+    offsets = numeric + numbers * width
+    table = offsets + strings * 2
+    # clear_screen (5) for interactive use, cursor_address (10) for lookup.
+    index = 5 if wide else 10
+    if table + size > len(data) or strings <= index:
+        return None
+    base_end = table + size
+    if base_end == len(data):
+        if magic == 0x011A and base_end > LEGACY_LIMIT:
+            return None
+    elif not valid_extension(data, base_end, width):
+        return None
+    if not size or data[base_end - 1] != 0:
+        return None
+    if any(value < -2 or value >= size for value, in struct.iter_unpack("<h", data[offsets:table])):
+        return None
+    if not wide and (not numbers or int.from_bytes(data[numeric:numeric + width], "little", signed=True) <= 0):
+        return None
+    offset, = struct.unpack_from("<h", data, offsets + index * 2)
+    if not 0 <= offset < size:
+        return None
+    end = data.find(b"\0", table + offset, table + size)
+    if end <= table + offset:
+        return None
+    values = {"EXPECTED_CAP": data[table + offset:end].hex()}
+    if not wide:
+        values["EXPECTED_COLS"] = str(int.from_bytes(data[numeric:numeric + width], "little", signed=True))
+    return values
+
+
+def terminal_stamp(info):
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_gid, info.st_nlink,
+            info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def read_terminal(rt, root, base, entries, observed):
+    path = next(iter(entries.values()))
+    expected = observed[path]
+
+    def validate(fd=None):
+        guard(resolve_host_path(root) == base and all(host_file(alias) == target for alias, target in entries.items()),
+              "terminal database alias changed")
+        for component, stamp in observed.items():
+            guard(terminal_stamp(component.lstat()) == terminal_stamp(stamp), "terminal database path changed")
+        if fd is not None:
+            actual = os.fstat(fd)
+            check_host_permissions(path, actual)
+            guard(terminal_stamp(actual) == terminal_stamp(expected), "terminal database file changed")
+
+    rt.authorize()
+    try:
+        validate()
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except PermissionError as error:
+            validate()
+            raise Unavailable("system terminal entry inaccessible") from error
+        try:
+            validate(fd)
+            data = os.read(fd, ENTRY_LIMIT + 1)
+            guard(len(data) == min(expected.st_size, ENTRY_LIMIT + 1), "short terminal database read")
+            validate(fd)
+        finally:
+            os.close(fd)
+        for component, stamp in observed.items():
+            prior = rt.pinned.setdefault(component, stamp)
+            guard(terminal_stamp(prior) == terminal_stamp(stamp), "changed terminal input")
+        rt.boundary()
+        return data
+    except (ValueError, OSError) as error:
+        raise Unsafe("terminal database changed during verification") from error
+
+
+def terminal_entry(rt, term, wide):
+    # Inspect the first matching directory entry only. A host curses tool
+    # may silently fall through to a different compiled-in database.
+    observed = {}
+
+    def observe(component, info):
+        prior = observed.setdefault(component, info)
+        guard(terminal_stamp(prior) == terminal_stamp(info), "unstable terminal path")
+
+    for directory in TERMINFO_DIRS.split(":"):
+        root = Path(directory)
+        try:
+            host_file(Path(directory + ".db"), observe=observe)
+        except FileNotFoundError:
+            pass
+        else:
+            raise Unavailable("hashed terminfo database unsupported")
+        entries = {}
+        for leaf in (term[0], f"{ord(term[0]):02x}"):
+            candidate = root / leaf / term
+            try:
+                path = host_file(candidate, observe=observe)
+            except FileNotFoundError:
+                guard(not candidate.is_symlink(), "dangling terminal entry")
+                continue
+            try:
+                base = resolve_host_path(root, observe=observe)
+            except OSError as error:
+                raise Unsafe("terminal database root changed") from error
+            aliases = {"/lib/terminfo": Path("/usr/lib/terminfo"), "/etc/terminfo": Path("/private/etc/terminfo")}
+            guard(base in (root, aliases.get(directory)) and path.is_relative_to(base),
+                  "terminal entry escaped system database")
+            entries[candidate] = path
+        if not entries:
+            continue
+        if len({terminal_stamp(observed[path]) for path in entries.values()}) != 1:
+            raise Unavailable("ambiguous terminal database layout")
+        data = read_terminal(rt, root, base, entries, observed)
+        values = entry_capabilities(data, wide)
+        if values is None:
+            raise Unavailable("required system terminal capabilities unavailable")
+        rt.record(terminal_database=directory)
+        return values
+    raise Unavailable("system terminal entry unavailable")
+
+
+def terminal_env(rt, *, wide=True, consumer=False):
     term = rt.equipment.get("term", "xterm")
-    if any(not isinstance(v, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.+-]{0,63}", v)
-           for v in (name, term)):
-        raise Unavailable("invalid locale or terminal name")
+    pattern = r"[A-Za-z0-9][A-Za-z0-9_.+-]{0,63}"
+    if not isinstance(term, str) or not re.fullmatch(pattern, term):
+        raise Unavailable("invalid terminal name")
+    rt.authorize()
+    try:
+        expected = terminal_entry(rt, term, wide)
+    except PermissionError as error:
+        raise Unavailable("system terminal entry inaccessible") from error
+    except ValueError as error:
+        raise Unsafe("unsafe terminal database path") from error
+    extra = expected if consumer else {}
+    if not wide:
+        rt.record(term=term, terminfo=True)
+        return {"TERM": term, **extra}
+    name = rt.equipment.get("locale", "en_US.UTF-8")
+    if not isinstance(name, str) or not re.fullmatch(pattern, name):
+        raise Unavailable("invalid locale name")
     env = {"LANG": name, "LC_CTYPE": name, "TERM": term}
     command = [sys.executable, "-ISB", "-c",
                "import locale, sys; print(locale.setlocale(locale.LC_CTYPE, sys.argv[1])); "
@@ -26,11 +233,8 @@ def terminal_env(rt):
     result = rt.run(command, env=env, codes=(0, 1))
     if result.returncode or result.stdout.strip().splitlines()[-1].upper().replace(b"-", b"") != b"UTF8":
         raise Unavailable("UTF-8 locale unavailable")
-    entry = rt.run([rt.host("tput"), "-T", term, "clear"], env=env, codes=range(256))
-    if entry.returncode or not entry.stdout:
-        raise Unavailable("terminal entry unavailable")
     rt.record(ctype=name, encoding="UTF-8", term=term, terminfo=True)
-    return env
+    return {**env, **extra}
 
 
 def socket_length(path, system):

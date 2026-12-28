@@ -86,6 +86,10 @@ def schema():
     for key, fields in tables.items():
         if key != "recipe":
             definitions[key] = table(fields)
+    definitions["source"]["not"] = {
+        "required": ["kind", "patches"],
+        "properties": {"kind": {"const": "file"}, "patches": {"minItems": 1}},
+    }
     definitions["expect"]["minProperties"] = 1
     definitions["case"]["oneOf"] = list(case_variants())
     for name in ("dependencies", "exports", "llvm", "configure"):
@@ -162,6 +166,8 @@ def accepts(value, spec):
             return False
         if not all(accepts(v, fields[k]) for k, v in value.items() if k in fields):
             return False
+    if isinstance(value, list) and len(value) < spec.get("minItems", 0):
+        return False
     if isinstance(value, list) and "items" in spec:
         if any(not accepts(v, spec["items"]) or v in value[:i] for i, v in enumerate(value)):
             return False
@@ -179,6 +185,12 @@ for path in sorted(Path("packages").glob("*.toml")):
     catalog[path.stem] = tomllib.loads(path.read_bytes().decode("utf-8"))
     check(accepts(catalog[path.stem], editor), f"invalid declaration: {path}")
 check(set(catalog) == {row[0] for row in contracts.values()}, "catalog and test registry disagree")
+
+single = deepcopy(catalog["repo"])
+single["source"]["patches"] = []
+check(accepts(single, editor), "empty file patch list")
+single["source"]["patches"].append("valid.patch")
+check(not accepts(single, editor), "patches on single-file inputs")
 
 examples = {p.stem: tomllib.loads(p.read_text()) for p in Path("checks/examples").glob("*.toml")}
 check(set(examples) == {"libssh2", "tmux", "llvm"}, "missing design examples")
@@ -334,9 +346,9 @@ includes("planner", "offline", 'extra in ("", "X86", "AArch64")',
          'resolve(catalog, target, args.names, extra_target=extra)')
 includes("planner", "describe", "options.update(node.options)", "artifacts(node)")
 includes("recipe", "decode", '"use_system_debugserver" in data.get("platform", {}).get("macos", {}).get("build", {}).get("options", {})')
-includes("planner", "artifacts", 'optional.append("bin/llvm-lit")', '"lib/clang/23/include/omp.h"',
+includes("planner", "artifact_contract", 'optional.append("bin/llvm-lit")', '"lib/clang/23/include/omp.h"',
          'f"lib/libomp.{suffix}"', 'PRIVATE_OUTPUTS.get(name, ())')
-includes("planner", "artifacts", '"share/kervlo/libcxx.cfg"', 'f"lib/kervlo-cxx/libc++.{suffix}"',
+includes("planner", "artifact_contract", '"share/kervlo/libcxx.cfg"', 'f"lib/kervlo-cxx/libc++.{suffix}"',
          'f"lib/clang/23/lib/linux/clang_rt.{obj}-{machine}.o"', '("crtbegin", "crtend")',
          'f"bin/{machine}-unknown-linux-gnu.cfg"', 'machine == "x86_64"', '"bin/x86_64-pc-linux-gnu.cfg"')
 includes("recipe", "validate_inputs", 'validate_outputs(name, config["build"])')
@@ -375,3 +387,5 @@ for module in ("planner", "recipe"):
                 "write_text", "write_bytes", "mkdir", "host_platform", "openssl_directory",
             }, f"unexpected side effect in {module}")
 print(f"N03: editor schema, {len(catalog)} recipes, {len(contracts)} contracts, {len(examples)} examples, {len(controls)} negative controls")
+
+includes("planner", "artifacts", 'artifact_contract(node.recipe.name, node.recipe.declaration, node.platform["os"], node.platform["arch"], node.recipe.profile == "llvm-bootstrap")')

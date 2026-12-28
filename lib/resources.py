@@ -235,6 +235,13 @@ def parallelism(resources, policy, overrides):
     return Parallelism(jobs, links, jobs_source, link_source, tuple(warnings), 1 if policy.nested else None)
 
 
+def stage_settings(stage, settings):
+    return {"stage": stage, "jobs": settings.jobs, "link_jobs": settings.link_jobs,
+            "nested_jobs": settings.nested_jobs, "jobs_source": settings.jobs_source,
+            "link_source": settings.link_source,
+            "nested_source": "default" if settings.nested_jobs is not None else "not applicable"}
+
+
 def print_parallelism(title, value, stream):
     print(f"  {title}", file=stream)
     links = value.link_source != "not applicable"

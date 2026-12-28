@@ -455,18 +455,31 @@ CURSES = r"""
 #include <locale.h>
 #include <curses.h>
 #include <term.h>
+static void verify_cap(const char *name) {
+    const unsigned char *value = (const unsigned char *)tigetstr(name);
+    const char *expected = getenv("EXPECTED_CAP");
+    const char *digits = "0123456789abcdef";
+    assert(value && value != (const unsigned char *)-1 && *value && expected);
+    assert(strlen(expected) == 2 * strlen((const char *)value));
+    for (; *value; ++value) {
+        assert(*expected++ == digits[*value >> 4]);
+        assert(*expected++ == digits[*value & 15]);
+    }
+}
 static void test(void) {
 #ifdef EXTENDED
     assert(setlocale(LC_CTYPE,"") && initscr());
+    verify_cap("clear");
     assert(mvaddwstr(0,0,L"\u754c")==OK && refresh()==OK);
     assert(getcury(stdscr)==0 && getcurx(stdscr)==2);
     assert(endwin()==OK);
 #else
     int status=0;
+    use_env(FALSE);
     if (setupterm(NULL,1,&status)==ERR) exit(77);
     assert(status==1 && tigetnum("cols")>0);
-    char *cap=tigetstr("cup");
-    assert(cap && cap!=(char*)-1 && *cap);
+    assert(getenv("EXPECTED_COLS") && tigetnum("cols")==atoi(getenv("EXPECTED_COLS")));
+    verify_cap("cup");
     assert(del_curterm(cur_term)==OK);
 #endif
 }
