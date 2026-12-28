@@ -287,7 +287,14 @@ for prefix in (b"", b"/opt", b"/other:", b"x"):
     sample = b"header\0" + prefix + search_list + b"\0tail"
     check((needle in sample) == (not prefix), "database list start boundary")
 check(needle not in b"\0" + search_list + b":/other\0", "database list end boundary")
+spawn_tail = function("kervlo", "spawn").body[-3:]
+check(isinstance(spawn_tail[0], ast.With) and isinstance(spawn_tail[1], ast.If)
+      and ast.unparse(spawn_tail[1].test) == "deferred"
+      and contains(spawn_tail[1], "WorkerInterrupted(status)"), "interrupt lost during signal restoration")
 controls = [
+    ("kervlo", "spawn", "deferred and exited and child.returncode"),
+    ("kervlo", "spawn", "WorkerInterrupted(child.returncode)"),
+    ("kervlo", "spawn", "WorkerInterrupted(status)"),
     ("test_native", "consumer", "b'\\0' + search.encode() + b'\\0'"),
     ("test_native", "consumer", "check(report in archive, 'wrong terminfo search order')"),
     ("test_probes_terminal", "terminal_env", "{'TERM': term}"),

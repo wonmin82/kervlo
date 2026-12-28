@@ -499,6 +499,14 @@ def confirm_group_exit(group):
         time.sleep(.05)
 
 
+class WorkerInterrupted(KeyboardInterrupt):
+    """Keep a previously observed worker failure alongside CLI exit 130."""
+
+    def __init__(self, status):
+        self.returncode = status
+        super().__init__(f"interrupted after worker exit {status}")
+
+
 def spawn(command, environment, work, store):
     deferred = False
 
@@ -508,8 +516,10 @@ def spawn(command, environment, work, store):
 
     with contextlib.ExitStack() as handlers:
         for signum in (signal.SIGINT, signal.SIGTERM):
-            previous = signal.signal(signum, defer_interruption)
-            handlers.callback(signal.signal, signum, previous)
+            handlers.callback(signal.signal, signum, signal.getsignal(signum))
+            signal.signal(signum, defer_interruption)
+        if deferred:
+            raise KeyboardInterrupt
         require(signal.getsignal(signal.SIGCHLD) == signal.SIG_DFL, "cannot pin worker leader")
         child = subprocess.Popen(command, env=environment, cwd=work, start_new_session=True)
         exited = False
@@ -537,15 +547,20 @@ def spawn(command, environment, work, store):
                 print(f"kervlo: worker cleanup unconfirmed, retaining scratch: {error}", file=sys.stderr)
             if not isinstance(error, ChildProcessError):
                 abort_pinned_worker(child)
+            if deferred and exited and child.returncode:
+                raise WorkerInterrupted(child.returncode) from error
             if child.returncode and (exited or (child.returncode > 0 and not deferred)):
                 raise subprocess.CalledProcessError(child.returncode, command) from error
             if deferred:
                 raise KeyboardInterrupt from error
             raise
-        if deferred:
-            raise KeyboardInterrupt
-        if status:
-            raise subprocess.CalledProcessError(status, command)
+    # A signal delivered while restoring handlers must still stop the build.
+    if deferred:
+        if exited and status:
+            raise WorkerInterrupted(status)
+        raise KeyboardInterrupt
+    if status:
+        raise subprocess.CalledProcessError(status, command)
 
 
 class Progress:
@@ -611,7 +626,7 @@ class Progress:
         failed = set(self.preflight_failed)
         if self.preflight_failed:
             lines.append(f"  preflight failed: {bounded(map(exact, self.preflight_failed))}")
-        if isinstance(error, subprocess.CalledProcessError):
+        if isinstance(error, (subprocess.CalledProcessError, WorkerInterrupted)):
             lines[0] += f" exit={error.returncode}"
         if self.stage == "execution" and current in self.pending and current not in self.completed:
             state = self.outcome or "unknown"
