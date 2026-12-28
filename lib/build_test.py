@@ -17,7 +17,8 @@ from pathlib import Path
 from build_diagnostics import FD_KEY, diagnostic_result, exclusive_file, file_info, json_payload, redact, save_file
 from host_tools import SYSTEM_PATH
 from source import digest, engine_digests, patch_path
-from store import Store, store_snapshot, directory, identity_hash, marker, opened_directory, require, same_directory
+from store import (GENERATION, MARKER, Store, cache_snapshot, directory, identity_hash, lookup, observed_entry,
+                   opened_directory, require, same_directory, store_snapshot)
 
 
 RUN_ERRORS = (OSError, ValueError, RuntimeError, subprocess.SubprocessError)
@@ -224,6 +225,8 @@ def install_child(command, env, cwd, log, stop, validate, result, started, diagn
         if diagnostics_fd is not None:
             env = {**env, FD_KEY: str(diagnostics_fd)}
             pass_fds = (diagnostics_fd,)
+        validate()
+        stop.check()
         child = subprocess.Popen(command, cwd=cwd, env=env, stdin=subprocess.DEVNULL, pass_fds=pass_fds,
                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
         start = time.monotonic()
@@ -290,7 +293,7 @@ class TestStorePaths:
     def __init__(self, home):
         self.home = home
         self.directories = {}
-        self.initialized = set()
+        self.markers = {}
 
     def observe(self, path, *, private=False):
         try:
@@ -298,7 +301,7 @@ class TestStorePaths:
         except FileNotFoundError:
             require(path not in self.directories, f"test store or cache directory disappeared: {path}")
             return False
-        identity = (info.st_dev, info.st_ino)
+        identity = observed_entry(info)
         require(self.directories.setdefault(path, identity) == identity,
                 f"test store or cache directory changed: {path}")
         return True
@@ -309,14 +312,19 @@ class TestStorePaths:
             if not self.observe(parent):
                 continue
             root = parent / "kervlo"
-            if self.observe(root, private=True):
-                # A child may be between mkdir and writing its first marker.
-                if not active or root in self.initialized:
-                    if role == "store":
-                        require(store_snapshot(parent)[2], "test store disappeared")
-                    else:
-                        marker(root, role)
-                    self.initialized.add(root)
+            if not self.observe(root, private=True):
+                continue
+            if active and root not in self.markers:
+                # The child writes the generation last. Either final flag can briefly be empty.
+                flag = lookup(root / (GENERATION if role == "store" else MARKER))
+                if flag is None or flag.st_size == 0:
+                    continue
+            snapshot = store_snapshot(parent) if role == "store" else cache_snapshot(root)
+            require(snapshot[:2] == (self.directories[parent], self.directories[root]),
+                    f"test {role} path changed during validation: {root}")
+            stamp = snapshot[2]
+            require(stamp is not None and self.markers.setdefault(root, stamp) == stamp,
+                    f"test {role} marker changed: {root}")
 
 
 def test_environment(home, isolated_home):
@@ -401,7 +409,7 @@ def attempt(command, env, cwd, run, run_fd, logs_fd, validate, storage, events, 
                 add_runner_error(result, error)
 
             if result["child_started"]:
-                for check in (compare, lambda: check_paths(active=result.get("exit_code") is None)):
+                for check in (check_paths, compare):
                     try:
                         check()
                     except RUN_ERRORS as error:
@@ -612,6 +620,8 @@ def run_build_test(root, home, host, args, overrides, recipes, plan, excluded, h
                                                result, plan[name], stop, compare, diagnostics_fd, diagnostic_warning)
                         if runner_error or stop.signal is not None:
                             break
+                if not runner_error:
+                    storage.validate()
             except KeyboardInterrupt:
                 pass
             except RUN_ERRORS as error:
