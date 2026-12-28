@@ -835,6 +835,8 @@ class Store:
     def __init__(self, home, *, create=False, cache=False, expected=None):
         self.home = home
         self._held = None
+        self._scope = None
+        self._roots = {}
         self.rejected = False
         self.root = home / ".local" / "kervlo"
         self.snapshot = store_snapshot(self.root.parent, create=create, expected=expected)
@@ -852,12 +854,30 @@ class Store:
         self.cache = root
         self.guard_write()
 
-    def check_cache(self):
-        if self.cache is not None:
-            parent, root, owner = cache_snapshot(self.cache)
-            require(parent == self.cache_state[0], "cache parent changed")
-            require(root == self.cache_state[1], "cache root appeared, disappeared or changed")
-            require(owner == self.cache_state[2], "cache owner marker replaced or rewritten")
+    def check_root(self, root, snapshot):
+        """Reuse a directory descriptor only within locked(). Re-read named entries and marker bytes."""
+        parent_id, root_id, stamp = snapshot
+        if parent_id is None:
+            require(lookup(root.parent) is None, f"unexpected parent appeared: {root.parent}")
+            return
+        parent = directory(root.parent)
+        require(observed_entry(parent) == parent_id, f"managed parent changed: {root.parent}")
+        if root_id is None:
+            require(lookup(root) is None, f"unexpected managed root appeared: {root}")
+            return
+        named = directory(root, private=True)
+        require(observed_entry(named) == root_id, f"managed root changed: {root}")
+        if root not in self._roots:
+            self._roots[root] = self._scope.enter_context(opened_directory(root, expected=named))
+        fd = self._roots[root]
+        require(same_entry(named, os.fstat(fd)), f"managed directory descriptor changed: {root}")
+        if root == self.root:
+            require(stamp and generation(root, fd) == stamp, "store generation or owner marker changed")
+        else:
+            require(marker_stamp(marker(root, "cache", fd=fd)) == stamp,
+                    f"cache owner marker replaced or rewritten: {root}")
+        require(same_entry(parent, directory(root.parent)) and same_entry(named, directory(root, private=True)),
+                f"managed path changed during inspection: {root}")
 
     def required_paths(self):
         return (self.state, self.packages, self.profiles, self.state / "staging")
@@ -866,8 +886,12 @@ class Store:
         """Check the original lock, even after a blocking prompt. Never reopen it."""
         try:
             with boundary(self.root):
-                require(self.snapshot[2] and store_snapshot(self.root.parent) == self.snapshot,
-                        "store generation changed")
+                require(self._scope is not None and not self.rejected, "inactive store inspection")
+                directory(self.home)
+                require(self.home.resolve(strict=True) == self.home, "unsafe HOME path")
+                self.check_root(self.root, self.snapshot)
+                if self.cache is not None:
+                    self.check_root(self.cache, self.cache_state)
                 entries = tuple(observed_entry(directory(path, private=True)) for path in self.required_paths())
                 if self._held is not None:
                     fd, expected, initial, _ = self._held
@@ -875,7 +899,6 @@ class Store:
                     named = checked(self.state / "lock", stat.S_ISREG, private=True)
                     require(initial == entries and current.st_nlink == 1 and same_entry(expected, current)
                             and same_entry(current, named), "store directory or held lock replaced")
-                self.check_cache()
                 return entries
         except StoreBoundary:
             self.reject()
@@ -904,27 +927,31 @@ class Store:
                 require(lookup(self.root) is None, "store appeared during lookup")
             yield False
             return
-        with boundary(self.root):
-            initial = self.structure()
-            lock = self.state / "lock"
-            expected = checked(lock, stat.S_ISREG, private=True)
-            require(stat.S_IMODE(expected.st_mode) == 0o600, "unsafe lock mode")
-            flags = os.O_NOFOLLOW | os.O_NONBLOCK | (os.O_RDWR if write else os.O_RDONLY)
-            fd = os.open(lock, flags)
-        with os.fdopen(fd, "rb") as stream:
-            info = os.fstat(stream.fileno())
-            with boundary(self.root):
-                require(same_entry(expected, info) and info.st_nlink == 1, "unsafe store lock")
+        require(self._scope is None, "store lock already in use")
+        with contextlib.ExitStack() as scope:
+            self._scope = scope
             try:
-                fcntl.flock(stream, (fcntl.LOCK_EX if write else fcntl.LOCK_SH) | fcntl.LOCK_NB)
-            except BlockingIOError as error:
-                raise ValueError("store is busy; retry after the other command exits") from error
-            self._held = (fd, expected, initial, write)
-            try:
+                with boundary(self.root):
+                    initial = self.structure()
+                    lock = self.state / "lock"
+                    expected = checked(lock, stat.S_ISREG, private=True)
+                    require(stat.S_IMODE(expected.st_mode) == 0o600, "unsafe lock mode")
+                    flags = os.O_NOFOLLOW | os.O_NONBLOCK | (os.O_RDWR if write else os.O_RDONLY)
+                    fd = os.open(lock, flags)
+                    scope.callback(os.close, fd)
+                    info = os.fstat(fd)
+                    require(same_entry(expected, info) and info.st_nlink == 1, "unsafe store lock")
+                try:
+                    fcntl.flock(fd, (fcntl.LOCK_EX if write else fcntl.LOCK_SH) | fcntl.LOCK_NB)
+                except BlockingIOError as error:
+                    raise ValueError("store is busy; retry after the other command exits") from error
+                self._held = (fd, expected, initial, write)
                 self.structure()
                 yield True
             finally:
                 self._held = None
+                self._roots.clear()
+                self._scope = None
 
     def prefix(self, build):
         name, version, build_id = ref(list(build))

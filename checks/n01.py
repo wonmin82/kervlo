@@ -130,10 +130,12 @@ def sequence(name, *sites):
         position = (match.lineno, match.col_offset)
 
 
-requires("store.structure", "store_snapshot(self.root.parent) == self.snapshot", "current.st_nlink == 1",
+requires("store.check_root", "observed_entry(parent) == parent_id", "observed_entry(named) == root_id",
+         "generation(root, fd) == stamp", "same_entry(named, os.fstat(fd))")
+requires("store.structure", "current.st_nlink == 1",
          "same_entry(expected, current)", "same_entry(current, named)", "initial == entries")
 sequence("store.locked", "os.open", "fcntl.flock", "self.structure")
-sequence("store.structure", "store_snapshot", "os.fstat", "checked", "same_entry")
+sequence("store.structure", "self.check_root", "os.fstat", "checked", "same_entry")
 sequence("removal.execute_removal", "confirm_removal", "store.guard_write", "store.activate", "release_history",
          "store.guard_write", "store.record", "store.stage_removal", "clear_cleanup_targets")
 sequence("store.stage_removal", "self.guard_write", "os.fchmod", "self.guard_write", "prefix.rename")
