@@ -1183,14 +1183,8 @@ def forbidden_build_roots(store):
 def inspect_build(audit, image, store, declared, *, diagnostics=False, failure=None):
     try:
         contract = artifact_contract(audit.package, declared, audit.os, audit.arch, audit.policy.llvm)
-        for relative in contract["required"] + contract["optional"]:
-            path = image / relative
-            if relative in contract["optional"] and not exists(path):
-                continue
-            info = checked(confined(path, image), stat.S_ISREG)
-            if relative.startswith("bin/") and not relative.endswith(".cfg"):
-                require(info.st_mode & 0o100 and os.access(path, os.X_OK), f"invalid executable: {path}")
         audit.inspect(image, forbidden_build_roots(store), declared, diagnostics=diagnostics)
+        audit.artifacts(image, contract)
     except DIAGNOSTIC_ERRORS as error:
         if failure is not None:
             failure.note_audit(audit, image, error)

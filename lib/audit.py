@@ -701,11 +701,10 @@ class Audit:
         interpreters = re.findall(r"Requesting program interpreter: ([^\]]+)\]", info)
         if interpreters and interpreters != [ELF_LOADERS[self.arch]]:
             raise Violation("elf_interpreter", f"unexpected ELF interpreter: {file}", interpreters[:2])
-        if self.policy.llvm:
-            kind = re.search(r"^\s*Type:\s+(\w+)", info, re.M)
-            if kind:
-                self.binary_types[file] = {"REL": "object", "EXEC": "executable",
-                                           "DYN": "executable" if interpreters else "library"}.get(kind[1])
+        kind = re.search(r"^\s*Type:\s+(\w+)", info, re.M)
+        if kind:
+            self.binary_types[file] = {"REL": "object", "EXEC": "executable",
+                                       "DYN": "executable" if interpreters else "library"}.get(kind[1])
         if interpreters:
             interpreter = Path(interpreters[0])
             require(interpreter.resolve(strict=True) == self.system_elf(interpreter.name, file),
@@ -762,8 +761,7 @@ class Audit:
                 types.append(values[index].removeprefix("MH_"))
         require(len(types) == 1, f"expected a single native Mach header: {file}")
         executable = types[0] == "EXECUTE"
-        if self.policy.llvm:
-            self.binary_types[file] = {"EXECUTE": "executable", "DYLIB": "library"}.get(types[0])
+        self.binary_types[file] = {"EXECUTE": "executable", "DYLIB": "library"}.get(types[0])
         commands = output("otool", "-arch", self.arch, "-l", str(file))
         search = []
         loads = []
@@ -921,6 +919,29 @@ class Audit:
                 continue
             if reference := self.effective_path(line, forbidden):
                 raise ValueError(f"{reference} in installed integration {self.package}:{relative}:{number}")
+
+    def artifacts(self, image, contract):
+        for relative in contract["required"] + contract["optional"]:
+            path = image / relative
+            if relative in contract["optional"] and lookup(path) is None:
+                continue
+            self.subject = (Path(relative), "installation_artifact")
+            target = confined(path, image)
+            info = checked(target, stat.S_ISREG)
+            require(info.st_size > 0, f"empty artifact: {relative}")
+            if relative.startswith("bin/") and not relative.endswith(".cfg"):
+                require(info.st_mode & 0o100 and os.access(path, os.X_OK), f"invalid executable: {path}")
+                if not self.policy.llvm and self.binary_types.get(target) != "executable":
+                    with target.open("rb") as stream:
+                        require(stream.read(2) == b"#!", f"expected executable or script: {relative}")
+            if path.parent == image / "lib" and path.suffix in (".so", ".dylib", ".a"):
+                require(target.parent == image / "lib", f"wrong library location: {relative}")
+                if path.suffix == ".a":
+                    with target.open("rb") as stream:
+                        require(info.st_size > 68 and stream.read(8) == b"!<arch>\n",
+                                f"expected static archive: {relative}")
+                else:
+                    require(self.binary_types.get(target) == "library", f"expected shared library: {relative}")
 
     def llvm_outputs(self, image, exports, *, diagnostics):
         def artifact(name, kind):
