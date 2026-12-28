@@ -507,7 +507,7 @@ class WorkerInterrupted(KeyboardInterrupt):
         super().__init__(f"interrupted after worker exit {status}")
 
 
-def spawn(command, environment, work, store):
+def spawn(command, environment, work, store, progress):
     deferred = False
 
     def defer_interruption(_signum, _frame):
@@ -542,6 +542,7 @@ def spawn(command, environment, work, store):
             confirm_group_exit(child.pid)
             require(child.pid not in live_sessions(), "worker session disappearance not confirmed")
         except BaseException as error:
+            progress.cleanup_confirmed = False
             store.reject()
             with contextlib.suppress(OSError):
                 print(f"kervlo: worker cleanup unconfirmed, retaining scratch: {error}", file=sys.stderr)
@@ -584,6 +585,7 @@ class Progress:
         self.reused = {}
         self.completed = []
         self.new_builds = 0
+        self.cleanup_confirmed = True
         self.preflight_failed = {}
         self.outcome = None
         # Requested packages whose required builds were fully resolved. Others in needs are partly analyzed.
@@ -1141,7 +1143,7 @@ class Builder:
             before_command(context, command)
             environment = {**context.environment, **dict(command.environment)}
             self.failure.checkpoint(command.operation, location, environment)
-            spawn(command.argv, environment, command.cwd, self.store)
+            spawn(command.argv, environment, command.cwd, self.store, self.progress)
         self.progress.step(f"{label}/postprocess {context.paths.image}")
         self.check_inputs()
         self.check_development_inputs(context.identity.record())
@@ -1943,7 +1945,7 @@ def update_packages(args, home, host, recipes, roots, overrides, failure, progre
         status = apply_selection(store, host, active, selected, changes, verified=builder.verified,
                                  diagnostics=args.diagnostics, failure=progress)
         if child and status == 0:
-            child.confirm(builder.plan[roots[0]].build, len(progress.completed))
+            child.confirm(builder.plan[roots[0]].build, progress)
         return status
 
 

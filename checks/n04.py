@@ -453,3 +453,48 @@ for module, method, expression in controls:
     mutated = ast.parse(original.replace(target, "False"))
     check(not contains(mutated, expression), f"mutation undetected: {expression}")
 print(f"N04: {len(keys)} registrations, 6 probes, 3 invalid registries, 1 wrong binding and {len(controls)} guard mutations")
+
+
+# PR 23 follow-up. Check actual statement ownership, including negative
+# controls that remove or move a guard without running product code.
+def matches_statement(node, source):
+    return ast.dump(node) == ast.dump(ast.parse(source).body[0])
+
+
+def contract(module, method, before, after, predicate):
+    original = function(module, method)
+    check(predicate(original), f"{method}: invalid {before}")
+    text = ast.unparse(original)
+    check(before in text, f"{method}: missing mutation target {before}")
+    altered = ast.parse(text.replace(before, after, 1)).body[0]
+    check(not predicate(altered), f"{method}: accepted mutation of {before}")
+
+
+def branch_has(tree, test, statement):
+    return any(isinstance(n, ast.If) and ast.unparse(n.test) == test
+               and any(matches_statement(s, statement) for s in n.body) for n in ast.walk(tree))
+
+
+contract("kervlo", "spawn", "progress.cleanup_confirmed = False", "pass",
+         lambda tree: any(isinstance(n, ast.ExceptHandler) and ast.unparse(n.type) == "BaseException"
+                          and matches_statement(n.body[0], "progress.cleanup_confirmed = False")
+                          and matches_statement(n.body[1], "store.reject()") for n in ast.walk(tree)))
+contract("test_install", "incomplete", ", 'cleanup_confirmed': progress.cleanup_confirmed", "",
+         lambda tree: contains(tree, """{'started': progress.new_builds, 'completed': len(progress.completed),
+                                        'integrity_failed': self.integrity_failed, 'cleanup_confirmed': progress.cleanup_confirmed}"""))
+contract("test_install", "failed_counts", "type(message['cleanup_confirmed']) is bool", "True",
+         lambda tree: any(isinstance(n, ast.Call) and ast.unparse(n.func) == "require"
+                          and contains(n.args[0], "type(message['cleanup_confirmed']) is bool") for n in ast.walk(tree)))
+contract("build_test", "attempt", "if not result['cleanup_confirmed']:", "if False:",
+         lambda tree: branch_has(tree, "not result['cleanup_confirmed']",
+                                 "add_runner_error(result, 'child worker cleanup unconfirmed')"))
+contract("build_test", "run_build_test", "runner_error or stop.signal is not None", "stop.signal is not None",
+         lambda tree: branch_has(tree, "runner_error or stop.signal is not None", "break"))
+contract("test_install", "confirm", "progress.cleanup_confirmed is True", "True",
+         lambda tree: matches_statement(tree.body[0], 'require(progress.cleanup_confirmed is True, "worker cleanup unconfirmed")'))
+contract("test_install", "receipt", "message[2] is True", "True",
+         lambda tree: contains(tree.body[1], "message[2] is True"))
+contract("build_test", "extended", "require(not error, error)", "pass",
+         lambda tree: any(isinstance(n, ast.FunctionDef) and n.name == "install_aux"
+                          and any(matches_statement(s, "require(not error, error)") for s in n.body)
+                          for n in ast.walk(tree)))

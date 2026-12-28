@@ -471,14 +471,16 @@ def attempt(command, env, cwd, run, run_fd, logs_fd, validate, storage, events, 
                         result["installed_provenance"] = observed
                     except RUN_ERRORS as error:
                         add_runner_error(result, error)
-                elif result["status"] == "FAIL":
+                elif result["status"] != "PASS":
                     try:
                         failed_counts(parent, result)
+                        if not result["cleanup_confirmed"]:
+                            add_runner_error(result, "child worker cleanup unconfirmed")
                         if result["integrity_failed"]:
                             add_runner_error(result, "child observed changed or inaccessible inputs")
                     except RUN_ERRORS:
                         result["counts_error"] = "child build counts unavailable"
-                        add_runner_error(result, "cannot establish child input integrity")
+                        add_runner_error(result, "cannot establish child input integrity or worker cleanup")
 
             if result["child_started"] and result["status"] != "PASS":
                 try:
@@ -814,9 +816,9 @@ def extended(root, home, host, run, run_fd, validate, storage, compare, request,
             error = attempt(command, env, Path.cwd(), path, fd, child_fd, check_auxiliary, local, events,
                             result, item, stop, compare, None, None, pins, request, authorize,
                             nodes=request.nodes, fingerprint=identity_hash(request.inputs))
+        require(not error, error)
         stop.check()
         validate_all()
-        require(not error, error)
         if result["status"] != "PASS":
             return None
         return measured(path / "home", result["build"], "auxiliary")
