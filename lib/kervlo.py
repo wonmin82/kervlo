@@ -1321,7 +1321,7 @@ def doctor(host, names, overrides):
     that needs it. A failure of the recipe interpreter or another common trust check stops the command.
     """
     status = 0
-    plans = {}
+    root_graphs = {}
     failures = {name: [] for name in names}
 
     def fail(reason, roots):
@@ -1332,7 +1332,7 @@ def doctor(host, names, overrides):
                 failures[root].append(reason)
 
     def needing(item_name):
-        return [root for root, plan in plans.items() if item_name in plan]
+        return [root for root, graph in root_graphs.items() if item_name in graph]
 
     def label(item_name):
         users = needing(item_name)
@@ -1370,15 +1370,15 @@ def doctor(host, names, overrides):
 
         for root in names:
             try:
-                plans[root] = dependency_order([root], lookup_recipe)
+                root_graphs[root] = dependency_order([root], lookup_recipe)
             except CommonError:
                 raise
             except ValueError as error:
                 print(f"Dependency plan ({root}): {error}", file=sys.stderr)
                 fail("invalid dependency plan", [root])
         selected = {}
-        for plan in plans.values():
-            selected.update(plan)
+        for graph in root_graphs.values():
+            selected.update(graph)
     else:
         recipes = catalog()
         roots = []
@@ -1388,7 +1388,8 @@ def doctor(host, names, overrides):
             else:
                 roots.append(item_name)
         selected = dependency_order(roots, recipes.get)
-    native = [root for root, plan in plans.items() if any(needs_native(item) for item in plan.values())]
+    native = [root for root, graph in root_graphs.items()
+              if any(needs_native(item) for item in graph.values())]
     resources = detect_resources(host["os"])
     print(f"System resources ({host['os']} {host['arch']})")
     print(f"  Logical CPUs: {resources.logical or 'unavailable'}")
@@ -1410,13 +1411,22 @@ def doctor(host, names, overrides):
     print(f"  LLVM link jobs: {DEFAULT_LINK_JOBS}")
     print("Effective build parallelism for selected recipes")
     groups = {}
+    package_plans = {}
+    plan_errors = {}
     for name, item in selected.items():
-        policy = Profile.resource_policy(current_recipe(name, item))
-        groups.setdefault(policy, []).append(name)
+        try:
+            plan = current_plan(name, item, host)
+        except CommonError:
+            raise
+        except ValueError as error:
+            # Report in prerequisite order, once for all roots using the package.
+            plan_errors[name] = str(error)
+            continue
+        package_plans[name] = plan
+        groups.setdefault(plan.policy, []).append(name)
     for policy, group in groups.items():
         print_parallelism(", ".join(group), parallelism(resources, policy, overrides), sys.stdout)
-    gcc_packages = [name for name, item in selected.items()
-                    if current_recipe(name, item).profile == "llvm-bootstrap" and host["os"] == "Linux"]
+    gcc_packages = [name for name, plan in package_plans.items() if plan.host_rule == "linux-gcc"]
     if any(needs_native(item) for item in selected.values()):
         try:
             current = toolchain(host)
@@ -1468,8 +1478,16 @@ def doctor(host, names, overrides):
                                   + ("" if "-wN" in supported else " (compatibility mode)")))
     for item_name, item in selected.items():
         try:
-            _, rust = requirements(item_name, item, host)
-            print(f"Build prerequisites ({item_name}, {item['adapter']}): available")
+            if item_name in plan_errors:
+                raise ValueError(plan_errors[item_name])
+            plan = package_plans[item_name]
+            _, rust = requirements(item_name, item, host, plan=plan)
+            adapter = item["adapter"]
+            if plan.worker:
+                adapter = f"Bash worker ({adapter} adapter, {plan.recipe.system} plan)"
+            elif adapter != plan.recipe.system:
+                adapter = f"{plan.recipe.system} engine (Bash adapter {adapter})"
+            print(f"Build prerequisites ({item_name}, {adapter}): available")
             if rust:
                 print(f"  Rust toolchain ({rust.origin}) | {rust.target}")
                 for info in rust.tools.values():
