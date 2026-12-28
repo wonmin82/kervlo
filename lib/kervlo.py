@@ -21,8 +21,9 @@ from audit import (LLVM_TARGET_READELF, READELF_REQUIRED, Audit, check_readelf, 
                    readelf_common, readelf_missing, readelf_tool)
 from build_diagnostics import ERRORS as DIAGNOSTIC_ERRORS, UNCHANGED, FailureDiagnostics, redact
 from build_test import run_build_test
-from gcc_tools import gcc_development
-from host_tools import (SYSTEM_PATH, openssl_directory, capture_runtime, host_directory, host_file, perl_version, probe, python_library,
+from gcc_tools import check_gcc_inputs, gcc_development
+from host_tools import (SYSTEM_PATH, capture_runtime, check_fingerprint, fingerprint, host_directory, host_file,
+                        openssl_directory, perl_version, probe, python_library,
                         runtime_context, verify_external)
 from removal import PRIVATE_NOTICE, clean, exact_build, release_history, remove_installations, select_exact
 from resources import DEFAULT_LINK_JOBS, MAX_JOBS, detect_resources, parallelism, print_parallelism
@@ -421,24 +422,24 @@ def python_embedding(host):
                 f"unsupported Python development path: {path}")
     host_file(config_dir / "Makefile")
     host_directory(prefix)
-    include, platform_include = host_file(include), host_file(platform_include)
+    headers = freeze({"header": fingerprint(include), "platform_header": fingerprint(platform_include)})
     inspector = Audit(host, prefix, prefix, [], package_root=prefix)
     if host["os"] == "Linux":
         inspector.elf_arch(library)
     else:
         require(host["arch"] in output("lipo", "-archs", str(library)).split(),
                 f"host Python library lacks the native architecture: {library}")
-    return {"library": str(library), "checksum": digest(library), "header": digest(include),
-            "platform_header": digest(platform_include),
-            "config": str(config_dir), "prefix": str(prefix)}
+    return {"library": str(library), "checksum": digest(library),
+            **{key: item["sha256"] for key, item in headers.items()},
+            "config": str(config_dir), "prefix": str(prefix)}, headers
 
 
 def external_inputs(name, package, host):
-    embed = None
+    embed, headers = None, None
     if "python-embed" in package["external"]:
         with runtime_context("python-embed", platform.python_version()):
-            embed = python_embedding(host)
-    return embed, capture_runtime(name, package, host, embed)
+            embed, headers = python_embedding(host)
+    return embed, capture_runtime(name, package, host, embed), headers
 
 
 def spawn(command, environment, work):
@@ -613,6 +614,7 @@ class Builder:
         self.extra_target = llvm_extra_target(host)
         self.engine = engine_digests(ROOT)
         self.plans = {}
+        self.headers = {}
         self.plan = {}
         self.verified = set()
 
@@ -659,8 +661,9 @@ class Builder:
             build_host = {**build_host, "openssldir": openssl_directory()}
         if plan.host_rule == "linux-gcc":
             build_host = {**build_host, "gcc_installation": gcc_development(build_host, system_tool("readelf"))}
-        embed, captured = external_inputs(name, package, self.host)
+        embed, captured, headers = external_inputs(name, package, self.host)
         if embed:
+            self.headers[name] = headers
             build_host = {**build_host, "python_embed": embed}
         external = external_requirements(captured)
         build_options = dict(plan.options)
@@ -765,7 +768,7 @@ class Builder:
                         managed_tool(self.store.prefix(tool_build), dependency[0])
                 check = "external runtime prerequisite"
                 self.progress.step("runtime_requirements", build, identity)
-                verify_external(identity["external"], self.host)
+                self.check_development_inputs(identity)
                 check = "installation path"
                 self.progress.step("path_preflight", build, identity)
                 parent = self.store.prefix(build).parent
@@ -812,6 +815,18 @@ class Builder:
         except (OSError, ValueError, RuntimeError):
             return "unknown"
         return "verified, cleanup failed" if build in self.verified else "published, not verified"
+
+    def check_development_inputs(self, identity):
+        """Only a pending build needs development files, even on a host with reusable installations."""
+        host = identity["host"]
+        if "gcc_installation" in host:
+            check_gcc_inputs(host["gcc_installation"])
+        if "python_embed" in host:
+            headers = self.headers[identity["name"]]
+            for key, item in headers.items():
+                require(item["sha256"] == host["python_embed"][key], f"incorrect Python header pin: {key}")
+                check_fingerprint(item)
+        verify_external(identity["external"], self.host)
 
     def check_inputs(self):
         require(self.engine == engine_digests(ROOT), "engine changed after planning")
@@ -981,6 +996,7 @@ class Builder:
         self.progress.step("publication")
         self.store.structure()
         self.check_inputs()
+        self.check_development_inputs(identity)
         check_openssl_directory(plan, identity["host"])
         write_data(image / RECORD, {"schema": 2, "build": build, "identity": identity,
                                     "exports": declared, "files": files, "provenance": provenance})
@@ -1001,6 +1017,7 @@ class Builder:
         for command in operations:
             self.progress.step(f"{label}/{command.operation} cwd={command.cwd} output={context.paths.output}")
             self.check_inputs()
+            self.check_development_inputs(context.identity.record())
             before_command(context, command)
             spawn(command.argv, {**context.environment, **dict(command.environment)}, command.cwd)
 
@@ -1447,7 +1464,7 @@ def doctor(host, names, overrides):
             fail(f"build prerequisite of {item_name}", needing(item_name))
         if item["external"]:
             try:
-                _, external = external_inputs(item_name, item, host)
+                _, external, _ = external_inputs(item_name, item, host)
                 verify_external(external, host)
                 print(f"External runtime prerequisites ({item_name}): " +
                       ", ".join(f"{kind} {spec['version']} at {spec['file']['path']}"

@@ -11,6 +11,15 @@ from source import digest
 from store import require
 
 
+FRONTENDS = ("cc1", "cc1plus")
+
+
+def check_gcc_inputs(installation):
+    for name, item in installation["inputs"].items():
+        current = development_input(item["path"], name, executable=name in FRONTENDS)
+        require(current == item, f"GCC development input changed after planning: {name}")
+
+
 def development_path(value, name):
     require(re.fullmatch(r"/[A-Za-z0-9_./+-]+", value), f"missing or invalid {name}: {value!r}")
     path = Path(os.path.normpath(value))
@@ -102,7 +111,7 @@ def gcc_development(native, readelf):
         check_host_directory(install_real, install_real.lstat(), selected=install)
 
         inputs = {"libgcc.a": libgcc}
-        for driver, name in ((cc, "cc1"), (cxx, "cc1plus")):
+        for driver, name in zip((cc, cxx), FRONTENDS):
             inputs[name] = development_input(probe(driver, f"-print-prog-name={name}"), name,
                                              readelf=readelf, arch=arch, executable=True)
         for name in ("libstdc++.so", "crtbegin.o", "crtbeginS.o", "crtend.o", "crtendS.o"):
