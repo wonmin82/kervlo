@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 from pathlib import Path
+import re
 from types import MappingProxyType
 
 from engine import freeze
@@ -44,6 +45,15 @@ class Authorization:
     granted: bool
 
 
+def valid_grant(grant, scope):
+    # Only public resource identifiers belong here. Credentials stay with the runner.
+    return (type(grant) is Authorization and grant.scope == scope
+            and type(grant.granted) is bool and type(grant.expires) is int and grant.expires >= 0
+            and isinstance(grant.target, str)
+            and (re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.+-]{0,127}", grant.target)
+                 or (not grant.granted and not grant.target)))
+
+
 @dataclass(frozen=True)
 class TestPlan:
     targets: tuple
@@ -54,7 +64,9 @@ class TestPlan:
 
     def selection(self):
         return {"targets": self.targets, "level": self.level, "tools": self.tools, "exclusions": self.exclusions,
-                "cases": [(package, key, case["probe"], case["fixture"]) for package, key, case, _, _ in self.cases]}
+                "cases": [(package, key, case["probe"], case["fixture"],
+                           [(g.scope, g.target, g.granted, g.expires) for g in initial])
+                          for package, key, case, _, initial in self.cases]}
 
 
 def test_plan(targets, level, declarations, grants, *, example=False):
@@ -89,9 +101,34 @@ def test_plan(targets, level, declarations, grants, *, example=False):
             tools.update(dict.fromkeys(fixture.tools))
             permissions = tuple(grants.get((package, key, scope), Authorization(scope, "", 0, False))
                                 for scope in fixture.scopes)
+            require(len(set(fixture.scopes)) == len(fixture.scopes)
+                    and all(valid_grant(permissions[i], scope) for i, scope in enumerate(fixture.scopes)),
+                    f"invalid initial authorization for {package}/{key}")
             cases.append((package, key, freeze(case), fixture, permissions))
         require(levels == set(LEVELS), f"{package}: both test levels required")
     return TestPlan(tuple(targets), level, tuple(cases), tuple(tools), tuple(exclusions))
+
+
+def intersect_permissions(case, current, now, remaining, *, blocked):
+    """Share one blocked set across preparation and use for the entire run."""
+    package, key, _, fixture, initial = case
+    case_id = (package, key)
+    require(case_id not in blocked, f"authorization already blocked for {package}/{key}")
+    blocked.add(case_id)
+    require(len(initial) == len(fixture.scopes), "incomplete initial authorization")
+    effective = []
+    for index, scope in enumerate(fixture.scopes):
+        grant = initial[index]
+        latest = current.get((package, key, scope))
+        require(valid_grant(grant, scope) and valid_grant(latest, scope)
+                and grant.granted and latest.granted and grant.target == latest.target,
+                f"missing or changed authorization: {scope}")
+        expires = min(grant.expires, latest.expires)
+        remaining = min(remaining, expires - now)
+        effective.append(Authorization(scope, grant.target, expires, True))
+    require(remaining > 0, "expired authorization or test budget")
+    blocked.remove(case_id)
+    return tuple(effective), remaining
 
 
 @dataclass(frozen=True)
@@ -106,15 +143,12 @@ class TestContext:
     remaining: int
 
     @classmethod
-    def bind(cls, case, build, tools, directory, current, now, remaining):
-        package, key, _, fixture, initial = case
-        require(ref(list(build))[0] == package and remaining > 0, "wrong installation or expired test")
+    def bind(cls, case, build, tools, directory, current, now, remaining, *, blocked):
+        package, key, _, fixture, _ = case
+        require(ref(list(build))[0] == package, "wrong installation")
         require(set(tools) == set(fixture.tools) and all(Path(path).is_absolute() for path in tools.values()),
                 "unexpected test tools")
         require(directory.is_absolute() and ".." not in directory.parts, "unsafe test workspace")
-        for scope, grant in zip(fixture.scopes, initial):
-            require(grant.granted is True and grant.scope == scope and grant.target and grant.expires > now
-                    and grant == current.get((package, key, scope)), f"missing or changed authorization: {scope}")
-            remaining = min(remaining, grant.expires - now)
+        permissions, remaining = intersect_permissions(case, current, now, remaining, blocked=blocked)
         return cls(tuple(build), key, freeze(tools), fixture, directory / "home", directory / "tmp",
-                   initial, remaining)
+                   permissions, remaining)
