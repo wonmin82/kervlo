@@ -366,3 +366,101 @@ for change in ("os.fchmod(fd, MOVABLE_ROOT)", "os.rmdir(name, dir_fd=fd)", "os.u
 check(contains(scratch, "os.listdir(fd)") and contains(function("store.guard_write"), "self.structure()"),
       "retain payload enumeration and per-write checks")
 print("R16 scoped roots without repeated initialization scans")
+
+# Compare the definition against the reviewed argv, then trace the same value to both consumers.
+validation = function("engine.validate_arguments")
+commands = function("adapters.commands")
+check(statements(modules["engine"], '''PROFILE_OPTIONS = MappingProxyType({"ncurses": (
+    ("--with-pkg-config-libdir", Path("lib/pkgconfig")),
+    ("--with-default-terminfo-dir", "/usr/share/terminfo"),
+    ("--with-terminfo-dirs", "/usr/share/terminfo:/lib/terminfo:/etc/terminfo"))})'''),
+      "ncurses option ownership, values or order changed")
+check(statements(validation, "generated = PROFILE_OPTIONS.get(recipe.profile, ())",
+                 "reserved = {key for key, _ in generated}") and statements(validation, "return generated")
+      and contains(branch(validation, "reserved and isinstance(arg, str)"), "autotools_key(arg) not in reserved"),
+      "profile options must reserve both spellings")
+check(statements(function("engine.plan"), "validate_arguments(recipe)")
+      and statements(commands, "generated = validate_arguments(recipe)")
+      and calls(commands, "validate_arguments")[0].lineno < min(n.lineno for n in ast.walk(commands)
+                                                               if isinstance(n, (ast.Yield, ast.YieldFrom))),
+      "validate before planning and command emission")
+autotools = branch(commands, 'recipe.system == "autotools"')
+check(statements(autotools, 'args += tuple(f"{key}={paths.prefix / value if isinstance(value, Path) else value}" '
+                 'for key, value in generated)')
+      and len(calls(autotools, "Command")) == 1
+      and ast.unparse(calls(autotools, "Command")[0].args[2].elts[-1]) == "*args",
+      "materialize the ordered profile argv once using the logical prefix")
+print("R17 shared profile option ownership and rendering")
+
+# Follow the preflight anchor through primary and extra sources, including exceptional exits.
+prepare = function("store.prepare_cache")
+check(contains(prepare, 'root / "downloads"') and contains(prepare, "self.download_boundary(path)")
+      and statements(prepare, "fd = self._scope.enter_context(opened_directory(path, parent_fd=self._roots[root], "
+                     "expected=initial))", "self._downloads = (fd, initial)")
+      and statements(function("store.locked"), "self._downloads = None"),
+      "pin one scoped downloads directory")
+requires("store.structure", "same_entry(pinned, named)", "same_entry(named, os.fstat(downloads_fd))")
+check(contains(branch(structure, "self._downloads is not None"), 'directory(self.cache / "downloads", private=True)')
+      and contains(function("kervlo.install"), '[archive(self.store, url, sha) for url, sha in identity["source"]]'),
+      "recheck the named directory and acquire every source through the store")
+archive = function("source.archive")
+check(isinstance(archive.body[0], ast.With)
+      and contains(archive.body[0].items[0], "store.download(checksum)")
+      and contains(branch(archive, "stream is not None"),
+                   'subprocess.run(curl(url, "--max-time", "3600"), stdout=stream, check=True)')
+      and not calls(archive, "os.rename") and not calls(archive, "os.unlink"), "unguarded acquisition path")
+download = function("store.download")
+hit = branch(download, "lookup(target, fd) is not None")
+check(contains(hit, 'checked(target, stat.S_ISREG, private=True, fd=fd)')
+      and contains(hit, "self.verify_download(target, stream, expected, checksum)")
+      and not calls(hit, "os.unlink") and isinstance(hit.body[-1], ast.Return), "verify and preserve cache hits")
+check(statements(download, "self.guard_write()",
+                 "handle = os.open(temporary.name, os.O_RDWR | os.O_CREAT | os.O_EXCL | flags, 0o600, dir_fd=fd)")
+      and contains(download, 'target.with_name(".part-" + uuid.uuid4().hex[:8])')
+      and contains(download, "os.O_NOFOLLOW | os.O_NONBLOCK")
+      and contains(function("store.download_stream"), "os.close(handle)"), "exclusive scoped temporary file")
+sequence("store.verify_download", "self.check_download", "stream.seek", "stream_digest", "self.check_download")
+requires("store.check_download", "same_entry(expected, current)", "same_entry(current, named)",
+         "current.st_size == expected.st_size", "current.st_mtime_ns == expected.st_mtime_ns",
+         "current.st_ctime_ns == expected.st_ctime_ns")
+check(contains(function("store.check_download"), "self.download_boundary(path)")
+      and contains(function("store.check_download"), "entry_policy(path, os.fstat(stream.fileno()), "
+                   "stat.S_ISREG, private=True)") and contains(function("store.download_boundary"), "self.guard_write()")
+      and statements(function("store.download_boundary"), "self.reject()", "raise"),
+      "descriptor and current entry must share the write boundary")
+transfer = next(n for n in ast.walk(download) if isinstance(n, ast.Try) and calls(n, "os.link"))
+check(statements(transfer, "verified = self.verify_download(temporary, stream, initial, checksum)",
+                 "self.check_download(temporary, stream, verified, stable=True)",
+                 "os.link(temporary.name, target.name, src_dir_fd=fd, dst_dir_fd=fd, follow_symlinks=False)")
+      and not transfer.finalbody and not calls(transfer, "self.finish_download")
+      and calls(download, "self.finish_download")[0].lineno > transfer.end_lineno,
+      "publish without replacement and never repeat failure cleanup on success")
+check([ast.unparse(h.type) for h in transfer.handlers] == ["StoreBoundary", "BaseException"]
+      and not calls(transfer.handlers[0], "os.unlink") and isinstance(transfer.handlers[0].body[-1], ast.Raise)
+      and statements(transfer.handlers[1], "self.check_download(temporary, stream, initial)",
+                     "os.unlink(temporary.name, dir_fd=fd)")
+      and statements(transfer.handlers[1], "raise original from violation"),
+      "preserve rejection, cleanup identity and primary exception")
+requires("store.finish_download", "same_entry(verified, current)", "current.st_nlink == 2",
+         "named.st_nlink == 2", "same_entry(current, named)")
+sequence("store.finish_download", "self.download_boundary", "os.fstat", "lookup", "os.unlink", "self.check_download")
+check(contains(function("store.finish_download"), "(target, temporary)")
+      and len(calls(download, "os.unlink")) == 1 and contains(build, "digest(path) == expected"),
+      "limit finalization to the checked pair and retain pre-build hashing")
+print("R18 anchored downloads, no-clobber publication and failure cleanup")
+
+argument = function("engine.validate_argument")
+variables = branch(argument, 'system in ("cmake", "meson")')
+requires("engine.validate_argument", "re.fullmatch(switches[system], value)")
+check(calls(argument, "re.fullmatch")[0].lineno < variables.lineno
+      and statements(variables, 'return value.partition("=")[0]')
+      and statements(validation, "flag = validate_argument(recipe.system, arg)")
+      and contains(validation, "flag not in seen") and contains(validation, "seen.add(flag)"),
+      "validate the grammar then compare case-preserving option keys")
+check(statements(commands, 'args = tuple(f"{v[0]}={resolve(context, v[1])}" if isinstance(v, tuple) else v '
+                 'for v in recipe.arguments)'), "retain declared argv order and values")
+for system in ("cmake", "meson"):
+    configure = calls(branch(commands, f'recipe.system == "{system}"'), "Command")[0]
+    check(contains(configure.args[0], '"configure"') and ast.unparse(configure.args[2].elts[-1]) == "*args",
+          f"{system} must emit the original argument elements")
+print("R19 CMake and Meson variable keys and original argv")
