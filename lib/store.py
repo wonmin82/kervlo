@@ -425,7 +425,7 @@ def walk(path):
             yield child, info
 
 
-def inventory(root, *, seal=False):
+def inventory(root, *, sealing_store=None):
     directory(root)
     result = {}
     directories = []
@@ -448,16 +448,18 @@ def inventory(root, *, seal=False):
         kind = stat.S_ISDIR if stat.S_ISDIR(info.st_mode) else stat.S_ISREG
         checked(path, kind)
         mode = stat.S_IMODE(info.st_mode) & ~0o222
-        require(seal or not info.st_mode & 0o222, f"writable published entry: {path}")
+        require(sealing_store is not None or not info.st_mode & 0o222, f"writable published entry: {path}")
         if kind is stat.S_ISDIR:
             directories.append((path, mode))
             result[relative] = ["dir", mode]
         else:
             result[relative] = ["file", mode, digest(path)]
-            if seal:
+            if sealing_store is not None:
+                sealing_store.guard_write()
                 path.chmod(mode)
-    if seal:
+    if sealing_store is not None:
         for path, mode in reversed(directories):
+            sealing_store.guard_write()
             path.chmod(mode)
     return result
 
@@ -833,6 +835,7 @@ class Store:
     def __init__(self, home, *, create=False, cache=False, expected=None):
         self.home = home
         self._held = None
+        self.rejected = False
         self.root = home / ".local" / "kervlo"
         self.snapshot = store_snapshot(self.root.parent, create=create, expected=expected)
         self.cache = home / ".cache" / "kervlo" if cache else None
@@ -875,9 +878,13 @@ class Store:
                 self.check_cache()
                 return entries
         except StoreBoundary:
-            # A later cleanup must not resume even if someone puts the old path back.
-            self._held = None
+            self.reject()
             raise
+
+    def reject(self):
+        # A later cleanup must not resume even if someone puts the old path back.
+        self.rejected = True
+        self._held = None
 
     def guard_write(self):
         with boundary(self.root):
@@ -890,6 +897,8 @@ class Store:
 
         An absent store yields False without creating anything. Callers decide whether absence is an error.
         """
+        if self.rejected:
+            raise StoreBoundary("cannot relock a rejected store")
         if self.snapshot[1] is None:
             with boundary(self.root):
                 require(lookup(self.root) is None, "store appeared during lookup")
@@ -981,30 +990,60 @@ class Store:
 
     def publish(self, image, build):
         prefix = self.prefix(build)
-        directory(prefix.parent, private=True)
-        self.guard_write()
-        with opened_directory(image) as fd:
-            os.fchmod(fd, MOVABLE_ROOT)
-            self._read_installation(image, build, verify=False)
+        parent = directory(prefix.parent, private=True)
+        staging = directory(image.parent)
+        location = image
+
+        def check_target(path, fd, destination=None):
+            self.guard_write()
             try:
-                require(not exists(prefix), f"installation prefix appeared while building: {prefix}")
-                require(same_directory(image, fd), f"staged installation directory changed: {image}")
+                with boundary(self.root):
+                    require(same_entry(parent, directory(prefix.parent, private=True))
+                            and same_entry(staging, directory(image.parent)), "publication parent replaced")
+                    require(same_entry(directory(path), os.fstat(fd)), f"publication target changed: {path}")
+                    if destination is not None:
+                        require(lookup(destination) is None, f"publication destination appeared: {destination}")
+            except StoreBoundary:
+                self.reject()
+                raise
+
+        with opened_directory(image) as fd:
+            try:
+                check_target(image, fd)
+                os.fchmod(fd, MOVABLE_ROOT)
+                self._read_installation(image, build, verify=False)
+                check_target(image, fd, prefix)
                 image.rename(prefix)
+                location = prefix
                 require(same_directory(prefix, fd), f"installation directory changed during publication: {prefix}")
                 self._read_installation(prefix, build, verify=True)
+                check_target(prefix, fd)
                 os.fchmod(fd, SEALED_ROOT)
                 require(same_directory(prefix, fd), f"installation directory changed before verification: {prefix}")
                 self.record(build)
-            except BaseException:
-                # A signal can arrive immediately after rename, before control returns to Python.
-                if same_directory(prefix, fd):
-                    try:
+                check_target(prefix, fd)
+            except StoreBoundary:
+                with contextlib.suppress(OSError):
+                    print(f"publication stopped, last known location {location}, integrity unknown", file=sys.stderr)
+                raise
+            except BaseException as original:
+                # A signal may arrive between rename and the assignment to location.
+                try:
+                    self.guard_write()
+                    if location == prefix or same_directory(prefix, fd):
+                        check_target(prefix, fd, image)
                         os.fchmod(fd, MOVABLE_ROOT)
-                        require(not exists(image), f"staging path reappeared: {image}")
+                        check_target(prefix, fd, image)
                         prefix.rename(image)
-                    except (OSError, ValueError) as error:
-                        raise ValueError(f"could not return installation to staging: {prefix}: {error}; "
-                                         "see usage.md for interrupted installation recovery") from error
+                    else:
+                        check_target(image, fd)
+                except StoreBoundary as violation:
+                    with contextlib.suppress(OSError):
+                        print(f"recovery stopped for {image} and {prefix}: {violation}", file=sys.stderr)
+                    raise original from violation
+                except (OSError, ValueError, KeyboardInterrupt) as problem:
+                    with contextlib.suppress(OSError):
+                        print(f"could not return {prefix} to staging: {problem}", file=sys.stderr)
                 raise
 
     def stage_removal(self, build, scratch, expected):
@@ -1180,13 +1219,23 @@ class Store:
         original = None
         try:
             yield path
+        except StoreBoundary:
+            self.reject()
+            raise
         except BaseException as error:
             original = error
             raise
         finally:
             try:
-                self.guard_write()
-                purge(self, path, role, expected)
+                if not self.rejected:
+                    self.guard_write()
+                    purge(self, path, role, expected)
+            except StoreBoundary as violation:
+                if original is None:
+                    raise
+                with contextlib.suppress(OSError):
+                    print(f"cleanup stopped at {path}: {violation}", file=sys.stderr)
+                raise original from violation
             except (KeyboardInterrupt, OSError, ValueError) as error:
                 if original is None:
                     raise

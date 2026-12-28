@@ -31,7 +31,7 @@ from resources import DEFAULT_LINK_JOBS, MAX_JOBS, detect_resources, parallelism
 from rust_tools import RUST_TOOLS, check_cargo_config, rust_toolchain
 from source import archive, digest, engine_digests, extract, https, metadata, patch_path
 from store import (
-    ID, NAME, RECORD, VERSION, CommonError, Store, store_snapshot, checked, claim_exports, confined, directory, exists,
+    ID, NAME, RECORD, VERSION, CommonError, Store, StoreBoundary, store_snapshot, checked, claim_exports, confined, directory, exists,
     export_destinations, exports, external_requirements, inventory, lookup, matches,
     mode_safe_home, optional_interpreters, public, public_paths, ref, require, token, writable_directory, write_data,
 )
@@ -810,10 +810,15 @@ class Builder:
     def installation_state(self, build):
         """Classify a failed new build from the store state. Lookup problems make it unknown, never hide errors."""
         prefix = self.store.prefix(build)
+        if self.store.rejected:
+            return f"unknown after boundary failure, possible prefix {prefix}"
         try:
+            self.store.structure()
             if lookup(prefix) is None:
                 return "build failed, not published"
             self.store.record(build)
+        except StoreBoundary:
+            raise
         except (OSError, ValueError, RuntimeError):
             return "unknown"
         return "verified, cleanup failed" if build in self.verified else "published, not verified"
@@ -856,10 +861,15 @@ class Builder:
             try:
                 self.check_inputs()
                 self.install(build, *prepared[build])
-            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, tarfile.TarError, KeyboardInterrupt):
+            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, tarfile.TarError, KeyboardInterrupt) as original:
                 # The normal and evidence-collecting paths both report the observed store state and the shared
                 # verification result, whatever order they verified and cleaned up in.
-                self.progress.outcome = self.installation_state(build)
+                try:
+                    self.progress.outcome = self.installation_state(build)
+                except StoreBoundary as violation:
+                    with contextlib.suppress(OSError):
+                        print(f"cannot inspect {self.store.prefix(build)}: {violation}", file=sys.stderr)
+                    raise original from violation
                 if self.progress.outcome in ("published, not verified", "verified, cleanup failed"):
                     with contextlib.suppress(OSError):
                         print(f"installation already published at {self.store.prefix(build)}", file=sys.stderr)
@@ -878,6 +888,7 @@ class Builder:
         self.progress.step("source_acquisition", build, identity)
         runtime = [self.store.prefix(item) for item in self.store.dependencies(direct)]
         prefix = self.store.prefix(build)
+        self.store.guard_write()
         directory(prefix.parent, True, private=True)
         inputs = [archive(self.store.cache / "downloads", url, sha,
                           lambda path: checked(path, stat.S_ISREG, private=True))
@@ -989,7 +1000,7 @@ class Builder:
             directory(cursor)
         require(not exists(image / RECORD), f"upstream wrote reserved metadata: {image}")
         declared = identity["exports"]
-        files = inventory(image, seal=True)
+        files = inventory(image, sealing_store=self.store)
         self.store.export_targets(image, declared, package=build[0])
         if plan.recipe.profile == "ncurses":
             metadata = [image / key for key, value in files.items() if key.endswith(".pc") and value[0] == "file"]
@@ -1007,8 +1018,10 @@ class Builder:
         self.check_inputs()
         self.check_development_inputs(identity)
         check_openssl_directory(plan, identity["host"])
+        self.store.guard_write()
         write_data(image / RECORD, {"schema": 2, "build": build, "identity": identity,
                                     "exports": declared, "files": files, "provenance": provenance})
+        self.store.guard_write()
         (image / RECORD).chmod(0o400)
         check_openssl_directory(plan, identity["host"])
         self.store.publish(image, build)

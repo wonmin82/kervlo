@@ -409,7 +409,8 @@ class FailureDiagnostics:
         try:
             yield
         except (KeyboardInterrupt, *ERRORS) as error:
-            if not isinstance(error, StoreBoundary) and self.fd is not None and not self.captured:
+            if (not isinstance(error, StoreBoundary) and not isinstance(error.__cause__, StoreBoundary)
+                    and self.fd is not None and not self.captured):
                 self.captured = True
                 try:
                     self.save(error, work, expected)
