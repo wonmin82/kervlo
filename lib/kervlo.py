@@ -394,6 +394,10 @@ def external_inputs(name, package, host):
     return embed, capture_runtime(name, package, host, embed), headers
 
 
+DARWIN_STATE = rb"[RUSITH?Z][<NXEVLs+]*"
+LINUX_STATE = rb"[DISRTtXZUWIKxP][<NLsl+]*"
+
+
 def process_snapshot(target=None):
     selection = ["-ax"] if target is None else ["-p", str(target)]
     table = subprocess.check_output([system_tool("ps"), *selection, "-o", "uid=,pid=,ppid=,pgid=,stat="],
@@ -401,14 +405,18 @@ def process_snapshot(target=None):
     seen = set()
     for row in table.splitlines():
         uid, pid, parent, group, state = row.split()
-        require(all(field.isdigit() for field in (uid, pid, parent, group))
-                and re.fullmatch(rb"[DISRTtXZUWIKxP][+<>ACEJLNOSVWXslc-]*", state), "malformed process snapshot")
+        require(all(field.isdigit() for field in (uid, pid, parent, group)), "malformed process snapshot")
         require(int(pid) not in seen, "duplicate process in snapshot")
         seen.add(int(pid))
         if target is not None and (int(pid) != target or int(uid) != os.getuid()):
             raise ChildProcessError("unexpected worker identity")
-        if int(uid) == os.getuid():
-            yield int(pid), int(parent), int(group), state
+        if int(uid) != os.getuid():
+            continue
+        pattern = DARWIN_STATE if sys.platform == "darwin" else LINUX_STATE
+        require(re.fullmatch(pattern, state), "invalid process state")
+        if target is not None:
+            require(not state.startswith(b"?"), "unknown targeted process state")
+        yield int(pid), int(parent), int(group), state
 
 
 def live_sessions():
@@ -417,6 +425,7 @@ def live_sessions():
     sessions = set()
     seen_self = False
     for pid, _, _, state in process_snapshot():
+        # Halted and unknown states still count as session members.
         if state.startswith(b"Z"):
             continue
         try:
@@ -449,6 +458,7 @@ def worker_state(child, *, leader_only=False):
         if pid == child.pid:
             if parent != os.getpid() or group != child.pid:
                 raise ChildProcessError("worker ownership lost")
+            require(not state.startswith(b"?"), "unknown worker leader state")
             leader = state.startswith(b"Z")
         elif group == child.pid and not state.startswith(b"Z"):
             others = True

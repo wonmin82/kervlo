@@ -608,8 +608,35 @@ contract("test_probes_terminal", "terminal_env", "expected if consumer else {}",
          lambda tree: contains(tree, "expected if consumer else {}")
          and contains(tree, "terminal_entry(rt, term, wide)"))
 
-contract("kervlo", "process_snapshot", "re.fullmatch(", "re.match(",
-         lambda tree: contains(tree, "re.fullmatch(rb'[DISRTtXZUWIKxP][+<>ACEJLNOSVWXslc-]*', state)"))
+for field, valid, invalid in (
+    ("DARWIN_STATE", (b"H", b"?", b"HE", b"?E", b"Z+", b"R<s+", b"UE"), (b"Q", b"EH", b"Zbad")),
+    ("LINUX_STATE", (b"Ssl+", b"R<", b"Z", b"t", b"I"), (b"H", b"?E", b"ZR", b"Zbad")),
+):
+    pattern = ast.literal_eval(assignment("kervlo", field))
+    check(all(re.fullmatch(pattern, value) for value in valid), "valid process state rejected")
+    check(not any(re.fullmatch(pattern, value) for value in (*invalid, b"", b"+")), "invalid process state")
+
+
+def scoped_snapshot(tree):
+    loop = next(n for n in tree.body if isinstance(n, ast.For))
+    return (contains(loop.body[1], "all(field.isdigit() for field in (uid, pid, parent, group))")
+            and contains(loop.body[2], "int(pid) not in seen")
+            and branch_has(loop.body[4], "target is not None and (int(pid) != target or int(uid) != os.getuid())",
+                           "raise ChildProcessError('unexpected worker identity')")
+            and branch_has(loop.body[5], "int(uid) != os.getuid()", "continue")
+            and matches_statement(loop.body[6], "pattern = DARWIN_STATE if sys.platform == 'darwin' else LINUX_STATE")
+            and contains(loop.body[7], "re.fullmatch(pattern, state)")
+            and branch_has(loop.body[8], "target is not None",
+                           "require(not state.startswith(b'?'), 'unknown targeted process state')"))
+
+
+for original, mutation in (("re.fullmatch(", "re.match("), ("continue", "pass"), ("int(pid) != target", "False"),
+                           ("int(pid) not in seen", "True"), ("not state.startswith(b'?')", "True")):
+    contract("kervlo", "process_snapshot", original, mutation, scoped_snapshot)
+contract("kervlo", "worker_state", "not state.startswith(b'?')", "True",
+         lambda tree: branch_has(tree, "pid == child.pid",
+                                 "require(not state.startswith(b'?'), 'unknown worker leader state')")
+         and branch_has(tree, "pid == child.pid", "leader = state.startswith(b'Z')"))
 
 contract("test_runner", "observe", "now < self.case_expires[key]", "True",
          lambda tree: any(isinstance(n, ast.Try)
