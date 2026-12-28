@@ -213,6 +213,24 @@ sequence("test_runner", "log", "self.validate_directories()", "self.directories[
 sequence("test_runner", "check_log", "self.validate_directories()", "self.directories[package]", "regular_file(")
 sequence("kervlo", "build", "inspect_build(", "self.store.publish(")
 sequence("kervlo", "verify_builds", "store.record(", "inspect_build(")
+def absent_list_safe(branch):
+    for index, statement in enumerate(branch.body):
+        if isinstance(statement, ast.If) and ast.unparse(statement.test) == "not present":
+            return ast.unparse(statement.body) == "return 0" and index > 0
+        if any(isinstance(n, ast.Name) and n.id == "store" for n in ast.walk(statement)):
+            return False
+    return False
+
+
+listing, = (n for n in ast.walk(function("kervlo", "operate"))
+            if isinstance(n, ast.If) and ast.unparse(n.test) == "command == 'list'")
+check(absent_list_safe(listing), "unguarded store lookup")
+for read in ("store.active()", "store.builds()", "store.record(build)"):
+    altered = ast.parse(ast.unparse(listing)).body[0]
+    altered.body[0].body.append(ast.parse(read).body[0])
+    check(not absent_list_safe(altered), "unlocked read during TSV output")
+
+
 sequence("kervlo", "operate", "recipes.items()", "if not present:", "return 0", "store.active()", "store.builds()")
 sequence("kervlo", "spawn", "start_new_session=True", "os.WNOWAIT", "drain_worker(child)", "child.wait(",
          "confirm_group_exit(child.pid)", "store.reject()", "CalledProcessError(child.returncode, command)")
