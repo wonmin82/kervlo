@@ -234,7 +234,7 @@ for read in ("store.active()", "store.builds()", "store.record(build)"):
 
 sequence("kervlo", "operate", "recipes.items()", "if not present:", "return 0", "store.active()", "store.builds()")
 sequence("kervlo", "spawn", "start_new_session=True", "os.WNOWAIT", "drain_worker(child)", "child.pid not in live_sessions()",
-         "child.wait(", "confirm_group_exit(child.pid)", "child.pid not in live_sessions()", "store.reject()", "with contextlib.suppress(OSError):", "print(",
+         "child.wait(", "confirm_group_exit(child.pid)", "child.pid not in live_sessions()", "store.reject()", "with contextlib.suppress(OSError, ValueError):", "print(",
          "CalledProcessError(child.returncode, command)")
 sequence("build_test", "stop_child", "while time.monotonic()", "if child.poll() is None:", "os.killpg(")
 sequence("kervlo", "confirm_group_exit", "os.killpg(group, 0)", "except ProcessLookupError:", "return")
@@ -324,7 +324,7 @@ controls = [
     ("kervlo", "spawn", "abort_pinned_worker(child)"),
     ("kervlo", "abort_pinned_worker", "os.getpgid(child.pid) != child.pid"),
     ("kervlo", "check_worker_support", "list(process_snapshot())"),
-    ("kervlo", "spawn", "contextlib.suppress(OSError)"),
+    ("kervlo", "spawn", "contextlib.suppress(OSError, ValueError)"),
     ("audit", "inspection_command", "child.communicate(timeout=0.2)"),
     ("audit", "inspection_command", "audit_checkpoint('tool wait')"),
     ("test_probes_transfer", "verified_release", "(device, inode, digest_seen) != (repo.st_dev, repo.st_ino, expected)"),
@@ -610,6 +610,10 @@ contract("test_runner", "observe", "now < self.case_expires[key]", "True",
                           and contains(n.body[2], "intersect_permissions(case, current.grants, now, LIMITS['seconds'], blocked=self.blocked)")
                           and matches_statement(n.body[3], "self.case_expires[key] = min((grant.expires for grant in grants), default=self.host_expires)")
                           for n in ast.walk(tree)))
+
+contract("test_install", "incomplete", "type(progress.cleanup_confirmed) is bool", "True",
+         lambda tree: branch_has(tree, "not self.sent",
+                                 "require(type(progress.cleanup_confirmed) is bool, 'invalid worker cleanup state')"))
 
 print(f"N04: {len(keys)} registrations, 6 probes, 3 invalid registries, 1 wrong binding, "
       f"{len(controls)} guard mutations and {len(follow_up)} PR follow-up mutations")

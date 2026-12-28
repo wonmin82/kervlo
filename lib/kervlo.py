@@ -554,7 +554,7 @@ def spawn(command, environment, work, store, progress):
         except BaseException as error:
             progress.cleanup_confirmed = False
             store.reject()
-            with contextlib.suppress(OSError):
+            with contextlib.suppress(OSError, ValueError):
                 print(f"kervlo: worker cleanup unconfirmed, retaining scratch: {error}", file=sys.stderr)
             if not isinstance(error, ChildProcessError):
                 abort_pinned_worker(child)
