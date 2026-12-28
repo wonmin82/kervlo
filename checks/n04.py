@@ -211,7 +211,13 @@ sequence("test_runner", "run_tests", "for name in plan.targets", "os.dup(package
          "journals.append(journal)", "dispatch(")
 sequence("test_runner", "log", "self.validate_directories()", "self.directories[package]", "save_file(")
 sequence("test_runner", "check_log", "self.validate_directories()", "self.directories[package]", "regular_file(")
+sequence("kervlo", "build", "inspect_build(", "self.store.publish(")
+sequence("kervlo", "verify_builds", "store.record(", "inspect_build(")
 controls = [
+    ("kervlo", "inspect_build", "artifact_contract(audit.package, declared, audit.os, audit.arch, audit.policy.llvm)"),
+    ("kervlo", "inspect_build", "checked(confined(path, image), stat.S_ISREG)"),
+    ("kervlo", "inspect_build", "relative in contract['optional'] and not exists(path)"),
+    ("kervlo", "inspect_build", "info.st_mode & 0o100 and os.access(path, os.X_OK)"),
     ("test_runner", "check", "history.observe(current, phase)"),
     ("test_runner", "observe", "self.pending.items()"),
     ("test_runner", "authorize", "policy.check(phase)"),

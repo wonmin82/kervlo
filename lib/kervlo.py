@@ -23,7 +23,7 @@ from pathlib import Path
 from apple_server import select_server
 from build_profiles import finish_install
 from adapters import before_command, check_openssl_directory, commands, operation_path
-from planner import Catalog, offline, resolve
+from planner import Catalog, artifact_contract, offline, resolve
 from engine import PYTHON_COMMANDS, shared_tools, reserved_commands
 from engine import LLVM_STAGES, BuildContext, BuildIdentity, Paths, freeze, providers
 from audit import (LLVM_TARGET_READELF, READELF_REQUIRED, Audit, VerifiedBuild, audit_policy, check_readelf, output,
@@ -1131,6 +1131,14 @@ def forbidden_build_roots(store):
 
 def inspect_build(audit, image, store, declared, *, diagnostics=False, failure=None):
     try:
+        contract = artifact_contract(audit.package, declared, audit.os, audit.arch, audit.policy.llvm)
+        for relative in contract["required"] + contract["optional"]:
+            path = image / relative
+            if relative in contract["optional"] and not exists(path):
+                continue
+            info = checked(confined(path, image), stat.S_ISREG)
+            if relative.startswith("bin/") and not relative.endswith(".cfg"):
+                require(info.st_mode & 0o100 and os.access(path, os.X_OK), f"invalid executable: {path}")
         audit.inspect(image, forbidden_build_roots(store), declared, diagnostics=diagnostics)
     except DIAGNOSTIC_ERRORS as error:
         if failure is not None:

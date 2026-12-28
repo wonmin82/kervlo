@@ -334,9 +334,9 @@ includes("planner", "offline", 'extra in ("", "X86", "AArch64")',
          'resolve(catalog, target, args.names, extra_target=extra)')
 includes("planner", "describe", "options.update(node.options)", "artifacts(node)")
 includes("recipe", "decode", '"use_system_debugserver" in data.get("platform", {}).get("macos", {}).get("build", {}).get("options", {})')
-includes("planner", "artifacts", 'optional.append("bin/llvm-lit")', '"lib/clang/23/include/omp.h"',
+includes("planner", "artifact_contract", 'optional.append("bin/llvm-lit")', '"lib/clang/23/include/omp.h"',
          'f"lib/libomp.{suffix}"', 'PRIVATE_OUTPUTS.get(name, ())')
-includes("planner", "artifacts", '"share/kervlo/libcxx.cfg"', 'f"lib/kervlo-cxx/libc++.{suffix}"',
+includes("planner", "artifact_contract", '"share/kervlo/libcxx.cfg"', 'f"lib/kervlo-cxx/libc++.{suffix}"',
          'f"lib/clang/23/lib/linux/clang_rt.{obj}-{machine}.o"', '("crtbegin", "crtend")',
          'f"bin/{machine}-unknown-linux-gnu.cfg"', 'machine == "x86_64"', '"bin/x86_64-pc-linux-gnu.cfg"')
 includes("recipe", "validate_inputs", 'validate_outputs(name, config["build"])')
@@ -375,3 +375,5 @@ for module in ("planner", "recipe"):
                 "write_text", "write_bytes", "mkdir", "host_platform", "openssl_directory",
             }, f"unexpected side effect in {module}")
 print(f"N03: editor schema, {len(catalog)} recipes, {len(contracts)} contracts, {len(examples)} examples, {len(controls)} negative controls")
+
+includes("planner", "artifacts", 'artifact_contract(node.recipe.name, node.recipe.declaration, node.platform["os"], node.platform["arch"], node.recipe.profile == "llvm-bootstrap")')
