@@ -542,7 +542,10 @@ class Runtime:
                         if not cleanup:
                             self.checkpoint()
                             self.check_expiry()
-                    guard(os.read(reader, 1) == expected, "launcher setup or exec failed")
+                    response = os.read(reader, 1)
+                    if expected == b"" and response == b"E":
+                        raise Mismatch("test program exec failed")
+                    guard(response == expected, "launcher setup or protocol failed")
         except BaseException:
             if child is not None:
                 for stream in (child.stdout, child.stderr):
