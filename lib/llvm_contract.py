@@ -7,6 +7,11 @@ COMMANDS = (
     "llvm-config", "llvm-cov", "llvm-profdata", "llvm-as", "llvm-dis",
     "llvm-dwarfdump", "llvm-size", "llvm-objcopy", "opt", "llc", "lldb",
 )
+# CMake may install a copy or a symlink for these driver names.
+ALIASES = {
+    "clang++": "clang", "llvm-readelf": "llvm-readobj", "llvm-strip": "llvm-objcopy",
+    "ld.lld": "lld", "ld64.lld": "lld", "lld-link": "lld", "wasm-ld": "lld",
+}
 LIBCXX_CONFIG = """-stdlib=libc++
 -nostdinc++
 -isystem<CFGDIR>/../../include/kervlo-cxx/v1

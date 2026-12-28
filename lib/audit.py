@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from host_tools import PROBE_ENV, SYSTEM_PATH, host_file, optional_host_absent
-from llvm_contract import LIBCXX_CONFIG, libcxx_launcher, llvm_commands
+from llvm_contract import ALIASES, LIBCXX_CONFIG, libcxx_launcher, llvm_commands
 from store import BUILD_DIR, NAME, SYSTEM_TOOL_DIRS, UID, CommonError, checked, confined, inside, lookup, require, walk
 
 
@@ -146,10 +146,9 @@ class PrivatePrefixes:
         self.root = os.fsencode(work_root) + b"/work-"
         if workspace is not None:
             require(workspace.parent == work_root, f"unexpected LLVM workspace: {workspace}")
-            self.root = os.fsencode(workspace)
         # Scratch names fit one filesystem component. Keep a trailing boundary byte
         # so bootstrap-10 at a read boundary is not mistaken for bootstrap-1.
-        component = rb"[^/\0]{1,255}" if workspace is None else b""
+        component = rb"[^/\0]{1,255}"
         self.pattern = re.compile(re.escape(self.root) + component + rb"/bootstrap-[12](?![a-zA-Z0-9._-])")
         self.overlap = len(self.root) + 255 + len(b"/bootstrap-1") + 1
 
@@ -680,12 +679,18 @@ class Audit:
         require(self.os == "Darwin", f"Mach-O on a non-macOS host: {file}")
         self.macho_arch(file)
         header = output("otool", "-arch", self.arch, "-hv", str(file))
-        executable = bool(re.search(r"\b(?:MH_)?EXECUTE\b", header))
+        # otool prefixes its table with the entire path, which can itself contain EXECUTE.
+        rows = [line.split() for line in header.splitlines()]
+        types = []
+        for columns, values in zip(rows, rows[1:]):
+            if columns[:1] == ["magic"] and "filetype" in columns:
+                index = columns.index("filetype")
+                require(len(values) > index and values[0].startswith("MH_MAGIC"), f"invalid Mach header: {file}")
+                types.append(values[index].removeprefix("MH_"))
+        require(len(types) == 1, f"expected a single native Mach header: {file}")
+        executable = types[0] == "EXECUTE"
         if self.policy.llvm:
-            if executable:
-                self.binary_types[file] = "executable"
-            elif re.search(r"\b(?:MH_)?DYLIB\b", header):
-                self.binary_types[file] = "library"
+            self.binary_types[file] = {"EXECUTE": "executable", "DYLIB": "library"}.get(types[0])
         commands = output("otool", "-arch", self.arch, "-l", str(file))
         search = []
         loads = []
@@ -865,11 +870,22 @@ class Audit:
                 and not any(exports.get(k) for k in ("man", "helpers", "wrappers")), "unexpected LLVM exports")
         library = "libomp.dylib" if self.os == "Darwin" else "libomp.so"
         artifact(f"lib/{library}", "library")
-        artifact("lib/clang/23/include/omp.h", "text")
+        for header in ("lib/clang/23/include/omp.h", "include/kervlo-cxx/v1/vector"):
+            path = artifact(header, "text")
+            require(path == image / header and not path.stat().st_mode & 0o111, f"invalid LLVM header: {path}")
+        # The unversioned Linux .so can be a linker script. Check the actual ABI library.
+        runtime = "libc++.1.dylib" if self.os == "Darwin" else "libc++.so.1"
+        provider = artifact(f"lib/kervlo-cxx/{runtime}", "library")
+        versioned = r"libc\+\+\.1(?:\.[0-9]+)*\.dylib" if self.os == "Darwin" else r"libc\+\+\.so\.1(?:\.[0-9]+)*"
+        require(provider.parent == image / "lib/kervlo-cxx" and re.fullmatch(versioned, provider.name),
+                f"invalid private libc++ provider: {provider}")
         config = artifact("lib/cmake/llvm/LLVMConfig.cmake", "text")
-        lit = re.findall(r'(?im)^\s*set\(\s*LLVM_DEFAULT_EXTERNAL_LIT\s+"?([^"\s)]+)', config.read_text())
-        require(lit in (["${LLVM_INSTALL_PREFIX}/bin/llvm-lit"], [str(self.prefix / "bin/llvm-lit")]),
-                f"unsafe LLVM_DEFAULT_EXTERNAL_LIT in {config}")
+        lines = [line.strip() for line in config.read_text().splitlines()
+                 if re.match(r"(?i)set\s*\(\s*LLVM_DEFAULT_EXTERNAL_LIT\b", line.strip())]
+        allowed = ("${LLVM_INSTALL_PREFIX}/bin/llvm-lit", str(self.prefix / "bin/llvm-lit"))
+        require(len(lines) == 1 and any(re.fullmatch(
+            r'(?i:set)\s*\(\s*LLVM_DEFAULT_EXTERNAL_LIT\s+("?)' + re.escape(value) + r'\1\s*\)', lines[0])
+            for value in allowed), f"unsafe LLVM_DEFAULT_EXTERNAL_LIT in {config}")
         cfg = artifact("share/kervlo/libcxx.cfg", "text")
         require(cfg.read_bytes() == LIBCXX_CONFIG.encode(), f"invalid private libc++ configuration: {cfg}")
         if self.os == "Linux":
@@ -880,9 +896,10 @@ class Audit:
             target = artifact(f"bin/{command}", "script" if command == "kervlo-clang-libc++" else "executable")
             if command == "kervlo-clang-libc++":
                 require(target.read_bytes() == libcxx_launcher(self.prefix).encode(), f"incorrect launcher: {target}")
-            if command in ("lldb", "lldb-server"):
-                require(target.parent == image / "bin" and re.fullmatch(re.escape(command) + r"(?:-[0-9.]+)?", target.name),
-                        f"invalid {command} target: {target}")
+            names = (command, ALIASES.get(command, command))
+            require(target.parent == image / "bin" and any(
+                re.fullmatch(re.escape(name) + r"(?:-23(?:\.1(?:\.7)?)?)?", target.name) for name in names),
+                f"invalid {command} target: {target}")
         # LLVM_DEFAULT_EXTERNAL_LIT may point at a launcher which upstream never installs.
         self.subject = (Path("bin/llvm-lit"), "llvm_optional_utility")
         present = lookup(image / "bin/llvm-lit") is not None

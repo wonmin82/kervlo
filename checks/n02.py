@@ -146,10 +146,35 @@ def review(sources):
     check(contains(audit, "(info.st_dev, info.st_ino) not in public") and contains(audit, "relative in crt_paths")
           and contains(audit, "shared_paths.get(relative)") and contains(audit, "same_file(file.lstat())")
           and contains(audit, '("-t", "-S", "-L", "--dyn-syms")'), "i386 scope")
-    check(contains(audit, 'artifact("lib/clang/23/include/omp.h", "text")')
+    check(contains(audit, '("lib/clang/23/include/omp.h", "include/kervlo-cxx/v1/vector")')
+          and contains(audit, 'path == image / header and not path.stat().st_mode & 0o111')
+          and contains(audit, 'artifact(f"lib/kervlo-cxx/{runtime}", "library")')
           and contains(audit, 'artifact(f"lib/{library}", "library")')
           and contains(audit, 'self.binary_types.get(path) == kind') and contains(audit, 'file.name.casefold() != "debugserver"')
           and contains(audit, "block[-self.overlap:]"), "mandatory artifacts")
+    private = next(n for n in audit.body if isinstance(n, ast.ClassDef) and n.name == "PrivatePrefixes")
+    init = function(private, "__init__")
+    check(sum(isinstance(n, ast.Attribute) and n.attr == "root" and isinstance(n.ctx, ast.Store)
+              for n in ast.walk(init)) == 1 and contains(init, 'os.fsencode(work_root) + b"/work-"')
+          and contains(init, r'rb"[^/\0]{1,255}"') and contains(private, "match.end() == len(block)"),
+          "same private roots")
+    aliases = ast.literal_eval(binding(contract, "ALIASES"))
+    check(aliases == {"clang++": "clang", "llvm-readelf": "llvm-readobj", "llvm-strip": "llvm-objcopy",
+                      **dict.fromkeys(("ld.lld", "ld64.lld", "lld-link", "wasm-ld"), "lld")}
+          and contains(audit, 'target.parent == image / "bin"')
+          and contains(audit, 'ALIASES.get(command, command)') and contains(audit, 're.escape(name)'),
+          "driver targets")
+    check(contains(audit, "len(lines) == 1") and contains(audit, "re.escape(value)")
+          and any(isinstance(n, ast.Constant) and n.value == r'\1\s*\)' for n in ast.walk(audit)), "full lit path")
+    check(contains(audit, 'columns.index("filetype")') and contains(audit, 'len(types) == 1')
+          and contains(audit, 'types[0] == "EXECUTE"'), "Mach type column")
+    check(contains(gcc, "frontend.parent in frontend_dirs")
+          and contains(trees["gcc_tools"], r'stream.read(4) == b"\x7fELF"')
+          and contains(trees["gcc_tools"], 'path.name == name'), "GCC ELF inputs")
+    check(contains(commands, 'managed("ninja") if ninja else env["KERVLO_HOST_MAKE"]')
+          and contains(commands, 'f"-DCMAKE_MAKE_PROGRAM={program}"')
+          and any(isinstance(n, ast.Assign) and ast.unparse(n) ==
+                  "env['CMAKE_BUILD_PARALLEL_LEVEL'] = str(settings.nested_jobs)" for n in ast.walk(cli)), "Ninja binding")
     ordered(cli, "verify_builds", "store.record", "inspect_build", "verified.add", "VerifiedBuild")
     for name in ("build", "verify_builds"):
         node = function(cli, name)
@@ -162,6 +187,13 @@ sources = {key: Path("lib", key + ".py").read_text() for key in
            ("llvm_contract", "llvm_profile", "apple_server", "engine", "adapters", "audit", "gcc_tools", "kervlo")}
 review(sources)
 controls = (
+    ("audit", 'os.fsencode(work_root)', 'os.fsencode(workspace)', "same private roots"),
+    ("llvm_contract", '"clang++": "clang"', '"clang++": "opt"', "driver targets"),
+    ("audit", 'len(lines) == 1', 'len(lines) >= 1', "full lit path"),
+    ("audit", 'include/kervlo-cxx/v1/vector', 'include/vector', "mandatory artifacts"),
+    ("gcc_tools", 'frontend.parent in frontend_dirs', 'True', "GCC ELF inputs"),
+    ("adapters", '-DCMAKE_MAKE_PROGRAM={program}', '-DCMAKE_MAKE_PROGRAM=/usr/bin/ninja', "Ninja binding"),
+    ("audit", 'types[0] == "EXECUTE"', '"EXECUTE" in header', "Mach type column"),
     ("engine", 'StageToolchain("stage-2")', 'StageToolchain("stage-3")', "stage order"),
     ("llvm_profile", "x86_64-pc-linux-gnu", "i386-pc-linux-gnu", "exclusive driver configs"),
     ("llvm_profile", '"SWIG", "PYTHON"', '"SWIG", "PERL"', "full projects and scripting"),
