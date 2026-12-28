@@ -472,7 +472,8 @@ def spawn(command, environment, work, store):
             confirm_group_exit(child.pid)
         except BaseException as error:
             store.reject()
-            print(f"kervlo: worker cleanup unconfirmed, retaining scratch: {error}", file=sys.stderr)
+            with contextlib.suppress(OSError):
+                print(f"kervlo: worker cleanup unconfirmed, retaining scratch: {error}", file=sys.stderr)
             if exited and child.returncode is None:
                 child.wait(timeout=2)
             if exited and child.returncode:

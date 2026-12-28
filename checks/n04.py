@@ -233,7 +233,8 @@ for read in ("store.active()", "store.builds()", "store.record(build)"):
 
 sequence("kervlo", "operate", "recipes.items()", "if not present:", "return 0", "store.active()", "store.builds()")
 sequence("kervlo", "spawn", "start_new_session=True", "os.WNOWAIT", "drain_worker(child)", "child.wait(",
-         "confirm_group_exit(child.pid)", "store.reject()", "CalledProcessError(child.returncode, command)")
+         "confirm_group_exit(child.pid)", "store.reject()", "with contextlib.suppress(OSError):", "print(",
+         "CalledProcessError(child.returncode, command)")
 sequence("build_test", "stop_child", "while time.monotonic()", "if child.poll() is None:", "os.killpg(")
 sequence("kervlo", "confirm_group_exit", "os.killpg(group, 0)", "except ProcessLookupError:", "return")
 shutdown = function("build_test", "stop_child")
@@ -273,6 +274,7 @@ sequence("audit", "inspection_command", "audit_checkpoint('tool wait')", "child.
 sequence("test_runtime", "start", "while not selector.select(", "if not cleanup:", "self.checkpoint()", "self.check_expiry()")
 sequence("audit", "inspect", "try:", "self.inspect_files(", "self.artifacts(", "except CommonError", "raise AuditFailure(")
 controls = [
+    ("kervlo", "spawn", "contextlib.suppress(OSError)"),
     ("audit", "inspection_command", "child.communicate(timeout=0.2)"),
     ("audit", "inspection_command", "audit_checkpoint('tool wait')"),
     ("test_probes_transfer", "verified_release", "(device, inode, digest_seen) != (repo.st_dev, repo.st_ino, expected)"),
