@@ -146,7 +146,19 @@ sequence("test_probes_transfer", "git_remote", "GIT_SSH_COMMAND=shlex.quote(str(
          "env['GIT_SSH_COMMAND'] = shlex.quote(str(negative))")
 sequence("test_probes_transfer", "repo_init", "for directory in (client, manifest)", "'--git-dir', directory",
          "'--is-bare-repository'", "args = [git, '--git-dir', directory]", "verify(client, ref)", "verify(checkout, ref)")
+sequence("test_probes_transfer", "git_remote", "https_helper(rt, env)", "'clone'", "'fetch'")
+sequence("test_probes_transfer", "https_helper", "git-remote-https", "os.access(path, os.X_OK)",
+         "digest(target)", "env['PATH'] = str(path.parent)", "rt.record(")
+inputs = ast.literal_eval(assignment("test_runner", "INPUT_FILES"))
+check(inputs == {"git-ssh": ("key", "known_hosts", "wrong_hosts"), "mc-sftp": ("key", "known_hosts"),
+                 "ssh-sftp": ("key",), "repo-verified-init": ("release_keys",), "wget-https": ("ca", "wrong_ca"),
+                 "cmake-https": ("ca",), "git-https": ("ca",), "curl-https": ("ca",)}
+      and all(contracts[key][3] == "transfer" for key in inputs), "unexpected equipment bindings")
 controls = [
+    ("test_runner", "bind_equipment", "INPUT_FILES.get(runtime.fixture, ())"),
+    ("test_runner", "bind_equipment", "field not in file_fields"),
+    ("test_probes_transfer", "https_helper", "target.is_relative_to(rt.prefix)"),
+    ("test_probes_transfer", "https_helper", "digest(target) == item[2]"),
     ("test_probes_transfer", "repo_init", 'bare.stdout.strip() != b"true"'),
     ("test_runtime", "start", "os.pathsep not in str(ceiling)"),
     ("test_probes_transfer", "git_remote", "shlex.quote(str(negative))"),

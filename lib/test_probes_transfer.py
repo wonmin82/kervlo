@@ -282,6 +282,25 @@ def ssh_config(rt, host, port):
     return clients
 
 
+def https_helper(rt, env):
+    relative = "libexec/git-core/git-remote-https"
+    path = rt.prefix / relative
+    files = rt.installation.record["files"]
+    try:
+        target = path.resolve(strict=True)
+        guard(relative in files and target.is_relative_to(rt.prefix) and os.access(path, os.X_OK),
+              "unverified Git HTTPS helper")
+        item = files.get(target.relative_to(rt.prefix).as_posix())
+        guard(item and item[0] == "file" and digest(target) == item[2], "Git HTTPS helper changed")
+        rt.pinned[path] = path.lstat()
+        rt.pinned[target] = target.lstat()
+    except (OSError, RuntimeError) as error:
+        raise Unsafe("missing Git HTTPS helper") from error
+    guard(os.pathsep not in str(rt.prefix), "ambiguous Git helper search path")
+    env["PATH"] = str(path.parent)
+    rt.record(https_helper=relative, target=target, sha256=item[2])
+
+
 def git_remote(rt):
     command = rt.command("git")
     host, port = endpoint(rt)
@@ -294,6 +313,7 @@ def git_remote(rt):
         (wrapper, marker), (negative, wrong_marker) = ssh_config(rt, host, port)
         env.update(GIT_SSH_COMMAND=shlex.quote(str(wrapper)), GIT_SSH_VARIANT="ssh")
     else:
+        https_helper(rt, env)
         env["GIT_SSL_CAINFO"] = required(rt, "ca")
     clone = rt.run([command, "clone", "--no-checkout", url, "copy"], env=env)
     repo = [command, "-C", "copy"]

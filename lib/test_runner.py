@@ -105,11 +105,24 @@ def registry():
     return {**native, **other}
 
 
+INPUT_FILES = {
+    "git-ssh": ("key", "known_hosts", "wrong_hosts"),
+    "ssh-sftp": ("key",),
+    "mc-sftp": ("key", "known_hosts"),
+    "repo-verified-init": ("release_keys",),
+    "wget-https": ("ca", "wrong_ca"),
+    "cmake-https": ("ca",),
+    "git-https": ("ca",),
+    "curl-https": ("ca",),
+}
+
+
 def bind_equipment(runtime, equipment):
     """Read authorized inputs once. No controller reopens an operator's key or CA."""
-    bound = dict(equipment)
+    file_fields = {field for fields in INPUT_FILES.values() for field in fields}
+    bound = {field: value for field, value in equipment.items() if field not in file_fields}
     limit = 4 << 20
-    for name in ("ca", "wrong_ca", "key", "known_hosts", "wrong_hosts", "release_keys"):
+    for name in INPUT_FILES.get(runtime.fixture, ()):
         if name not in equipment:
             continue
         try:
