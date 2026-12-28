@@ -21,26 +21,28 @@ def terminal_env(rt, *, wide=True):
     pattern = r"[A-Za-z0-9][A-Za-z0-9_.+-]{0,63}"
     if not isinstance(term, str) or not re.fullmatch(pattern, term):
         raise Unavailable("invalid terminal name")
+    # Restrict the host capability probe only. Consumers must exercise
+    # their own compiled-in database order without a search override.
+    probe_env = {"TERM": term, "TERMINFO_DIRS": TERMINFO_DIRS}
     if not wide:
-        env = {"TERM": term, "TERMINFO_DIRS": TERMINFO_DIRS}
         query = [rt.host("tput"), "-T", term]
-        cols = rt.run([*query, "cols"], env=env, codes=range(256))
-        cup = rt.run([*query, "cup", "0", "0"], env=env, codes=range(256))
+        cols = rt.run([*query, "cols"], env=probe_env, codes=range(256))
+        cup = rt.run([*query, "cup", "0", "0"], env=probe_env, codes=range(256))
         if cols.returncode or not re.fullmatch(rb"[1-9][0-9]*", cols.stdout.strip()) or cup.returncode or not cup.stdout:
             raise Unavailable("terminal columns or cursor addressing unavailable")
         rt.record(term=term, terminfo=True)
-        return env
+        return {"TERM": term}
     name = rt.equipment.get("locale", "en_US.UTF-8")
     if not isinstance(name, str) or not re.fullmatch(pattern, name):
         raise Unavailable("invalid locale name")
-    env = {"LANG": name, "LC_CTYPE": name, "TERM": term, "TERMINFO_DIRS": TERMINFO_DIRS}
+    env = {"LANG": name, "LC_CTYPE": name, "TERM": term}
     command = [sys.executable, "-ISB", "-c",
                "import locale, sys; print(locale.setlocale(locale.LC_CTYPE, sys.argv[1])); "
                "print(locale.getencoding())", name]
     result = rt.run(command, env=env, codes=(0, 1))
     if result.returncode or result.stdout.strip().splitlines()[-1].upper().replace(b"-", b"") != b"UTF8":
         raise Unavailable("UTF-8 locale unavailable")
-    entry = rt.run([rt.host("tput"), "-T", term, "clear"], env=env, codes=range(256))
+    entry = rt.run([rt.host("tput"), "-T", term, "clear"], env=probe_env, codes=range(256))
     if entry.returncode or not entry.stdout:
         raise Unavailable("terminal entry unavailable")
     rt.record(ctype=name, encoding="UTF-8", term=term, terminfo=True)

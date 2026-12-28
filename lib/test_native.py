@@ -161,7 +161,10 @@ def consumer(rt):
         native_path(rt, path)
     if fixture in ("terminfo-lookup", "ncurses-wide"):
         search = TERMINFO_DIRS
-        check(search.encode() + b"\0" in libraries[0].read_bytes(), "wrong terminfo search order")
+        # Do not accept a suffix of a longer colon-delimited search list.
+        archive = libraries[0].read_bytes()
+        report = search.encode() + b"\0"
+        check(report in archive and b":" + report not in archive, "wrong terminfo search order")
         rt.record(terminfo_search=search, term=env["TERM"])
     if fixture != "curl-https":
         flags += libraries

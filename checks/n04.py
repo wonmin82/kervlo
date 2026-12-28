@@ -260,7 +260,8 @@ for expression in ("resource.getrlimit(resource.RLIMIT_FSIZE)",
     check(not contains(ast.parse(altered), expression), "launcher mutation survived")
 sequence("test_native", "consumer", "rt.run([config, '--libs'])", "report ==", "'--vernum'", "flags += [search, library_flag]")
 sequence("test_probes_terminal", "terminal_env", "get('term', 'xterm')", "re.fullmatch(pattern, term)",
-         "if not wide:", "'cols'", "'cup'", "return env", "get('locale'")
+         "if not wide:", "'cols'", "'cup'", "return {'TERM': term}", "get('locale'",
+         "env = {'LANG': name, 'LC_CTYPE': name, 'TERM': term}", "'clear'], env=probe_env", "return env")
 observer_tree = ast.parse(ast.literal_eval(assignment("test_probes_transfer", "VERIFY_OBSERVER")))
 for expression in ("os.path.samefile(provider, git)", "hashlib.sha256(payload + signature).hexdigest()",
                    "subprocess.run([gpg, *args], input=payload)", "os.getppid() != parent"):
@@ -280,6 +281,11 @@ sequence("kervlo", "abort_pinned_worker", "if child.returncode is not None:", "r
 sequence("kervlo", "abort_pinned_worker", "os.waitid(", "os.WNOWAIT", "child.poll() is not None",
          "return", "os.getpgid(", "os.killpg(")
 controls = [
+    ("test_native", "consumer", "report in archive and b':' + report not in archive"),
+    ("test_probes_terminal", "terminal_env", "{'TERM': term}"),
+    ("test_probes_terminal", "terminal_env", "{'LANG': name, 'LC_CTYPE': name, 'TERM': term}"),
+    ("test_probes_terminal", "terminal_env", "rt.run([*query, 'cols'], env=probe_env, codes=range(256))"),
+    ("test_probes_terminal", "terminal_env", "rt.run([*query, 'cup', '0', '0'], env=probe_env, codes=range(256))"),
     ("test_runner", "observe", "self.block(key, str(error), phase, now, current)"),
     ("test_runner", "block", "key not in self.first"),
     ("test_runner", "block", "grant.target if grant else None"),
