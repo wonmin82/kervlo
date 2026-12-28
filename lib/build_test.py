@@ -764,7 +764,7 @@ def run_build_test(root, home, host, args, overrides, recipes, plan, excluded, h
                 validate_run()
             except RUN_ERRORS as error:
                 if request is not None:
-                    validation_failure(tests, error)
+                    validation_failure(tests, "run evidence", error)
                     runner_error = runner_error or tests["runner_error"]
                 else:
                     runner_error = runner_error or str(error)
@@ -772,9 +772,9 @@ def run_build_test(root, home, host, args, overrides, recipes, plan, excluded, h
                                 validate if runner_error else validate_run)
 
 
-def validation_failure(report, error):
+def validation_failure(report, stage, error):
     report["success"] = False
-    reason = "final test validation failed: " + type(error).__name__
+    reason = f"final {stage} validation failed: {type(error).__name__}"
     report["runner_error"] = remember_failure(report["runner_errors"], reason)
 
 
@@ -788,14 +788,23 @@ def extended(root, home, host, run, run_fd, validate, storage, compare, request,
         with measured(audits, stop, phase):
             return read_installation(home, build, host, request)
 
-    def validate_all():
-        validate()
-        storage.validate()
-        compare()
-        for path, fd, auxiliary in auxiliary_stores:
-            directory(path, private=True)
-            require(same_directory(path, fd), "auxiliary workspace changed")
-            auxiliary.validate()
+    def validate_all(*, final_report=None):
+        stage = "run evidence"
+        try:
+            validate()
+            stage = "installation store"
+            storage.validate()
+            stage = "source inputs"
+            compare()
+            stage = "auxiliary store"
+            for path, fd, auxiliary in auxiliary_stores:
+                directory(path, private=True)
+                require(same_directory(path, fd), "auxiliary workspace changed")
+                auxiliary.validate()
+        except RUN_ERRORS as error:
+            if final_report is None:
+                raise
+            validation_failure(final_report, stage, error)
 
     def verify(item, phase):
         validate_all()
@@ -877,8 +886,5 @@ def extended(root, home, host, run, run_fd, validate, storage, compare, request,
                        install_aux, validate_all, stop, runner_error, results, handles, journals)
     report["integrity_audits"] = audits
     report["auxiliary_installs"] = prepared
-    try:
-        validate_all()
-    except RUN_ERRORS as error:
-        validation_failure(report, error)
+    validate_all(final_report=report)
     return report

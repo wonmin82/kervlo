@@ -708,12 +708,17 @@ contract("test_runner", "fail", "remember_failure(self.errors, reason)", "reason
 contract("build_test", "validation_failure", "remember_failure(report['runner_errors'], reason)", "str(error)",
          lambda tree: matches_statement(tree.body[0], "report['success'] = False")
          and matches_statement(tree.body[-1], "report['runner_error'] = remember_failure(report['runner_errors'], reason)"))
-for owner, report, validator in (("extended", "report", "validate_all()"), ("run_build_test", "tests", "validate_run()")):
-    call = f"validation_failure({report}, error)"
+for owner, call, validator in (("extended", "validation_failure(final_report, stage, error)", "validate()"),
+                               ("run_build_test", "validation_failure(tests, 'run evidence', error)", "validate_run()")):
     contract("build_test", owner, call, "pass",
              lambda tree: any(isinstance(n, ast.Try) and matches_statement(n.body[0], validator)
                               and any(ast.unparse(h.type) == "RUN_ERRORS" and contains(h, call)
                                       for h in n.handlers) for n in ast.walk(tree)))
+contract("build_test", "extended", "validate_all(final_report=report)", "validate_all()",
+         lambda tree: matches_statement(tree.body[-2], "validate_all(final_report=report)")
+         and branch_has(tree, "final_report is None", "raise"))
+contract("build_test", "validation_failure", "{stage}", "test",
+         lambda tree: matches_statement(tree.body[1], "reason = f'final {stage} validation failed: {type(error).__name__}'"))
 
 contract("test_runner", "failure", "error.args == ('case deadline exceeded',)", "True",
          lambda tree: branch_has(tree, "type(error) is TimeoutError and error.args == ('case deadline exceeded',)",
