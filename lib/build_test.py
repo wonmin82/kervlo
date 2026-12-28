@@ -17,6 +17,7 @@ from pathlib import Path
 
 from build_diagnostics import FD_KEY, diagnostic_result, exclusive_file, file_info, json_payload, redact, regular_file, save_file
 from host_tools import SYSTEM_PATH
+from source import AUDIT_METER, audit_checkpoint
 from test_install import CHANNEL, compare_inputs, delivery, failed_counts, read_installation, receipt, snapshot
 from test_runner import describe, run_tests
 from store import (GENERATION, MARKER, cache_snapshot, directory, identity_hash, lookup, observed_entry,
@@ -737,6 +738,29 @@ def extended(root, home, host, run, run_fd, validate, storage, compare, request,
     installed = {}
     prepared = {}
     auxiliary_stores = []
+    audits = {}
+
+    def measured(home, build, phase):
+        totals = audits.setdefault(phase, dict(attempts=0, completed=0, hashed_bytes=0, elapsed_ns=0))
+        totals["attempts"] += 1
+        started = time.monotonic_ns()
+
+        def checkpoint(location, size):
+            totals["hashed_bytes"] += size
+            if stop.signal is not None:
+                totals["interrupted_at"] = location
+                stop.check()
+
+        token = AUDIT_METER.set(checkpoint)
+        try:
+            audit_checkpoint("start")
+            item = read_installation(home, build, host, request)
+            audit_checkpoint("completion")
+            totals["completed"] += 1
+            return item
+        finally:
+            AUDIT_METER.reset(token)
+            totals["elapsed_ns"] += time.monotonic_ns() - started
 
     def validate_all():
         validate()
@@ -747,9 +771,9 @@ def extended(root, home, host, run, run_fd, validate, storage, compare, request,
             require(same_directory(path, fd), "auxiliary workspace changed")
             auxiliary.validate()
 
-    def verify(item):
+    def verify(item, phase):
         validate_all()
-        require(read_installation(item.home, item.build, host, request) == item,
+        require(measured(item.home, item.build, phase) == item,
                 "verified test installation changed")
 
     def install_aux(name, authorize):
@@ -794,7 +818,7 @@ def extended(root, home, host, run, run_fd, validate, storage, compare, request,
         require(not error, error)
         if result["status"] != "PASS":
             return None
-        return read_installation(path / "home", result["build"], host, request)
+        return measured(path / "home", result["build"], "auxiliary")
 
     try:
         if not runner_error:
@@ -802,13 +826,14 @@ def extended(root, home, host, run, run_fd, validate, storage, compare, request,
                 stop.check()
                 if row["status"] == "PASS" and row["package"] in (*request.tests.targets, *request.tests.tools):
                     validate_all()
-                    installed[row["package"]] = read_installation(run / "home", row["build"], host, request)
+                    installed[row["package"]] = measured(run / "home", row["build"], "attachment")
     except KeyboardInterrupt:
         runner_error = "interrupted while checking test installations"
     except RUN_ERRORS as error:
         runner_error = f"installation recheck failed: {error}"
     report = run_tests(run, run_fd, request.tests, request.policy, installed, tuple(plan), verify,
                        install_aux, validate_all, stop, runner_error, results, handles, journals)
+    report["integrity_audits"] = audits
     report["auxiliary_installs"] = prepared
     try:
         validate_all()

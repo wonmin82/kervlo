@@ -100,7 +100,7 @@ sequence("test_install", "prepare", "resolve(", "selected =", "test_plan(", "for
 sequence("test_install", "snapshot", "index.source_inputs(nodes)", "engine_digests(root)")
 sequence("build_test", "run_build_test", "execution_digest(", "execution_digest(", "new_run(", "request.selection()",
          "'run.json'", "'results.jsonl'", "attempt(", "extended(", "finalize_run(")
-sequence("build_test", "extended", "name not in plan", "name not in prepared", "attempt(", "read_installation(",
+sequence("build_test", "extended", "name not in plan", "name not in prepared", "attempt(", "measured(", "measured(",
          "run_tests(")
 sequence("build_test", "install_child", "channel.fileno()", "check_paths(active=bool(active))",
          "authorize()", "validate()", "stop.check()", "Popen(")
@@ -220,7 +220,30 @@ sequence("kervlo", "drain_worker", "signal.SIGTERM", "signal.SIGKILL", "worker_s
          "worker_state(child)", "raise RuntimeError")
 sequence("kervlo", "build", "detect_resources(", "parallelism(", "stage_settings(step.name, settings)",
          "KERVLO_JOBS=", "stage=step.name", "self.provenance(", "self.run_stage(")
+sequence("build_test", "extended", "AUDIT_METER.set(", "read_installation(", "audit_checkpoint('completion')",
+         "totals['completed'] += 1", "AUDIT_METER.reset(", "report['integrity_audits']")
+sequence("test_runtime", "start", "os.pipe()", "pass_fds=(writer,)", "os.close(writer)", "for expected in (b'R', b'')", "os.read(reader, 1)")
+child_source = ast.literal_eval(assignment("test_runtime", "_CHILD"))
+for expression in ("resource.getrlimit(resource.RLIMIT_FSIZE)",
+                   "limit if hard == resource.RLIM_INFINITY else min(hard, limit)",
+                   "hard if soft == resource.RLIM_INFINITY else min(soft, hard)",
+                   "resource.setrlimit(resource.RLIMIT_FSIZE, (soft, hard))",
+                   "os.set_inheritable(ready, False)", "os.write(ready, b'E')"):
+    child = ast.parse(child_source)
+    check(contains(child, expression), expression)
+    altered = ast.unparse(child).replace(ast.unparse(ast.parse(expression, mode="eval")), "False")
+    check(not contains(ast.parse(altered), expression), "launcher mutation survived")
 controls = [
+    ("test_probes", "ninja", "build((['one','two','final'],['two','one','final']), b'AB')"),
+    ("test_probes", "ninja", "build(([],), b'AB')"),
+    ("test_probes", "ninja", "build((['one','final'],), b'XB')"),
+    ("test_probes", "ninja", "observed in expected and (rt.work / 'final').read_bytes() == body"),
+    ("test_probes", "ninja", "rt.record(steps=observed)"),
+    ("source", "stream_digest", "audit_checkpoint('hash', len(chunk))"),
+    ("store", "walk", "audit_checkpoint('walk')"),
+    ("build_test", "extended", "stop.check()"),
+    ("test_runner", "run_case", "verify(installation, boundary)"),
+    ("test_runtime", "start", "os.read(reader, 1) == expected"),
     ("recipe", "validate_inputs", "source.get('kind') != 'file' or not source.get('patches')"),
     ("recipe", "validate_inputs", "python_launcher(name, config['build'].get('profile', 'default'))"),
     ("engine", "python_launcher", "system == 'files' and registered in ('python-app', 'python-launcher') and (profile is None or profile == registered)"),

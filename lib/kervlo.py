@@ -21,6 +21,7 @@ import tarfile
 import time
 from pathlib import Path
 
+from source import audit_checkpoint
 from apple_server import select_server
 from build_profiles import finish_install
 from adapters import before_command, check_openssl_directory, commands, operation_path
@@ -1193,6 +1194,7 @@ def verify_builds(store, builds, host, verified=None, *, diagnostics=False, fail
         store.dependencies(build for build in builds if build not in verified)
     references = {}
     for build, record in dependencies.items():
+        audit_checkpoint("closure")
         if build in verified:
             continue
         prefix = store.prefix(build)

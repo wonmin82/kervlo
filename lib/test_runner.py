@@ -469,13 +469,14 @@ def run_case(case, installed, tools, permissions, verify, validate, stop):
     path = journal.run / "tests" / (".case-" + secrets.token_hex(8))
 
     def recheck():
+        boundary = "after" if active else "before"
         validate()
         if installation:
             guard(installation.build[0] == package, "wrong test installation")
-            verify(installation)
+            verify(installation, boundary)
         for name in fixture.tools:
             if name in tools:
-                verify(tools[name])
+                verify(tools[name], boundary)
 
     def before_use(left):
         try:

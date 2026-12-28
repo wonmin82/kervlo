@@ -14,7 +14,7 @@ import tempfile
 import uuid
 from pathlib import Path
 
-from source import digest, https, stream_digest, valid_input_path
+from source import audit_checkpoint, digest, https, stream_digest, valid_input_path
 
 
 NAME = re.compile(r"[a-z][a-z0-9-]{0,47}\Z")
@@ -427,6 +427,7 @@ def walk(path):
     device = path.lstat().st_dev
     for parent, dirs, files in os.walk(path, followlinks=False, onerror=raise_error):
         for name in sorted(dirs + files):
+            audit_checkpoint("walk")
             child = Path(parent) / name
             info = child.lstat()
             require(info.st_dev == device and info.st_uid == UID, f"external or unowned entry: {child}")
@@ -1185,6 +1186,7 @@ class Store:
         require(exports(entry["exports"]) == identity["exports"], f"exports differ from build identity: {prefix}")
         optional_interpreters(identity["optional_interpreters"], entry["exports"])
         for path, item in entry["files"].items():
+            audit_checkpoint("record")
             require(path and not {"", ".", ".."}.intersection(path.split("/")) and path != RECORD
                     and isinstance(item, list) and len(item) >= 2 and (
                         (item[0] == "link" and len(item) == 2 and isinstance(item[1], str)

@@ -1,5 +1,6 @@
 """HTTPS, SHA-256, and a restricted tar extraction policy."""
 
+from contextvars import ContextVar
 import hashlib
 import os
 import re
@@ -12,6 +13,17 @@ import unicodedata
 from urllib.parse import urlsplit
 
 
+# Only the parent test runner installs a meter. No state crosses a lock
+# boundary and no prior digest is used to authorize a later operation.
+AUDIT_METER = ContextVar("audit_meter", default=None)
+
+
+def audit_checkpoint(location, size=0):
+    meter = AUDIT_METER.get()
+    if meter is not None:
+        meter(location, size)
+
+
 def digest(path):
     with path.open("rb") as stream:
         return stream_digest(stream)
@@ -21,6 +33,7 @@ def stream_digest(stream):
     sha = hashlib.sha256()
     for chunk in iter(lambda: stream.read(1024 * 1024), b""):
         sha.update(chunk)
+        audit_checkpoint("hash", len(chunk))
     return sha.hexdigest()
 
 

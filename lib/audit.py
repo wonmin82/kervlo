@@ -13,6 +13,7 @@ from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 
+from source import audit_checkpoint
 from engine import python_launcher
 from host_tools import PROBE_ENV, SYSTEM_PATH, host_file, optional_host_absent
 from llvm_contract import ALIASES, LIBCXX_CONFIG, libcxx_launcher, llvm_commands
@@ -200,6 +201,7 @@ class PrivatePrefixes:
         with file.open("rb") as stream:
             tail = b""
             while True:
+                audit_checkpoint("binary scan")
                 chunk = stream.read(1024 * 1024)
                 block = tail + chunk
                 if self.root in block:
@@ -1074,6 +1076,7 @@ class BinaryPaths:
         with file.open("rb") as stream:
             tail = b""
             while True:
+                audit_checkpoint("binary scan")
                 chunk = stream.read(1024 * 1024)
                 if not additional:
                     data = tail + chunk

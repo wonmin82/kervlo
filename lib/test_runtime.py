@@ -150,10 +150,20 @@ if sys.argv[1] == 'tty':
     fcntl.ioctl(0, termios.TIOCSCTTY, 0)
 resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
 limit = int(sys.argv[2])
-resource.setrlimit(resource.RLIMIT_FSIZE, (limit, limit))
+soft, hard = resource.getrlimit(resource.RLIMIT_FSIZE)
+hard = limit if hard == resource.RLIM_INFINITY else min(hard, limit)
+soft = hard if soft == resource.RLIM_INFINITY else min(soft, hard)
+resource.setrlimit(resource.RLIMIT_FSIZE, (soft, hard))
 signal.signal(signal.SIGPIPE, signal.SIG_DFL)
 signal.signal(signal.SIGXFSZ, signal.SIG_DFL)
-os.execv(sys.argv[3], sys.argv[3:])
+ready = int(sys.argv[3])
+os.set_inheritable(ready, False)
+os.write(ready, b"R")
+try:
+    os.execv(sys.argv[4], sys.argv[4:])
+except BaseException:
+    os.write(ready, b"E")
+    raise
 """
 
 
@@ -511,10 +521,36 @@ class Runtime:
             before_spawn()
             self.remaining()
             self.check_expiry()
-        child = subprocess.Popen([sys.executable, "-I", "-S", "-B", "-c", _CHILD,
-                                  "tty" if tty else "pipe", str(LIMITS["disk"]), *argv],
-                                 cwd=directory, env=values, start_new_session=True, umask=0o077, **streams)
-        self.children.append(child)
+        child = None
+        reader, writer = os.pipe()
+        try:
+            try:
+                child = subprocess.Popen([sys.executable, "-I", "-S", "-B", "-c", _CHILD,
+                                          "tty" if tty else "pipe", str(LIMITS["disk"]), str(writer), *argv],
+                                         cwd=directory, env=values, start_new_session=True, umask=0o077,
+                                         pass_fds=(writer,), **streams)
+                self.children.append(child)
+            finally:
+                os.close(writer)
+            # EOF before readiness is a setup failure. An exec error adds E.
+            with selectors.DefaultSelector() as selector:
+                selector.register(reader, selectors.EVENT_READ)
+                end = time.monotonic() + 5
+                for expected in (b"R", b""):
+                    while not selector.select(.05):
+                        guard(time.monotonic() < end, "launcher setup timeout")
+                        if not cleanup:
+                            self.remaining()
+                            self.check_expiry()
+                    guard(os.read(reader, 1) == expected, "launcher setup or exec failed")
+        except BaseException:
+            if child is not None:
+                for stream in (child.stdout, child.stderr):
+                    if stream:
+                        stream.close()
+            raise
+        finally:
+            os.close(reader)
         try:
             self.record(pid=child.pid, program=Path(argv[0]).name, pty=tty, cleanup=cleanup)
         except Exception:
