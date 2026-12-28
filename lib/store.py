@@ -334,9 +334,12 @@ def validate_identity(identity):
     require({"bin/kervlo", "lib/kervlo.py"} <= identity["engine"].keys()
             and matches(ID, identity["recipe"]) and identity["signature"] is None
             and isinstance(identity["source"], list) and identity["source"], "invalid source identity")
-    for source in identity["source"]:
-        require(isinstance(source, list) and len(source) == 2 and isinstance(source[0], str)
-                and https(source[0]) and matches(ID, source[1]), "invalid source reference")
+    require(matches(NAME, name), "invalid identity package")
+    for index, source in enumerate(identity["source"]):
+        field = f"{name}.source[{index}]"
+        require(isinstance(source, list) and len(source) == 2 and matches(ID, source[1]),
+                f"{field}: invalid source reference")
+        https(source[0], field)
 
     def strings(value):
         return isinstance(value, list) and len(value) == 2 and all(isinstance(v, str) and v for v in value)

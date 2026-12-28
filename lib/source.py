@@ -71,12 +71,26 @@ def patch_path(root, name, version, patch):
     return path
 
 
-def https(url):
-    parts = urlsplit(url)
-    if (parts.scheme != "https" or not parts.hostname or parts.username or parts.password
-            or parts.port not in (443, None) or parts.fragment or re.search(r"\s", url)):
-        raise ValueError(f"expected an official HTTPS URL, got {url!r}")
-    return url
+def https(url, field="source"):
+    """Report only a trusted field label, even when urllib includes input in a parse error."""
+    if not isinstance(url, str) or re.search(r"[\s\x00-\x1f\x7f]", url):
+        raise ValueError(f"{field}: invalid URL text")
+    try:
+        parts = urlsplit(url)
+        host = parts.hostname
+        port = parts.port
+    except ValueError:
+        # Raise outside the handler so no parser exception is attached to the public error.
+        reason = "invalid URL authority or port"
+    else:
+        if parts.username is not None or parts.password is not None:
+            reason = "URL credentials are not permitted"
+        elif (parts.scheme != "https" or not host or port not in (443, None)
+              or parts.netloc.endswith(":") or parts.fragment):
+            reason = "expected an official HTTPS URL on port 443 without a fragment"
+        else:
+            return url
+    raise ValueError(f"{field}: {reason}")
 
 
 def curl(url, *args):

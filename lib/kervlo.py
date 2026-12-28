@@ -221,8 +221,8 @@ def recipe(name):
     require(result.keys() >= (RECIPE_LISTS | {"version", "url", "adapter", "upstream", "tag_pattern", "provenance"}),
             f"incomplete recipe: {name}")
     token(VERSION, result["version"], "version")
-    https(result["url"])
-    https(result["upstream"])
+    for field in ("url", "upstream", "provenance"):
+        https(result[field], f"{name}.{field}")
     re.compile(result["tag_pattern"])
     if "disabled" not in result:
         token(ID, result.get("sha256"), "source SHA-256")
@@ -247,18 +247,18 @@ def recipe(name):
         token(NAME, dependency, "dependency name")
     require(not set(result["build"]) & set(result["runtime"]), f"duplicate build/runtime dependency: {name}")
     require(result.get("native", "yes") in ("yes", "no"), f"invalid native field: {name}")
-    https(result["provenance"])
     for tool in result["host"]:
         token(NAME, tool, "host tool")
     require(not set(PYTHON_COMMANDS).intersection(result["host"] + result["build"]),
             f"recipe claims a reserved Python worker command: {name}")
     for patch in result["patch"]:
         require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*\.patch", patch), f"invalid patch name: {patch}")
-    for extra in result["extra"]:
+    for index, extra in enumerate(result["extra"]):
         url, separator, checksum = extra.rpartition(" ")
-        require(separator, f"invalid extra source: {name}")
-        https(url)
-        token(ID, checksum, "extra SHA-256")
+        field = f"{name}.extra[{index}]"
+        require(separator, f"{field}: missing source checksum")
+        https(url, field)
+        require(matches(ID, checksum), f"{field}: invalid source SHA-256")
     result["digest"] = recipe_digest
     return result
 
