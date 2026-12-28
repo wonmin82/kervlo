@@ -241,3 +241,128 @@ check(any(isinstance(n, ast.If) and ast.dump(n.test) == expression("actual is No
           and contains(n, "stream_digest(stream)") for n in ast.walk(function("host_tools.checked_tool_digest"))),
       "hash only a cache miss")
 print("R10 digest reuse and per-reference validation")
+
+
+def statements(node, *expected):
+    """Match adjacent statements in the same block, including their exact argument expressions."""
+    pattern = [ast.dump(ast.parse(item, feature_version=(3, 9)).body[0]) for item in expected]
+    for section in ast.walk(node):
+        for _, block in ast.iter_fields(section):
+            if isinstance(block, list) and block and isinstance(block[0], ast.stmt):
+                actual = [ast.dump(item) for item in block]
+                if any(actual[i:i + len(pattern)] == pattern for i in range(len(actual))):
+                    return True
+    return False
+
+
+def branch(node, condition):
+    found = [n for n in ast.walk(node) if isinstance(n, ast.If) and ast.dump(n.test) == expression(condition)]
+    check(len(found) == 1, f"missing or ambiguous guard: {condition}")
+    return found[0]
+
+
+# A cache can be absent. Pin that decision and include it in the same guard as the store.
+structure = function("store.structure")
+check(contains(structure, "self.check_root(self.root, self.snapshot)") and
+      contains(branch(structure, "self.cache is not None"), "self.check_root(self.cache, self.cache_state)"),
+      "missing independent cache snapshot")
+requires("store.check_root", "lookup(root.parent) is None", "lookup(root) is None",
+         'marker_stamp(marker(root, "cache", fd=fd)) == stamp')
+check(contains(function("store.cache_snapshot"), 'marker(root, "cache", fd=fd)')
+      and not calls(function("store.cache_snapshot"), "generation"), "cache ownership marker")
+sequence("store.prepare_cache", "self.guard_write", "cache_snapshot", "self.guard_write")
+sequence("removal.cleanup_plan", "store.structure", "store.cache.iterdir")
+removal = function("removal.execute_removal")
+approval = branch(removal, "bulk and not args.yes and not confirm_removal(operation)")
+check(any(isinstance(n, ast.Return) for n in approval.body)
+      and any(isinstance(t, ast.Try) and t.lineno > approval.end_lineno
+              and contains(t.body[0], "store.guard_write()") and calls(t, "store.activate")
+              and calls(t, "release_history") for t in removal.body), "guard all approval paths before mutation")
+clear = function("removal.clear_cleanup_targets")
+check(statements(clear, "store.guard_write()", "if role is None:\n    path.unlink()\n"
+                 "else:\n    purge(store, path, role, expected)"), "guard both kinds of cleanup")
+print("R11 cache snapshots, approval and cleanup")
+
+# Distinguish the success path from exception handlers. The boundary branch must never try recovery.
+publish = function("store.publish")
+primary = next(n for n in ast.walk(publish) if isinstance(n, ast.Try)
+               and any(contains(stmt, "image.rename(prefix)") for stmt in n.body))
+check([ast.unparse(h.type) for h in primary.handlers] == ["StoreBoundary", "BaseException"],
+      "publication boundary must precede general recovery")
+rejection, recovery = primary.handlers
+check(isinstance(rejection.body[-1], ast.Raise) and not calls(rejection, "os.fchmod")
+      and not calls(rejection, "prefix.rename"), "boundary must stop publication")
+normal = ast.Module(body=primary.body, type_ignores=[])
+check(statements(normal, "check_target(image, fd)", "os.fchmod(fd, MOVABLE_ROOT)")
+      and statements(normal, "check_target(image, fd, prefix)", "image.rename(prefix)")
+      and statements(normal, "self._read_installation(prefix, build, verify=True)", "check_target(prefix, fd)",
+                     "os.fchmod(fd, SEALED_ROOT)"), "guard publication before move and after inventory")
+requires("store.check_target", "same_entry(directory(path), os.fstat(fd))", "lookup(destination) is None")
+check(contains(function("store.check_target").body[0], "self.guard_write()")
+      and statements(recovery, "check_target(prefix, fd, image)", "os.fchmod(fd, MOVABLE_ROOT)",
+                     "check_target(prefix, fd, image)", "prefix.rename(image)")
+      and statements(recovery, "raise original from violation"), "guard recovery and retain original status")
+check(statements(function("kervlo.install"), "self.store.guard_write()", "directory(prefix.parent, True, private=True)")
+      and contains(branch(function("store.scratch"), "not self.rejected"), "purge(self, path, role, expected)")
+      and contains(function("build_diagnostics.capture"), "not isinstance(error.__cause__, StoreBoundary)"),
+      "reject writes and evidence collection after boundary loss")
+print("R12 guarded publication, recovery and exception handling")
+
+requires("host_tools.embedding_abi", "stdlib in resolved.parents", "len(candidates) == 1",
+         "expected == (info.st_dev, info.st_ino)", "len(data) <= 1024 * 1024")
+requires("host_tools.literal_abi", "len(statements) == 1", "isinstance(node, ast.Assign)",
+         "len(node.targets) == 1", 'node.targets[0].id == "build_time_vars"', "isinstance(node.value, ast.Dict)",
+         "isinstance(key, ast.Constant)", "isinstance(key.value, str)", "key.value not in fields",
+         "isinstance(value, ast.Constant)", 'fields.get("VERSION") == version', "isinstance(abi, str)")
+literal = function("host_tools.literal_abi")
+check(any(isinstance(loop, ast.For) and contains(loop.iter, "zip(node.value.keys, node.value.values)")
+          and any(contains(guard, "key.value not in fields") and guard.lineno < loop.body[-1].lineno
+                  for guard in calls(loop, "require"))
+          and ast.dump(loop.body[-1]) == ast.dump(ast.parse("fields[key.value] = value.value").body[0])
+          for loop in ast.walk(literal)), "validate keys before mapping insertion")
+print("R13 one literal configuration and unique ABI evidence")
+
+keys = function("engine.autotools_key")
+check(contains(keys, 'value.partition("=")[0]')
+      and statements(branch(keys, 'name.startswith("--without-")'), 'return "--with-" + name[len("--without-"):]')
+      and statements(branch(keys, 'name.startswith("--disable-")'), 'return "--enable-" + name[len("--disable-"):]'),
+      "normalize negative options and values")
+requires("engine.validate_argument", "key not in PREFIX_OPTIONS")
+check(contains(branch(function("engine.validate_argument"), 'system == "autotools"'), "autotools_key(value)")
+      and statements(function("engine.validate_arguments"), "flag = validate_argument(recipe.system, arg)")
+      and contains(function("engine.validate_arguments"), "seen.add(flag)"), "deduplicate logical keys")
+print("R14 negative prefix reservation and feature conflicts")
+
+plan = function("test_contracts.test_plan")
+check(statements(modules["test_contracts"], 'LEVELS = ("functional", "acceptance")')
+      and contains(plan, 'groups[case["level"]].append((package, key, freeze(case), fixture, permissions))')
+      and statements(plan, "cases = tuple(case for name in LEVELS for case in groups[name])",
+                     "tools = tuple(dict.fromkeys(tool for _, _, _, fixture, _ in cases for tool in fixture.tools))",
+                     "return TestPlan(tuple(targets), level, cases, tools, tuple(exclusions))"),
+      "cases and tools must share the same stable order")
+check(not calls(plan, "sorted") and contains(plan, 'exclusions.append((package, key, "acceptance only"))')
+      and any(isinstance(n, ast.ListComp) and contains(n.generators[0].iter, "self.cases")
+              and contains(n.elt, "(g.scope, g.target, g.granted, g.expires)")
+              for n in ast.walk(function("test_contracts.selection")))
+      and contains(digest, "tests.selection()"), "ordered case permissions must reach the extended digest")
+print("R15 functional phase, acceptance phase and first-use tool order")
+
+for name in ("guard_write", "structure", "check_root", "generation", "marker"):
+    check(not any(calls(function("store." + name), f) for f in
+                  ("os.listdir", "store_snapshot", "cache_snapshot", "initialize_store")),
+          f"initialization work in per-write check: {name}")
+check(contains(function("store.store_snapshot"), "os.listdir(fd)")
+      and contains(branch(function("store.check_root"), "root not in self._roots"),
+                   "self._scope.enter_context(opened_directory(root, expected=named))")
+      and contains(function("store.locked"), "scope.callback(os.close, fd)")
+      and contains(function("store.locked"), "contextlib.ExitStack()")
+      and contains(function("store.generation"), 'marker(root, "store", fd=fd)')
+      and contains(function("store.generation"), "stream.read(64) == FORMAT")
+      and contains(function("store.marker"), "stream.read(64)"), "scoped descriptors and fresh marker reads")
+scratch = function("store.scratch_contents")
+requires("store.scratch_contents", "names == planned.keys()")
+for change in ("os.fchmod(fd, MOVABLE_ROOT)", "os.rmdir(name, dir_fd=fd)", "os.unlink(name, dir_fd=fd)"):
+    check(statements(scratch, "store.guard_write()", change), f"unguarded scratch mutation: {change}")
+check(contains(scratch, "os.listdir(fd)") and contains(function("store.guard_write"), "self.structure()"),
+      "retain payload enumeration and per-write checks")
+print("R16 scoped roots without repeated initialization scans")
