@@ -167,6 +167,11 @@ def review(sources):
           "driver targets")
     setting = ast.literal_eval(binding(audit, "LIT_SETTING"))
     example = 'set(LLVM_DEFAULT_EXTERNAL_LIT "${LLVM_INSTALL_PREFIX}/bin/llvm-lit")'
+    overrides = ('set( # other value\n LLVM_DEFAULT_EXTERNAL_LIT "/other/lit")',
+                 'set([=[LLVM_DEFAULT_EXTERNAL_LIT]=] "/other/lit")')
+    check(contains(function(audit, "check_lit"), 'source.count("LLVM_DEFAULT_EXTERNAL_LIT") == 1')
+          and all((example + "\n" + extra).count("LLVM_DEFAULT_EXTERNAL_LIT") == 2 for extra in overrides),
+          "alternate lit assignments")
     check(len(re.findall(setting, example)) == 1
           and len(re.findall(setting, example + '\nset(\n LLVM_DEFAULT_EXTERNAL_LIT "/other/lit")')) == 2
           and contains(audit, 're.finditer(LIT_SETTING, source)') and contains(audit, 'check_lit(config, self.prefix)'),
@@ -201,6 +206,7 @@ sources = {key: Path("lib", key + ".py").read_text() for key in
            ("llvm_contract", "llvm_profile", "apple_server", "engine", "adapters", "audit", "gcc_tools", "kervlo")}
 review(sources)
 controls = (
+    ("audit", 'source.count("LLVM_DEFAULT_EXTERNAL_LIT") == 1', "True", "alternate lit assignments"),
     ("audit", 'artifact(f"lib/kervlo-cxx/{linker.name}", "linker")', 'confined(linker, image)', "linker subject"),
     ("audit", "re.finditer(LIT_SETTING, source)", "re.finditer(LIT_SETTING, source.splitlines()[0])", "multiline override"),
     ("audit", 'omp.parent == image / "lib"', 'omp.parent == image / "lib/kervlo-cxx"', "OpenMP provider"),

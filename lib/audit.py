@@ -145,6 +145,9 @@ LIT_SETTING = r'(?im)^[ \t]*set\s*\(\s*"?LLVM_DEFAULT_EXTERNAL_LIT\b'
 
 def check_lit(config, prefix):
     source = config.read_text()
+    # This is a fixed generator output, not a general CMake interpreter. Reject
+    # alternate spellings (including bracket arguments) before matching the line.
+    require(source.count("LLVM_DEFAULT_EXTERNAL_LIT") == 1, f"ambiguous lit setting in {config}")
     settings = list(re.finditer(LIT_SETTING, source))
     require(len(settings) == 1, f"expected one LLVM_DEFAULT_EXTERNAL_LIT in {config}")
     line = source[settings[0].start():].splitlines()[0].strip()
