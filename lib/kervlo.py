@@ -18,6 +18,7 @@ import stat
 import subprocess
 import sysconfig
 import tarfile
+import time
 from pathlib import Path
 
 from apple_server import select_server
@@ -392,50 +393,81 @@ def external_inputs(name, package, host):
     return embed, capture_runtime(name, package, host, embed), headers
 
 
-def spawn(command, environment, work):
-    child = None
+def worker_state(child):
+    """Inspect a still-pinned session without consuming its exit status."""
+    require(child.returncode is None, "worker already reaped")
+    table = subprocess.check_output([system_tool("ps"), "-ax", "-o", "pid=,ppid=,pgid=,stat="],
+                                    env={"LC_ALL": "C", "PATH": SYSTEM_PATH}, timeout=2)
+    leader = None
+    others = False
+    for row in table.splitlines():
+        pid, parent, group, state = row.split()
+        if int(pid) == child.pid:
+            require(int(parent) == os.getpid() and int(group) == child.pid, "worker ownership lost")
+            leader = state.startswith(b"Z")
+        elif int(group) == child.pid and not state.startswith(b"Z"):
+            others = True
+    require(leader is not None, "worker leader missing from process snapshot")
+    return leader, others
+
+
+def drain_worker(child):
+    # No other waiter. Even an exited session leader reserves the group ID
+    # until the final wait, including on systems without WNOWAIT.
+    for action, grace in ((signal.SIGTERM, 10), (signal.SIGKILL, 2)):
+        if worker_state(child) == (True, False):
+            return
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(child.pid, action)
+        until = time.monotonic() + grace
+        while time.monotonic() < until:
+            if worker_state(child) == (True, False):
+                return
+            time.sleep(.05)
+    raise RuntimeError("live worker group after escalation")
+
+
+def spawn(command, environment, work, store):
     deferred = False
 
     def defer_interruption(_signum, _frame):
         nonlocal deferred
         deferred = True
 
-    # Keep the worker handle if a signal arrives while the isolated session starts.
     with contextlib.ExitStack() as handlers:
-        previous = {}
         for signum in (signal.SIGINT, signal.SIGTERM):
-            previous[signum] = signal.signal(signum, defer_interruption)
-            handlers.callback(signal.signal, signum, previous[signum])
+            previous = signal.signal(signum, defer_interruption)
+            handlers.callback(signal.signal, signum, previous)
+        require(signal.getsignal(signal.SIGCHLD) == signal.SIG_DFL, "cannot pin worker leader")
+        child = subprocess.Popen(command, env=environment, cwd=work, start_new_session=True)
+        exited = False
         try:
-            child = subprocess.Popen(command, env=environment, cwd=work, start_new_session=True)
-            for signum, handler in previous.items():
-                signal.signal(signum, handler)
+            if hasattr(os, "waitid") and hasattr(os, "WNOWAIT"):
+                while not deferred:
+                    if os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT):
+                        exited = True
+                        break
+                    time.sleep(.05)
+            else:
+                while not deferred:
+                    if worker_state(child)[0]:
+                        exited = True
+                        break
+                    time.sleep(.2)
+            drain_worker(child)
+            status = child.wait(timeout=2)
+        except BaseException as error:
+            store.reject()
+            print(f"kervlo: worker cleanup unconfirmed, retaining scratch: {error}", file=sys.stderr)
             if deferred:
-                raise KeyboardInterrupt
-            status = child.wait()
-        except BaseException:
-            for signum in previous:
-                signal.signal(signum, defer_interruption)
-            if child is not None:
-                with contextlib.suppress(ProcessLookupError):
-                    os.killpg(child.pid, signal.SIGTERM)
-                try:
-                    child.wait(timeout=10)
-                except subprocess.TimeoutExpired:
-                    with contextlib.suppress(ProcessLookupError):
-                        os.killpg(child.pid, signal.SIGKILL)
-                    try:
-                        child.wait(timeout=2)
-                    except subprocess.TimeoutExpired:
-                        print("kervlo: worker did not exit after escalation; cleanup may be incomplete",
-                              file=sys.stderr)
-                with contextlib.suppress(ProcessLookupError):
-                    os.killpg(child.pid, signal.SIGKILL)
+                raise KeyboardInterrupt from error
+            if exited and (status := child.wait(timeout=2)):
+                raise subprocess.CalledProcessError(status, command) from error
             raise
-    if status:
-        with contextlib.suppress(ProcessLookupError):
-            os.killpg(child.pid, signal.SIGTERM)
-        raise subprocess.CalledProcessError(status, command)
+        if deferred:
+            raise KeyboardInterrupt
+        if status:
+            raise subprocess.CalledProcessError(status, command)
 
 
 class Progress:
@@ -1011,7 +1043,7 @@ class Builder:
             before_command(context, command)
             environment = {**context.environment, **dict(command.environment)}
             self.failure.checkpoint(command.operation, location, environment)
-            spawn(command.argv, environment, command.cwd)
+            spawn(command.argv, environment, command.cwd, self.store)
         self.progress.step(f"{label}/postprocess {context.paths.image}")
         self.check_inputs()
         self.check_development_inputs(context.identity.record())
@@ -1873,6 +1905,11 @@ def operate(args, home, host):
         if command == "verify":
             return verify_selection(store, args, host, present)
         if command == "list":
+            for name, item in recipes.items():
+                status = item.get("disabled", "available")
+                print(f"recipe\t{name}\t{item['version']}\t{status}")
+            if not present:
+                return 0
             list_status = 0
             try:
                 selected = active_builds(store, store.active())
@@ -1880,9 +1917,6 @@ def operate(args, home, host):
                 print(f"kervlo: {error}", file=sys.stderr)
                 selected = {}
                 list_status = 1
-            for name, item in recipes.items():
-                status = item.get("disabled", "available")
-                print(f"recipe\t{name}\t{item['version']}\t{status}")
             for build, _ in store.builds():
                 print("\t".join(["active" if selected.get(build[0]) == build else "installed", *build]))
             return list_status

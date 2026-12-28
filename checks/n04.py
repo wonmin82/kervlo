@@ -213,7 +213,15 @@ sequence("test_runner", "log", "self.validate_directories()", "self.directories[
 sequence("test_runner", "check_log", "self.validate_directories()", "self.directories[package]", "regular_file(")
 sequence("kervlo", "build", "inspect_build(", "self.store.publish(")
 sequence("kervlo", "verify_builds", "store.record(", "inspect_build(")
+sequence("kervlo", "operate", "recipes.items()", "if not present:", "return 0", "store.active()", "store.builds()")
+sequence("kervlo", "spawn", "start_new_session=True", "os.WNOWAIT", "drain_worker(child)", "child.wait(",
+         "store.reject()", "CalledProcessError(status, command)")
+sequence("kervlo", "drain_worker", "signal.SIGTERM", "signal.SIGKILL", "worker_state(child)", "os.killpg(",
+         "worker_state(child)", "raise RuntimeError")
 controls = [
+    ("kervlo", "worker_state", "int(parent) == os.getpid() and int(group) == child.pid"),
+    ("kervlo", "drain_worker", "worker_state(child) == (True, False)"),
+    ("kervlo", "spawn", "store.reject()"),
     ("kervlo", "inspect_build", "artifact_contract(audit.package, declared, audit.os, audit.arch, audit.policy.llvm)"),
     ("kervlo", "inspect_build", "checked(confined(path, image), stat.S_ISREG)"),
     ("kervlo", "inspect_build", "relative in contract['optional'] and not exists(path)"),
