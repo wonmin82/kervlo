@@ -2,7 +2,7 @@
 
 ## Scope and reproduction
 
-The current static observations refer to implementation and checks commit 638c1e4853dd0fcade97f8352ddc928e350001e1, tree 59d2f4888fb3e24e469c64960a260752c7ede10e. Resolve the report-bearing revision and its tree with `git log -1 --format='%H %T'`. Only documentation follows the reviewed implementation. See the [source matrix](n01-baseline.md) for the base and platform deltas. Reviewed #10 (open, zero comments), #9 and its English design, especially comments 8127428478, 8127430973, 8127431521, 8127432127 and 8127432602.
+The current static observations refer to implementation and checks commit 7992b1ccce8642a87a3e51e00709e118dd3557c8, tree a78da25404dd4ab19f45418ccfe1816de97e8660. Resolve the report-bearing revision and its tree with `git log -1 --format='%H %T'`. Only documentation follows the reviewed implementation. See the [source matrix](n01-baseline.md) for the base and platform deltas. Reviewed #10 (open, zero comments), #9 and its English design, especially comments 8127428478, 8127430973, 8127431521, 8127432127 and 8127432602.
 
 This report is the static review log for every row. Local checker host Linux x86_64, Python 3.12.14, ShellCheck 0.11.0. Source targets throughout are macOS arm64/x86_64 and glibc Linux arm64/x86_64. No target executed. Commands from the checkout root follow.
 
@@ -27,7 +27,7 @@ python3 -I -S -B checks/n01.py
 git diff --check
 git diff --cached --check
 git diff --check 94a6654aeff01f17f97f8fc121115badf8df7c9b HEAD
-git diff --check e891f591af41f3236227f224f311e5547281b73c HEAD
+git diff --check 1a48941d792939b720c1202991aa17a33caf55dd HEAD
 git status --short
 ```
 
@@ -154,6 +154,40 @@ On the normal full 26-package path the previous doctor constructed a planning Re
 **Local S results.** The reproduction block above ran on Linux x86_64 (`uname -sm`). GNU Bash 5.2.37(1)-release (`/bin/bash --version`) and ShellCheck 0.11.0 (`shellcheck --version`) passed on 28 tracked scripts each. Python 3.12.14 (`python3 -I -S -B --version`) parsed 15 tracked files using the 3.9 grammar. PASS for all 24 review groups, 14 module import declaration checks, 16 tracked engine inputs, catalog counts 26/10/17/30/2 and Git whitespace checks. No local S result was FAIL, UNAVAILABLE or INTERRUPTED. Hosted CI remains NOT_RUN under main-only filters.
 
 **Runtime limits.** AGENTS.md section 4 leaves all 16 F criteria for #15 and 11 N criteria for #16 NOT_RUN. On macOS and glibc Linux, ARM64 and x86-64, verify real signal handling, CLI status, hard links, filesystem timestamp granularity, marker swaps, doctor output, synthetic log leakage checks and both checksum failures. Static inspection cannot establish signal timing, recovery from SIGKILL or power loss, or detect every change between checks. Preserve uncertain entries as described in the [cache guidance](usage.md#download-cache-interruptions). No product imports, signal injection, transfers, fixtures, builds or benchmarks were run.
+
+## PR 18 revalidation and transfer review
+
+R25–R30 are PR review numbers. The fetched head `codex/10-shared-engine` was `1a48941d792939b720c1202991aa17a33caf55dd` (tree `adf6e8b919ee39daa64f1eaff77dd23f9417ec99`). The base `codex/9-declarative-recipes` was `94a6654aeff01f17f97f8fc121115badf8df7c9b` (tree `0141d09d4e7cd830990a5bbc64998c74cc2356f8`). Both matched the review. No intervening commit, GitHub review or PR comment was present. Checked #10 and the English contracts in #9 comments 8127430973, 8127431521 and 8127432602.
+
+Implementation and checks commit `7992b1ccce8642a87a3e51e00709e118dd3557c8`, tree `a78da25404dd4ab19f45418ccfe1816de97e8660`. The PR records the final documentation commit and tree. Review with `git diff 94a6654aeff01f17f97f8fc121115badf8df7c9b HEAD` and `git diff 1a48941d792939b720c1202991aa17a33caf55dd HEAD`. The 17 primary AC observations and R01–R24 history above remain applicable. Other AC references provide context only.
+
+| Review and related AC | S evidence and result | #15 isolated scenarios, all NOT_RUN |
+|---|---|---|
+| R28 · 43509fa · AC20/33/34 | PASS. lib/kervlo.py Progress.common clears current, build and outcome. Builder.execute checks before the next build announcement and installation handler. update_packages separates the last input and structure checks before activation. lib/build_diagnostics.py FailureDiagnostics.step drops search roots with other build context. save uses the current phase and build. | Fail before the first build, between completed A and pending B, after the last build and on reuse alone. Expect input_revalidation or store_revalidation, no failed build, no new blocked dependency, no pending state probe and no activation. Preserve completed and reused results. Contrast B setup, command and publication failures. Compare console, metadata and child summary, including interrupt 130 and no evidence writes after boundary rejection. |
+| R29 · cf371c5 · AC26/29 | PASS. lib/store.py public_paths compares both valid snapshots and public_snapshot inside one three-attempt loop. check_public_generation compares both marker stamps on the same device and inode. Marker failures propagate through boundary. ExitStack owns the descriptors. lib/kervlo.py main builds shellenv output before writing. | Let a safe .local appear without a store and stabilize. Also remove or replace valid directories, switch profiles and exhaust all three attempts. Expect success when stable or status 1 with no stdout and retry guidance on exhaustion. Corrupt or replace markers on the same root, change ownership or permissions, use a malformed link or inject stable I/O failure. Require immediate refusal. Check FD release, no writes, locks or probes. |
+| R26 · 2a14c39 · AC09/20 | PASS. lib/source.py metadata and archive share transfer. Only curl stderr goes to DEVNULL. The safe CalledProcessError carries the actual status. A launch exception is discarded before reporting. Traced check_updates, Builder.install, Progress.report_failure, child log mirroring and FailureDiagnostics.save. R18 still uses the store stream only on a miss. R23 still checks URL syntax. | Use synthetic queries for good and failing upstream and archive transfers. Include a child echoing a synthetic value to stderr, startup failure and user cancellation. Inspect argv, status, console, exception text and chain, raw logs and diagnostics. Expect unchanged query delivery and no identifier in errors. Distinguish curl status from CLI failure and 130. Check zero transfers on hits, mismatch refusal, cleanup, check continuation and size and decoding limits. |
+| R30 · ed8144a · AC11/22/33 | PASS. lib/engine.py BuildIdentity.capture derives string and tuple pins from the same input as the payload and ID. record still decodes a fresh copy. lib/kervlo.py check_inputs reads all ordered pins, hashes live files and creates a new R10 tool cache per call. update_packages reads planned exports once per root. | Compare IDs and independent record copies. Change a recipe, patch, tool alias or target between checks and verify rejection. Cover stage preparation, commands, development inputs, external runtimes, OpenSSL selection, publication and activation. Check ordered reuse and public export selection. |
+| R25 · 7992b1c · AC09/20 | PASS. checks/n01.py check_hit requires the sole read-only download_stream binding and exact verification before yielding. check_stream checks the primary rethrow. check_publication separately traces the R20 ExitStack, transfer verification, link, cleanup and finalization. | Preserve and reject an invalid existing cache file without retransmission or deletion. Reject a bad new transfer before publication. Confirm original error status on cleanup failure and no repeated unlink after successful publication. |
+| R27 · 7992b1c · AC09/36 | PASS. checks/n01.py executable_body skips only a leading docstring. check_verification validates shapes and bindings before tracing the open-stream digest, two raises and sole successful return. expect_rejection compares exact reasons. | Checker contrasts are static. Runtime observations for the two checksum paths remain with R25. |
+
+### Checker controls and source counts
+
+`python3 -I -S -B checks/n01.py` accepted the original source and a leading documentation string. It rejected 13 in-memory AST variants for the expected reasons. Five exercise an extra suppressing context, a wrapped context, a different stream binding, a swallowed primary error and missing pre-link verification. Eight exercise an early return, omitted comparison, missing digest binding, missing rewind, each of two missing raises, an extra executable statement and a second string expression. Only the checker's exact SystemExit reason satisfies a negative case. Product files and functions are never executed by these controls. These checks support specific AST structures and require review when the implementation changes.
+
+For the same successful all-new single-request assumptions before and after R30, count one pre-build, one stage setup and one pre-publication check per package, one per engine command and one final check. The tmux closure is seven packages including tmux, pkgconf, libevent, ncurses, utf8proc, cmake and openssl. Each emits three commands. The full catalog has eleven single-command workers, two single-command file installs, one two-command Ninja bootstrap and twelve three-command builds. See packages/*.sh declarations, engine.WORKERS, adapters.commands and files, Builder.execute, build, run_stage and update_packages.
+
+| Selection | check_inputs calls before and after | JSON restores inside check_inputs before | After |
+|---|---:|---:|---:|
+| tmux closure | 7 × 3 + 21 + 1 = 43 | 43 × 7 = 301 | 0 |
+| Full catalog | 26 × 3 + 51 + 1 = 130 | 130 × 26 = 3,380 | 0 |
+
+These are source counts. Other consumers still obtain independent records. No elapsed time or speedup was measured. Store generation, schema 2, identity 4, serialization, source pins, dependencies, resource policy and test order are unchanged. Engine fingerprints reflect source edits.
+
+### Local verification and limits
+
+The reproduction block above gives the exact commands. Linux x86_64 (`uname -sm`), GNU Bash 5.2.37(1)-release (`/bin/bash --version`), ShellCheck 0.11.0 (`shellcheck --version`) and Python 3.12.14 (`python3 -I -S -B --version`). The initial checker draft had a FAIL result for an incorrectly escaped newline. The corrected draft passed before commit. Final S results PASS for 28 Bash syntax and ShellCheck inputs each, 15 isolated Python 3.9 grammar parses, 30 review groups, 14 module declaration checks, 16 tracked engine paths, the 26/10/17/30/2 catalog comparison and Git whitespace checks. No final local FAIL, UNAVAILABLE or INTERRUPTED result. Hosted CI NOT_RUN under main-only filters.
+
+AGENTS.md section 4 leaves #15's 16 F criteria and #16's 11 N criteria NOT_RUN. Repeat applicable scenarios on native macOS and glibc Linux, ARM64 and x86-64, including process status, descriptor cleanup, signal and filesystem races, tool changes and CLI and diagnostic agreement. No product imports, CLI runs, transfers, builds, real store access, signal injection or benchmarks. Source review cannot prove race freedom or confidentiality outside error reporting. Valid URLs remain visible in process arguments and recorded source identities.
 
 ## Remaining branches
 
