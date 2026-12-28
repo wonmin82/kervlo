@@ -296,7 +296,41 @@ INPUTS = {
 }
 
 
+# Reviewed against Git's curl-config version and shared link contract.
+DEPENDENCY_VERSIONS = {"git": {"libcurl": "8.24.0"}}
+
+SHARED_LIBRARIES = {
+    "expat": "expat", "libevent": "event", "libffi": "ffi", "pcre2": "pcre2-8",
+    "utf8proc": "utf8proc", "libssh2": "ssh2", "glib": "glib-2.0", "libcurl": "curl",
+}
+
+
+# Options which determine the promised private installation outputs.
+OUTPUT_DEFINES = {
+    "expat": {"EXPAT_SHARED_LIBS": True},
+    "utf8proc": {"BUILD_SHARED_LIBS": True},
+    "zstd": {"ZSTD_BUILD_STATIC": True, "ZSTD_BUILD_SHARED": False},
+}
+STATIC_LIBRARIES = ("ncurses", "zlib", "pkgconf")
+
+
+def validate_outputs(name, build):
+    defines = build.get("defines", {})
+    for option, expected in OUTPUT_DEFINES.get(name, {}).items():
+        require(defines.get(option) is expected, f"build.defines.{option}: required value is {expected}")
+    configure = build.get("configure", {})
+    disabled = configure.get("disable", ())
+    if name in SHARED_LIBRARIES:
+        require("shared" not in disabled and "shared" not in configure.get("without", ())
+                and defines.get("BUILD_SHARED_LIBS", True) is True,
+                "build: required shared library disabled")
+    if name in STATIC_LIBRARIES:
+        require("static" not in disabled and "shared" not in configure.get("enable", ()),
+                "build: incompatible with static library policy")
+
+
 def validate_inputs(name, config):
+    validate_outputs(name, config["build"])
     deps = config["dependencies"]
     for role, names in INPUTS.get(name, {}).items():
         for item in names:

@@ -11,7 +11,7 @@ from types import MappingProxyType
 
 from engine import OPENSSL_TARGETS
 from test_contracts import EXAMPLE, FIXTURES
-from recipe import TARGETS, decode, effective_plan
+from recipe import DEPENDENCY_VERSIONS, SHARED_LIBRARIES, TARGETS, decode, effective_plan
 from store import NAME, claim_exports, export_destinations, matches, require
 
 
@@ -91,7 +91,7 @@ class Catalog:
         return self.recipes[name]
 
     def recheck(self, nodes=None):
-        current = Catalog(self.root)
+        current = Catalog(self.root, example=self.registry is EXAMPLE)
         require(current.entries == self.entries, "catalog inventory changed")
         if nodes is not None:
             selected = tuple(nodes)
@@ -158,14 +158,14 @@ def resolve(catalog, target, roots, *, validate=False, extra_target=""):
             return True
         active.append(name)
         valid = True
+        pins = DEPENDENCY_VERSIONS.get(name, {})
         for field in ("build", "runtime"):
             for i, dependency in enumerate(declaration[field]):
                 location = declaration["dependency_locations"][field][i]
                 if not visit(dependency, f"{name}.{location}"):
                     valid = False
-                elif name == "git" and dependency == "libcurl" and (
-                        nodes[dependency].recipe.declaration["version"] != "8.24.0"):
-                    errors.append(f"{where}: {location} needs libcurl 8.24.0 for the curl-config contract")
+                elif dependency in pins and nodes[dependency].recipe.declaration["version"] != pins[dependency]:
+                    errors.append(f"{where}: {location} needs {dependency} {pins[dependency]}")
                     valid = False
         for location, case in zip(declaration["test_locations"], declaration["tests"], strict=True):
             for i, tool in enumerate(case.get("tools", ())):
@@ -214,10 +214,6 @@ PRIVATE_OUTPUTS = {
     "openssl": ("lib/libssl.a", "lib/libcrypto.a"), "zlib": ("lib/libz.a",),
     "zstd": ("lib/libzstd.a",), "repo": ("libexec/android-repo/repo",),
 }
-SHARED_LIBRARIES = {
-    "expat": "expat", "libevent": "event", "libffi": "ffi", "pcre2": "pcre2-8",
-    "utf8proc": "utf8proc", "libssh2": "ssh2", "glib": "glib-2.0", "libcurl": "curl",
-}
 
 
 def artifacts(node):
@@ -233,11 +229,18 @@ def artifacts(node):
         required.append(f"lib/lib{SHARED_LIBRARIES[name]}.{suffix}")
     if node.recipe.profile == "llvm-bootstrap":
         required.extend((f"lib/libomp.{suffix}", "lib/clang/23/include/omp.h", "include/kervlo-cxx/v1/vector",
-                         "lib/cmake/llvm/LLVMConfig.cmake",
+                         "lib/cmake/llvm/LLVMConfig.cmake", "share/kervlo/libcxx.cfg",
+                         f"lib/kervlo-cxx/libc++.{suffix}",
                          "lib/kervlo-cxx/libc++.1.dylib" if mac else "lib/kervlo-cxx/libc++.so.1"))
         optional.append("bin/llvm-lit")
         if mac:
             optional.append("bin/lldb-server")
+        else:
+            machine = "aarch64" if node.platform["arch"] == "arm64" else "x86_64"
+            required.extend(f"lib/clang/23/lib/linux/clang_rt.{obj}-{machine}.o" for obj in ("crtbegin", "crtend"))
+            required.append(f"bin/{machine}-unknown-linux-gnu.cfg")
+            if machine == "x86_64":
+                required.append("bin/x86_64-pc-linux-gnu.cfg")
     return {"required": required, "optional": optional}
 
 

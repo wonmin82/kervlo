@@ -260,7 +260,12 @@ includes("planner", "raw_recipe", 'names == [name + ".toml"]')
 includes("planner", "load", "decode(raw, self.registry)", "sha256(raw).hexdigest()")
 includes("planner", "visit", 'declaration["dependency_locations"][field][i]',
          'case.get("tools", ())', 'name in active', 'direct and validate')
-includes("planner", "visit", 'nodes[dependency].recipe.declaration["version"] != "8.24.0"')
+includes("planner", "visit", "DEPENDENCY_VERSIONS.get(name, {})",
+         'dependency in pins and nodes[dependency].recipe.declaration["version"] != pins[dependency]')
+visit, = (node for node in ast.walk(tree("planner")) if isinstance(node, ast.FunctionDef) and node.name == "visit")
+check(not any(isinstance(node, ast.Constant) and node.value in ("git", "libcurl", "8.24.0")
+              for node in ast.walk(visit)), "R11 package-specific visitor branch")
+check(literal("recipe", "DEPENDENCY_VERSIONS")["git"]["libcurl"] == "8.24.0", "R11 dependency version policy")
 includes("planner", "add", 'data["build"] + data["runtime"]')
 includes("planner", "resolve", "ordered(roots)", "ordered(tools)", "name in active", "name in completed")
 includes("planner", "describe", '{"if_directory": "/etc/pki/tls", "otherwise": "/etc/ssl"}')
@@ -282,7 +287,8 @@ check("actual[key] = location" in ast.unparse(loops[0]) and "validate_case" not 
       and "validate_case(package, case, registry)" in ast.unparse(loops[1]), "R02 duplicate ids first")
 includes("recipe", "structure", "key not in seen", "positions[i]", "seen.get(key)")
 includes("recipe", "compose", "array_sources((('', data), *layers))")
-includes("planner", "recheck", "current.source_inputs(selected) == self.source_inputs(selected)")
+includes("planner", "recheck", "Catalog(self.root, example=self.registry is EXAMPLE)",
+         "current.source_inputs(selected) == self.source_inputs(selected)")
 includes("planner", "source_inputs", "sha256(self.raw_recipe(name)).hexdigest()")
 check("self.load(name)[1]" not in Path("lib/planner.py").read_text(), "R04 unrelated patch reads")
 for path in ("lib/recipe.py", "lib/planner.py", "checks/toml_versions.py"):
@@ -297,6 +303,16 @@ includes("planner", "describe", "options.update(node.options)", "artifacts(node)
 includes("recipe", "decode", '"use_system_debugserver" in data.get("platform", {}).get("macos", {}).get("build", {}).get("options", {})')
 includes("planner", "artifacts", 'optional.append("bin/llvm-lit")', '"lib/clang/23/include/omp.h"',
          'f"lib/libomp.{suffix}"', 'PRIVATE_OUTPUTS.get(name, ())')
+includes("planner", "artifacts", '"share/kervlo/libcxx.cfg"', 'f"lib/kervlo-cxx/libc++.{suffix}"',
+         'f"lib/clang/23/lib/linux/clang_rt.{obj}-{machine}.o"', '("crtbegin", "crtend")',
+         'f"bin/{machine}-unknown-linux-gnu.cfg"', 'machine == "x86_64"', '"bin/x86_64-pc-linux-gnu.cfg"')
+includes("recipe", "validate_inputs", 'validate_outputs(name, config["build"])')
+includes("recipe", "validate_outputs", "OUTPUT_DEFINES.get(name, {}).items()", "defines.get(option) is expected",
+         '"shared" not in disabled', '"shared" not in configure.get("without", ())', '"static" not in disabled')
+outputs = literal("recipe", "OUTPUT_DEFINES")
+check(outputs["expat"]["EXPAT_SHARED_LIBS"] is True and outputs["utf8proc"]["BUILD_SHARED_LIBS"] is True
+      and outputs["zstd"]["ZSTD_BUILD_STATIC"] is True and outputs["zstd"]["ZSTD_BUILD_SHARED"] is False,
+      "R10 conflicting artifact flags")
 for module in ("planner", "recipe"):
     for node in ast.walk(tree(module)):
         if isinstance(node, ast.Call):
