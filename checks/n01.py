@@ -14,7 +14,7 @@ def check(condition, reason):
 
 def body(module, function):
     source = Path("lib", module + ".py").read_bytes()
-    tree = ast.parse(source, feature_version=(3, 9))
+    tree = ast.parse(source, feature_version=(3, 11))
     node = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == function)
     return ast.get_source_segment(source.decode(), node)
 
@@ -82,7 +82,7 @@ for raw in filter(None, tracked):
 print("tracked engine files", len(tracked) - 1)
 
 # Validate imports by inspecting declarations, without evaluating any module.
-modules = {p.stem: ast.parse(p.read_bytes(), feature_version=(3, 9)) for p in Path("lib").glob("*.py")}
+modules = {p.stem: ast.parse(p.read_bytes(), feature_version=(3, 11)) for p in Path("lib").glob("*.py")}
 for name, module in modules.items():
     for node in ast.walk(module):
         if isinstance(node, ast.ImportFrom) and node.module in modules:
@@ -103,7 +103,7 @@ def function(name):
 
 
 def expression(text):
-    return ast.dump(ast.parse(text, mode="eval", feature_version=(3, 9)).body)
+    return ast.dump(ast.parse(text, mode="eval", feature_version=(3, 11)).body)
 
 
 def contains(node, text):
@@ -247,7 +247,7 @@ print("R10 digest reuse and per-reference validation")
 
 def statements(node, *expected):
     """Match adjacent statements in the same block, including their exact argument expressions."""
-    pattern = [ast.dump(ast.parse(item, feature_version=(3, 9)).body[0]) for item in expected]
+    pattern = [ast.dump(ast.parse(item, feature_version=(3, 11)).body[0]) for item in expected]
     for section in ast.walk(node):
         for _, block in ast.iter_fields(section):
             if isinstance(block, list) and block and isinstance(block[0], ast.stmt):
@@ -427,7 +427,7 @@ def assigned(node, reason):
 
 
 def matches_block(nodes, *lines):
-    expected = ast.parse("\n".join(lines), feature_version=(3, 9)).body
+    expected = ast.parse("\n".join(lines), feature_version=(3, 11)).body
     return len(nodes) == len(expected) and all(ast.dump(a) == ast.dump(b) for a, b in zip(nodes, expected))
 
 

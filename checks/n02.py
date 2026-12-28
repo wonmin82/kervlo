@@ -11,7 +11,7 @@ def check(ok, label):
 
 
 def syntax(source):
-    return ast.parse(source, feature_version=(3, 9))
+    return ast.parse(source, feature_version=(3, 11))
 
 
 def structure(node):
