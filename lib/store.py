@@ -13,7 +13,7 @@ import tempfile
 import uuid
 from pathlib import Path
 
-from source import digest, https, valid_input_path
+from source import digest, https, stream_digest, valid_input_path
 
 
 NAME = re.compile(r"[a-z][a-z0-9-]{0,47}\Z")
@@ -831,12 +831,33 @@ def store_snapshot(parent, *, create=False, allow_empty=False, expected=None):
                 return (parent_id, observed_entry(info), stamp)
 
 
+@contextlib.contextmanager
+def download_stream(handle, path, mode):
+    """Close the unbuffered descriptor even on setup failure, preserving any transfer exception."""
+    original = None
+    try:
+        with os.fdopen(handle, mode, buffering=0, closefd=False) as stream:
+            yield stream
+    except BaseException as error:
+        original = error
+        raise
+    finally:
+        try:
+            os.close(handle)
+        except (OSError, KeyboardInterrupt) as problem:
+            if original is None:
+                raise
+            with contextlib.suppress(OSError, KeyboardInterrupt):
+                print(f"could not close download {path}: {problem}", file=sys.stderr)
+
+
 class Store:
     def __init__(self, home, *, create=False, cache=False, expected=None):
         self.home = home
         self._held = None
         self._scope = None
         self._roots = {}
+        self._downloads = None
         self.rejected = False
         self.root = home / ".local" / "kervlo"
         self.snapshot = store_snapshot(self.root.parent, create=create, expected=expected)
@@ -853,6 +874,121 @@ class Store:
         self.cache_state = cache_snapshot(root, create=True)
         self.cache = root
         self.guard_write()
+        work = root / "work"
+        directory(work, True, private=True)
+        writable_directory(work)
+        # Pin downloads once, before any package starts. The lock scope owns the descriptor.
+        path = root / "downloads"
+        self.guard_write()
+        initial = directory(path, True, private=True)
+        require(same_entry(initial, writable_directory(path)), f"cache directory changed: {path}")
+        fd = self._scope.enter_context(opened_directory(path, parent_fd=self._roots[root], expected=initial))
+        self._downloads = (fd, initial)
+        self.guard_write()
+
+    @contextlib.contextmanager
+    def download_boundary(self, path):
+        try:
+            with boundary(path):
+                self.guard_write()
+                yield
+        except StoreBoundary:
+            self.reject()
+            raise
+
+    def check_download(self, path, stream, expected, *, stable=False):
+        """Allow a transfer to change size and timestamps, never the selected file or its access policy."""
+        with self.download_boundary(path):
+            fd, _ = self._downloads
+            current = entry_policy(path, os.fstat(stream.fileno()), stat.S_ISREG, private=True)
+            named = checked(path, stat.S_ISREG, private=True, fd=fd)
+            require(same_entry(expected, current) and same_entry(current, named),
+                    f"download file replaced: {path}")
+            if stable:
+                require(current.st_size == expected.st_size and current.st_mtime_ns == expected.st_mtime_ns
+                        and current.st_ctime_ns == expected.st_ctime_ns, f"download changed during hashing: {path}")
+            return current
+
+    def verify_download(self, path, stream, expected, checksum):
+        before = self.check_download(path, stream, expected)
+        stream.seek(0)
+        actual = stream_digest(stream)
+        verified = self.check_download(path, stream, before, stable=True)
+        if actual != checksum:
+            if path.name == checksum:
+                raise ValueError(f"cache checksum mismatch: {path}. Run kervlo clean and retry.")
+            raise ValueError(f"download checksum mismatch: {path}")
+        return verified
+
+    def finish_download(self, temporary, target, stream, verified):
+        # link() cannot clobber a competing destination. The only allowed transient pair
+        # consists of exactly these two names for the still-open, verified private file.
+        fd, _ = self._downloads
+        with self.download_boundary(target):
+            current = os.fstat(stream.fileno())
+            require(same_entry(verified, current) and current.st_nlink == 2
+                    and current.st_size == verified.st_size and current.st_mtime_ns == verified.st_mtime_ns,
+                    f"download changed during publication: {target}")
+            for path in (target, temporary):
+                named = lookup(path, fd)
+                require(named is not None and named.st_nlink == 2 and same_entry(current, named),
+                        f"download link changed: {path}")
+            os.unlink(temporary.name, dir_fd=fd)
+        self.check_download(target, stream, verified)
+
+    @contextlib.contextmanager
+    def download(self, checksum):
+        """Yield a verified hit or an exclusive transfer stream. Never re-adopt a temporary name."""
+        token(ID, checksum, "source digest")
+        self.guard_write()
+        require(self._downloads is not None, "downloads were not prepared under this lock")
+        fd, _ = self._downloads
+        target = self.cache / "downloads" / checksum
+        flags = os.O_NOFOLLOW | os.O_NONBLOCK
+        if lookup(target, fd) is not None:
+            with self.download_boundary(target):
+                expected = checked(target, stat.S_ISREG, private=True, fd=fd)
+                handle = os.open(target.name, os.O_RDONLY | flags, dir_fd=fd)
+            with download_stream(handle, target, "rb") as stream:
+                self.verify_download(target, stream, expected, checksum)
+            yield target, None
+            return
+
+        temporary = target.with_name(".part-" + uuid.uuid4().hex[:8])
+        self.guard_write()
+        handle = os.open(temporary.name, os.O_RDWR | os.O_CREAT | os.O_EXCL | flags, 0o600, dir_fd=fd)
+        with download_stream(handle, temporary, "r+b") as stream:
+            with self.download_boundary(temporary):
+                initial = os.fstat(handle)
+            try:
+                self.check_download(temporary, stream, initial)
+                yield target, stream
+                verified = self.verify_download(temporary, stream, initial, checksum)
+                self.check_download(temporary, stream, verified, stable=True)
+                os.link(temporary.name, target.name, src_dir_fd=fd, dst_dir_fd=fd, follow_symlinks=False)
+            except StoreBoundary:
+                with contextlib.suppress(OSError, KeyboardInterrupt):
+                    print(f"download stopped, last temporary path {temporary}, state unknown", file=sys.stderr)
+                raise
+            except BaseException as original:
+                try:
+                    self.check_download(temporary, stream, initial)
+                    os.unlink(temporary.name, dir_fd=fd)
+                except StoreBoundary as violation:
+                    with contextlib.suppress(OSError, KeyboardInterrupt):
+                        print(f"download cleanup stopped at {temporary}: {violation}", file=sys.stderr)
+                    raise original from violation
+                except (OSError, KeyboardInterrupt) as problem:
+                    with contextlib.suppress(OSError, KeyboardInterrupt):
+                        print(f"could not clean download {temporary}: {problem}", file=sys.stderr)
+                raise
+            # No failure cleanup or retry may touch the temporary name after publication.
+            try:
+                self.finish_download(temporary, target, stream, verified)
+            except (StoreBoundary, KeyboardInterrupt):
+                with contextlib.suppress(OSError, KeyboardInterrupt):
+                    print(f"download publication interrupted, inspect {temporary} and {target}", file=sys.stderr)
+                raise
 
     def check_root(self, root, snapshot):
         """Reuse a directory descriptor only within locked(). Re-read named entries and marker bytes."""
@@ -892,6 +1028,11 @@ class Store:
                 self.check_root(self.root, self.snapshot)
                 if self.cache is not None:
                     self.check_root(self.cache, self.cache_state)
+                if self._downloads is not None:
+                    downloads_fd, pinned = self._downloads
+                    named = directory(self.cache / "downloads", private=True)
+                    require(same_entry(pinned, named) and same_entry(named, os.fstat(downloads_fd)),
+                            f"downloads directory changed: {self.cache}")
                 entries = tuple(observed_entry(directory(path, private=True)) for path in self.required_paths())
                 if self._held is not None:
                     fd, expected, initial, _ = self._held
@@ -950,6 +1091,7 @@ class Store:
                 yield True
             finally:
                 self._held = None
+                self._downloads = None
                 self._roots.clear()
                 self._scope = None
 

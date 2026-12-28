@@ -801,10 +801,6 @@ class Builder:
             system_tool("curl")
             # The cache is created only after every other check passed.
             self.store.prepare_cache()
-            for path in (self.store.cache / "work", self.store.cache / "downloads"):
-                self.store.guard_write()
-                directory(path, True, private=True)
-                writable_directory(path)
         return prepared
 
     def installation_state(self, build):
@@ -890,9 +886,7 @@ class Builder:
         prefix = self.store.prefix(build)
         self.store.guard_write()
         directory(prefix.parent, True, private=True)
-        inputs = [archive(self.store.cache / "downloads", url, sha,
-                          lambda path: checked(path, stat.S_ISREG, private=True))
-                  for url, sha in identity["source"]]
+        inputs = [archive(self.store, url, sha) for url, sha in identity["source"]]
 
         def verify_published():
             # Staging checks cannot establish the integrity of a published build.
@@ -915,6 +909,7 @@ class Builder:
     def build(self, build, identity, package, prefix, runtime, inputs, work, stage, tools, rust):
         self.progress.step("source_preparation", build, identity)
         for path, (_, expected) in zip(inputs, identity["source"]):
+            self.store.guard_write()
             checked(path, stat.S_ISREG, private=True)
             require(digest(path) == expected, f"source changed after acquisition: {path}")
         dest = stage / "dest"

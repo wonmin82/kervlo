@@ -9,7 +9,6 @@ import subprocess
 import tarfile
 import tempfile
 import unicodedata
-from pathlib import Path
 from urllib.parse import urlsplit
 
 
@@ -97,25 +96,10 @@ def metadata(url):
     return data.decode("utf-8")
 
 
-def archive(cache, url, checksum, regular):
-    target = cache / checksum
-    if os.path.lexists(target):
-        regular(target)
-        if digest(target) == checksum:
-            return target
-        raise ValueError(f"cache checksum mismatch: {target}. Run kervlo clean and retry.")
-    fd, temporary = tempfile.mkstemp(prefix=".part-", dir=cache)
-    try:
-        with os.fdopen(fd, "wb") as stream:
+def archive(store, url, checksum):
+    with store.download(checksum) as (target, stream):
+        if stream is not None:
             subprocess.run(curl(url, "--max-time", "3600"), stdout=stream, check=True)
-        if digest(Path(temporary)) != checksum:
-            raise ValueError(f"download checksum mismatch: {url}")
-        if os.path.lexists(target):
-            raise ValueError(f"cache entry appeared while downloading: {target}")
-        os.rename(temporary, target)
-    finally:
-        if os.path.lexists(temporary):
-            os.unlink(temporary)
     return target
 
 
