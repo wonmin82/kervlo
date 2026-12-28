@@ -88,16 +88,15 @@ class Server:
 
     def confirm_server(self, cleaning=False):
         guard(not self.rejected, "tmux ownership previously lost")
-        self.rejected = True
         self.verify_socket()
         run = self.rt.cleanup_run if cleaning else self.rt.run
-        try:
-            reply = run([*self.argv, "-N", "display-message", "-p", "#{pid}"], env=self.env)
-            self.verify_socket()
-            guard(reply.stdout.strip() == str(self.process.pid).encode(), "unowned tmux server")
-        except Exception as error:
-            raise Unsafe("cannot prove tmux server ownership") from error
-        self.rejected = False
+        # An interrupted observation has no verdict. Cleanup still has its
+        # bounded read-only check. A mismatch is final for this server.
+        reply = run([*self.argv, "-N", "display-message", "-p", "#{pid}"], env=self.env)
+        self.verify_socket()
+        if reply.stdout.strip() != str(self.process.pid).encode():
+            self.rejected = True
+            raise Unsafe("unowned tmux server")
 
     def call(self, *args, cleaning=False):
         self.confirm_server(cleaning)

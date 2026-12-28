@@ -156,14 +156,16 @@ check(inputs == {"git-ssh": ("key", "known_hosts", "wrong_hosts"), "mc-sftp": ("
       and all(contracts[key][3] == "transfer" for key in inputs), "unexpected equipment bindings")
 sequence("test_runtime", "pin_file", "self.anchors[parent] = directory(", "self.inputs[path] = None",
          "os.open(path", "self.inputs[path] = os.fstat(")
-sequence("test_probes_terminal", "confirm_server", "self.rejected = True", "self.verify_socket()",
-         "'display-message'", "'#{pid}'", "self.verify_socket()", "self.process.pid", "self.rejected = False")
+sequence("test_probes_terminal", "confirm_server", "self.verify_socket()", "self.rt.cleanup_run if cleaning",
+         "'display-message'", "'#{pid}'", "self.verify_socket()", "self.process.pid", "self.rejected = True")
 sequence("test_probes_terminal", "call", "self.confirm_server(cleaning)", "run([*self.argv")
 sequence("test_probes_terminal", "close", "self.call('kill-server', cleaning=True)")
 sequence("test_probes_terminal", "tmux", "target.confirm_server()", "rt.pty(")
+check(ast.unparse(function("test_probes_terminal", "confirm_server")).count("self.rejected =") == 1,
+      "do not reject before the read-only ownership verdict")
 controls = [
     ("test_probes_terminal", "confirm_server", "not self.rejected"),
-    ("test_probes_terminal", "confirm_server", "reply.stdout.strip() == str(self.process.pid).encode()"),
+    ("test_probes_terminal", "confirm_server", "reply.stdout.strip() != str(self.process.pid).encode()"),
     ("test_native", "transfer_environment", "endpoint(rt)"),
     ("test_probes_transfer", "endpoint", "address.is_unspecified"),
     ("test_probes_transfer", "endpoint", "address.is_multicast"),
