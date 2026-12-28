@@ -22,10 +22,12 @@ def entry_capabilities(data, wide):
     # Compiled terminfo has a six-short header and aligned numeric section.
     # The extended numeric format widens numbers but not string offsets.
     if not 12 <= len(data) <= 65536:
-        return False
+        return None
     magic, names, flags, numbers, strings, size = struct.unpack_from("<6H", data)
     if magic not in (0x011A, 0x021E) or not names or data[12:12 + names][-1:] != b"\0":
-        return False
+        return None
+    if any(flag == 1 for flag in data[12 + names:12 + names + flags][6:8]):
+        return None  # Generic or hardcopy terminal.
     width = 2 if magic == 0x011A else 4
     numeric = (12 + names + flags + 1) & ~1
     offsets = numeric + numbers * width
@@ -33,20 +35,31 @@ def entry_capabilities(data, wide):
     # clear_screen (5) for interactive use, cursor_address (10) for lookup.
     index = 5 if wide else 10
     if table + size > len(data) or strings <= index:
-        return False
+        return None
     if not wide and (not numbers or int.from_bytes(data[numeric:numeric + width], "little", signed=True) <= 0):
-        return False
+        return None
     offset, = struct.unpack_from("<h", data, offsets + index * 2)
-    return 0 <= offset < size and data.find(b"\0", table + offset, table + size) > table + offset
+    if not 0 <= offset < size:
+        return None
+    end = data.find(b"\0", table + offset, table + size)
+    if end <= table + offset:
+        return None
+    values = {"EXPECTED_CAP": data[table + offset:end].hex()}
+    if not wide:
+        values["EXPECTED_COLS"] = str(int.from_bytes(data[numeric:numeric + width], "little", signed=True))
+    return values
 
 
 def terminal_entry(rt, term, wide):
     # Inspect the first matching directory entry only. A host curses tool
     # may silently fall through to a different compiled-in database.
-    rt.authorize()
     for directory in TERMINFO_DIRS.split(":"):
         root = Path(directory)
-        if os.path.lexists(directory + ".db"):
+        try:
+            host_file(Path(directory + ".db"))
+        except FileNotFoundError:
+            pass
+        else:
             raise Unavailable("hashed terminfo database unsupported")
         entries = set()
         for leaf in (term[0], f"{ord(term[0]):02x}"):
@@ -70,22 +83,30 @@ def terminal_entry(rt, term, wide):
             rt.pinned[path] = os.fstat(stream.fileno())
             data = stream.read(65537)
         rt.boundary()
-        if not entry_capabilities(data, wide):
+        values = entry_capabilities(data, wide)
+        if values is None:
             raise Unavailable("required system terminal capabilities unavailable")
         rt.record(terminal_database=directory)
-        return
+        return values
     raise Unavailable("system terminal entry unavailable")
 
 
-def terminal_env(rt, *, wide=True):
+def terminal_env(rt, *, wide=True, consumer=False):
     term = rt.equipment.get("term", "xterm")
     pattern = r"[A-Za-z0-9][A-Za-z0-9_.+-]{0,63}"
     if not isinstance(term, str) or not re.fullmatch(pattern, term):
         raise Unavailable("invalid terminal name")
-    terminal_entry(rt, term, wide)
+    rt.authorize()
+    try:
+        expected = terminal_entry(rt, term, wide)
+    except PermissionError as error:
+        raise Unavailable("system terminal entry inaccessible") from error
+    except ValueError as error:
+        raise Unsafe("unsafe terminal database path") from error
+    extra = expected if consumer else {}
     if not wide:
         rt.record(term=term, terminfo=True)
-        return {"TERM": term}
+        return {"TERM": term, **extra}
     name = rt.equipment.get("locale", "en_US.UTF-8")
     if not isinstance(name, str) or not re.fullmatch(pattern, name):
         raise Unavailable("invalid locale name")
@@ -97,7 +118,7 @@ def terminal_env(rt, *, wide=True):
     if result.returncode or result.stdout.strip().splitlines()[-1].upper().replace(b"-", b"") != b"UTF8":
         raise Unavailable("UTF-8 locale unavailable")
     rt.record(ctype=name, encoding="UTF-8", term=term, terminfo=True)
-    return env
+    return {**env, **extra}
 
 
 def socket_length(path, system):

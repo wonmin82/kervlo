@@ -138,7 +138,7 @@ def consumer(rt):
     if include.startswith("ncursesw/"):
         flags += ["-I", inc / "ncursesw", "-D_XOPEN_SOURCE_EXTENDED=1"]
         from test_probes_terminal import TERMINFO_DIRS, terminal_env
-        env = terminal_env(rt, wide=fixture == "ncurses-wide")
+        env = terminal_env(rt, wide=fixture == "ncurses-wide", consumer=True)
     if fixture == "lua-embed":
         root = rt.prefix / "share/lua/5.5"
         env = {"EXPECTED_PATH": f"{root}/?.lua;{root}/?/init.lua",
