@@ -262,8 +262,8 @@ for expression in ("resource.getrlimit(resource.RLIMIT_FSIZE)",
     check(not contains(ast.parse(altered), expression), "launcher mutation survived")
 sequence("test_native", "consumer", "rt.run([config, '--libs'])", "report ==", "'--vernum'", "flags += [search, library_flag]")
 sequence("test_probes_terminal", "terminal_env", "get('term', 'xterm')", "re.fullmatch(pattern, term)",
-         "if not wide:", "'cols'", "'cup'", "return {'TERM': term}", "get('locale'",
-         "env = {'LANG': name, 'LC_CTYPE': name, 'TERM': term}", "'clear'], env=probe_env", "return env")
+         "terminal_entry(rt, term, wide)", "if not wide:", "return {'TERM': term}", "get('locale'",
+         "env = {'LANG': name, 'LC_CTYPE': name, 'TERM': term}", "return env")
 observer_tree = ast.parse(ast.literal_eval(assignment("test_probes_transfer", "VERIFY_OBSERVER")))
 for expression in ("os.path.samefile(provider, git)", "hashlib.sha256(payload + signature).hexdigest()",
                    "subprocess.run([gpg, *args], input=payload)", "os.getppid() != parent"):
@@ -307,8 +307,8 @@ controls = [
     ("test_native", "consumer", "check(re.search(report, archive), 'wrong terminfo search order')"),
     ("test_probes_terminal", "terminal_env", "{'TERM': term}"),
     ("test_probes_terminal", "terminal_env", "{'LANG': name, 'LC_CTYPE': name, 'TERM': term}"),
-    ("test_probes_terminal", "terminal_env", "rt.run([*query, 'cols'], env=probe_env, codes=range(256))"),
-    ("test_probes_terminal", "terminal_env", "rt.run([*query, 'cup', '0', '0'], env=probe_env, codes=range(256))"),
+    ("test_probes_terminal", "entry_capabilities", "int.from_bytes(data[numeric:numeric + width], 'little', signed=True) <= 0"),
+    ("test_probes_terminal", "entry_capabilities", "5 if wide else 10"),
     ("test_runner", "observe", "self.block(key, str(error), phase, now, current)"),
     ("test_runner", "block", "key not in self.first"),
     ("test_runner", "block", "grant.target if grant else None"),
@@ -320,7 +320,7 @@ controls = [
     ("kervlo", "spawn", "child.returncode and (exited or (child.returncode > 0 and not deferred))"),
     ("kervlo", "abort_pinned_worker", "action == signal.SIGTERM and child.poll() is not None"),
     ("test_native", "consumer", "config.resolve(strict=True) == config == rt.prefix / 'bin/curl-config'"),
-    ("test_probes_terminal", "terminal_env", "cols.returncode or not re.fullmatch(rb'[1-9][0-9]*', cols.stdout.strip()) or cup.returncode or not cup.stdout"),
+    ("test_probes_terminal", "entry_capabilities", "0 <= offset < size and data.find(b'\\0', table + offset, table + size) > table + offset"),
     ("kervlo", "spawn", "abort_pinned_worker(child)"),
     ("kervlo", "abort_pinned_worker", "os.getpgid(child.pid) != child.pid"),
     ("kervlo", "check_worker_support", "list(process_snapshot())"),
@@ -332,7 +332,7 @@ controls = [
     ("test_probes_transfer", "verified_release", "event['child_id'] != child or event['pid'] != child_pid"),
     ("test_probes_transfer", "verified_release", "order in (required, required + ['atexit'])"),
     ("test_probes_transfer", "evidence_bytes", "os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK"),
-    ("test_probes_terminal", "terminal_env", "{'TERM': term, 'TERMINFO_DIRS': TERMINFO_DIRS}"),
+    ("test_probes_terminal", "terminal_entry", "TERMINFO_DIRS.split(':')"),
     ("test_probes_transfer", "repo_init", "verify(checkout, ref) == expected"),
     ("test_native", "consumer", """report == f'-L{lib} -lcurl\\n'.encode()"""),
     ("test_native", "consumer", """rt.run([config, '--vernum']).stdout == b'081800\\n'"""),
@@ -453,7 +453,6 @@ for module, method, expression in controls:
     target = ast.unparse(ast.parse(expression, mode="eval").body)
     mutated = ast.parse(original.replace(target, "False"))
     check(not contains(mutated, expression), f"mutation undetected: {expression}")
-print(f"N04: {len(keys)} registrations, 6 probes, 3 invalid registries, 1 wrong binding and {len(controls)} guard mutations")
 
 
 # PR 23 follow-up. Check actual statement ownership, including negative
@@ -462,7 +461,11 @@ def matches_statement(node, source):
     return ast.dump(node) == ast.dump(ast.parse(source).body[0])
 
 
+follow_up = []
+
+
 def contract(module, method, before, after, predicate):
+    follow_up.append((method, before))
     original = function(module, method)
     check(predicate(original), f"{method}: invalid {before}")
     text = ast.unparse(original)
@@ -568,3 +571,22 @@ contract("test_runner", "run_case", "post_audit = 'INTERRUPTED'", "journal.fail(
                           for n in ast.walk(tree)))
 contract("test_runner", "run_tests", "stop.signal is None or runner_error", "True",
          lambda tree: branch_has(tree, "stop.signal is None or runner_error", "journal.fail('missing final installation audit')"))
+
+
+def confined_entry(tree):
+    loop = next(n for n in tree.body if isinstance(n, ast.For))
+    return (contains(loop, "host_file(candidate)") and contains(loop, "path.is_relative_to(base)")
+            and branch_has(loop, "not entry_capabilities(data, wide)",
+                           "raise Unavailable('required system terminal capabilities unavailable')")
+            and isinstance(loop.body[-1], ast.Return)
+            and not any(isinstance(n, ast.Call) and ast.unparse(n.func) == "rt.run" for n in ast.walk(tree)))
+
+
+contract("test_probes_terminal", "terminal_entry", "path.is_relative_to(base)", "True", confined_entry)
+contract("test_probes_terminal", "terminal_entry",
+         "raise Unavailable('required system terminal capabilities unavailable')", "continue", confined_entry)
+contract("test_probes_terminal", "entry_capabilities", "strings <= index", "False",
+         lambda tree: branch_has(tree, "table + size > len(data) or strings <= index", "return False"))
+
+print(f"N04: {len(keys)} registrations, 6 probes, 3 invalid registries, 1 wrong binding, "
+      f"{len(controls)} guard mutations and {len(follow_up)} PR follow-up mutations")

@@ -4,10 +4,12 @@ import os
 from pathlib import Path
 import re
 import stat
+import struct
 import sys
 import tempfile
 import time
 
+from host_tools import host_file, resolve_host_path
 from source import digest
 from test_runtime import Unavailable, Unsafe, check, guard
 from test_probes_transfer import endpoint, required, user_name
@@ -16,20 +18,72 @@ from test_probes_transfer import endpoint, required, user_name
 TERMINFO_DIRS = "/usr/share/terminfo:/lib/terminfo:/etc/terminfo"
 
 
+def entry_capabilities(data, wide):
+    # Compiled terminfo has a six-short header and aligned numeric section.
+    # The extended numeric format widens numbers but not string offsets.
+    if not 12 <= len(data) <= 65536:
+        return False
+    magic, names, flags, numbers, strings, size = struct.unpack_from("<6H", data)
+    if magic not in (0x011A, 0x021E) or not names or data[12:12 + names][-1:] != b"\0":
+        return False
+    width = 2 if magic == 0x011A else 4
+    numeric = (12 + names + flags + 1) & ~1
+    offsets = numeric + numbers * width
+    table = offsets + strings * 2
+    # clear_screen (5) for interactive use, cursor_address (10) for lookup.
+    index = 5 if wide else 10
+    if table + size > len(data) or strings <= index:
+        return False
+    if not wide and (not numbers or int.from_bytes(data[numeric:numeric + width], "little", signed=True) <= 0):
+        return False
+    offset, = struct.unpack_from("<h", data, offsets + index * 2)
+    return 0 <= offset < size and data.find(b"\0", table + offset, table + size) > table + offset
+
+
+def terminal_entry(rt, term, wide):
+    # Inspect the first matching directory entry only. A host curses tool
+    # may silently fall through to a different compiled-in database.
+    rt.authorize()
+    for directory in TERMINFO_DIRS.split(":"):
+        root = Path(directory)
+        if os.path.lexists(directory + ".db"):
+            raise Unavailable("hashed terminfo database unsupported")
+        entries = set()
+        for leaf in (term[0], f"{ord(term[0]):02x}"):
+            candidate = root / leaf / term
+            try:
+                path = host_file(candidate)
+            except FileNotFoundError:
+                guard(not candidate.is_symlink(), "dangling terminal entry")
+                continue
+            base = resolve_host_path(root)
+            guard(base in (root, Path("/usr/lib/terminfo"), Path("/private/etc/terminfo"))
+                  and path.is_relative_to(base), "terminal entry escaped system database")
+            entries.add(path)
+        if not entries:
+            continue
+        if len(entries) != 1:
+            raise Unavailable("ambiguous terminal database layout")
+        path = entries.pop()
+        rt.authorize()
+        with path.open("rb") as stream:
+            rt.pinned[path] = os.fstat(stream.fileno())
+            data = stream.read(65537)
+        rt.boundary()
+        if not entry_capabilities(data, wide):
+            raise Unavailable("required system terminal capabilities unavailable")
+        rt.record(terminal_database=directory)
+        return
+    raise Unavailable("system terminal entry unavailable")
+
+
 def terminal_env(rt, *, wide=True):
     term = rt.equipment.get("term", "xterm")
     pattern = r"[A-Za-z0-9][A-Za-z0-9_.+-]{0,63}"
     if not isinstance(term, str) or not re.fullmatch(pattern, term):
         raise Unavailable("invalid terminal name")
-    # Restrict the host capability probe only. Consumers must exercise
-    # their own compiled-in database order without a search override.
-    probe_env = {"TERM": term, "TERMINFO_DIRS": TERMINFO_DIRS}
+    terminal_entry(rt, term, wide)
     if not wide:
-        query = [rt.host("tput"), "-T", term]
-        cols = rt.run([*query, "cols"], env=probe_env, codes=range(256))
-        cup = rt.run([*query, "cup", "0", "0"], env=probe_env, codes=range(256))
-        if cols.returncode or not re.fullmatch(rb"[1-9][0-9]*", cols.stdout.strip()) or cup.returncode or not cup.stdout:
-            raise Unavailable("terminal columns or cursor addressing unavailable")
         rt.record(term=term, terminfo=True)
         return {"TERM": term}
     name = rt.equipment.get("locale", "en_US.UTF-8")
@@ -42,9 +96,6 @@ def terminal_env(rt, *, wide=True):
     result = rt.run(command, env=env, codes=(0, 1))
     if result.returncode or result.stdout.strip().splitlines()[-1].upper().replace(b"-", b"") != b"UTF8":
         raise Unavailable("UTF-8 locale unavailable")
-    entry = rt.run([rt.host("tput"), "-T", term, "clear"], env=probe_env, codes=range(256))
-    if entry.returncode or not entry.stdout:
-        raise Unavailable("terminal entry unavailable")
     rt.record(ctype=name, encoding="UTF-8", term=term, terminfo=True)
     return env
 
