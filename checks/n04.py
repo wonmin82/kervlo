@@ -83,6 +83,82 @@ def function(module, name):
     return node
 
 
+# Match statement lists within their actual owner. An ellipsis allows
+# intervening work, never a jump over a direct exit from that suite.
+def exits(node):
+    if isinstance(node, ast.If):
+        if isinstance(node.test, ast.Constant):
+            return any(map(exits, node.body if node.test.value else node.orelse))
+        return any(map(exits, node.body)) and any(map(exits, node.orelse))
+    return isinstance(node, (ast.Return, ast.Raise, ast.Break, ast.Continue))
+
+
+def structure(actual, expected):
+    if isinstance(expected, list):
+        remaining = iter(actual)
+        gap = False
+        for item in expected:
+            if isinstance(item, ast.Expr) and isinstance(item.value, ast.Constant) and item.value.value is ...:
+                gap = True
+                continue
+            for node in remaining:
+                if structure(node, item):
+                    break
+                if not gap or exits(node):
+                    return False
+            else:
+                return False
+            gap = False
+        return gap or not list(remaining)
+    if isinstance(expected, ast.AST):
+        return type(actual) is type(expected) and all(
+            structure(getattr(actual, key), value) for key, value in ast.iter_fields(expected))
+    return type(actual) is type(expected) and actual == expected
+
+
+def suite(tree, source):
+    return structure(tree.body, ast.parse(source).body)
+
+
+def normalized(tree):
+    result = deepcopy(tree)
+    for node in ast.walk(result):
+        for field, body in ast.iter_fields(node):
+            if field in ("body", "orelse", "finalbody") and isinstance(body, list):
+                body[:] = [s for s in body if not isinstance(s, ast.Pass) and not (
+                    isinstance(s, ast.Expr) and isinstance(s.value, ast.Constant) and isinstance(s.value.value, str))]
+    return result
+
+
+def calls_to(tree, name):
+    return [n for n in ast.walk(tree) if isinstance(n, ast.Call)
+            and isinstance(n.func, ast.Name) and n.func.id == name]
+
+
+def matches_in(tree, target):
+    return [node for node in ast.walk(tree) if type(node) is type(target) and structure(node, target)]
+
+
+def substitute(tree, before, after):
+    # Select one complete statement or expression, including its context.
+    target, = ast.parse(before).body
+    replacement, = ast.parse(after).body
+    if isinstance(target, ast.Expr) and isinstance(replacement, ast.Expr):
+        target, replacement = target.value, replacement.value
+    matches = matches_in(tree, target)
+    check(len(matches) == 1, f"{before}: expected one mutation site, got {len(matches)}")
+
+    replace_node(tree, matches[0], replacement)
+
+
+def replace_node(tree, target, replacement):
+    class Replace(ast.NodeTransformer):
+        def visit(self, node):
+            return replacement if node is target else super().visit(node)
+
+    Replace().visit(tree)
+
+
 def sequence(module, name, *tokens):
     text = ast.unparse(function(module, name))
     for token in tokens:
@@ -228,8 +304,9 @@ listing, = (n for n in ast.walk(function("kervlo", "operate"))
             if isinstance(n, ast.If) and ast.unparse(n.test) == "command == 'list'")
 check(absent_list_safe(listing), "unguarded store lookup")
 for read in ("store.active()", "store.builds()", "store.record(build)"):
-    altered = ast.parse(ast.unparse(listing)).body[0]
-    altered.body[0].body.append(ast.parse(read).body[0])
+    altered = deepcopy(listing)
+    rows, = (n for n in altered.body if isinstance(n, ast.For) and ast.unparse(n.iter) == "recipes.items()")
+    rows.body.extend(ast.parse(read).body)
     check(not absent_list_safe(altered), "unlocked read during TSV output")
 
 
@@ -259,8 +336,9 @@ for expression in ("resource.getrlimit(resource.RLIMIT_FSIZE)",
                    "os.set_inheritable(ready, False)", "os.write(ready, b'E')"):
     child = ast.parse(child_source)
     check(contains(child, expression), expression)
-    altered = ast.unparse(child).replace(ast.unparse(ast.parse(expression, mode="eval")), "False")
-    check(not contains(ast.parse(altered), expression), "launcher mutation survived")
+    altered = deepcopy(child)
+    substitute(altered, expression, "False")
+    check(not contains(ast.parse(ast.unparse(altered)), expression), "embedded mutation survived")
 sequence("test_native", "consumer", "rt.run([config, '--libs'])", "report ==", "'--vernum'", "flags += [search, library_flag]")
 sequence("test_probes_terminal", "terminal_env", "get('term', 'xterm')", "re.fullmatch(pattern, term)",
          "terminal_entry(rt, term, wide)", "if not wide:", "return {'TERM': term, **extra}", "get('locale'",
@@ -269,8 +347,9 @@ observer_tree = ast.parse(ast.literal_eval(assignment("test_probes_transfer", "V
 for expression in ("os.path.samefile(provider, git)", "hashlib.sha256(payload + signature).hexdigest()",
                    "subprocess.run([gpg, *args], input=payload)", "os.getppid() != parent"):
     check(contains(observer_tree, expression), "missing verification observer check")
-    altered = ast.unparse(observer_tree).replace(ast.unparse(ast.parse(expression, mode="eval")), "False")
-    check(not contains(ast.parse(altered), expression), "observer mutation survived")
+    altered = deepcopy(observer_tree)
+    substitute(altered, expression, "False")
+    check(not contains(ast.parse(ast.unparse(altered)), expression), "embedded mutation survived")
 sequence("test_probes_transfer", "repo_init", "expected = verify(client, ref)", "run_launcher(",
          "verified_release(", "verify(checkout, ref) == expected", "'HEAD'")
 sequence("audit", "inspection_command", "audit_checkpoint('tool wait')", "child.communicate(", "finally:",
@@ -291,10 +370,6 @@ for boundary in (b"", b"header\0", b"code\xc3"):
         sample = boundary + prefix + search_list + b"\0tail"
         check(bool(re.search(needle, sample)) == (not prefix), "database list start boundary")
 check(not re.search(needle, b"\0" + search_list + b":/other\0"), "database list end boundary")
-spawn_tail = function("kervlo", "spawn").body[-3:]
-check(isinstance(spawn_tail[0], ast.With) and isinstance(spawn_tail[1], ast.If)
-      and ast.unparse(spawn_tail[1].test) == "deferred"
-      and contains(spawn_tail[1], "WorkerInterrupted(status)"), "interrupt lost during signal restoration")
 sequence("audit", "llvm_outputs", "commands = list(exports['bin'])", "commands.append('lldb-server')",
          "for command in commands:", "target = artifact(", "'executable'")
 controls = [
@@ -447,58 +522,6 @@ controls = [
     ("test_runtime", "checkpoint", "usage(self.fd) <= LIMITS['disk']"),
     ("test_runtime", "collect", "self.output <= LIMITS['output']"),
 ]
-for module, method, expression in controls:
-    tree = function(module, method)
-    check(contains(tree, expression), f"missing {module}.{method} guard: {expression}")
-    original = ast.unparse(tree)
-    target = ast.unparse(ast.parse(expression, mode="eval").body)
-    mutated = ast.parse(original.replace(target, "False"))
-    check(not contains(mutated, expression), f"mutation undetected: {expression}")
-
-
-# Match statement lists within their actual owner. An ellipsis allows
-# intervening work, never a jump over a direct exit from that suite.
-def structure(actual, expected):
-    if isinstance(expected, list):
-        remaining = iter(actual)
-        gap = False
-        for item in expected:
-            if isinstance(item, ast.Expr) and isinstance(item.value, ast.Constant) and item.value.value is ...:
-                gap = True
-                continue
-            for node in remaining:
-                if structure(node, item):
-                    break
-                if not gap or isinstance(node, (ast.Return, ast.Raise, ast.Break, ast.Continue)):
-                    return False
-            else:
-                return False
-            gap = False
-        return gap or not list(remaining)
-    if isinstance(expected, ast.AST):
-        return type(actual) is type(expected) and all(
-            structure(getattr(actual, key), value) for key, value in ast.iter_fields(expected))
-    return type(actual) is type(expected) and actual == expected
-
-
-def suite(tree, source):
-    return structure(tree.body, ast.parse(source).body)
-
-
-def normalized(tree):
-    result = deepcopy(tree)
-    for node in ast.walk(result):
-        for field, body in ast.iter_fields(node):
-            if field in ("body", "orelse", "finalbody") and isinstance(body, list):
-                body[:] = [s for s in body if not isinstance(s, ast.Pass) and not (
-                    isinstance(s, ast.Expr) and isinstance(s.value, ast.Constant) and isinstance(s.value.value, str))]
-    return result
-
-
-def calls_to(tree, name):
-    return [n for n in ast.walk(tree) if isinstance(n, ast.Call)
-            and isinstance(n.func, ast.Name) and n.func.id == name]
-
 
 def case_boundaries(tree):
     return (len(calls_to(tree, "recheck")) == 2 and len(calls_to(tree, "validate")) == 2
@@ -593,7 +616,10 @@ finally:
 
 
 def extended_checks(tree):
-    return len(calls_to(tree, "run_tests")) == 1 and suite(tree, """
+    if (len(calls_to(tree, "run_tests")) != 1 or len(calls_to(tree, "validate_all")) != 5
+            or len(calls_to(tree, "validation_failure")) != 1):
+        return False
+    return suite(tree, """
 ...
 def audited(home, build, phase):
     with measured(audits, stop, phase):
@@ -640,7 +666,7 @@ return report
 
 
 def forwarded(tree):
-    return suite(tree, """
+    return len(calls_to(tree, "dispatch")) == 1 and suite(tree, """
 ...
 try:
     ...
@@ -658,7 +684,7 @@ return journal.summary(plan, {})
 
 
 def dispatched(tree):
-    return suite(tree, """
+    return len(calls_to(tree, "run_case")) == 1 and suite(tree, """
 ...
 for case in plan.cases:
     try:
@@ -674,29 +700,20 @@ def nested(tree, name):
     return child
 
 
-def substitute(tree, before, after):
-    # Select one complete statement or expression, including its context.
-    target, = ast.parse(before).body
-    replacement, = ast.parse(after).body
-    if isinstance(target, ast.Expr) and isinstance(replacement, ast.Expr):
-        target, replacement = target.value, replacement.value
-    matches = [n for n in ast.walk(tree) if type(n) is type(target) and structure(n, target)]
-    check(len(matches) == 1, f"{before}: expected one mutation site, got {len(matches)}")
-
-    class Replace(ast.NodeTransformer):
-        def visit(self, node):
-            return replacement if node is matches[0] else super().visit(node)
-
-    Replace().visit(tree)
-
-
 def reject(original, predicate, change, label):
     altered = deepcopy(original)
     change(altered)
     check(ast.dump(original) != ast.dump(altered), f"ineffective mutation: {label}")
     # Require a syntactically valid round trip. Never count an exception as rejection.
     parsed, = ast.parse(ast.unparse(altered), feature_version=(3, 11)).body
+    check(ast.dump(normalized(original)) != ast.dump(normalized(parsed)), f"unchanged contract input: {label}")
     check(not predicate(normalized(parsed)), f"accepted mutation: {label}")
+
+
+def miswire_validation(tree):
+    call, = calls_to(tree, "run_tests")
+    argument, = (n for n in call.args if isinstance(n, ast.Name) and n.id == "validate_all")
+    argument.id = "validate"
 
 
 def case_call(tree, post):
@@ -722,7 +739,7 @@ boundaries = [
         lambda t: substitute(nested(t, "verify"), "validate_all()", "pass"),
         lambda t: substitute(nested(t, "verify"), "audited(item.home, item.build, phase)", "item"),
         lambda t: substitute(nested(t, "validate_all"), "compare()", "pass"),
-        lambda t: setattr(calls_to(t, "run_tests")[0].args[8], "id", "validate"),
+        miswire_validation,
     )),
     ("test_runner", "run_tests", forwarded, (
         lambda t: substitute(t, "dispatch(journal, plan, policy, installed, primary, verify, install_aux, validate, stop, runner_error)", "pass"),
@@ -740,9 +757,19 @@ for method, parameters in (
     check([a.arg for a in args.posonlyargs + args.args] == parameters.split(), f"miswired {method}")
 
 
+request, = (n for n in modules["test_install"].body if isinstance(n, ast.ClassDef) and n.name == "Request")
+check(suite(normalized(nested(request, "compare")), "compare_inputs(root, self.inputs)"), "wrong input callback")
+check(suite(normalized(nested(modules["test_install"], "compare_inputs")), """
+index = Catalog(root)
+recipes, _ = index.source_inputs(())
+require(recipes == inputs["recipes"] and engine_digests(root) == inputs["engine"], "build-test inputs changed")
+for path, digest in inputs["patches"].items():
+    require(sha256(index.read(Path(path))).hexdigest() == digest, "build-test patch changed")
+"""), "incomplete input comparison")
+
 boundary_count = 0
 for module, method, predicate, changes in boundaries:
-    original = function(module, method)
+    original = nested(modules[module], method)
     check(predicate(normalized(original)), f"invalid boundary: {method}")
     for change in changes:
         reject(original, predicate, change, method)
@@ -750,159 +777,475 @@ for module, method, predicate, changes in boundaries:
 print(f"N04: {boundary_count} case boundary mutations")
 
 
-# PR 23 follow-up. Check actual statement ownership, including negative
-# controls that remove or move a guard without running product code.
-def matches_statement(node, source):
-    return ast.dump(node) == ast.dump(ast.parse(source).body[0])
+# A few guards recur intentionally at distinct boundaries. Mutate each
+# occurrence on its own copy, checking both the original and remaining count.
+repeated = {
+    ("kervlo", "spawn", "child.pid not in live_sessions()"): 2,
+    ("build_test", "extended", "stop.check()"): 3,
+    ("kervlo", "drain_worker", "worker_state(child) == (True, False)"): 2,
+    ("test_runtime", "start", "self.check_expiry()"): 2,
+    ("test_runtime", "check_workspace", "child.parent == path or child.parent in anchors"): 2,
+}
+
+
+guard_count = 0
+for module, method, expression in controls:
+    tree = function(module, method)
+    target = ast.parse(expression, mode="eval").body
+    count = repeated.get((module, method, expression), 1)
+    check(len(matches_in(tree, target)) == count, f"{module}.{method}: wrong count for {expression}")
+    for occurrence in range(count):
+        altered = deepcopy(tree)
+        replace_node(altered, matches_in(altered, target)[occurrence], ast.Constant(value=False))
+        parsed, = ast.parse(ast.unparse(altered), feature_version=(3, 11)).body
+        check(len(matches_in(parsed, target)) == count - 1, f"ineffective mutation: {expression}")
+        guard_count += 1
 
 
 follow_up = []
+predicates = {}
 
 
-def contract(module, method, before, after, predicate):
-    follow_up.append((method, before))
-    original = function(module, method)
-    check(predicate(original), f"{method}: invalid {before}")
-    text = ast.unparse(original)
-    check(before in text, f"{method}: missing mutation target {before}")
-    altered = ast.parse(text.replace(before, after, 1)).body[0]
-    check(not predicate(altered), f"{method}: accepted mutation of {before}")
+def contract(module, method, pattern, changes, *, extra=None):
+    owners = {"Permissions": {"observe", "check_host", "lose_host", "authorize"},
+              "Journal": {"reconcile", "fail"}, "Child": {"confirm", "incomplete"}}
+    owner = next((name for name, methods in owners.items() if method in methods), None)
+    scope = modules[module]
+    if owner:
+        scope, = (n for n in scope.body if isinstance(n, ast.ClassDef) and n.name == owner)
+    original = nested(scope, method)
+
+    expected = ast.parse(pattern, feature_version=(3, 11)).body
+
+    def predicate(tree):
+        return structure(tree.body, expected) and (extra is None or extra(tree))
+
+    predicates[module, method] = predicate
+    check(predicate(normalized(original)), f"invalid {module}.{method} contract")
+    padded = deepcopy(original)
+    for node in list(ast.walk(padded)):
+        if isinstance(node, ast.FunctionDef):
+            node.body[:0] = ast.parse('"""Documentation."""\n# comment\n\npass').body
+        for field, body in ast.iter_fields(node):
+            if field in ("body", "orelse", "finalbody") and isinstance(body, list) and body:
+                body[:] = [item for stmt in body for item in (stmt, ast.Pass())]
+    documented, = ast.parse("# comment\n\n" + ast.unparse(padded), feature_version=(3, 11)).body
+    check(predicate(normalized(documented)), f"rejected harmless edits to {method}")
+    for change in changes:
+        if callable(change):
+            mutate = change
+            label = change.__name__
+        else:
+            before, after = change
+            label = before
+            def mutate(tree):
+                substitute(tree, before, after)
+        reject(original, predicate, mutate, f"{method}: {label}")
+        follow_up.append((method, label))
 
 
-def branch_has(tree, test, statement):
-    return any(isinstance(n, ast.If) and ast.dump(n.test) == ast.dump(ast.parse(test, mode="eval").body)
-               and any(matches_statement(s, statement) for s in n.body) for n in ast.walk(tree))
+contract("kervlo", "spawn", """
+...
+with contextlib.ExitStack() as handlers:
+    ...
+    try:
+        if hasattr(os, "waitid") and hasattr(os, "WNOWAIT"):
+            ...
+        else:
+            while not deferred:
+                if worker_state(child, leader_only=True)[0]:
+                    exited = True
+                    break
+                time.sleep(.2)
+        drain_worker(child)
+        ...
+    except BaseException as error:
+        progress.cleanup_confirmed = False
+        store.reject()
+        ...
+if deferred:
+    if exited and status:
+        raise WorkerInterrupted(status)
+    raise KeyboardInterrupt
+if status:
+    raise subprocess.CalledProcessError(status, command)
+""", [
+    ("progress.cleanup_confirmed = False", "pass"),
+    ("worker_state(child, leader_only=True)", "worker_state(child, leader_only=False)"),
+])
+contract("test_install", "incomplete", """
+if not self.sent:
+    require(type(progress.cleanup_confirmed) is bool, "invalid worker cleanup state")
+    counts = {"started": progress.new_builds, "completed": len(progress.completed),
+              "integrity_failed": self.integrity_failed, "cleanup_confirmed": progress.cleanup_confirmed}
+    self.channel.sendall(json.dumps(counts).encode("ascii"))
+    ...
+""", [
+    ("type(progress.cleanup_confirmed) is bool", "True"),
+    ("{'started': progress.new_builds, 'completed': len(progress.completed), "
+     "'integrity_failed': self.integrity_failed, 'cleanup_confirmed': progress.cleanup_confirmed}",
+     "{'started': progress.new_builds, 'completed': len(progress.completed), 'integrity_failed': self.integrity_failed}"),
+])
+contract("test_install", "failed_counts", """
+message = receive(stream)
+require(isinstance(message, dict) and set(message) == {"started", "completed", "integrity_failed", "cleanup_confirmed"}
+        and type(message["cleanup_confirmed"]) is bool and type(message["integrity_failed"]) is bool
+        and type(message["started"]) is int and type(message["completed"]) is int
+        and 0 <= message["completed"] <= message["started"], "invalid failed installation counts")
+result.update(new_builds=message["started"], completed_builds=message["completed"],
+              integrity_failed=message["integrity_failed"], cleanup_confirmed=message["cleanup_confirmed"])
+""", [("type(message['cleanup_confirmed']) is bool", "True")])
+contract("test_install", "confirm", """
+require(progress.cleanup_confirmed is True, "worker cleanup unconfirmed")
+self.compare()
+...
+""", [("progress.cleanup_confirmed is True", "True")])
+contract("test_install", "receipt", """
+message = receive(stream)
+require(isinstance(message, list) and len(message) == 3 and message[2] is True,
+        "invalid child receipt or unconfirmed cleanup")
+...
+""", [("message[2] is True", "True")])
 
+contract("build_test", "attempt", """
+...
+try:
+    ...
+    with exclusive_file(logs_fd, name) as stream, delivery(nodes, fingerprint) as (parent, child):
+        ...
+        if result["child_started"]:
+            ...
+            if result["status"] == "PASS" and not result.get("runner_error"):
+                try:
+                    with measured(audits, stop, receipt_phase):
+                        fields, observed = receipt(parent, run / "home", result, package, request)
+                    result.update(fields, receipt_status="PASS")
+                    ...
+                except KeyboardInterrupt:
+                    result["receipt_status"] = "INTERRUPTED"
+                    if stop.signal is None:
+                        add_runner_error(result, "unexpected receipt interruption")
+                except RUN_ERRORS as error:
+                    result["receipt_status"] = "FAIL"
+                    add_runner_error(result, error)
+            elif result["status"] != "PASS":
+                try:
+                    failed_counts(parent, result)
+                    if not result["cleanup_confirmed"]:
+                        add_runner_error(result, "child worker cleanup unconfirmed")
+                    ...
+                except RUN_ERRORS:
+                    ...
+        ...
+        if start_recorded:
+            ...
+            record_event(events, run_fd, result, "finish", evidence, **details)
+        ...
+except ATTEMPT_ERRORS as error:
+    add_runner_error(result, error)
+return result.get("runner_error")
+""", [
+    ("not result['cleanup_confirmed']", "False"),
+    ("measured(audits, stop, receipt_phase)", "contextlib.nullcontext()"),
+    ("result['receipt_status'] = 'INTERRUPTED'", "return"),
+    ("start_recorded", "False"),
+])
+contract("build_test", "measured", """
+...
+token = AUDIT_METER.set(checkpoint)
+try:
+    audit_checkpoint("start")
+    yield
+    audit_checkpoint("completion")
+    totals["completed"] += 1
+finally:
+    AUDIT_METER.reset(token)
+    ...
+""", [("AUDIT_METER.reset(token)", "pass")])
 
-contract("kervlo", "spawn", "progress.cleanup_confirmed = False", "pass",
-         lambda tree: any(isinstance(n, ast.ExceptHandler) and ast.unparse(n.type) == "BaseException"
-                          and matches_statement(n.body[0], "progress.cleanup_confirmed = False")
-                          and matches_statement(n.body[1], "store.reject()") for n in ast.walk(tree)))
-contract("test_install", "incomplete", ", 'cleanup_confirmed': progress.cleanup_confirmed", "",
-         lambda tree: contains(tree, """{'started': progress.new_builds, 'completed': len(progress.completed),
-                                        'integrity_failed': self.integrity_failed, 'cleanup_confirmed': progress.cleanup_confirmed}"""))
-contract("test_install", "failed_counts", "type(message['cleanup_confirmed']) is bool", "True",
-         lambda tree: any(isinstance(n, ast.Call) and ast.unparse(n.func) == "require"
-                          and contains(n.args[0], "type(message['cleanup_confirmed']) is bool") for n in ast.walk(tree)))
-contract("build_test", "attempt", "if not result['cleanup_confirmed']:", "if False:",
-         lambda tree: branch_has(tree, "not result['cleanup_confirmed']",
-                                 "add_runner_error(result, 'child worker cleanup unconfirmed')"))
-contract("build_test", "run_build_test", "runner_error or stop.signal is not None", "stop.signal is not None",
-         lambda tree: branch_has(tree, "runner_error or stop.signal is not None", "break"))
-contract("test_install", "confirm", "progress.cleanup_confirmed is True", "True",
-         lambda tree: matches_statement(tree.body[0], 'require(progress.cleanup_confirmed is True, "worker cleanup unconfirmed")'))
-contract("test_install", "receipt", "message[2] is True", "True",
-         lambda tree: contains(tree.body[1], "message[2] is True"))
-contract("build_test", "extended", "require(not error, error)", "pass",
-         lambda tree: any(isinstance(n, ast.FunctionDef) and n.name == "install_aux"
-                          and any(matches_statement(s, "require(not error, error)") for s in n.body)
-                          for n in ast.walk(tree)))
-contract("kervlo", "spawn", "leader_only=True", "leader_only=False",
-         lambda tree: any(isinstance(n, ast.While) and contains(n, "time.sleep(0.2)")
-                          and contains(n, "worker_state(child, leader_only=True)[0]")
-                          and not any(contains(n, call) for call in ("worker_state(child)", "process_snapshot()",
-                                                                     "child.poll()", "child.wait()"))
-                          for n in ast.walk(tree)))
-contract("kervlo", "worker_state", "child.pid if leader_only else None", "None",
-         lambda tree: any(isinstance(n, ast.For) and ast.unparse(n.iter) ==
-                          "process_snapshot(child.pid if leader_only else None)" for n in ast.walk(tree)))
-contract("kervlo", "process_snapshot", "['-p', str(target)]", "['-ax']",
-         lambda tree: matches_statement(tree.body[0], "selection = ['-ax'] if target is None else ['-p', str(target)]")
-         and contains(tree, "[system_tool('ps'), *selection, '-o', 'uid=,pid=,ppid=,pgid=,stat=']"))
-def timely_renewal(tree):
-    return (matches_statement(tree.body[1], "self.check_host(current, phase, now)")
-            and matches_statement(tree.body[2], "self.host_expires = min(policy.expires, current.expires)"))
+contract("build_test", "run_build_test", """
+...
+def compare():
+    if request is not None:
+        request.compare(root)
+    else:
+        compare_inputs(root, inputs)
+...
+with contextlib.ExitStack() as stack:
+    ...
+    with new_run(home) as (run, run_fd, logs_fd, validate), contextlib.ExitStack() as diagnostic_dirs:
+        ...
+        try:
+            ...
+            with exclusive_file(run_fd, "results.jsonl") as events:
+                ...
+                for result in results[:len(plan)]:
+                    ...
+                    runner_error = attempt(command, env, cwd, run, run_fd, logs_fd, validate_run, storage, events,
+                                           result, plan[name], stop, compare, diagnostics_fd, diagnostic_warning,
+                                           evidence, request, request.policy.check if request else None,
+                                           audits=audits, receipt_phase="primary_receipt",
+                                           nodes=request.nodes if request else tuple(plan), fingerprint=source_fingerprint)
+                    if runner_error or stop.signal is not None:
+                        break
+            ...
+        except KeyboardInterrupt:
+            ...
+        except RUN_ERRORS as error:
+            runner_error = str(error)
+        if request is not None:
+            tests = extended(root, home, host, run, run_fd, validate_run, storage, compare, request, results,
+                             plan, flags, stop, runner_error, diagnostic_dirs, auxiliary_evidence, journals, audits)
+            initial["tests"] = tests
+            runner_error = runner_error or tests.get("runner_error")
+        try:
+            validate_run()
+        except RUN_ERRORS as error:
+            if request is not None:
+                validation_failure(tests, "run evidence", error)
+                runner_error = runner_error or tests["runner_error"]
+            else:
+                runner_error = runner_error or str(error)
+        return finalize_run(run, run_fd, initial, results, started, runner_error, stop,
+                            validate if runner_error else validate_run)
+""", [
+    ("runner_error or stop.signal is not None", "stop.signal is not None"),
+    ("'primary_receipt'", "'attachment'"),
+    ("validation_failure(tests, 'run evidence', error)", "pass"),
+])
+contract("build_test", "extended", """
+...
+def install_aux(name, authorize, outcome):
+    ...
+    with exclusive_file(fd, "results.jsonl") as events:
+        ...
+        error = attempt(command, env, Path.cwd(), path, fd, child_fd, check_auxiliary, local, events,
+                        result, item, stop, compare, None, None, pins, request, authorize,
+                        audits=audits, receipt_phase="auxiliary_receipt",
+                        nodes=request.nodes, fingerprint=identity_hash(request.inputs))
+    if result.get("receipt_status") == "INTERRUPTED":
+        outcome["interrupted_at"] = "receipt"
+    if result.get("receipt_status") == "PASS":
+        outcome["receipt"] = dict(build_id=result["build"][2], version=result["version"], prefix=result["prefix"])
+    ...
+    require(not error, error)
+    stop.check()
+    validate_all()
+    if result["status"] != "PASS":
+        return None
+    try:
+        return audited(path / "home", result["build"], "auxiliary")
+    except KeyboardInterrupt:
+        outcome["interrupted_at"] = "audit"
+        raise
+    except Exception:
+        ...
+        raise
+...
+""", [
+    ("require(not error, error)", "pass"),
+    ("'auxiliary_receipt'", "'attachment'"),
+    ("validation_failure(final_report, stage, error)", "pass"),
+    ("validate_all(final_report=report)", "validate_all()"),
+    ("outcome['receipt'] = dict(build_id=result['build'][2], version=result['version'], prefix=result['prefix'])", "pass"),
+    ("outcome['interrupted_at'] = 'receipt'", "pass"),
+    ("outcome['interrupted_at'] = 'audit'", "pass"),
+], extra=extended_checks)
 
+contract("test_runner", "run_case", "...", [
+    ("post_audit = 'INTERRUPTED'", "journal.fail('post-test integrity check failed')"),
+], extra=case_boundaries)
+contract("test_runner", "run_tests", """
+...
+for row in results:
+    ...
+    if stop.signal is None or runner_error:
+        journal.fail("missing final installation audit")
+...
+""", [("stop.signal is None or runner_error", "True")], extra=forwarded)
 
-for replacement in ("min(self.host_expires, current.expires)", "current.expires"):
-    contract("test_runner", "observe", "min(policy.expires, current.expires)", replacement, timely_renewal)
-contract("test_runner", "observe", "self.check_host(current, phase, now)", "pass", timely_renewal)
-for deadline in ("self.host_expires", "current.expires"):
-    contract("test_runner", "check_host", f"now >= {deadline}", f"now > {deadline}",
-             lambda tree: branch_has(tree, "self.lost or current.identifier != self.policy.identifier "
-                                     "or now >= self.host_expires or now >= current.expires",
-                                     "self.lose_host(phase, now, current)"))
-contract("test_runner", "lose_host", "self.pending:", "self.blocked:",
-         lambda tree: matches_statement(tree.body[0], "self.lost = True") and any(
-             isinstance(n, ast.For) and ast.unparse(n.iter) == "self.pending"
-             and contains(n, "self.block(key, 'dedicated host permission lost', phase, now, current)") for n in tree.body))
-contract("test_runner", "authorize", "self.check_host(current, phase, checked)", "pass",
-         lambda tree: any(isinstance(n, ast.FunctionDef) and n.name == "check_expiry"
-                          and matches_statement(n.body[0], "checked = policy.now()")
-                          and contains(n.body[1], "self.check_host(current, phase, checked)")
-                          and branch_has(n, "checked >= expires",
-                                         "self.block(key, 'authorization expired before use', phase, checked, current)")
-                          for n in tree.body))
+contract("test_runner", "observe", """
+policy = self.policy
+self.check_host(current, phase, now)
+self.host_expires = min(policy.expires, current.expires)
+for key, case in self.pending.items():
+    if key in self.blocked:
+        continue
+    try:
+        require(current.equipment.get(key, {}) == policy.equipment.get(key, {}), "equipment changed")
+        require(key not in self.case_expires or now < self.case_expires[key], "authorization expired")
+        grants, _ = intersect_permissions(case, current.grants, now, LIMITS["seconds"], blocked=self.blocked)
+        self.case_expires[key] = min((grant.expires for grant in grants), default=self.host_expires)
+    except ValueError as error:
+        self.block(key, str(error), phase, now, current)
+""", [
+    ("min(policy.expires, current.expires)", "min(self.host_expires, current.expires)"),
+    ("min(policy.expires, current.expires)", "current.expires"),
+    ("self.check_host(current, phase, now)", "pass"),
+    ("now < self.case_expires[key]", "True"),
+])
+contract("test_runner", "check_host", """
+if self.lost or current.identifier != self.policy.identifier or now >= self.host_expires or now >= current.expires:
+    self.lose_host(phase, now, current)
+    raise ValueError("dedicated host permission lost")
+""", [(f"now >= {deadline}", f"now > {deadline}") for deadline in ("self.host_expires", "current.expires")])
+contract("test_runner", "lose_host", """
+self.lost = True
+for key in self.pending:
+    self.block(key, "dedicated host permission lost", phase, now, current)
+...
+""", [("self.pending", "self.blocked")])
+contract("test_runner", "authorize", """
+...
+try:
+    current, now = policy.check(phase)
+except ValueError:
+    deny()
+if remaining <= 0:
+    raise TimeoutError("case deadline exceeded")
+remaining = min(remaining, self.host_expires - now)
+...
+try:
+    require(key not in self.blocked, "authorization already blocked")
+    if bind:
+        result = TestContext.bind(case, *bind, current.grants, now, remaining, blocked=self.blocked)
+    else:
+        result = intersect_permissions(case, current.grants, now, remaining, blocked=self.blocked)
+except ValueError as error:
+    self.block(key, str(error), phase, now, current)
+    deny()
+...
+grants = result.permissions if bind else result[0]
+expires = min((grant.expires for grant in grants), default=self.host_expires)
+def check_expiry():
+    checked = policy.now()
+    try:
+        self.check_host(current, phase, checked)
+    except ValueError:
+        deny()
+    if checked >= expires:
+        self.block(key, "authorization expired before use", phase, checked, current)
+        deny()
+check_expiry()
+if phase == "use":
+    return result, check_expiry
+return result
+""", [
+    ("self.check_host(current, phase, checked)", "pass"),
+    ("min(remaining, self.host_expires - now)", "remaining"),
+])
 
+contract("test_runner", "prepare_tools", """
+...
+for name in plan.tools:
+    ...
+    result = {"name": name, "installation": reference(None), "available": False}
+    try:
+        validate()
+        if name in primary:
+            tool = installed.get(name)
+            ...
+        else:
+            ...
+            authorize()
+            tool = install_aux(name, authorize, result)
+            ...
+        if tool:
+            guard(tool.build[0] == name, "wrong managed test tool")
+            ...
+            tools[name] = tool
+    except Denied as error:
+        ...
+    except KeyboardInterrupt:
+        ...
+        raise
+    except Exception as error:
+        ...
+        raise
+    finally:
+        journal.tools.append(result)
+        try:
+            journal.emit("tool", **result)
+        except (Exception, KeyboardInterrupt):
+            journal.fail("tool evidence publication failed")
+...
+""", [
+    ("journal.tools.append(result)", "pass"),
+    ("journal.emit('tool', **result)", "pass"),
+    ("journal.fail('tool evidence publication failed')", "pass"),
+    ("install_aux(name, authorize, result)", "install_aux(name, authorize, {})"),
+    ("{'name': name, 'installation': reference(None), 'available': False}",
+     "{'name': name, 'installation': reference(None), 'available': True}"),
+], extra=lambda t: sum(isinstance(n, ast.Call) and structure(n.func, ast.parse("journal.emit", mode="eval").body)
+                       for n in ast.walk(t)) == 1)
+contract("test_runner", "reconcile", """
+...
+if observed_tools != self.tools:
+    self.fail("tool evidence mismatch")
+return self.summary(plan, {k: v for k, v in rows.items() if k not in invalid})
+""", [("observed_tools != self.tools", "False")])
+contract("test_runner", "remember_failure", """
+if reason not in errors:
+    errors.append(reason)
+return errors[0]
+""", [("reason not in errors", "True")])
+contract("test_runner", "fail", "self.error = remember_failure(self.errors, reason)",
+         [("remember_failure(self.errors, reason)", "reason")])
+contract("build_test", "validation_failure", """
+report["success"] = False
+reason = f"final {stage} validation failed: {type(error).__name__}"
+report["runner_error"] = remember_failure(report["runner_errors"], reason)
+""", [
+    ("remember_failure(report['runner_errors'], reason)", "str(error)"),
+    ("stage", "'test'"),
+])
+contract("test_runner", "failure", """
+if type(error) is TimeoutError and error.args == ("case deadline exceeded",):
+    return "case deadline exceeded"
+...
+return type(error).__name__
+""", [("error.args == ('case deadline exceeded',)", "True")])
 
-def receipt_boundary(tree):
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.Try) or not isinstance(node.body[0], ast.With):
-            continue
-        block = node.body[0]
-        if ast.unparse(block.items[0].context_expr) != "measured(audits, stop, receipt_phase)":
-            continue
-        return (matches_statement(block.body[0], "fields, observed = receipt(parent, run / 'home', result, package, request)")
-                and matches_statement(node.body[1], "result.update(fields, receipt_status='PASS')")
-                and any(ast.unparse(handler.type) == "KeyboardInterrupt"
-                        and matches_statement(handler.body[0], "result['receipt_status'] = 'INTERRUPTED'")
-                        and not any(isinstance(item, (ast.Return, ast.Raise)) for item in ast.walk(handler))
-                        for handler in node.handlers))
-    return False
-
-
-contract("build_test", "attempt", "measured(audits, stop, receipt_phase)", "contextlib.nullcontext()", receipt_boundary)
-contract("build_test", "attempt", "result['receipt_status'] = 'INTERRUPTED'", "return", receipt_boundary)
-contract("build_test", "attempt", "if start_recorded:", "if False:",
-         lambda tree: branch_has(tree, "start_recorded", "record_event(events, run_fd, result, 'finish', evidence, **details)"))
-contract("build_test", "measured", "AUDIT_METER.reset(token)", "pass",
-         lambda tree: any(isinstance(n, ast.Try) and matches_statement(n.finalbody[0], "AUDIT_METER.reset(token)")
-                          and contains(n, "audit_checkpoint('completion')") for n in tree.body))
-for method, phase in (("run_build_test", "primary_receipt"), ("extended", "auxiliary_receipt")):
-    contract("build_test", method, repr(phase), "'attachment'",
-             lambda tree: any(isinstance(n, ast.Call) and ast.unparse(n.func) == "attempt"
-                              and dict((kw.arg, ast.unparse(kw.value)) for kw in n.keywords).items()
-                              >= {"audits": "audits", "receipt_phase": repr(phase)}.items() for n in ast.walk(tree)))
-contract("test_runner", "run_case", "post_audit = 'INTERRUPTED'", "journal.fail('post-test integrity check failed')",
-         lambda tree: any(isinstance(n, ast.Try) and len(n.handlers) == 2
-                          and matches_statement(n.body[0], "recheck()")
-                          and ast.unparse(n.handlers[0].type) == "KeyboardInterrupt"
-                          and matches_statement(n.handlers[0].body[0], "post_audit = 'INTERRUPTED'")
-                          and not contains(n.handlers[0], "journal.fail('post-test integrity check failed')")
-                          and contains(n.handlers[1], "journal.fail('post-test integrity check failed')")
-                          for n in ast.walk(tree)))
-contract("test_runner", "run_tests", "stop.signal is None or runner_error", "True",
-         lambda tree: branch_has(tree, "stop.signal is None or runner_error", "journal.fail('missing final installation audit')"))
-
-
-def confined_entry(tree):
-    loop = next(n for n in tree.body if isinstance(n, ast.For))
-    return (contains(loop, "host_file(candidate, observe=observe)") and contains(loop, "path.is_relative_to(base)")
-            and branch_has(loop, "values is None",
-                           "raise Unavailable('required system terminal capabilities unavailable')")
-            and isinstance(loop.body[-1], ast.Return)
-            and not any(isinstance(n, ast.Call) and ast.unparse(n.func) == "rt.run" for n in ast.walk(tree)))
-
-
-contract("test_probes_terminal", "terminal_entry", "path.is_relative_to(base)", "True", confined_entry)
-contract("test_probes_terminal", "terminal_entry",
-         "raise Unavailable('required system terminal capabilities unavailable')", "continue", confined_entry)
-contract("test_probes_terminal", "entry_capabilities", "strings <= index", "False",
-         lambda tree: branch_has(tree, "table + size > len(data) or strings <= index", "return None"))
-
-contract("audit", "readelf_query", "inspection_command(", "subprocess.run(",
-         lambda tree: any(isinstance(n, ast.Call) and ast.unparse(n.func) == "inspection_command"
-                          and ast.unparse(n.args[0]) == "[path, option]"
-                          and any(k.arg == "timeout" and ast.unparse(k.value) == "20" for k in n.keywords)
-                          for n in ast.walk(tree)))
-
-contract("test_probes_terminal", "entry_capabilities", "end <= table + offset", "False",
-         lambda tree: branch_has(tree, "end <= table + offset", "return None")
-         and contains(tree, "data[table + offset:end].hex()"))
-contract("test_probes_terminal", "terminal_env", "expected if consumer else {}", "{}",
-         lambda tree: contains(tree, "expected if consumer else {}")
-         and contains(tree, "terminal_entry(rt, term, wide)"))
-
+contract("kervlo", "process_snapshot", """
+selection = ["-ax"] if target is None else ["-p", str(target)]
+table = subprocess.check_output([system_tool("ps"), *selection, "-o", "uid=,pid=,ppid=,pgid=,stat="],
+                                env={"LC_ALL": "C", "PATH": SYSTEM_PATH}, timeout=2)
+seen = set()
+for row in table.splitlines():
+    uid, pid, parent, group, state = row.split()
+    require(all(field.isdigit() for field in (uid, pid, parent, group)), "malformed process snapshot")
+    require(int(pid) not in seen, "duplicate process in snapshot")
+    seen.add(int(pid))
+    if target is not None and (int(pid) != target or int(uid) != os.getuid()):
+        raise ChildProcessError("unexpected worker identity")
+    if int(uid) != os.getuid():
+        continue
+    pattern = DARWIN_STATE if sys.platform == "darwin" else LINUX_STATE
+    require(re.fullmatch(pattern, state), "invalid process state")
+    if target is not None:
+        require(not state.startswith(b"?"), "unknown targeted process state")
+    yield int(pid), int(parent), int(group), state
+""", [
+    ("['-p', str(target)]", "['-ax']"),
+    ("re.fullmatch", "re.match"),
+    ("require(re.fullmatch(pattern, state), 'invalid process state')", "re.fullmatch(pattern, state)"),
+    ("continue", "pass"), ("int(pid) != target", "False"),
+    ("int(pid) not in seen", "True"), ("not state.startswith(b'?')", "True"),
+])
+contract("kervlo", "worker_state", """
+...
+for pid, parent, group, state in process_snapshot(child.pid if leader_only else None):
+    if pid == child.pid:
+        ...
+        require(not state.startswith(b"?"), "unknown worker leader state")
+        leader = state.startswith(b"Z")
+    elif group == child.pid and not state.startswith(b"Z"):
+        others = True
+...
+""", [
+    ("child.pid if leader_only else None", "None"),
+    ("not state.startswith(b'?')", "True"),
+])
 for field, valid, invalid in (
     ("DARWIN_STATE", (b"H", b"?", b"HE", b"?E", b"Z+", b"R<s+", b"UE"), (b"Q", b"EH", b"Zbad")),
     ("LINUX_STATE", (b"Ssl+", b"R<", b"Z", b"t", b"I"), (b"H", b"?E", b"ZR", b"Zbad")),
@@ -910,46 +1253,6 @@ for field, valid, invalid in (
     pattern = ast.literal_eval(assignment("kervlo", field))
     check(all(re.fullmatch(pattern, value) for value in valid), "valid process state rejected")
     check(not any(re.fullmatch(pattern, value) for value in (*invalid, b"", b"+")), "invalid process state")
-
-
-def scoped_snapshot(tree):
-    loop = next(n for n in tree.body if isinstance(n, ast.For))
-    return (contains(loop.body[1], "all(field.isdigit() for field in (uid, pid, parent, group))")
-            and contains(loop.body[2], "int(pid) not in seen")
-            and branch_has(loop.body[4], "target is not None and (int(pid) != target or int(uid) != os.getuid())",
-                           "raise ChildProcessError('unexpected worker identity')")
-            and branch_has(loop.body[5], "int(uid) != os.getuid()", "continue")
-            and matches_statement(loop.body[6], "pattern = DARWIN_STATE if sys.platform == 'darwin' else LINUX_STATE")
-            and matches_statement(loop.body[7], "require(re.fullmatch(pattern, state), 'invalid process state')")
-            and branch_has(loop.body[8], "target is not None",
-                           "require(not state.startswith(b'?'), 'unknown targeted process state')"))
-
-
-for original, mutation in (("re.fullmatch(", "re.match("),
-                           ("require(re.fullmatch(pattern, state), 'invalid process state')", "re.fullmatch(pattern, state)"),
-                           ("continue", "pass"), ("int(pid) != target", "False"),
-                           ("int(pid) not in seen", "True"), ("not state.startswith(b'?')", "True")):
-    contract("kervlo", "process_snapshot", original, mutation, scoped_snapshot)
-contract("kervlo", "worker_state", "not state.startswith(b'?')", "True",
-         lambda tree: branch_has(tree, "pid == child.pid",
-                                 "require(not state.startswith(b'?'), 'unknown worker leader state')")
-         and branch_has(tree, "pid == child.pid", "leader = state.startswith(b'Z')"))
-
-contract("test_runner", "observe", "now < self.case_expires[key]", "True",
-         lambda tree: any(isinstance(n, ast.Try)
-                          and contains(n.body[1], "key not in self.case_expires or now < self.case_expires[key]")
-                          and contains(n.body[2], "intersect_permissions(case, current.grants, now, LIMITS['seconds'], blocked=self.blocked)")
-                          and matches_statement(n.body[3], "self.case_expires[key] = min((grant.expires for grant in grants), default=self.host_expires)")
-                          for n in ast.walk(tree)))
-
-contract("test_install", "incomplete", "type(progress.cleanup_confirmed) is bool", "True",
-         lambda tree: branch_has(tree, "not self.sent",
-                                 "require(type(progress.cleanup_confirmed) is bool, 'invalid worker cleanup state')"))
-
-contract("test_runner", "authorize", "min(remaining, self.host_expires - now)", "remaining",
-         lambda tree: any(matches_statement(n, "remaining = min(remaining, self.host_expires - now)") for n in tree.body)
-         and contains(tree, "intersect_permissions(case, current.grants, now, remaining, blocked=self.blocked)")
-         and contains(tree, "TestContext.bind(case, *bind, current.grants, now, remaining, blocked=self.blocked)"))
 
 
 def native_terminal_contract(source):
@@ -972,147 +1275,260 @@ fixture_source = ast.literal_eval(assignment("test_native_sources", "CURSES"))
 check(native_terminal_contract(fixture_source), "native terminfo comparison missing")
 for comparison in ('verify_cap("clear");', 'verify_cap("cup");', 'tigetnum("cols")==atoi(getenv("EXPECTED_COLS"))',
                    "assert(*expected++ == digits[*value >> 4]);", "assert(*expected++ == digits[*value & 15]);"):
+    check(fixture_source.count(comparison) == 1, "ambiguous native terminal control")
     check(not native_terminal_contract(fixture_source.replace(comparison, "1")), "native terminal mutation accepted")
     follow_up.append(("CURSES", comparison))
-
-def recorded_tool(tree):
-    loop = next(n for n in tree.body if isinstance(n, ast.For))
-    scope = loop.body[-1]
-    return (isinstance(scope, ast.Try)
-            and contains(scope.body[1], "install_aux(name, authorize, result)")
-            and all(isinstance(h.body[-1], ast.Raise) for h in scope.handlers
-                    if ast.unparse(h.type) in ("KeyboardInterrupt", "Exception"))
-            and matches_statement(scope.finalbody[0], "journal.tools.append(result)")
-            and matches_statement(scope.finalbody[1].body[0], "journal.emit('tool', **result)")
-            and contains(scope.finalbody[1].handlers[0], "journal.fail('tool evidence publication failed')")
-            and sum(isinstance(n, ast.Call) and ast.unparse(n.func) == "journal.emit" for n in ast.walk(tree)) == 1)
-
-
-for statement in ("journal.tools.append(result)", "journal.emit('tool', **result)",
-                  "journal.fail('tool evidence publication failed')"):
-    contract("test_runner", "prepare_tools", statement, "pass", recorded_tool)
-contract("test_runner", "prepare_tools", "install_aux(name, authorize, result)", "install_aux(name, authorize, {})",
-         recorded_tool)
-contract("test_runner", "reconcile", "observed_tools != self.tools", "False",
-         lambda tree: branch_has(tree, "observed_tools != self.tools", "self.fail('tool evidence mismatch')"))
-contract("test_runner", "remember_failure", "reason not in errors", "True",
-         lambda tree: branch_has(tree, "reason not in errors", "errors.append(reason)")
-         and matches_statement(tree.body[-1], "return errors[0]"))
-contract("test_runner", "fail", "remember_failure(self.errors, reason)", "reason",
-         lambda tree: matches_statement(tree.body[0], "self.error = remember_failure(self.errors, reason)"))
-contract("build_test", "validation_failure", "remember_failure(report['runner_errors'], reason)", "str(error)",
-         lambda tree: matches_statement(tree.body[0], "report['success'] = False")
-         and matches_statement(tree.body[-1], "report['runner_error'] = remember_failure(report['runner_errors'], reason)"))
-for owner, call, validator in (("extended", "validation_failure(final_report, stage, error)", "validate()"),
-                               ("run_build_test", "validation_failure(tests, 'run evidence', error)", "validate_run()")):
-    contract("build_test", owner, call, "pass",
-             lambda tree: any(isinstance(n, ast.Try) and matches_statement(n.body[0], validator)
-                              and any(ast.unparse(h.type) == "RUN_ERRORS" and contains(h, call)
-                                      for h in n.handlers) for n in ast.walk(tree)))
-contract("build_test", "extended", "validate_all(final_report=report)", "validate_all()",
-         lambda tree: matches_statement(tree.body[-2], "validate_all(final_report=report)")
-         and branch_has(tree, "final_report is None", "raise"))
-contract("build_test", "validation_failure", "{stage}", "test",
-         lambda tree: matches_statement(tree.body[1], "reason = f'final {stage} validation failed: {type(error).__name__}'"))
-
-contract("test_runner", "failure", "error.args == ('case deadline exceeded',)", "True",
-         lambda tree: branch_has(tree, "type(error) is TimeoutError and error.args == ('case deadline exceeded',)",
-                                 "return 'case deadline exceeded'")
-         and matches_statement(tree.body[-1], "return type(error).__name__"))
-
-def auxiliary_outcome(tree):
-    fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "install_aux")
-    return (branch_has(fn, "result.get('receipt_status') == 'PASS'",
-                       "outcome['receipt'] = dict(build_id=result['build'][2], version=result['version'], prefix=result['prefix'])")
-            and branch_has(fn, "result.get('receipt_status') == 'INTERRUPTED'", "outcome['interrupted_at'] = 'receipt'")
-            and any(isinstance(n, ast.Try) and contains(n, "audited(path / 'home', result['build'], 'auxiliary')")
-                    and ast.unparse(n.handlers[0].type) == "KeyboardInterrupt"
-                    and matches_statement(n.handlers[0].body[0], "outcome['interrupted_at'] = 'audit'")
-                    and isinstance(n.handlers[0].body[-1], ast.Raise) for n in fn.body))
-
-
-for field in ("outcome['receipt']", "outcome['interrupted_at'] = 'receipt'", "outcome['interrupted_at'] = 'audit'"):
-    contract("build_test", "extended", field, "ignored", auxiliary_outcome)
-contract("test_runner", "prepare_tools", "'available': False", "'available': True",
-         lambda tree: contains(tree, "{'name': name, 'installation': reference(None), 'available': False}")
-         and branch_has(tree, "tool", "tools[name] = tool"))
-
-def terminal_descriptor(tree):
-    scope = next(n for n in tree.body if isinstance(n, ast.Try))
-    verification = next(n for n in tree.body if isinstance(n, ast.FunctionDef))
-    read = scope.body[2]
-    return (matches_statement(tree.body[3], "rt.authorize()")
-            and matches_statement(scope.body[0], "validate()")
-            and matches_statement(scope.body[1].body[0], "fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)")
-            and contains(verification, "host_file(alias) == target")
-            and contains(verification, "terminal_stamp(component.lstat()) == terminal_stamp(stamp)")
-            and contains(verification, "check_host_permissions(path, actual)")
-            and contains(verification, "terminal_stamp(actual) == terminal_stamp(expected)")
-            and matches_statement(read.body[0], "validate(fd)")
-            and matches_statement(read.body[1], "data = os.read(fd, ENTRY_LIMIT + 1)")
-            and matches_statement(read.body[-1], "validate(fd)")
-            and matches_statement(read.finalbody[0], "os.close(fd)")
-            and contains(scope.body[3], "rt.pinned.setdefault(component, stamp)")
-            and contains(scope.body[4], "rt.boundary()"))
-
-
-for original, replacement in (("os.O_NOFOLLOW", "0"), ("os.O_NONBLOCK", "0"), ("validate(fd)\n            data", "pass\n            data"),
-                              ("host_file(alias) == target", "True"), ("terminal_stamp(component.lstat())", "terminal_stamp(stamp)"),
-                              ("check_host_permissions(path, actual)", "pass"), ("terminal_stamp(actual)", "terminal_stamp(expected)"),
-                              ("os.close(fd)", "pass"), ("rt.pinned.setdefault(component, stamp)", "stamp")):
-    contract("test_probes_terminal", "read_terminal", original, replacement, terminal_descriptor)
 
 # Check inclusive ceilings in source together with the declared boundaries.
 for key, limit in (("ENTRY_LIMIT", 32768), ("LEGACY_LIMIT", 4096), ("NAME_LIMIT", 128)):
     check(ast.literal_eval(assignment("test_probes_terminal", key)) == limit, f"wrong terminfo {key}")
 
 
-def storage_kind(tree):
-    return any(isinstance(node, ast.If) and ast.unparse(node.test) == "base_end == len(data)"
-               and branch_has(node.body[0], "magic == 282 and base_end > LEGACY_LIMIT", "return None")
-               and branch_has(node.orelse[0], "not valid_extension(data, base_end, width)", "return None")
-               for node in tree.body)
+contract("audit", "readelf_query", """
+...
+try:
+    result = inspection_command([path, option], cwd="/", env=PROBE_ENV, capture_output=True, text=True,
+                                encoding="utf-8", errors="replace", timeout=20)
+except (OSError, subprocess.SubprocessError) as error:
+    ...
+...
+""", [("inspection_command", "subprocess.run")])
+contract("host_tools", "resolve_host_path", """
+...
+while remaining:
+    ...
+    if stat.S_ISLNK(info.st_mode):
+        ...
+        try:
+            target = Path(os.readlink(entry))
+        except OSError as error:
+            if observe is not None:
+                raise ValueError("observed host alias changed") from error
+            raise
+        ...
+    elif remaining:
+        ...
+    else:
+        return entry
+...
+""", [("raise ValueError('observed host alias changed') from error", "pass")])
+
+contract("test_probes_terminal", "terminal_env", """
+...
+rt.authorize()
+try:
+    expected = terminal_entry(rt, term, wide)
+except PermissionError as error:
+    ...
+except ValueError as error:
+    ...
+extra = expected if consumer else {}
+...
+""", [("expected if consumer else {}", "{}")])
+contract("test_probes_terminal", "terminal_entry", """
+...
+for directory in TERMINFO_DIRS.split(":"):
+    ...
+    for leaf in (term[0], f"{ord(term[0]):02x}"):
+        ...
+        try:
+            path = host_file(candidate, observe=observe)
+        except FileNotFoundError:
+            ...
+            continue
+        ...
+        guard(base in (root, aliases.get(directory)) and path.is_relative_to(base),
+              "terminal entry escaped system database")
+        entries[candidate] = path
+    ...
+    data = read_terminal(rt, root, base, entries, observed)
+    values = entry_capabilities(data, wide)
+    if values is None:
+        raise Unavailable("required system terminal capabilities unavailable")
+    rt.record(terminal_database=directory)
+    return values
+raise Unavailable("system terminal entry unavailable")
+""", [
+    ("path.is_relative_to(base)", "True"),
+    ("raise Unavailable('required system terminal capabilities unavailable')", "continue"),
+    ("aliases.get(directory)", "base"),
+], extra=lambda t: not any(isinstance(n, ast.Call) and structure(n.func, ast.parse("rt.run", mode="eval").body)
+                           for n in ast.walk(t)))
 
 
-for original, changed in (("base_end > LEGACY_LIMIT", "base_end >= LEGACY_LIMIT"),
-                          ("base_end == len(data)", "magic == 282"),
-                          ("not valid_extension(data, base_end, width)", "False")):
-    contract("test_probes_terminal", "entry_capabilities", original, changed, storage_kind)
-contract("test_probes_terminal", "entry_capabilities", "2 if magic == 282 else 4", "2",
-         lambda tree: any(matches_statement(n, "width = 2 if magic == 0x011A else 4") for n in tree.body))
-for method, condition, token, change in (
-    ("entry_capabilities", "not 12 <= len(data) <= ENTRY_LIMIT", "<= ENTRY_LIMIT", "< ENTRY_LIMIT"),
-    ("entry_capabilities", "magic not in (282, 542) or not 2 <= names <= NAME_LIMIT or min(flags, numbers, strings, size) < 0",
-     "<= NAME_LIMIT", "< NAME_LIMIT"),
-    ("entry_capabilities", "start > len(data) or data.find(b'\\0', 12, start) != start - 1", "!= start - 1", "> start - 1"),
-    ("entry_capabilities", "any(value < -2 or value >= size for value, in struct.iter_unpack('<h', data[offsets:table]))",
-     "value >= size", "value > size"),
-    ("valid_fields", "any(flag not in (0, 1, 254) for flag in data[start:start + flags])",
-     "(0, 1, 254)", "(0, 1, 254, 255)"),
-    ("valid_fields", "numeric + numbers * width > len(data) or any(data[start + flags:numeric])",
-     "any(data[start + flags:numeric])", "False"),
-    ("valid_extension", "start + 10 > len(data) or any(data[end:start])", "start + 10", "start + 8"),
-    ("valid_extension", "table + size != len(data) or not valid_fields(data, start, flags, numbers, width)",
-     "table + size != len(data)", "table + size > len(data)"),
-    ("valid_extension", "items != count + used", "count + used", "count"),
-    ("valid_extension", "offset != cursor - table", "offset != cursor - table", "False"),
-    ("valid_extension", "offset != cursor - names", "offset != cursor - names", "False"),
-    ("valid_extension", "end <= cursor", "end <= cursor", "end < cursor"),
-):
-    contract("test_probes_terminal", method, token, change,
-             lambda tree: branch_has(tree, condition, "return None" if method == "entry_capabilities" else "return False"))
-contract("test_probes_terminal", "valid_extension", "cursor == len(data)", "True",
-         lambda tree: matches_statement(tree.body[-1], "return cursor == len(data)"))
-contract("test_probes_terminal", "read_terminal", "os.read(fd, ENTRY_LIMIT + 1)", "os.read(fd, ENTRY_LIMIT)",
-         terminal_descriptor)
+def omit_pre_read(tree):
+    # Select the descriptor check by its relation to the read, not by its index.
+    check_call, = ast.parse("validate(fd)").body
+    read, = ast.parse("data = os.read(fd, ENTRY_LIMIT + 1)").body
+    block, = (n for n in ast.walk(tree) if isinstance(n, ast.Try) and any(structure(s, read) for s in n.body))
+    operation, = (s for s in block.body if structure(s, read))
+    first, = (s for s in block.body if structure(s, check_call) and s.lineno < operation.lineno)
+    replace_node(block, first, ast.Pass())
 
-contract("host_tools", "resolve_host_path", "raise ValueError('observed host alias changed') from error", "pass",
-         lambda tree: any(isinstance(n, ast.Try) and contains(n.body[0], "os.readlink(entry)")
-                          and branch_has(n.handlers[0], "observe is not None",
-                                         "raise ValueError('observed host alias changed') from error")
-                          for n in ast.walk(tree)))
-contract("test_probes_terminal", "terminal_entry", "aliases.get(directory)", "base",
-         lambda tree: contains(tree, "base in (root, aliases.get(directory)) and path.is_relative_to(base)"))
 
+contract("test_probes_terminal", "read_terminal", """
+path = next(iter(entries.values()))
+expected = observed[path]
+def validate(fd=None):
+    guard(resolve_host_path(root) == base and all(host_file(alias) == target for alias, target in entries.items()),
+          "terminal database alias changed")
+    for component, stamp in observed.items():
+        guard(terminal_stamp(component.lstat()) == terminal_stamp(stamp), "terminal database path changed")
+    if fd is not None:
+        actual = os.fstat(fd)
+        check_host_permissions(path, actual)
+        guard(terminal_stamp(actual) == terminal_stamp(expected), "terminal database file changed")
+rt.authorize()
+try:
+    validate()
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except PermissionError as error:
+        validate()
+        raise Unavailable("system terminal entry inaccessible") from error
+    try:
+        validate(fd)
+        data = os.read(fd, ENTRY_LIMIT + 1)
+        guard(len(data) == min(expected.st_size, ENTRY_LIMIT + 1), "short terminal database read")
+        validate(fd)
+    finally:
+        os.close(fd)
+    for component, stamp in observed.items():
+        prior = rt.pinned.setdefault(component, stamp)
+        guard(terminal_stamp(prior) == terminal_stamp(stamp), "changed terminal input")
+    rt.boundary()
+    return data
+except (ValueError, OSError) as error:
+    raise Unsafe("terminal database changed during verification") from error
+""", [
+    ("os.O_NOFOLLOW", "0"), ("os.O_NONBLOCK", "0"), omit_pre_read,
+    ("host_file(alias) == target", "True"), ("terminal_stamp(component.lstat())", "terminal_stamp(stamp)"),
+    ("check_host_permissions(path, actual)", "pass"), ("terminal_stamp(actual)", "terminal_stamp(expected)"),
+    ("os.close(fd)", "pass"), ("rt.pinned.setdefault(component, stamp)", "stamp"),
+    ("os.read(fd, ENTRY_LIMIT + 1)", "os.read(fd, ENTRY_LIMIT)"),
+])
+contract("test_probes_terminal", "entry_capabilities", r"""
+if not 12 <= len(data) <= ENTRY_LIMIT:
+    return None
+...
+if magic not in (282, 542) or not 2 <= names <= NAME_LIMIT or min(flags, numbers, strings, size) < 0:
+    return None
+start = 12 + names
+if start > len(data) or data.find(b"\0", 12, start) != start - 1:
+    return None
+width = 2 if magic == 282 else 4
+...
+if table + size > len(data) or strings <= index:
+    return None
+base_end = table + size
+if base_end == len(data):
+    if magic == 282 and base_end > LEGACY_LIMIT:
+        return None
+elif not valid_extension(data, base_end, width):
+    return None
+...
+if any(value < -2 or value >= size for value, in struct.iter_unpack("<h", data[offsets:table])):
+    return None
+...
+if end <= table + offset:
+    return None
+values = {"EXPECTED_CAP": data[table + offset:end].hex()}
+...
+return values
+""", [
+    ("strings <= index", "False"), ("end <= table + offset", "False"),
+    ("base_end > LEGACY_LIMIT", "base_end >= LEGACY_LIMIT"),
+    ("base_end == len(data)", "magic == 282"),
+    ("not valid_extension(data, base_end, width)", "False"),
+    ("2 if magic == 282 else 4", "2"),
+    ("12 <= len(data) <= ENTRY_LIMIT", "12 <= len(data) < ENTRY_LIMIT"),
+    ("2 <= names <= NAME_LIMIT", "2 <= names < NAME_LIMIT"),
+    (r"data.find(b'\0', 12, start) != start - 1", r"data.find(b'\0', 12, start) > start - 1"),
+    ("value >= size", "value > size"),
+])
+contract("test_probes_terminal", "valid_fields", """
+...
+if numeric + numbers * width > len(data) or any(data[start + flags:numeric]):
+    return False
+if any(flag not in (0, 1, 254) for flag in data[start:start + flags]):
+    return False
+...
+""", [
+    ("(0, 1, 254)", "(0, 1, 254, 255)"),
+    ("any(data[start + flags:numeric])", "False"),
+])
+contract("test_probes_terminal", "valid_extension", r"""
+...
+if start + 10 > len(data) or any(data[end:start]):
+    return False
+...
+if table + size != len(data) or not valid_fields(data, start, flags, numbers, width):
+    return False
+...
+for offset, in struct.iter_unpack("<h", data[offsets:offsets + 2 * strings]):
+    if offset in (-1, -2):
+        continue
+    if offset != cursor - table:
+        return False
+    ...
+if items != count + used:
+    return False
+names = cursor
+for offset, in struct.iter_unpack("<h", data[offsets + 2 * strings:table]):
+    if offset != cursor - names:
+        return False
+    end = data.find(b"\0", cursor)
+    if end <= cursor:
+        return False
+    cursor = end + 1
+return cursor == len(data)
+""", [
+    ("start + 10", "start + 8"), ("table + size != len(data)", "table + size > len(data)"),
+    ("count + used", "count"), ("offset != cursor - table", "False"),
+    ("offset != cursor - names", "False"), ("end <= cursor", "end < cursor"),
+    ("cursor == len(data)", "True"),
+])
+
+
+def move_statement(tree, source, destination):
+    statement, = ast.parse(source).body
+    match, = (n for n in tree.body if structure(n, statement))
+    tree.body.remove(match)
+    if destination == "after return":
+        tree.body.append(match)
+    else:
+        check(destination in ("def decoy():", "if False:", "string"), "unknown destination")
+        decoy = repr(source) if destination == "string" else f"{destination}\n    {source}"
+        tree.body[:0] = ast.parse(decoy).body
+
+
+def reverse_renewal(tree):
+    check_host, = ast.parse("self.check_host(current, phase, now)").body
+    renew, = ast.parse("self.host_expires = min(policy.expires, current.expires)").body
+    first, = (i for i, n in enumerate(tree.body) if structure(n, check_host))
+    second, = (i for i, n in enumerate(tree.body) if structure(n, renew))
+    tree.body[first], tree.body[second] = tree.body[second], tree.body[first]
+
+
+final_check = "validate_all(final_report=report)"
+ordering = [
+    ("test_runner", "observe", reverse_renewal),
+    ("test_runner", "observe", lambda t: move_statement(t, "self.check_host(current, phase, now)", "def decoy():")),
+    ("test_runner", "remember_failure", lambda t: substitute(t, "errors.append(reason)", "pass")),
+    ("build_test", "validation_failure", lambda t: substitute(
+        t, "report['runner_error'] = remember_failure(report['runner_errors'], reason)", "pass")),
+    ("build_test", "extended", lambda t: substitute(t, final_check, "pass")),
+    ("build_test", "extended", lambda t: move_statement(t, final_check, "after return")),
+    ("build_test", "extended", lambda t: move_statement(t, final_check, "def decoy():")),
+    ("build_test", "extended", lambda t: move_statement(t, final_check, "if False:")),
+    ("build_test", "extended", lambda t: move_statement(t, final_check, "string")),
+    ("build_test", "extended", lambda t: t.body.insert(0, ast.parse("if True: return None").body[0])),
+    ("test_runner", "observe", lambda t: t.body.extend(ast.parse("self.check_host(current, phase, now)").body)),
+]
+for module, method, change in ordering:
+    reject(function(module, method), predicates[module, method], change, method)
+
+check(len(controls) == 148 and len(follow_up) == 93, "missing regression controls")
 print(f"N04: {len(keys)} registrations, 6 probes, 3 invalid registries, 1 wrong binding, "
-      f"{len(controls)} guard mutations and {len(follow_up)} PR follow-up mutations")
+      f"{len(controls)} guards ({guard_count} mutations), {len(follow_up)} PR follow-up mutations, "
+      f"{len(ordering)} ordering and scope mutations, {len(predicates)} positive controls")
