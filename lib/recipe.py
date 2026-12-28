@@ -241,15 +241,16 @@ def effective_plan(name, data, target, digest, patches, extra_target="", registr
         require(declared["wrappers"] == (["cppcheck"] if system == "macos" else []),
                 "exports.wrappers: need macOS Cppcheck wrapper only")
     rust = {"cargo", "rustc"}
-    require(not rust.intersection(deps["host"]) or rust.issubset(deps["host"]),
-            "dependencies.host: Cargo and rustc must be paired")
+    native = package.get("native", build["system"] != "files")
+    if rust.intersection(deps["host"]):
+        require(native, "dependencies.host: Rust tools require native inspection")
+        require(rust.issubset(deps["host"]), "dependencies.host: Cargo and rustc must be paired")
     if name == "glib":
         require(build.get("buildtype") == "release" and build.get("default_library") == "shared",
                 "build: explicit release and shared settings required")
     if name in PUBLIC_COMMANDS:
         require(set(PUBLIC_COMMANDS[name]) <= set(declared["bin"]), "exports.bin: required command missing")
     profile = build.get("profile", "default")
-    native = package.get("native", build["system"] != "files")
     declaration = {
         "schema": 1, "digest": digest, **package, **deps, **declared, **req,
         "dependency_locations": positions,

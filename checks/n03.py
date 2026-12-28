@@ -262,6 +262,14 @@ includes("planner", "visit", 'declaration["dependency_locations"][field][i]',
          'case.get("tools", ())', 'name in active', 'direct and validate')
 includes("planner", "visit", "DEPENDENCY_VERSIONS.get(name, {})",
          'dependency in pins and nodes[dependency].recipe.declaration["version"] != pins[dependency]')
+includes("planner", "visit", 'field == "build" and f"bin/{dependency}" not in artifacts(nodes[dependency])["required"]',
+         'f"{where}: {location} requires a provider of bin/{dependency}"')
+private = literal("planner", "PRIVATE_OUTPUTS")
+check(all(f"bin/{name}" in private[name] for name in ("pkgconf", "meson"))
+      and "bin/zlib" not in private["zlib"], "R12 private command providers")
+includes("recipe", "effective_plan", 'rust.intersection(deps["host"])',
+         'require(native, "dependencies.host: Rust tools require native inspection")',
+         'require(rust.issubset(deps["host"]), "dependencies.host: Cargo and rustc must be paired")')
 visit, = (node for node in ast.walk(tree("planner")) if isinstance(node, ast.FunctionDef) and node.name == "visit")
 check(not any(isinstance(node, ast.Constant) and node.value in ("git", "libcurl", "8.24.0")
               for node in ast.walk(visit)), "R11 package-specific visitor branch")

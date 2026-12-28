@@ -63,7 +63,7 @@ S describes only the static observation here. F is deferred to #15 and N to #16.
 | 01 | Catalog.load, decode and structure require UTF-8, integer schema 1, string pins and safe disabled reasons. Check exact status preservation and original bytes on the minimum parser. | UNAVAILABLE for 3.11, other source checks PASS | NOT_RUN | N/A |
 | 02 | Launcher and child isolation, version gate and committed raw-source workflow reviewed. Exercise unsupported Python stderr, zero shell output and zero writes. | UNAVAILABLE for 3.11/3.15, source checks PASS | NOT_RUN | N/A |
 | 03 | Generated schema matches registered fields, enum and adapter tables. Engine original type checks reject integral floats that JSON Schema may accept. | PASS | NOT_RUN | N/A |
-| 04 | resolve.visit, dependency_sources, providers and decode check both dependency roles, cycles, missing and disabled inputs, tool collisions and capture count. Exercise independent and secondary errors. | PASS | NOT_RUN | N/A |
+| 04 | resolve.visit, recipe.array_sources, providers and decode check both dependency roles, cycles, missing and disabled inputs, tool collisions and capture count. Exercise independent and secondary errors. | PASS | NOT_RUN | N/A |
 | 06 | compose and effective_plan preserve OS-specific wrapper and LLVM options. OpenSSL target table shared with commands. 104 production configurations await #14. | PASS | NOT_RUN | N/A |
 | 07 | main dispatches before host_platform and storage. Offline modules have no shell, import-by-name, build, store or network dispatch. Count calls under failure injection. | PASS | NOT_RUN | N/A |
 | 09 | Original recipes, patches and [signature record](packages.md#verify-the-android-repo-release-pin) unchanged. HTTPS, ordered auxiliary inputs and hashes checked. Repeat pins in #14 and verify cache, extraction and download rejection later. | PASS | NOT_RUN | NOT_RUN |
@@ -102,3 +102,13 @@ Reviewed dfacb2d8a7ad70fb5d8dcb390f20d1db580a26f4, tree 8331d3320aa6de73ced921f2
 | R06 residual P2 | Rechecking selected nodes of an isolated example would lose the example registry and reject valid inputs. | Catalog.recheck propagates the original registry choice. checks/n03.py checks the fresh constructor and selected input comparison. |
 | R10 residual P2 | Output expectations could contradict disabled library builds or omit required LLVM files. | recipe.validate_outputs checks merged settings including Expat, utf8proc and Zstandard definitions. planner.artifacts includes both libc++ inputs, libcxx.cfg and the Linux native CRT and Clang configuration paths. Compared against N02 6345c07 audit.check_libcxx, Audit.llvm_outputs, gcc_tools and llvm_profile.driver_configs. Static controls inspect option values and path construction. Actual installations remain unverified. |
 | R11 new P2 | The dependency visitor embedded a package-specific version condition in shared planning code. | recipe.DEPENDENCY_VERSIONS registers the Git requirement for libcurl 8.24.0. checks/n03.py checks generic lookup and comparison, the policy entry and absence of those constants in the visitor. |
+
+## PR 19 independent review after N02 synchronization
+
+At e6d4fbe68bd3ea2d7900047768204e267c33d346 (tree fe31e0bbe148af2481a54aa29c26ddc16233976a), the independent review identified three new findings. See PR #19 for the correction revision and subsequent results. For this range use base 2146dfd15f6c10620f52e2acebf67c6372921b5c and include `"$python" -I -S -B checks/n02.py` after N01 in the reproduction loop.
+
+| Finding | Condition and impact | Correction and static control |
+|---|---|---|
+| R12 P2 · AC04/28 | Adding zlib to tmux build dependencies could plan a nonexistent bin/zlib. The installation path expects the dependency's own command. | planner.resolve.visit requires bin/NAME among mandatory artifacts on build edges and reports the originating index. Inspect the guard and compare private Meson and pkgconf with library-only zlib in checks/n03.py. Runtime edges remain unrestricted by this check. |
+| R13 P2 · AC04 | Meson with Cargo and rustc could reach inspection without lipo or readelf, causing a missing-key error. | recipe.effective_plan requires native inspection for either Rust tool. Check the native guard and pairing requirement against engine.shared_tools and the Rust lookup in kervlo.py. |
+| R14 P3 · AC04 | The ledger named an obsolete helper for dependency positions. | Correct the reference to recipe.array_sources and compare it with the existing composition check. |

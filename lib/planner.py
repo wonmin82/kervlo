@@ -164,6 +164,9 @@ def resolve(catalog, target, roots, *, validate=False, extra_target=""):
                 location = declaration["dependency_locations"][field][i]
                 if not visit(dependency, f"{name}.{location}"):
                     valid = False
+                elif field == "build" and f"bin/{dependency}" not in artifacts(nodes[dependency])["required"]:
+                    errors.append(f"{where}: {location} requires a provider of bin/{dependency}")
+                    valid = False
                 elif dependency in pins and nodes[dependency].recipe.declaration["version"] != pins[dependency]:
                     errors.append(f"{where}: {location} needs {dependency} {pins[dependency]}")
                     valid = False
