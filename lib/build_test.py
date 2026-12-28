@@ -520,9 +520,10 @@ def finalize_run(run, run_fd, initial, results, started, runner_error, stop, val
 
 
 def execution_digest(source, names, planned, exclusions, options, tests=None):
-    selection = tests.selection() if tests is not None else [item["package"] for item in planned]
-    return identity_hash({"source": source, "names": names, "plan": planned, "selection": selection,
-                          "exclusions": exclusions, "options": options})
+    inputs = {"source": source, "names": names, "plan": planned, "exclusions": exclusions, "options": options}
+    if tests is not None:
+        inputs["selection"] = tests.selection()
+    return identity_hash(inputs)
 
 
 def run_build_test(root, home, host, args, overrides, recipes, plan, excluded, host_details):
