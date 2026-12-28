@@ -1,6 +1,7 @@
 """Check test registration and safety gates from source only. No Kervlo imports."""
 
 import ast
+import re
 from collections import Counter
 from hashlib import sha256
 import json
@@ -282,11 +283,12 @@ sequence("kervlo", "abort_pinned_worker", "os.waitid(", "os.WNOWAIT", "child.pol
          "return", "os.getpgid(", "os.killpg(")
 search_list = ast.literal_eval(assignment("test_probes_terminal", "TERMINFO_DIRS")).encode()
 check(search_list == b"/usr/share/terminfo:/lib/terminfo:/etc/terminfo", "system database order")
-needle = b"\0" + search_list + b"\0"
-for prefix in (b"", b"/opt", b"/other:", b"x"):
-    sample = b"header\0" + prefix + search_list + b"\0tail"
-    check((needle in sample) == (not prefix), "database list start boundary")
-check(needle not in b"\0" + search_list + b":/other\0", "database list end boundary")
+needle = rb"(?<![ -~])" + re.escape(search_list) + b"\0"
+for boundary in (b"", b"header\0", b"code\xc3"):
+    for prefix in (b"", b"/opt", b"/other:", b"x"):
+        sample = boundary + prefix + search_list + b"\0tail"
+        check(bool(re.search(needle, sample)) == (not prefix), "database list start boundary")
+check(not re.search(needle, b"\0" + search_list + b":/other\0"), "database list end boundary")
 spawn_tail = function("kervlo", "spawn").body[-3:]
 check(isinstance(spawn_tail[0], ast.With) and isinstance(spawn_tail[1], ast.If)
       and ast.unparse(spawn_tail[1].test) == "deferred"
@@ -295,8 +297,8 @@ controls = [
     ("kervlo", "spawn", "deferred and exited and child.returncode"),
     ("kervlo", "spawn", "WorkerInterrupted(child.returncode)"),
     ("kervlo", "spawn", "WorkerInterrupted(status)"),
-    ("test_native", "consumer", "b'\\0' + search.encode() + b'\\0'"),
-    ("test_native", "consumer", "check(report in archive, 'wrong terminfo search order')"),
+    ("test_native", "consumer", "rb'(?<![ -~])' + re.escape(search.encode()) + b'\\0'"),
+    ("test_native", "consumer", "check(re.search(report, archive), 'wrong terminfo search order')"),
     ("test_probes_terminal", "terminal_env", "{'TERM': term}"),
     ("test_probes_terminal", "terminal_env", "{'LANG': name, 'LC_CTYPE': name, 'TERM': term}"),
     ("test_probes_terminal", "terminal_env", "rt.run([*query, 'cols'], env=probe_env, codes=range(256))"),
