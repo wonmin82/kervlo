@@ -620,5 +620,29 @@ contract("test_runner", "authorize", "min(remaining, self.host_expires - now)", 
          and contains(tree, "intersect_permissions(case, current.grants, now, remaining, blocked=self.blocked)")
          and contains(tree, "TestContext.bind(case, *bind, current.grants, now, remaining, blocked=self.blocked)"))
 
+
+def native_terminal_contract(source):
+    # Check the literal fixture only. Keep lookup and screen checks in their
+    # respective preprocessor branches and reject commented-out comparisons.
+    helper, _, branches = source.partition("#ifdef EXTENDED")
+    screen, _, lookup = branches.partition("#else")
+    lookup = lookup.partition("#endif")[0]
+    return ("/*" not in source and "//" not in source
+            and 'const char *expected = getenv("EXPECTED_CAP");' in helper
+            and "assert(*expected++ == digits[*value >> 4]);" in helper
+            and "assert(*expected++ == digits[*value & 15]);" in helper
+            and 'verify_cap("clear");' in screen
+            and "use_env(FALSE);" in lookup and "setupterm(NULL,1,&status)" in lookup
+            and 'tigetnum("cols")==atoi(getenv("EXPECTED_COLS"))' in lookup
+            and 'verify_cap("cup");' in lookup)
+
+
+fixture_source = ast.literal_eval(assignment("test_native_sources", "CURSES"))
+check(native_terminal_contract(fixture_source), "native terminfo comparison missing")
+for comparison in ('verify_cap("clear");', 'verify_cap("cup");', 'tigetnum("cols")==atoi(getenv("EXPECTED_COLS"))',
+                   "assert(*expected++ == digits[*value >> 4]);", "assert(*expected++ == digits[*value & 15]);"):
+    check(not native_terminal_contract(fixture_source.replace(comparison, "1")), "native terminal mutation accepted")
+    follow_up.append(("CURSES", comparison))
+
 print(f"N04: {len(keys)} registrations, 6 probes, 3 invalid registries, 1 wrong binding, "
       f"{len(controls)} guard mutations and {len(follow_up)} PR follow-up mutations")
