@@ -588,5 +588,11 @@ contract("test_probes_terminal", "terminal_entry",
 contract("test_probes_terminal", "entry_capabilities", "strings <= index", "False",
          lambda tree: branch_has(tree, "table + size > len(data) or strings <= index", "return False"))
 
+contract("audit", "readelf_query", "inspection_command(", "subprocess.run(",
+         lambda tree: any(isinstance(n, ast.Call) and ast.unparse(n.func) == "inspection_command"
+                          and ast.unparse(n.args[0]) == "[path, option]"
+                          and any(k.arg == "timeout" and ast.unparse(k.value) == "20" for k in n.keywords)
+                          for n in ast.walk(tree)))
+
 print(f"N04: {len(keys)} registrations, 6 probes, 3 invalid registries, 1 wrong binding, "
       f"{len(controls)} guard mutations and {len(follow_up)} PR follow-up mutations")

@@ -5,10 +5,12 @@ import platform
 import re
 import shlex
 import shutil
+import signal
 import stat
 import struct
 import subprocess
 import sys
+import time
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
@@ -66,14 +68,20 @@ def inspection_command(command, *, capture_output=False, **options):
         return subprocess.run(command, stdout=subprocess.PIPE,
                               stderr=subprocess.PIPE if capture_output else None, **options)
     audit_checkpoint("tool launch")
+    timeout = options.pop("timeout", None)
+    deadline = time.monotonic() + timeout if timeout is not None else None
     child = subprocess.Popen(command, stdout=subprocess.PIPE,
                              stderr=subprocess.PIPE if capture_output else None, **options)
     try:
         while True:
             audit_checkpoint("tool wait")
+            if deadline is not None and time.monotonic() >= deadline:
+                raise subprocess.TimeoutExpired(command, timeout)
             try:
                 stdout, stderr = child.communicate(timeout=.2)
-                audit_checkpoint("tool completion")
+                # Preserve actual tool failures even during a concurrent stop.
+                if child.returncode in (-signal.SIGINT, -signal.SIGTERM) or (not child.returncode and not stderr):
+                    audit_checkpoint("tool completion")
                 return subprocess.CompletedProcess(command, child.returncode, stdout, stderr)
             except subprocess.TimeoutExpired:
                 continue
@@ -243,7 +251,7 @@ def readelf_query(path, option):
     """Run one capability query like host_tools.probe(), but also fail on stderr or empty output."""
     heading = f"GNU readelf capability query failed: {escaped(path)} {option}"
     try:
-        result = subprocess.run([path, option], cwd="/", env=PROBE_ENV, capture_output=True, text=True,
+        result = inspection_command([path, option], cwd="/", env=PROBE_ENV, capture_output=True, text=True,
                                 encoding="utf-8", errors="replace", timeout=20)
     except (OSError, subprocess.SubprocessError) as error:
         raise CommonError(message([heading, f"  Error: {escaped(str(error))}"])) from error
