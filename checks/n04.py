@@ -280,8 +280,16 @@ sequence("kervlo", "abort_pinned_worker", "if child.returncode is not None:", "r
          "os.killpg(", "child.wait(")
 sequence("kervlo", "abort_pinned_worker", "os.waitid(", "os.WNOWAIT", "child.poll() is not None",
          "return", "os.getpgid(", "os.killpg(")
+search_list = ast.literal_eval(assignment("test_probes_terminal", "TERMINFO_DIRS")).encode()
+check(search_list == b"/usr/share/terminfo:/lib/terminfo:/etc/terminfo", "system database order")
+needle = b"\0" + search_list + b"\0"
+for prefix in (b"", b"/opt", b"/other:", b"x"):
+    sample = b"header\0" + prefix + search_list + b"\0tail"
+    check((needle in sample) == (not prefix), "database list start boundary")
+check(needle not in b"\0" + search_list + b":/other\0", "database list end boundary")
 controls = [
-    ("test_native", "consumer", "report in archive and b':' + report not in archive"),
+    ("test_native", "consumer", "b'\\0' + search.encode() + b'\\0'"),
+    ("test_native", "consumer", "check(report in archive, 'wrong terminfo search order')"),
     ("test_probes_terminal", "terminal_env", "{'TERM': term}"),
     ("test_probes_terminal", "terminal_env", "{'LANG': name, 'LC_CTYPE': name, 'TERM': term}"),
     ("test_probes_terminal", "terminal_env", "rt.run([*query, 'cols'], env=probe_env, codes=range(256))"),
