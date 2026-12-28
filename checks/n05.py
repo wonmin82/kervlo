@@ -145,8 +145,10 @@ def build_contract(name, build, system, adapter, text):
         targets = {(os, arch): value for os, arch, value in re.findall(
             r"(Darwin|Linux):(arm64|x86_64)\) target=([\w-]+)", text)}
         check(len(targets) == 4 and targets == literal("engine", "OPENSSL_TARGETS"), "OpenSSL targets")
-    check(build.get("env", {}) == ({"CFLAGS": ["-fPIC"]} if name in ("zlib", "ncurses") else {}),
+    check(build.get("env") == ({"CFLAGS": ["-fPIC"]} if name in ("zlib", "ncurses") else None),
           f"{name}: compiler flags")
+    if name in ("vim", "zlib"):
+        check("configure" not in build, f"{name}: profile-owned configure")
     check(build.get("source_dir") == {"zstd": "build/cmake", "llvm": "llvm"}.get(name)
           and build.get("make_dir") == ("gettext-runtime" if name == "gettext" else None),
           f"{name}: build directories")
@@ -318,6 +320,9 @@ reject("ncurses", ("build", "env", "CFLAGS"), [], "compiler flags")
 reject("pcre2", ("build", "configure", "enable"), ["shared"], "configure flags")
 reject("repo", ("tests",), raw["repo"]["tests"][:1], "fixture coverage")
 reject("vim", ("tests", 1, "id"), "edit", "case binding")
+reject("libevent", ("build", "env"), {}, "compiler flags")
+for package in ("vim", "zlib"):
+    reject(package, ("build", "configure"), {}, "profile-owned configure")
 explicit = deepcopy(raw)
 explicit["expat"]["build"]["profile"] = "default"
 review(explicit, "linux", "arm64")
