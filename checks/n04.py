@@ -118,11 +118,11 @@ sequence("test_runner", "bind_equipment", "runtime.authorize()", "os.open(path",
          "os.O_EXCL", "runtime.inputs[dest]", "return freeze(bound)")
 sequence("build_test", "run_build_test", "evidence.check_files()", "evidence.append('run.json'",
          "evidence.append('results.jsonl'", "validate_run, storage", "validate_run()", "finalize_run(")
-sequence("test_runtime", "authorize", "self.recheck(self.remaining())", "self.boundary()", "self.remaining()")
+sequence("test_runtime", "authorize", "self.recheck(self.remaining())", "self.boundary()", "self.remaining()", "check_expiry()")
 sequence("build_test", "attempt", "InstallLog(stream)", "install_child(", "log.flush()", "evidence.seal(")
 sequence("test_probes", "repo_help", "run_launcher(", "run_launcher(")
 sequence("test_probes_transfer", "repo_init", "run_launcher(")
-sequence("test_runtime", "start", "before_spawn()", "self.remaining()", "subprocess.Popen(")
+sequence("test_runtime", "start", "before_spawn()", "self.remaining()", "self.check_expiry()", "subprocess.Popen(")
 sequence("test_install", "child_channel", "yield child", "child.incomplete(progress)")
 sequence("build_test", "attempt", "new_builds=None", "receipt(", "failed_counts(")
 sequence("test_runner", "emit", "self.inspect_files()", "self.events.write(", "self.stamp = current")
@@ -163,7 +163,15 @@ sequence("test_probes_terminal", "close", "self.call('kill-server', cleaning=Tru
 sequence("test_probes_terminal", "tmux", "target.confirm_server()", "rt.pty(")
 check(ast.unparse(function("test_probes_terminal", "confirm_server")).count("self.rejected =") == 1,
       "do not reject before the read-only ownership verdict")
+sequence("test_install", "child_channel", "child.compare()", "yield child", "child.incomplete(progress)")
+sequence("kervlo", "check_inputs", "self.test_child.compare()", "self.test_child.integrity_failed = True", "raise")
+sequence("build_test", "attempt", "failed_counts(", "if result['integrity_failed']:", "add_runner_error(")
+sequence("test_runtime", "pty", "self.authorize()", "os.write(master, reply)")
 controls = [
+    ("test_runtime", "start", "self.check_expiry()"),
+    ("test_runner", "authorize", "phase == 'use'"),
+    ("test_install", "failed_counts", "type(message['integrity_failed']) is bool"),
+    ("build_test", "attempt", "result['integrity_failed']"),
     ("test_probes_terminal", "confirm_server", "not self.rejected"),
     ("test_probes_terminal", "confirm_server", "reply.stdout.strip() != str(self.process.pid).encode()"),
     ("test_native", "transfer_environment", "endpoint(rt)"),

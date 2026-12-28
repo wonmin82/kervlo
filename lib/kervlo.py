@@ -844,20 +844,25 @@ class Builder:
 
     def check_inputs(self):
         tool_cache = {}
-        if self.test_child:
-            self.test_child.compare()
-        require(self.engine == engine_digests(ROOT), "engine changed after planning")
-        for value in self.plan.values():
-            build = value.build
-            path = ROOT / "packages" / f"{build[0]}.sh"
-            require(path.resolve(strict=True) == path and digest(path) == value.recipe_digest,
-                    f"recipe changed after planning: {path}")
-            for patch, expected in value.patch_digests:
-                path = patch_path(ROOT, build[0], build[1], patch)
-                require(digest(path) == expected, f"patch changed after planning: {path}")
-            for tool, selected, checksum in value.tool_digests:
-                require(checked_tool_digest(Path(selected), tool_cache) == checksum,
-                        f"compiler tool changed after planning: {tool}")
+        try:
+            if self.test_child:
+                self.test_child.compare()
+            require(self.engine == engine_digests(ROOT), "engine changed after planning")
+            for value in self.plan.values():
+                build = value.build
+                path = ROOT / "packages" / f"{build[0]}.sh"
+                require(path.resolve(strict=True) == path and digest(path) == value.recipe_digest,
+                        f"recipe changed after planning: {path}")
+                for patch, expected in value.patch_digests:
+                    path = patch_path(ROOT, build[0], build[1], patch)
+                    require(digest(path) == expected, f"patch changed after planning: {path}")
+                for tool, selected, checksum in value.tool_digests:
+                    require(checked_tool_digest(Path(selected), tool_cache) == checksum,
+                            f"compiler tool changed after planning: {tool}")
+        except (OSError, ValueError, RuntimeError):
+            if self.test_child:
+                self.test_child.integrity_failed = True
+            raise
 
     def execute(self, pending, prepared):
         """Build pending installations one at a time in plan order. Each one verifies before the next starts."""

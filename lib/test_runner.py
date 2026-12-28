@@ -207,11 +207,18 @@ class Permissions:
         self.journal.emit("authorization", case, **event, granted=True)
         grants = result.permissions if bind else result[0]
         expires = min(policy.expires, current.expires, *(grant.expires for grant in grants))
-        if policy.now() >= expires:
-            self.blocked.add(key)
-            reason = self.reasons.setdefault(key, "authorization expired during publication")
-            self.journal.emit("authorization", case, **{**event, "checked": policy.now()}, granted=False, reason=reason)
-            raise Denied(reason)
+
+        def check_expiry():
+            if policy.now() >= expires:
+                self.blocked.add(key)
+                reason = self.reasons.setdefault(key, "authorization expired before use")
+                self.journal.emit("authorization", case, **{**event, "checked": policy.now()},
+                                  granted=False, reason=reason)
+                raise Denied(reason)
+
+        check_expiry()
+        if phase == "use":
+            return result, check_expiry
         return result
 
 

@@ -115,6 +115,7 @@ class Child:
         self.name = name
         message = receive(channel, 65536)
         self.sent = False
+        self.integrity_failed = False
         self.nodes = None
         if message is None:
             return  # Installation-only request, count builds without a test plan.
@@ -123,13 +124,17 @@ class Child:
         require(isinstance(self.nodes, list) and name in self.nodes, "unexpected test child")
         for item in self.nodes:
             token(NAME, item, "test input")
-        self.compare()
 
     def compare(self):
         if self.nodes is None:
             return
-        current = snapshot(self.root, Catalog(self.root), self.nodes)
-        require(identity_hash(current) == self.digest, "child source fingerprint changed")
+        require(not self.integrity_failed, "test input integrity already lost")
+        try:
+            current = snapshot(self.root, Catalog(self.root), self.nodes)
+            require(identity_hash(current) == self.digest, "child source fingerprint changed")
+        except (OSError, ValueError, RuntimeError):
+            self.integrity_failed = True
+            raise
 
     def confirm(self, build, count):
         self.compare()
@@ -140,17 +145,20 @@ class Child:
 
     def incomplete(self, progress):
         if not self.sent:
-            counts = {"started": progress.new_builds, "completed": len(progress.completed)}
+            counts = {"started": progress.new_builds, "completed": len(progress.completed),
+                      "integrity_failed": self.integrity_failed}
             self.channel.sendall(json.dumps(counts).encode("ascii"))
             self.channel.shutdown(socket.SHUT_WR)
 
 
 def failed_counts(stream, result):
     message = receive(stream)
-    require(isinstance(message, dict) and set(message) == {"started", "completed"}
-            and all(type(value) is int for value in message.values())
+    require(isinstance(message, dict) and set(message) == {"started", "completed", "integrity_failed"}
+            and type(message["integrity_failed"]) is bool
+            and type(message["started"]) is int and type(message["completed"]) is int
             and 0 <= message["completed"] <= message["started"], "invalid failed installation counts")
-    result.update(new_builds=message["started"], completed_builds=message["completed"])
+    result.update(new_builds=message["started"], completed_builds=message["completed"],
+                  integrity_failed=message["integrity_failed"])
 
 
 @contextlib.contextmanager
@@ -167,6 +175,7 @@ def child_channel(root, single, progress):
         channel.settimeout(2)
         child = Child(channel, root, single)
         try:
+            child.compare()
             yield child
         finally:
             with contextlib.suppress(OSError):

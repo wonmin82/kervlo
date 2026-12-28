@@ -483,8 +483,11 @@ def attempt(command, env, cwd, run, run_fd, logs_fd, validate, storage, events, 
                 elif result["status"] == "FAIL":
                     try:
                         failed_counts(parent, result)
+                        if result["integrity_failed"]:
+                            add_runner_error(result, "child observed changed or inaccessible inputs")
                     except RUN_ERRORS:
                         result["counts_error"] = "child build counts unavailable"
+                        add_runner_error(result, "cannot establish child input integrity")
 
             if result["child_started"] and result["status"] != "PASS":
                 try:

@@ -444,11 +444,13 @@ class Runtime:
     def authorize(self):
         self.boundary()
         now = time.monotonic()
-        _, budget = self.recheck(self.remaining())
+        (_, budget), check_expiry = self.recheck(self.remaining())
         # Snapshot, grant and evidence checks may block. Do not carry an old
         # cancellation or deadline decision across that work.
         self.boundary()
         self.remaining()
+        check_expiry()
+        self.check_expiry = check_expiry
         self.next_check = now + min(1, budget)
 
     def checkpoint(self, *, force=False):
@@ -503,6 +505,7 @@ class Runtime:
         if before_spawn:
             before_spawn()
             self.remaining()
+            self.check_expiry()
         child = subprocess.Popen([sys.executable, "-I", "-S", "-B", "-c", _CHILD,
                                   "tty" if tty else "pipe", str(LIMITS["disk"]), *argv],
                                  cwd=directory, env=values, start_new_session=True, umask=0o077, **streams)
