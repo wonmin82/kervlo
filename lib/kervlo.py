@@ -418,7 +418,8 @@ def worker_state(child):
     others = False
     for pid, parent, group, state in process_snapshot():
         if pid == child.pid:
-            require(parent == os.getpid() and group == child.pid, "worker ownership lost")
+            if parent != os.getpid() or group != child.pid:
+                raise ChildProcessError("worker ownership lost")
             leader = state.startswith(b"Z")
         elif group == child.pid and not state.startswith(b"Z"):
             others = True
@@ -449,6 +450,13 @@ def abort_pinned_worker(child):
         return
     for action in (signal.SIGTERM, signal.SIGKILL):
         try:
+            # A failed snapshot is not proof of ownership. Reconfirm child
+            # status through the kernel. On fallback platforms poll once,
+            # before TERM, then keep the live leader pinned through KILL.
+            if hasattr(os, "waitid") and hasattr(os, "WNOWAIT"):
+                os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+            elif action == signal.SIGTERM and child.poll() is not None:
+                return
             if os.getpgid(child.pid) != child.pid:
                 return
             os.killpg(child.pid, action)
@@ -506,8 +514,9 @@ def spawn(command, environment, work, store):
             store.reject()
             with contextlib.suppress(OSError):
                 print(f"kervlo: worker cleanup unconfirmed, retaining scratch: {error}", file=sys.stderr)
-            abort_pinned_worker(child)
-            if exited and child.returncode:
+            if not isinstance(error, ChildProcessError):
+                abort_pinned_worker(child)
+            if child.returncode and (exited or (child.returncode > 0 and not deferred)):
                 raise subprocess.CalledProcessError(child.returncode, command) from error
             if deferred:
                 raise KeyboardInterrupt from error

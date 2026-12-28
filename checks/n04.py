@@ -277,7 +277,12 @@ sequence("kervlo", "preflight", "if pending:", "check_worker_support()", "for bu
 sequence("kervlo", "doctor", "check_worker_support()", "requirements(")
 sequence("kervlo", "abort_pinned_worker", "if child.returncode is not None:", "return", "os.getpgid(",
          "os.killpg(", "child.wait(")
+sequence("kervlo", "abort_pinned_worker", "os.waitid(", "os.WNOWAIT", "child.poll() is not None",
+         "return", "os.getpgid(", "os.killpg(")
 controls = [
+    ("kervlo", "spawn", "not isinstance(error, ChildProcessError)"),
+    ("kervlo", "spawn", "child.returncode and (exited or (child.returncode > 0 and not deferred))"),
+    ("kervlo", "abort_pinned_worker", "action == signal.SIGTERM and child.poll() is not None"),
     ("test_native", "consumer", "config.resolve(strict=True) == config == rt.prefix / 'bin/curl-config'"),
     ("test_probes_terminal", "terminal_env", "cols.returncode or not re.fullmatch(rb'[1-9][0-9]*', cols.stdout.strip()) or cup.returncode or not cup.stdout"),
     ("kervlo", "spawn", "abort_pinned_worker(child)"),
@@ -314,7 +319,7 @@ controls = [
     ("audit", "inspect_files", "python['launcher'] == python_launcher(self.package)"),
     ("build_diagnostics", "step", "self.identity.setdefault('stages', []).append(stage_settings(stage, settings))"),
     ("kervlo", "build", "stage_settings(step.name, settings)"),
-    ("kervlo", "worker_state", "parent == os.getpid() and group == child.pid"),
+    ("kervlo", "worker_state", "parent != os.getpid() or group != child.pid"),
     ("kervlo", "drain_worker", "worker_state(child) == (True, False)"),
     ("kervlo", "spawn", "store.reject()"),
     ("kervlo", "inspect_build", "artifact_contract(audit.package, declared, audit.os, audit.arch, audit.policy.llvm)"),
