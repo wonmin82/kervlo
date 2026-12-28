@@ -65,3 +65,9 @@ git log -1 --format='%H %T'
 PASS with exit 0 for 28 Bash syntax and lint inputs, 19 Python parses, N01 including the updated R08 guard and existing negative controls, N02 including 11 specific negative controls and whitespace checks. The shell delta uses Bash 3.2 array append and conditional syntax only, without GNU-specific utilities. No Zsh entry point changed. Hosted CI NOT_RUN under main-only workflow filters. The N02 checker initially failed on two calls on one line and on a nested function sharing a method name. It now compares line and column positions and selects module or class definitions explicitly.
 
 These checks inspect source and modified copies in memory. They cannot prove actual CMake outputs, tool discovery, signing identifiers and filesystem permissions on supported Apple installations, successful compilation, native loader behavior, race freedom or debugger permissions. No CLI, recipe, worker, runtime fixture, source download, package build or debugger was run.
+
+## PR 20 review follow-up
+
+The original 11 controls refer to 2547cfe. Review of 26c2297 added R01–R07 at 574636f (18 controls). The second review found a remaining R03 multiline override, R08 unrelated OpenMP aliases and R09 missing unversioned private libc++ linker inputs. The current checker rejects 21 mutations, including a first-line-only lit scan, a wrong OpenMP parent and a bypassed libc++ linker check. R10 distinguishes these counts by revision. Use the commands above and the pinned PR ledger for exact results.
+
+The GCC preflight supports native ELF libstdc++.so inputs. For the private LLVM libc++ provider, the audit accepts a direct link to the ABI library or a Linux INPUT script selecting libc++.so.1 with optional private -lc++abi and -lunwind. N07 must verify these layouts and the upstream CMake setting on actual hosts.

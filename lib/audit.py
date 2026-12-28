@@ -139,6 +139,45 @@ class CommonAuditFailure(AuditFailure, CommonError):
     """Keep shared host failures distinct from an individual package's audit."""
 
 
+# Match the complete source so a second assignment cannot hide behind a line break.
+LIT_SETTING = r'(?im)^[ \t]*set\s*\(\s*"?LLVM_DEFAULT_EXTERNAL_LIT\b'
+
+
+def check_lit(config, prefix):
+    source = config.read_text()
+    settings = list(re.finditer(LIT_SETTING, source))
+    require(len(settings) == 1, f"expected one LLVM_DEFAULT_EXTERNAL_LIT in {config}")
+    line = source[settings[0].start():].splitlines()[0].strip()
+    allowed = ("${LLVM_INSTALL_PREFIX}/bin/llvm-lit", str(prefix / "bin/llvm-lit"))
+    require(any(re.fullmatch(r'(?i:set)\s*\(\s*LLVM_DEFAULT_EXTERNAL_LIT\s+("?)'
+                             + re.escape(value) + r'\1\s*\)', line) for value in allowed),
+            f"unsafe LLVM_DEFAULT_EXTERNAL_LIT in {config}")
+
+
+def check_libcxx(image, system, artifact):
+    root = image / "lib/kervlo-cxx"
+    darwin = system == "Darwin"
+    runtime = "libc++.1.dylib" if darwin else "libc++.so.1"
+    provider = artifact(f"lib/kervlo-cxx/{runtime}", "library")
+    versioned = r"libc\+\+\.1(?:\.[0-9]+)*\.dylib" if darwin else r"libc\+\+\.so\.1(?:\.[0-9]+)*"
+    require(provider.parent == root and re.fullmatch(versioned, provider.name),
+            f"invalid private libc++ provider: {provider}")
+    linker = root / ("libc++.dylib" if darwin else "libc++.so")
+    if confined(linker, image) == provider:
+        return
+    # Linux libc++ can install a small GNU ld INPUT script in place of a symlink.
+    require(not darwin and confined(linker, image) == linker and checked(linker, stat.S_ISREG).st_size <= 4096,
+            f"invalid private libc++ linker input: {linker}")
+    script = re.fullmatch(r"\s*INPUT\s*\(\s*libc\+\+\.so\.1(\s+-lc\+\+abi)?(\s+-lunwind)?\s*\)\s*",
+                          linker.read_text())
+    require(script, f"unrecognized private libc++ linker input: {linker}")
+    for flag, name in zip(script.groups(), ("libc++abi", "libunwind")):
+        if flag:
+            selected = artifact(f"lib/kervlo-cxx/{name}.so", "library")
+            require(selected.parent == root and re.fullmatch(re.escape(name) + r"\.so(?:\.[0-9]+)*", selected.name),
+                    f"invalid private linker input: {selected}")
+
+
 class PrivatePrefixes:
     """Stream bytes, including static archives. Only the managed work directory is in scope."""
 
@@ -869,23 +908,15 @@ class Audit:
         require(tuple(exports["bin"]) == llvm_commands(self.os)
                 and not any(exports.get(k) for k in ("man", "helpers", "wrappers")), "unexpected LLVM exports")
         library = "libomp.dylib" if self.os == "Darwin" else "libomp.so"
-        artifact(f"lib/{library}", "library")
+        omp = artifact(f"lib/{library}", "library")
+        pattern = r"libomp(?:\.[0-9]+)*\.dylib" if self.os == "Darwin" else r"libomp\.so(?:\.[0-9]+)*"
+        require(omp.parent == image / "lib" and re.fullmatch(pattern, omp.name), f"invalid OpenMP provider: {omp}")
         for header in ("lib/clang/23/include/omp.h", "include/kervlo-cxx/v1/vector"):
             path = artifact(header, "text")
             require(path == image / header and not path.stat().st_mode & 0o111, f"invalid LLVM header: {path}")
-        # The unversioned Linux .so can be a linker script. Check the actual ABI library.
-        runtime = "libc++.1.dylib" if self.os == "Darwin" else "libc++.so.1"
-        provider = artifact(f"lib/kervlo-cxx/{runtime}", "library")
-        versioned = r"libc\+\+\.1(?:\.[0-9]+)*\.dylib" if self.os == "Darwin" else r"libc\+\+\.so\.1(?:\.[0-9]+)*"
-        require(provider.parent == image / "lib/kervlo-cxx" and re.fullmatch(versioned, provider.name),
-                f"invalid private libc++ provider: {provider}")
+        check_libcxx(image, self.os, artifact)
         config = artifact("lib/cmake/llvm/LLVMConfig.cmake", "text")
-        lines = [line.strip() for line in config.read_text().splitlines()
-                 if re.match(r"(?i)set\s*\(\s*LLVM_DEFAULT_EXTERNAL_LIT\b", line.strip())]
-        allowed = ("${LLVM_INSTALL_PREFIX}/bin/llvm-lit", str(self.prefix / "bin/llvm-lit"))
-        require(len(lines) == 1 and any(re.fullmatch(
-            r'(?i:set)\s*\(\s*LLVM_DEFAULT_EXTERNAL_LIT\s+("?)' + re.escape(value) + r'\1\s*\)', lines[0])
-            for value in allowed), f"unsafe LLVM_DEFAULT_EXTERNAL_LIT in {config}")
+        check_lit(config, self.prefix)
         cfg = artifact("share/kervlo/libcxx.cfg", "text")
         require(cfg.read_bytes() == LIBCXX_CONFIG.encode(), f"invalid private libc++ configuration: {cfg}")
         if self.os == "Linux":
