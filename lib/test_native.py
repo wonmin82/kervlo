@@ -1,13 +1,13 @@
 """Compile reviewed consumers and verify the providers actually exercised."""
 
 import hashlib
-import ipaddress
 from pathlib import Path
 import re
 import secrets
 import shlex
 
 import test_native_sources as src
+from test_probes_transfer import endpoint
 from test_runtime import Unavailable, Unsafe, check
 
 
@@ -105,15 +105,13 @@ EXTENDED = {
 }
 
 
-def endpoint(rt):
+def transfer_environment(rt):
     data = rt.equipment
     ssh = rt.fixture == "ssh-sftp"
     try:
-        host = str(ipaddress.IPv4Address(data["host"]))
-        port = data["port"]
+        host, port = endpoint(rt)
         digest = data["fingerprint" if ssh else "sha256"]
-        valid = (host == data["host"] and type(port) is int and 1 <= port <= 65535
-                 and re.fullmatch("[0-9a-f]{64}", digest))
+        valid = re.fullmatch("[0-9a-f]{64}", digest)
         if ssh and valid and re.fullmatch("[a-zA-Z0-9_-]+", data["user"]):
             return {"HOST": host, "PORT": str(port), "ACCOUNT": data["user"], "IDENTITY": data["key"],
                     "FINGERPRINT": digest, "REMOTE": "probe-" + secrets.token_hex(16)}
@@ -148,7 +146,7 @@ def consumer(rt):
         env = {"EXPECTED_PATH": f"{root}/?.lua;{root}/?/init.lua",
                "EXPECTED_CPATH": f"{lib}/lua/5.5/?.so"}
     if fixture in ("ssh-sftp", "curl-https"):
-        env = endpoint(rt)
+        env = transfer_environment(rt)
     if fixture == "curl-https":
         config = rt.command("curl-config")
         libs = shlex.split(rt.run([config, "--libs"]).stdout.decode())

@@ -154,7 +154,14 @@ check(inputs == {"git-ssh": ("key", "known_hosts", "wrong_hosts"), "mc-sftp": ("
                  "ssh-sftp": ("key",), "repo-verified-init": ("release_keys",), "wget-https": ("ca", "wrong_ca"),
                  "cmake-https": ("ca",), "git-https": ("ca",), "curl-https": ("ca",)}
       and all(contracts[key][3] == "transfer" for key in inputs), "unexpected equipment bindings")
+sequence("test_runtime", "pin_file", "self.anchors[parent] = directory(", "self.inputs[path] = None",
+         "os.open(path", "self.inputs[path] = os.fstat(")
 controls = [
+    ("test_native", "transfer_environment", "endpoint(rt)"),
+    ("test_probes_transfer", "endpoint", "address.is_unspecified"),
+    ("test_probes_transfer", "endpoint", "address.is_multicast"),
+    ("test_runtime", "check_workspace", "child.parent == path or child.parent in anchors"),
+    ("test_runtime", "check_workspace", "info.st_ctime_ns == stamp.st_ctime_ns"),
     ("test_runner", "bind_equipment", "INPUT_FILES.get(runtime.fixture, ())"),
     ("test_runner", "bind_equipment", "field not in file_fields"),
     ("test_probes_transfer", "https_helper", "target.is_relative_to(rt.prefix)"),
@@ -166,7 +173,7 @@ controls = [
     ("test_runtime", "host", "Path(location).is_absolute()"),
     ("test_runtime", "boundary", "self.pinned.items()"),
     ("test_runtime", "check_workspace", "os.path.samestat(info, stamp) and not info.st_mode & 0o077"),
-    ("test_runtime", "check_workspace", "set(os.listdir(fd)) == {entry.name for entry in (*anchors, *inputs)}"),
+    ("test_runtime", "check_workspace", "set(os.listdir(fd)) == direct"),
     ("test_runner", "run_tests", "os.dup(original)"),
     ("test_probes_transfer", "run_launcher", "(root / '.repo').lstat()"),
     ("test_install", "failed_counts", "0 <= message['completed'] <= message['started']"),

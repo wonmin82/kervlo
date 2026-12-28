@@ -124,13 +124,16 @@ def workspace(parent_fd, path):
 
 def check_workspace(path, fd, anchors, inputs):
     guard(same_directory(path, fd), "workspace replaced")
-    guard(set(os.listdir(fd)) == {entry.name for entry in (*anchors, *inputs)}, "unexpected workspace entry")
+    direct = {entry.name for entry in (*anchors, *inputs) if entry.parent == path}
+    guard(set(os.listdir(fd)) == direct, "unexpected workspace entry")
     for child, stamp in anchors.items():
-        info = os.stat(child.name, dir_fd=fd, follow_symlinks=False)
+        guard(child.parent == path or child.parent in anchors, "untracked parent directory")
+        info = child.lstat()
         guard(os.path.samestat(info, stamp) and not info.st_mode & 0o077, "workspace child replaced or exposed")
     for child, stamp in inputs.items():
-        info = os.stat(child.name, dir_fd=fd, follow_symlinks=False)
-        guard(os.path.samestat(info, stamp) and info.st_ctime_ns == stamp.st_ctime_ns,
+        guard(child.parent == path or child.parent in anchors, "untracked parent directory")
+        info = child.lstat()
+        guard(stamp is not None and os.path.samestat(info, stamp) and info.st_ctime_ns == stamp.st_ctime_ns,
               "private test input changed before cleanup")
 
 
@@ -337,12 +340,21 @@ class Runtime:
         self.authorize()
         guard(path.parent.resolve(strict=True) == path.parent and path.is_relative_to(self.home.parent),
               "untrusted transport input directory")
+        # Carry all case-local pins through workspace teardown, even when
+        # execution or the final boundary check fails. External tools stay separate.
+        parent = path.parent
+        while parent not in self.anchors:
+            guard(parent != self.home.parent and parent.is_relative_to(self.home.parent),
+                  "unanchored transport directory")
+            self.anchors[parent] = directory(parent, private=True)
+            parent = parent.parent
+        self.inputs[path] = None
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
         with os.fdopen(os.open(path, flags, 0o600), "wb") as stream:
             stream.write(content)
             stream.flush()
             os.fchmod(stream.fileno(), 0o700 if executable else 0o600)
-            self.pinned[path] = os.fstat(stream.fileno())
+            self.inputs[path] = os.fstat(stream.fileno())
         self.boundary()
 
     def observe(self, pid):
@@ -422,7 +434,7 @@ class Runtime:
                 info = path.lstat()
             except OSError as error:
                 raise Unsafe("missing private test input") from error
-            guard(os.path.samestat(info, pinned) and info.st_ctime_ns == pinned.st_ctime_ns,
+            guard(pinned is not None and os.path.samestat(info, pinned) and info.st_ctime_ns == pinned.st_ctime_ns,
                   "changed private test input")
         for path, expected in self.anchors.items():
             info = path.lstat()

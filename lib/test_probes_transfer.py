@@ -31,7 +31,8 @@ def endpoint(rt):
         address = ipaddress.IPv4Address(host)
     except ValueError as error:
         raise Unavailable("literal test IPv4 address required") from error
-    if address.is_multicast or address.is_unspecified or type(port) is not int or not 1 <= port <= 65535:
+    if (address.is_multicast or address.is_unspecified or host == "255.255.255.255"
+            or type(port) is not int or not 1 <= port <= 65535):
         raise Unavailable("invalid test endpoint")
     return host, port
 
@@ -401,7 +402,7 @@ def repo_init(rt):
     ring = rt.home / ".repoconfig/gnupg"
     tools = rt.work / "tools"
     try:
-        tools.mkdir()
+        tools.mkdir(mode=0o700)
         ring.mkdir(parents=True, mode=0o700)
         isolated = tools / "gpg"
         script = (f'#!/bin/sh\nexec {shlex.quote(str(gpg))} --no-options --no-autostart '
