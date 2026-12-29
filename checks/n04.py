@@ -238,7 +238,7 @@ def contains(tree, expression):
 sequence("test_native", "debugger", "attempting = True", "process_audit_required=True", "abort=abort",
          "while child.poll() is None:", "rt.checkpoint()", "child.returncode == 0")
 sequence("test_runner", "run_case", "def before_use", "validate()", "return permissions.authorize", "before_use, stop")
-sequence("test_runner", "bind_equipment", "runtime.authorize()", "os.open(path", "runtime.authorize()",
+sequence("test_runner", "bind_equipment", "runtime.authorize()", "equipment_file(path, name)", "runtime.authorize()",
          "os.O_EXCL", "runtime.inputs[dest]", "return freeze(bound)")
 sequence("build_test", "run_build_test", "evidence.check_files()", "evidence.append('run.json'",
          "evidence.append('results.jsonl'", "validate_run, storage", "validate_run()", "finalize_run(")
@@ -660,7 +660,7 @@ controls = [
     ("test_runtime", "finish", "account_processes() <= self.baseline"),
     ("test_runtime", "finish", "reap_adopted()"),
     ("test_runtime", "_pty", "abort_terminal(child, master, data, abort)"),
-    ("test_runner", "bind_equipment", "os.path.samestat(final, opened)"),
+    ("host_tools", "equipment_file", "os.path.samestat(final, opened)"),
     ("test_runtime", "boundary", "info.st_ctime_ns == pinned.st_ctime_ns"),
     ("test_runner", "selection", "identity_hash(equipment)"),
     ("test_native", "debugger", "child.returncode == 0"),

@@ -22,7 +22,8 @@ import time
 
 # Use the trusted checkout's case registry, including its additional scopes.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
-from store import require, same_directory, unique_pairs
+from host_tools import equipment_file, equipment_gpg_digest, mirror_directories
+from store import ID, VERSION, identity_hash, matches, require, same_directory, unique_pairs
 from test_contracts import CONTRACTS, FIXTURES
 from test_policy import (POLICY_LIMIT, account_directory, account_policy_path,
                          read_policy, system_policy_present)
@@ -143,6 +144,7 @@ def load_equipment(path, *, mirror_only=False):
             optional.add("gpg")
         require(isinstance(fields, dict) and required <= set(fields) <= required | optional,
                 name + " requires " + " ".join(sorted(required)) + ". Check field names.")
+        controls = {}
         for k, value in fields.items():
             hint = name + "." + k
             if k == "port":
@@ -154,21 +156,30 @@ def load_equipment(path, *, mirror_only=False):
             require(isinstance(value, str) and value.strip() and value == value.strip(), "Fill " + hint)
             if k in PATHS:
                 p = Path(value)
-                require(p.is_absolute() and str(p.resolve(strict=True)) == value, "Use a canonical absolute path for " + hint)
-                st = p.lstat()
-                require(st.st_uid in (0, os.getuid()) and not st.st_mode & 0o022, "Check owner and mode for " + hint)
-                if k == "mirror":
-                    require(all((p / sub).is_dir() for sub in ("repo.git", "manifest.git")), "Missing bare repositories under " + hint)
-                elif k == "gpg":
-                    require(p.is_file() and os.access(p, os.X_OK), "Check executable " + hint)
-                else:
-                    require(p.is_file() and st.st_nlink == 1 and not st.st_mode & 0o7000
-                            and 0 < st.st_size <= 4194304 and os.access(p, os.R_OK), "Check equipment file " + hint)
-                    if k == "key":
-                        require(st.st_uid == os.getuid() and stat.S_IMODE(st.st_mode) == 0o600,
-                                "Use a dedicated, private mode-0600 file for " + hint)
+                try:
+                    require(str(p) == value, "expected canonical path")
+                    if k == "mirror":
+                        mirror_directories(p)
+                    elif k == "gpg":
+                        equipment_gpg_digest(p)
+                    else:
+                        content = equipment_file(p, k)
+                        if k in ("ca", "wrong_ca", "known_hosts", "wrong_hosts"):
+                            controls[k] = content
+                except FileNotFoundError:
+                    raise ValueError(hint + ": missing equipment or parent directory") from None
+                except PermissionError:
+                    raise ValueError(hint + ": insufficient access to equipment or parent directory") from None
+                except (OSError, ValueError, RuntimeError):
+                    reason = {"key": "expected a private account-owned mode-0600 key under trusted directories",
+                              "gpg": "expected a canonical trusted executable",
+                              "mirror": "expected trusted accessible repo.git and manifest.git directories"}
+                    raise ValueError(hint + ": " + reason.get(k, "unsafe file type, path, size, mode or owner")) from None
             elif k == "host":
-                ip = ipaddress.IPv4Address(value)
+                try:
+                    ip = ipaddress.IPv4Address(value)
+                except ValueError:
+                    raise ValueError(hint + ": expected an IPv4 address") from None
                 require(not (ip.is_multicast or ip.is_unspecified or value == "255.255.255.255"), "Check " + hint)
             elif name == "gettext/translate" and k == "locale":
                 require(re.fullmatch(MESSAGE_LOCALE, value), "Expected a non-C UTF-8 message locale")
@@ -177,7 +188,7 @@ def load_equipment(path, *, mirror_only=False):
                 require(re.fullmatch(pattern, value), "Check format of " + hint)
         for a, b in (("ca", "wrong_ca"), ("known_hosts", "wrong_hosts")):
             if b in fields:
-                require(Path(fields[a]).read_bytes() != Path(fields[b]).read_bytes(), "Expected different controls for " + name)
+                require(controls[a] != controls[b], "Expected different controls for " + name)
     return data
 
 

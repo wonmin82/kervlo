@@ -22,7 +22,7 @@ import time
 from pathlib import Path
 
 from engine import freeze
-from host_tools import SYSTEM_PATH, checked_tool_digest, host_file
+from host_tools import SYSTEM_PATH, checked_tool_digest, equipment_gpg_digest, host_file
 from source import digest
 from store import UID, directory, opened_directory, same_directory
 
@@ -472,6 +472,7 @@ class Runtime:
         external = self.identity["external"]
         kind = "python-embed" if name == "python" and "python-embed" in external else name
         expected = None
+        equipment_gpg = False
         if kind in external:
             item = external[kind]["file"]
             path, expected = Path(item["path"]), item["sha256"]
@@ -482,6 +483,7 @@ class Runtime:
             if not isinstance(location, str) or not Path(location).is_absolute():
                 raise Unavailable("absolute GnuPG executable required")
             path = Path(location)
+            equipment_gpg = True
         elif name == "python":
             path = Path(host["python"][0])
             guard(path == Path(sys.executable), "engine Python changed")
@@ -493,7 +495,7 @@ class Runtime:
                 raise Unavailable(f"missing host tool {name}")
             path = Path(found)
         try:
-            actual = checked_tool_digest(path, {})
+            actual = equipment_gpg_digest(path) if equipment_gpg else checked_tool_digest(path, {})
         except FileNotFoundError as error:
             raise Unavailable(f"missing host tool {name}") from error
         except ValueError as error:

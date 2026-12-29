@@ -13,7 +13,7 @@ import socket
 import threading
 import uuid
 
-from host_tools import SYSTEM_PATH
+from host_tools import SYSTEM_PATH, mirror_directories
 from source import digest
 from test_runtime import Unsafe, Unavailable, check, evidence_bytes, guard
 
@@ -453,18 +453,18 @@ def repo_init(rt):
     commit = required(rt, "commit", r"[0-9a-f]{40}")
     signer = required(rt, "signer", r"[A-F0-9]{40}")
     keys = required(rt, "release_keys")
+    try:
+        rt.pinned.update(mirror_directories(mirror))
+    except (FileNotFoundError, PermissionError):
+        raise Unavailable("dedicated local Repo mirror missing or inaccessible") from None
+    except ValueError:
+        raise Unsafe("untrusted Repo mirror") from None
     client, manifest = mirror / "repo.git", mirror / "manifest.git"
-    if not mirror.is_absolute() or not all(p.is_dir() for p in (client, manifest)):
-        raise Unavailable("dedicated local Repo mirror missing")
     for directory in (client, manifest):
-        info = directory.lstat()
-        guard(directory.resolve(strict=True) == directory and info.st_uid in (0, os.getuid())
-              and not info.st_mode & 0o022, "untrusted Repo mirror")
         bare = rt.run([git, "--git-dir", directory, "rev-parse", "--is-bare-repository"],
                       env=git_env(prefix, "file"), codes=range(256))
         if bare.returncode or bare.stdout.strip() != b"true":
             raise Unavailable("expected a dedicated bare Repo mirror")
-        rt.pinned[directory] = info
     gpg = rt.host("gpg")
     ring = rt.home / ".repoconfig/gnupg"
     tools = rt.work / "tools"

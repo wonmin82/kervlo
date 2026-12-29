@@ -4,13 +4,12 @@ import json
 import os
 import re
 import secrets
-import stat
 import time
 from pathlib import Path
 
 from build_diagnostics import child_directory, exclusive_file, file_info, redact, regular_file, save_file
 from engine import freeze
-from host_tools import host_file
+from host_tools import equipment_file
 from store import NAME, UID, identity_hash, require, same_directory, unique_pairs
 from test_contracts import (FIXTURES, Authorization, TestContext, intersect_permissions,
                             valid_grant, validate_case)
@@ -117,26 +116,13 @@ def bind_equipment(runtime, equipment):
     """Read authorized inputs once. No controller reopens an operator's key or CA."""
     file_fields = {field for fields in INPUT_FILES.values() for field in fields}
     bound = {field: value for field, value in equipment.items() if field not in file_fields}
-    limit = 4 << 20
     for name in INPUT_FILES.get(runtime.fixture, ()):
         if name not in equipment:
             continue
         try:
             runtime.authorize()
             path = Path(equipment[name])
-            info = path.lstat() if path.is_absolute() else None
-            guard(info and stat.S_ISREG(info.st_mode) and info.st_nlink == 1
-                  and not info.st_mode & 0o7022 and host_file(path) == path
-                  and (name != "key" or (info.st_uid == UID and stat.S_IMODE(info.st_mode) == 0o600)),
-                  "unsafe test equipment file")
-            with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
-                opened = os.fstat(stream.fileno())
-                guard(os.path.samestat(info, opened) and info.st_ctime_ns == opened.st_ctime_ns
-                      and opened.st_size <= limit, "changed or oversized test input")
-                content = stream.read(limit + 1)
-                final = path.lstat()
-                guard(os.path.samestat(final, opened) and final.st_ctime_ns == opened.st_ctime_ns
-                      and len(content) == opened.st_size, "equipment changed while reading")
+            content = equipment_file(path, name)
             runtime.authorize()
             dest = runtime.home.parent / ("input-" + name)
             with os.fdopen(os.open(dest.name, os.O_WRONLY | os.O_NOFOLLOW | os.O_CREAT | os.O_EXCL,
