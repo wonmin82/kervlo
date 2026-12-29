@@ -455,8 +455,8 @@ sequence("test_runtime", "_run", "stage_label(stage)", "self.foreground(", "work
          "child.returncode in codes", "command_failure(", "failure_kind=failure", "check(failure is None")
 sequence("test_runtime", "pty", "TerminalProgress(", "self._pty(", "progress.check_time()",
          "progress.record_step(True)", "except (Exception, KeyboardInterrupt):", "progress.record_step(False)")
-sequence("test_runtime", "_pty", "self.checkpoint()", "progress.check_time()", "data.find(marker, cursor)",
-         "cursor = len(data)", "self.authorize()", "progress.check_time()", "os.write(master, reply)",
+sequence("test_runtime", "_pty", "self.checkpoint()", "progress.check_time()", "data.find(marker, search_from)",
+         "stage_start = search_from = checked_end", "self.authorize()", "progress.check_time()", "os.write(master, reply)",
          "progress.record_step(True)", "step = next(pending, None)")
 sequence("test_runtime", "record_step", "pty_stage=", "completed=completed", "last_completed=", "stage_seconds=")
 
@@ -504,7 +504,7 @@ controls = [
     ("test_native", "debugger", 'attach_target(rt, target, pid)'),
     ("test_native", "debugger", 'inferior == child.pid and child.poll() is None'),
     ("test_native", "debugger", 'check(path == candidate, "unexpected debug server")'),
-    ("test_native", "debugger", 'b"ptrace_scope" in transcript'),
+    ("test_native", "debugger", 'line.lstrip().startswith(b"error:")'),
     ("test_probes_terminal", "mc", r'source.read_bytes() == b"XKervloData\n"'),
     ("test_probes_terminal", "mc", '(b"contents", quit_key)'),
     ("test_probes_terminal", "mc", '(b"RenMov", quit_key)'),
@@ -515,7 +515,7 @@ controls = [
     ("test_runtime", "_run", 'failure is None'),
     ("test_runtime", "check_time", 'time.monotonic() - self.started < self.timeout'),
     ("test_runtime", "pty", 'progress.record_step(False)'),
-    ("test_runtime", "_pty", 'data.find(marker, cursor) >= 0'),
+    ("test_runtime", "_pty", 'data.find(marker, search_from)'),
     ("test_runtime", "_pty", 'step is None and failure is None'),
     ("audit", "llvm_outputs", "self.os == 'Darwin' and lookup(image / 'bin/lldb-server') is not None"),
     ("audit", "llvm_outputs", "commands.append('lldb-server')"),

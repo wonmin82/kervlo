@@ -628,16 +628,23 @@ def debugger(rt):
         action = b"process detach\n" if attach else b"process kill\n"
         return b"\x03" + action + b"quit\ny\n"
 
-    def stopped(pid, transcript):
-        match = re.search(rb"Process (\d+) stopped", transcript)
+    def stopped(pid, response):
+        match = re.search(rb"(?m)^Process (\d+) stopped\b", response)
         if not match:
-            scope_error = b"ptrace_scope" in transcript
-            denied = scope_error or bool(re.search(rb"(?i)permission|not permitted|denied", transcript))
+            errors = [line.strip() for line in response.splitlines() if line.lstrip().startswith(b"error:")]
+            scope_error = rt.system == "Linux" and any(
+                re.fullmatch(rb"(?i)error:\s+(?:(?:attach|launch) failed:\s+)?"
+                             rb"(?:(?:the (?:current )?value of )?(?:yama[ /])?ptrace_scope(?: is |\s*=\s*| )[1-3]"
+                             rb"[, ]+(?:which )?(?:prevents|blocks|disallows) (?:ptrace )?(?:attach(?:ing)?|tracing)\b.*"
+                             rb"|(?:attach|ptrace|tracing) (?:is )?(?:blocked|denied) by "
+                             rb"(?:the )?(?:yama ptrace policy|ptrace_scope)\.?)", line) for line in errors)
+            denied = any(re.search(rb"(?i)(?:^error: |: )(?:operation not permitted|permission denied|"
+                                   rb"not allowed to attach to process)[.]?\s*$", line) for line in errors)
             rt.record(debug_stage="attach-stop" if attach else "launch-stop",
-                      debugger_rejected=b"error:" in transcript, ptrace_scope_error=scope_error,
-                      permission_denied=denied)
+                      debugger_rejected=bool(errors), ptrace_scope_error=scope_error, permission_denied=denied)
             check(not scope_error, "debugger rejected by Linux ptrace policy")
             check(not denied, "debugger permission denied")
+            check(not errors, "debugger rejected the command")
             check(False, "debugger failed to stop target")
         inferior = int(match[1])
         if attach:

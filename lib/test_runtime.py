@@ -729,7 +729,8 @@ class Runtime:
     def _pty(self, argv, env, cwd, steps, codes, abort, progress):
         data = bytearray()
         pending = iter(steps)
-        step, cursor = next(pending, None), 0
+        step = next(pending, None)
+        stage_start = search_from = checked_end = 0
         with contextlib.ExitStack() as stack, selectors.DefaultSelector() as selector:
             try:
                 master, slave = pty.openpty()
@@ -755,18 +756,21 @@ class Runtime:
             while selector.get_map() or waiting(child):
                 self.checkpoint()
                 progress.check_time()
-                if step is not None:
+                if step is not None and len(data) > checked_end:
                     marker, reply = step
-                    if data.find(marker, cursor) >= 0:
-                        # The previous screen cannot satisfy a later prompt.
-                        cursor = len(data)
+                    checked_end = len(data)
+                    match = data.find(marker, search_from)
+                    if match >= 0:
                         if callable(reply):
-                            reply = reply(child.pid, bytes(data))
+                            reply = reply(child.pid, bytes(memoryview(data)[stage_start:match]))
+                        stage_start = search_from = checked_end
                         self.authorize()
                         progress.check_time()
                         check(len(reply) <= 1024 and os.write(master, reply) == len(reply), "PTY input incomplete")
                         progress.record_step(True)
                         step = next(pending, None)
+                    else:
+                        search_from = max(stage_start, checked_end - len(marker) + 1)
                 if not selector.select(.1):
                     continue
                 try:
