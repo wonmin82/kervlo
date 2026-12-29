@@ -386,7 +386,12 @@ def mc(rt):
     env = terminal_env(rt)
     settings = rt.home / ".config/mc"
     settings.mkdir(parents=True, mode=0o700)
-    (settings / "ini").write_text("[Midnight-Commander]\nconfirm_exit=false\nconfirm_save=true\n")
+    config = "[Midnight-Commander]\nconfirm_exit=false\n"
+    if rt.fixture == "mc-edit":
+        # Select the default help file while retaining the verified UTF-8 character locale.
+        env["LC_MESSAGES"] = "C"
+        config += "editor_edit_confirm_save=true\n[Layout]\nkeybar_visible=true\nmessage_visible=false\n"
+    (settings / "ini").write_text(config)
     source = rt.work / "note"
     quit_key = b"\x1b[21~"
     if rt.fixture == "mc-sftp":
@@ -414,9 +419,15 @@ def mc(rt):
         rt.pty([rt.command("mcview"), source], env=env, steps=[(b"KervloData", b"q")])
         rt.record(viewer="KervloData")
     else:
+        # Wait for the dialog title. The editor already shows "Save" in the F2 label.
         rt.pty([rt.command("mcedit"), source], env=env,
-               steps=[(b"KervloData", b"X\x1bOQ"), (b"Save", b"\r" + quit_key)])
+               steps=[(b"KervloData", b"X\x1bOQ"), (b"Save file", b"\r" + quit_key)],
+               stages=("mc-editor-open", "mc-editor-save", "mc-editor-exit"), step_timeout=20)
         check(source.read_bytes() == b"XKervloData\n", "MC editor bytes differ")
+        rt.record(editor_bytes=source.stat().st_size)
+        # The help link displays "contents". F10 closes help, then the main
+        # panel's F6 label reappears before we can safely send the second F10.
         rt.pty([rt.command("mc"), "-u"], env=env,
-               steps=[(b"Quit", b"\x1bOP"), (b"Contents", b"q" + quit_key)])
-        rt.record(editor_bytes=source.stat().st_size, help="Contents")
+               steps=[(b"Quit", b"\x1bOP"), (b"contents", quit_key), (b"RenMov", quit_key)],
+               stages=("mc-panel-open", "mc-help-open", "mc-panel-return", "mc-panel-exit"), step_timeout=20)
+        rt.record(help="contents")

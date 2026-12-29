@@ -302,7 +302,7 @@ check(ast.unparse(function("test_probes_terminal", "confirm_server")).count("sel
 sequence("test_install", "child_channel", "child.compare()", "yield child", "child.incomplete(progress)")
 sequence("kervlo", "check_inputs", "self.test_child.compare()", "self.test_child.integrity_failed = True", "raise")
 sequence("build_test", "attempt", "failed_counts(", "if result['integrity_failed']:", "add_runner_error(")
-sequence("test_runtime", "pty", "self.authorize()", "os.write(master, reply)")
+sequence("test_runtime", "_pty", "self.authorize()", "os.write(master, reply)")
 sequence("build_test", "publish_reports", "os.link(", "remove_own_file(", "validate()", "for name, writer in published",
          "regular_file(fd, name, os.fstat(writer.fileno()))", "expected = files[name]", "reader.read(", "checkpoint()")
 sequence("test_probes_terminal", "tmux", "verify_tmux_directory(root, stamp)", "root.rmdir()",
@@ -316,7 +316,7 @@ sequence("test_probes_terminal", "verify_socket", "verify_tmux_directory(self.ro
          "inode=info.st_ino", "expected_server=self.process.pid", "self.identity = info")
 sequence("test_probes_terminal", "confirm_server", "raise Unsafe(", "verified_socket=self.socket",
          "owned_server=self.process.pid")
-sequence("test_runtime", "pty", "pty.openpty()", "terminal=os.ttyname(slave)", "self.foreground(")
+sequence("test_runtime", "_pty", "pty.openpty()", "terminal=os.ttyname(slave)", "self.foreground(")
 sequence("test_native", "consumer", "remote_basename=env['REMOTE']", "def confirm_unlink()",
          "remote_cleanup_unconfirmed=True", "rt.defer(confirm_unlink, label='SFTP file')", "rt.run([program]")
 sequence("test_probes_transfer", "loopback", "rt.defer(confirm_shutdown, label='HTTP listener')", "worker.start()")
@@ -411,7 +411,112 @@ for boundary in (b"", b"header\0", b"code\xc3"):
 check(not re.search(needle, b"\0" + search_list + b":/other\0"), "database list end boundary")
 sequence("audit", "llvm_outputs", "commands = list(exports['bin'])", "commands.append('lldb-server')",
          "for command in commands:", "target = artifact(", "'executable'")
+
+# Native acceptance regressions. Inspect the controllers and the literal
+# debug source only. Never import a probe or run a tool under test.
+sequence("test_probes", "cmake", "answer=42", "lookup(report) is None", "'--no-tests=error'",
+         "'--output-junit', report", "check_ctest_report(report)", "ctest=1", "rt.command('cpack')",
+         "'ZIP'", "archive.testzip() is None")
+sequence("test_probes", "check_ctest_report", "evidence_bytes(", "not in data", "ET.fromstring(",
+         "suite.tag", "case = suite[0]", "case.tag", "case.findtext(")
+sequence("test_native", "debugger", "process_image(rt.system, pid)", "server_candidate(rt) != candidate",
+         "if rt.system == 'Linux':", "child = attach_target(rt, target, pid)", "process_image(rt.system, pid)",
+         "process_image(rt.system, child.pid) == target", "process attach --pid", "process_audit_required=True",
+         "scope_error", "path == candidate", "stages=stages", "detach not confirmed", "child.returncode == 0")
+sequence("test_native", "attach_target", "if rt.system == 'Linux':", "'/proc/sys/kernel/yama/ptrace_scope'",
+         "if scope == b'1':", "debugger_pid > 1", "args.append(str(debugger_pid))", "child = rt.spawn(args)",
+         "rt.observe(child.pid)", "'ready'", "rt.checkpoint()")
+debug = ast.literal_eval(assignment("test_native_sources", "DEBUG"))
+check([debug.splitlines()[n-1].strip() for n in (7, 8, 11)] ==
+      ["value=next_value(value);", "return value;", "int result=callee(7);"], "LLDB launch line drift")
+check("PR_SET_PTRACER_ANY" not in debug and debug.count("prctl(") == 2
+      and "errno || pid<=1 || pid>INT_MAX || *end" in debug
+      and "prctl(PR_SET_PTRACER,pid,0L,0L,0L)" in debug
+      and debug.index("if (argc==3) allow_debugger(argv[2]);") < debug.index("if (argc>1) wait_point();")
+      < debug.index("argc==3 && prctl(PR_SET_PTRACER,0L,0L,0L,0L)"),
+      "grant a single debugger PID only during the dedicated Linux attach target's wait")
+debugger = function("test_native", "debugger")
+scripts = [n for n in ast.walk(debugger) if isinstance(n, ast.Assign) and isinstance(n.targets[0], ast.Name)
+           and n.targets[0].id == "actions"]
+labels = [n for n in ast.walk(debugger) if isinstance(n, ast.Assign) and isinstance(n.targets[0], ast.Name)
+          and n.targets[0].id == "stages"]
+check([len(n.value.elts) + 1 for n in scripts] == [len(ast.literal_eval(n.value)) for n in labels] == [5, 12],
+      "label every LLDB prompt and exit")
+
+sequence("test_probes_terminal", "mc", "rt.command('mcedit')", "b'Save file'", "step_timeout=20",
+         "MC editor bytes differ", "editor_bytes=", "rt.command('mc')", "b'contents', quit_key",
+         "b'RenMov', quit_key", "step_timeout=20", "help='contents'")
+sequence("test_probes_transfer", "wget", "'wget-warc'", "'plain'", "'--no-warc-compression'", "'packed'",
+         "'--warc-file=' + stem", "archive=stem", "gzip.open(", "warc(data)", "seen.isdisjoint(ids)")
+sequence("test_runtime", "start", "'TMPDIR': str(self.tmp)", "if work_tmp:", "directory == self.work",
+         "directory in self.anchors", "values['TMPDIR'] = '.'", "self.checkpoint(force=True)", "subprocess.Popen(")
+sequence("test_runtime", "run", "self._run(", "stage=stage", "work_tmp=work_tmp")
+sequence("test_runtime", "_run", "stage_label(stage)", "self.foreground(", "work_tmp=work_tmp",
+         "child.returncode in codes", "command_failure(", "failure_kind=failure", "check(failure is None")
+sequence("test_runtime", "pty", "TerminalProgress(", "self._pty(", "progress.check_time()",
+         "progress.record_step(True)", "except (Exception, KeyboardInterrupt):", "progress.record_step(False)")
+sequence("test_runtime", "_pty", "self.checkpoint()", "progress.check_time()", "data.find(marker, cursor)",
+         "cursor = len(data)", "self.authorize()", "progress.check_time()", "os.write(master, reply)",
+         "progress.record_step(True)", "step = next(pending, None)")
+sequence("test_runtime", "record_step", "pty_stage=", "completed=completed", "last_completed=", "stage_seconds=")
+
+# Only the WARC invocation can request the pinned working directory as TMPDIR.
+requests = [(name, node.value) for name, module in modules.items() if name != "test_runtime"
+            for node in ast.walk(module) if isinstance(node, ast.keyword) and node.arg == "work_tmp"]
+check(len(requests) == 1 and requests[0][0] == "test_probes_transfer"
+      and ast.unparse(requests[0][1]) == "archive is not None", "unexpected short TMPDIR selection")
+short_tmp, = (n for n in function("test_runtime", "start").body
+              if isinstance(n, ast.If) and ast.unparse(n.test) == "work_tmp")
+check(suite(short_tmp, """
+guard(directory == self.work and directory in self.anchors, "unverified temporary working directory")
+values["TMPDIR"] = "."
+"""), "keep short temporary files inside the case")
+suffix = b"/wgetXXXXXX\0"
+check(len(ast.literal_eval(short_tmp.body[-1].value).encode()) + len(suffix) <= 100 < 94 + len(suffix),
+      "WARC must fit even with a 94-byte absolute TMPDIR")
+
+# The only nonliteral command diagnostic is selected from a fixed table.
+classifier = function("test_runtime", "command_failure")
+table, = (ast.literal_eval(n.iter) for n in classifier.body if isinstance(n, ast.For))
+check(all(isinstance(marker, bytes) and re.fullmatch("[a-z-]+", kind) for marker, kind in table)
+      and (b"Could not open temporary WARC", "warc-temporary-file") in table
+      and {ast.unparse(n.value) for n in ast.walk(classifier) if isinstance(n, ast.Return)}
+      == {"'signal'", "'unexpected-success'", "category", "'nonzero-exit'"},
+      "command diagnostics must never return arbitrary stderr")
+
 controls = [
+    ("test_probes", "cmake", "lookup(report) is None"),
+    ("test_probes", "cmake", "check_ctest_report(report)"),
+    ("test_probes", "check_ctest_report", "evidence_bytes(path, 64 << 10)"),
+    ("test_probes", "check_ctest_report", r'b"<!" not in data and b"\0" not in data'),
+    ("test_probes", "check_ctest_report", 'suite.get("tests") == "1"'),
+    ("test_probes", "check_ctest_report", 'len(suite) == 1'),
+    ("test_probes", "check_ctest_report", 'all(suite.get(key) == "0" for key in ("failures", "disabled", "skipped"))'),
+    ("test_probes", "check_ctest_report", 'suite.get("errors", "0") == "0"'),
+    ("test_probes", "check_ctest_report", 'case.get("name") == "value"'),
+    ("test_probes", "check_ctest_report", 'case.get("status") == "run"'),
+    ("test_probes", "check_ctest_report", 'child.tag in ("properties", "system-out") and len(child) == 0'),
+    ("test_probes", "check_ctest_report", 'len(case.findall("system-out")) == 1'),
+    ("test_probes", "check_ctest_report", 'case.findtext("system-out").strip() == "42"'),
+    ("test_native", "attach_target", 'scope == b"1"'),
+    ("test_native", "attach_target", 'type(debugger_pid) is int and debugger_pid > 1'),
+    ("test_native", "attach_target", 'args.append(str(debugger_pid))'),
+    ("test_native", "debugger", 'attach_target(rt, target, pid)'),
+    ("test_native", "debugger", 'inferior == child.pid and child.poll() is None'),
+    ("test_native", "debugger", 'check(path == candidate, "unexpected debug server")'),
+    ("test_native", "debugger", 'b"ptrace_scope" in transcript'),
+    ("test_probes_terminal", "mc", r'source.read_bytes() == b"XKervloData\n"'),
+    ("test_probes_terminal", "mc", '(b"contents", quit_key)'),
+    ("test_probes_terminal", "mc", '(b"RenMov", quit_key)'),
+    ("test_probes_transfer", "wget", 'seen.isdisjoint(ids)'),
+    ("test_probes_transfer", "loopback", 'archive is not None'),
+    ("test_runtime", "start", "directory == self.work and directory in self.anchors"),
+    ("test_runtime", "_run", 'None if child.returncode in codes else command_failure(child.returncode, err)'),
+    ("test_runtime", "_run", 'failure is None'),
+    ("test_runtime", "check_time", 'time.monotonic() - self.started < self.timeout'),
+    ("test_runtime", "pty", 'progress.record_step(False)'),
+    ("test_runtime", "_pty", 'data.find(marker, cursor) >= 0'),
+    ("test_runtime", "_pty", 'step is None and failure is None'),
     ("audit", "llvm_outputs", "self.os == 'Darwin' and lookup(image / 'bin/lldb-server') is not None"),
     ("audit", "llvm_outputs", "commands.append('lldb-server')"),
     ("audit", "artifacts", "self.binary_types.get(target) != 'executable'"),
@@ -446,7 +551,7 @@ controls = [
     ("test_probes_transfer", "verified_release", "event['argv'][0] != str(observer)"),
     ("test_probes_transfer", "verified_release", "event['child_id'] != child or event['pid'] != child_pid"),
     ("test_probes_transfer", "verified_release", "order in (required, required + ['atexit'])"),
-    ("test_probes_transfer", "evidence_bytes", "os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK"),
+    ("test_runtime", "evidence_bytes", "os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK"),
     ("test_probes_terminal", "terminal_entry", "TERMINFO_DIRS.split(':')"),
     ("test_probes_transfer", "repo_init", "verify(checkout, ref) == expected"),
     ("test_native", "consumer", """report == f'-L{lib} -lcurl\\n'.encode()"""),
@@ -554,7 +659,7 @@ controls = [
     ("test_runtime", "close", "self.descendants.finish()"),
     ("test_runtime", "finish", "account_processes() <= self.baseline"),
     ("test_runtime", "finish", "reap_adopted()"),
-    ("test_runtime", "pty", "abort_terminal(child, master, data, abort)"),
+    ("test_runtime", "_pty", "abort_terminal(child, master, data, abort)"),
     ("test_runner", "bind_equipment", "os.path.samestat(final, opened)"),
     ("test_runtime", "boundary", "info.st_ctime_ns == pinned.st_ctime_ns"),
     ("test_runner", "selection", "identity_hash(equipment)"),
@@ -1661,7 +1766,7 @@ ordering = [
 for module, method, change in ordering:
     reject(function(module, method), predicates[module, method], change, method)
 
-check(len(controls) == 162 and len(follow_up) == 120, "missing regression controls")
+check(len(controls) == 194 and len(follow_up) == 120, "missing regression controls")
 print(f"N04: {len(keys)} registrations, 6 probes, 3 invalid registries, 1 wrong binding, "
       f"{len(controls)} guards ({guard_count} mutations), {len(follow_up)} PR follow-up mutations, "
       f"{len(ordering)} ordering and scope mutations, {len(predicates)} positive controls")

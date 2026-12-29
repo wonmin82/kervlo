@@ -10,13 +10,12 @@ import re
 import secrets
 import shlex
 import socket
-import stat
 import threading
 import uuid
 
 from host_tools import SYSTEM_PATH
 from source import digest
-from test_runtime import Unsafe, Unavailable, check, guard
+from test_runtime import Unsafe, Unavailable, check, evidence_bytes, guard
 
 
 def required(rt, key, pattern=None):
@@ -51,7 +50,7 @@ def restricted(rt):
 BODY = b"Kervlo\x00fixture\r\n"
 
 
-def loopback(rt, args):
+def loopback(rt, args, *, archive=None):
     """Accept one bounded GET and close the listener on every exit path."""
     rt.authorize()
     complete = threading.Event()
@@ -102,7 +101,10 @@ def loopback(rt, args):
         rt.defer(confirm_shutdown, label="HTTP listener")
         worker.start()
         try:
-            rt.run([*args, f"http://127.0.0.1:{port}/fixture"])
+            # Wget 1.25.0 fits TMPDIR and /wgetXXXXXX into a 100-byte buffer.
+            # Only WARC commands need the short name for this private workspace.
+            rt.run([*args, f"http://127.0.0.1:{port}/fixture"], work_tmp=archive is not None,
+                   stage=f"wget-warc-{archive}" if archive else "wget-download")
         finally:
             stop.set()
             worker.join(3)
@@ -146,7 +148,7 @@ def wget(rt):
         seen = set()
         for stem, switches, suffix in (("plain", ["--no-warc-compression"], ".warc"),
                                        ("packed", [], ".warc.gz")):
-            loopback(rt, [*args, "--warc-file=" + stem, *switches])
+            loopback(rt, [*args, "--warc-file=" + stem, *switches], archive=stem)
             path = rt.work / (stem + suffix)
             with (gzip.open(path, "rb") if not switches else path.open("rb")) as stream:
                 data = stream.read(1 << 20)
@@ -373,17 +375,6 @@ if result.returncode or os.getppid() != parent:
 with open(proof, "x") as stream:
     json.dump([parent, os.getpid(), repo.st_dev, repo.st_ino, hashlib.sha256(payload + signature).hexdigest()], stream)
 """
-
-
-def evidence_bytes(path, limit):
-    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
-        info = os.fstat(stream.fileno())
-        guard(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_uid == os.getuid()
-              and info.st_size <= limit, "unsafe verification evidence")
-        data = stream.read(limit + 1)
-        guard(len(data) == info.st_size and os.path.samestat(info, path.lstat())
-              and os.fstat(stream.fileno()).st_ctime_ns == info.st_ctime_ns, "changed verification evidence")
-        return data
 
 
 def verified_release(trace, tag, proof, checkout, expected, observer):

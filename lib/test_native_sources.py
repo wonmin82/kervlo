@@ -498,13 +498,33 @@ static int caller(void) {
     int result=callee(7);
     return result;
 }
+#ifdef __linux__
+#include <errno.h>
+#include <limits.h>
+#include <stdlib.h>
+#include <sys/prctl.h>
+static void allow_debugger(const char *arg) {
+    char *end;
+    errno=0;
+    long pid=strtol(arg,&end,10);
+    if (errno || pid<=1 || pid>INT_MAX || *end) _exit(3);
+    if (prctl(PR_SET_PTRACER,pid,0L,0L,0L))
+        _exit(errno==EPERM || errno==EACCES ? 4 : 5);
+}
+#endif
 static void wait_point(void) {
     FILE *f=fopen("ready","wx");
     if (!f || fclose(f)) _exit(2);
     while (access("continue",F_OK)) usleep(10000);
 }
 int main(int argc, char **argv) {
+#ifdef __linux__
+    if (argc==3) allow_debugger(argv[2]);
+#endif
     if (argc>1) wait_point();
+#ifdef __linux__
+    if (argc==3 && prctl(PR_SET_PTRACER,0L,0L,0L,0L)) _exit(6);
+#endif
     return caller()!=9;
 }
 """

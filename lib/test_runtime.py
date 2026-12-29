@@ -7,6 +7,7 @@ import fcntl
 import json
 import os
 import pty
+import re
 import selectors
 import shutil
 import signal
@@ -61,6 +62,40 @@ def cleanup_failure(label, error):
     else:
         detail = type(error).__name__
     return f"{label}: {detail}"
+
+
+def command_failure(code, stderr):
+    """Return a fixed category only. Never publish a line from an external program."""
+    if code < 0:
+        return "signal"
+    if code == 0:
+        return "unexpected-success"
+    for marker, category in (
+            (b"Could not open temporary WARC", "warc-temporary-file"),
+            (b"Could not open WARC file", "warc-output"),
+            (b"No space left on device", "storage-full"),
+            (b"Permission denied", "permission-denied"),
+            (b"Operation not permitted", "operation-not-permitted"),
+            (b"unrecognized option", "unsupported-option")):
+        if marker in stderr:
+            return category
+    return "nonzero-exit"
+
+
+def stage_label(label):
+    guard(isinstance(label, str) and re.fullmatch(r"[a-z][a-z0-9-]{0,47}", label), "invalid diagnostic stage")
+    return label
+
+
+def evidence_bytes(path, limit):
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+        info = os.fstat(stream.fileno())
+        guard(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_uid == os.getuid()
+              and info.st_size <= limit, "unsafe verification evidence")
+        data = stream.read(limit + 1)
+        guard(len(data) == info.st_size and os.path.samestat(info, path.lstat())
+              and os.fstat(stream.fileno()).st_ctime_ns == info.st_ctime_ns, "changed verification evidence")
+        return data
 
 
 def command(installation, name):
@@ -340,6 +375,37 @@ def abort_terminal(child, master, data, abort):
         time.sleep(.02)
 
 
+class TerminalProgress:
+    """Track public stage labels, never screen contents, prompts or replies."""
+
+    def __init__(self, runtime, steps, stages, timeout):
+        self.runtime = runtime
+        if stages is None:
+            stages = tuple(f"prompt-{n + 1}" for n in range(len(steps))) + ("exit",)
+        guard(len(stages) == len(steps) + 1, "missing terminal stage")
+        self.stages = tuple(stage_label(label) for label in stages)
+        self.index = 0
+        self.timeout = timeout
+        self.started = time.monotonic()
+
+    def check_time(self):
+        if self.timeout is not None:
+            check(time.monotonic() - self.started < self.timeout,
+                  f"terminal stage timed out: {self.stages[self.index]}")
+
+    def record_step(self, completed):
+        now = time.monotonic()
+        if self.index == len(self.stages):
+            return
+        last = self.index if completed else self.index - 1
+        self.runtime.record(pty_stage=self.stages[self.index], completed=completed,
+                            last_completed=self.stages[last] if last >= 0 else None,
+                            stage_seconds=round(now - self.started, 3))
+        if completed:
+            self.index += 1
+            self.started = now
+
+
 class Runtime:
     def __init__(self, context, installation, fixture, equipment, fd, anchors, inputs, deadline, authorize, stop):
         self.home, self.tmp = context.home, context.temporary
@@ -512,7 +578,7 @@ class Runtime:
         guard(not failures, "resource cleanup failed: " + ", ".join(failures))
         self.boundary()
 
-    def start(self, argv, env, cwd, *, tty=False, cleanup=False, before_spawn=None, **streams):
+    def start(self, argv, env, cwd, *, tty=False, cleanup=False, before_spawn=None, work_tmp=False, **streams):
         directory = Path(cwd or self.work).resolve(strict=True)
         guard(directory.is_relative_to(self.home.parent) and Path(argv[0]).is_absolute(),
               "unconfined cwd or relative executable")
@@ -525,6 +591,10 @@ class Runtime:
                   "PYTHONDONTWRITEBYTECODE": "1", "GIT_CONFIG_NOSYSTEM": "1", "GIT_TERMINAL_PROMPT": "0",
                   **(env or {}), "GIT_CEILING_DIRECTORIES": str(ceiling),
                   "HOME": str(self.home), "TMPDIR": str(self.tmp)}
+        if work_tmp:
+            # A short relative name is valid only in this case's pinned private work directory.
+            guard(directory == self.work and directory in self.anchors, "unverified temporary working directory")
+            values["TMPDIR"] = "."
         if cleanup:
             self.boundary()
         else:
@@ -598,13 +668,17 @@ class Runtime:
         check(len(data) + len(chunk) <= LIMITS["output"], "output limit exceeded")
         data.extend(chunk)
 
-    def run(self, argv, *, env=None, cwd=None, stdin=b"", codes=(0,), before_spawn=None):
-        return self._run(argv, env, cwd, stdin, codes, False, before_spawn)
+    def run(self, argv, *, env=None, cwd=None, stdin=b"", codes=(0,), before_spawn=None,
+            stage="command", work_tmp=False):
+        return self._run(argv, env, cwd, stdin, codes, False, before_spawn, stage=stage, work_tmp=work_tmp)
 
     def cleanup_run(self, argv, *, env=None, cwd=None, stdin=b"", codes=(0,)):
-        return self._run(argv, env, cwd, stdin, codes, True)
+        return self._run(argv, env, cwd, stdin, codes, True, stage="cleanup")
 
-    def _run(self, argv, env, cwd, stdin, codes, cleanup, before_spawn=None):
+    def _run(self, argv, env, cwd, stdin, codes, cleanup, before_spawn=None, *, stage, work_tmp=False):
+        stage_label(stage)
+        if stage != "command":
+            self.record(command_stage=stage)
         end = time.monotonic() + 5
         out, err = bytearray(), bytearray()
         with contextlib.ExitStack() as stack, selectors.DefaultSelector() as selector:
@@ -614,8 +688,8 @@ class Runtime:
                 source = stack.enter_context(tempfile.TemporaryFile(dir=self.tmp))
                 source.write(stdin)
                 source.seek(0)
-            with self.foreground(argv, env, cwd, cleanup=cleanup, before_spawn=before_spawn, stdin=source,
-                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
+            with self.foreground(argv, env, cwd, cleanup=cleanup, before_spawn=before_spawn, work_tmp=work_tmp,
+                                 stdin=source, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
                 for stream, data in ((child.stdout, out), (child.stderr, err)):
                     stack.enter_context(stream)
                     selector.register(stream, selectors.EVENT_READ, data)
@@ -631,13 +705,28 @@ class Runtime:
                         else:
                             selector.unregister(key.fd)
         result = subprocess.CompletedProcess(argv, child.returncode, bytes(out), bytes(err))
-        self.record(exit=child.returncode, stdout_bytes=len(out), stderr_bytes=len(err))
-        check(child.returncode in codes, "unexpected command exit")
+        failure = None if child.returncode in codes else command_failure(child.returncode, err)
+        self.record(command_stage=stage, exit=child.returncode, stdout_bytes=len(out), stderr_bytes=len(err),
+                    failure_kind=failure)
+        check(failure is None, f"{stage}: unexpected command exit {child.returncode} ({failure})")
         if not cleanup:
             self.last = result
         return result
 
-    def pty(self, argv, *, env=None, cwd=None, steps=(), codes=(0,), abort=None):
+    def pty(self, argv, *, env=None, cwd=None, steps=(), codes=(0,), abort=None, stages=None, step_timeout=None):
+        progress = TerminalProgress(self, steps, stages, step_timeout)
+        try:
+            output = self._pty(argv, env, cwd, steps, codes, abort, progress)
+            progress.check_time()
+            progress.record_step(True)
+            return output
+        except (Exception, KeyboardInterrupt):
+            # A full log must not obscure the original execution or cleanup error.
+            with contextlib.suppress(Mismatch):
+                progress.record_step(False)
+            raise
+
+    def _pty(self, argv, env, cwd, steps, codes, abort, progress):
         data = bytearray()
         pending = iter(steps)
         step, cursor = next(pending, None), 0
@@ -665,17 +754,19 @@ class Runtime:
             selector.register(master, selectors.EVENT_READ)
             while selector.get_map() or waiting(child):
                 self.checkpoint()
-                while step is not None:
+                progress.check_time()
+                if step is not None:
                     marker, reply = step
-                    index = data.find(marker, cursor)
-                    if index < 0:
-                        break
-                    cursor = index + len(marker)
-                    if callable(reply):
-                        reply = reply(child.pid, bytes(data))
-                    self.authorize()
-                    check(len(reply) <= 1024 and os.write(master, reply) == len(reply), "PTY input incomplete")
-                    step = next(pending, None)
+                    if data.find(marker, cursor) >= 0:
+                        # The previous screen cannot satisfy a later prompt.
+                        cursor = len(data)
+                        if callable(reply):
+                            reply = reply(child.pid, bytes(data))
+                        self.authorize()
+                        progress.check_time()
+                        check(len(reply) <= 1024 and os.write(master, reply) == len(reply), "PTY input incomplete")
+                        progress.record_step(True)
+                        step = next(pending, None)
                 if not selector.select(.1):
                     continue
                 try:
@@ -688,6 +779,9 @@ class Runtime:
                     selector.unregister(master)
                     continue
                 self.collect(data, chunk)
-        self.record(exit=child.returncode, terminal_bytes=len(data))
-        check(step is None and child.returncode in codes, "terminal sequence or exit mismatch")
+        failure = None if child.returncode in codes else command_failure(child.returncode, b"")
+        if step is not None and failure is None:
+            failure = "incomplete-terminal-sequence"
+        self.record(exit=child.returncode, terminal_bytes=len(data), failure_kind=failure)
+        check(step is None and failure is None, "terminal sequence or exit mismatch")
         return bytes(data)

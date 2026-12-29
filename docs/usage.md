@@ -470,6 +470,17 @@ python3 -I -S -B tools/kervlo_policy.py report-local "$HOME/kervlo-test-runs/<ac
 
 For a focused retry, use `./bin/kervlo build-test vim tmux --acceptance`. Inspect `logs/vim.log` for configure errors and `tests/tmux/session.log` or `tests/tmux/panes.log` for cleanup errors. After each private server exits successfully, the runner accepts an absent socket or removes its verified leftover socket in the original private directory. A changed socket or directory stops the run. Inspect the named resource before reusing the account. Never delete all `/tmp/kv-*` directories.
 
+To check the local acceptance probes for CMake, LLVM, Midnight Commander and Wget together, run `./bin/kervlo build-test cmake llvm mc wget --acceptance --diagnostics`. A focused run can still contain expected exclusions. Use `report-local` only for a full 26-package run.
+
+| Case log under `tests/` | What to check |
+|---|---|
+| `cmake/package.log` | CTest must report one passing `value` test with output `42` in JUnit XML. CPack must then produce the expected ZIP contents. |
+| `llvm/lldb-attach.log` | On Linux with Yama scope 1 the dedicated target authorizes the verified LLDB process and its descendants for the attach test. It clears this permission on resumption. Inspect `ptrace_scope`, `debug_stage` and `ptrace_scope_error` if available. Keep the system policy in force. |
+| `mc/editor.log` | Each editor, help and panel transition has a 20-second limit within the existing 180-second case budget. A failed transition records the pending `pty_stage`, `last_completed` and `stage_seconds`. |
+| `wget/archive.log` | The plain and compressed WARC commands use `TMPDIR=.` in the verified private working directory to fit Wget's temporary filename limit. This change is local to those two child commands. |
+
+The JSON `observations` record command stages, exit codes, output byte counts and a fixed `failure_kind` for unexpected exits. The diagnostics omit raw streams, terminal input and command arguments. An accepted nonzero exit in a negative test is still evaluated against that test's own assertions.
+
 Use `zlib` for just the two zlib cases. To add a signed local Repo mirror to `local`, pass `--repo-equipment FILE` with only the completed `repo/client` entry. For all 65 cases, complete a private copy of the [equipment template](../tools/kervlo_equipment.example.json) and use `all --equipment FILE`. Set `redirect_blocked` to 1 only after enforcing the required filtering.
 
 #### Policy locations and precedence
