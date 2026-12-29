@@ -1,0 +1,94 @@
+{
+  "tmux/session": {
+    "term": "xterm",
+    "locale": "en_US.UTF-8"
+  },
+  "tmux/panes": {
+    "term": "xterm",
+    "locale": "en_US.UTF-8"
+  },
+  "libssh2/sftp": {
+    "host": null,
+    "port": null,
+    "user": null,
+    "key": null,
+    "fingerprint": null
+  },
+  "wget/tls": {
+    "host": null,
+    "port": null,
+    "ca": null,
+    "wrong_ca": null,
+    "sha256": null
+  },
+  "wget/ftp": {
+    "host": null,
+    "port": null,
+    "sha256": null,
+    "redirect_blocked": 0
+  },
+  "ncurses/terminal-db": {
+    "term": "xterm"
+  },
+  "ncurses/wide-screen": {
+    "term": "xterm",
+    "locale": "en_US.UTF-8"
+  },
+  "gettext/translate": {
+    "locale": "en_US.UTF-8"
+  },
+  "repo/client": {
+    "mirror": null,
+    "tag": null,
+    "commit": null,
+    "signer": null,
+    "release_keys": null,
+    "redirect_blocked": 0
+  },
+  "cmake/https": {
+    "host": null,
+    "port": null,
+    "ca": null,
+    "sha256": null,
+    "redirect_blocked": 0
+  },
+  "libcurl/transfer": {
+    "host": null,
+    "port": null,
+    "ca": null,
+    "sha256": null
+  },
+  "git/https": {
+    "host": null,
+    "port": null,
+    "ca": null,
+    "commit": null
+  },
+  "git/ssh": {
+    "host": null,
+    "port": null,
+    "user": null,
+    "key": null,
+    "known_hosts": null,
+    "wrong_hosts": null,
+    "tree": null
+  },
+  "mc/viewer": {
+    "term": "xterm",
+    "locale": "en_US.UTF-8"
+  },
+  "mc/editor": {
+    "term": "xterm",
+    "locale": "en_US.UTF-8"
+  },
+  "mc/sftp": {
+    "host": null,
+    "port": null,
+    "user": null,
+    "key": null,
+    "known_hosts": null,
+    "sha256": null,
+    "term": "xterm",
+    "locale": "en_US.UTF-8"
+  }
+}

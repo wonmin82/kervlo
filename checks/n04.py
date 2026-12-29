@@ -16,6 +16,8 @@ def check(value, message):
 
 modules = {p.stem: ast.parse(p.read_bytes(), filename=str(p), feature_version=(3, 11))
            for p in Path("lib").glob("*.py")}
+tool = Path("tools/kervlo_policy.py")
+modules["kervlo_policy"] = ast.parse(tool.read_bytes(), filename=str(tool), feature_version=(3, 11))
 
 
 def assignment(module, key):
@@ -34,6 +36,23 @@ check(Counter(r[3] for r in rows) == {"consumer": 22, "cli": 13, "project": 12, 
                                      "transfer": 11, "debugger": 2}, "probe totals")
 check(ast.literal_eval(assignment("test_contracts", "TOOLS")) == {"meson-ninja": ("ninja",)},
       "test-only dependency changed")
+
+
+# The operator worksheet is deliberately incomplete. Only Wget's two
+# loopback fixtures can run without equipment among the transfer probes.
+loopback = ast.literal_eval(assignment("kervlo_policy", "LOOPBACK"))
+needed = ast.literal_eval(assignment("kervlo_policy", "NEEDED"))
+worksheet = json.loads(Path("tools/kervlo_equipment.example.json").read_bytes())
+transfers = {f"{p}/{i}" for p, i, _, probe, _ in rows if probe == "transfer"}
+check(loopback == {"wget/download", "wget/archive"} and set(needed) == transfers - loopback,
+      "local transfer authorization drift")
+for label, fields in needed.items():
+    for key in fields.split():
+        placeholder = 0 if key == "redirect_blocked" else None
+        check(key in worksheet[label] and worksheet[label][key] == placeholder,
+              f"missing or populated equipment field: {label}.{key}")
+local = [row for row in rows if "/".join(row[:2]) not in needed]
+check(Counter(row[2] for row in local) == {"functional": 27, "acceptance": 29}, "local policy totals")
 
 
 def registrations(module):
@@ -167,6 +186,13 @@ def sequence(module, name, *tokens):
         text = text[position + len(token):]
 
 
+sequence("test_runner", "selection", "'policy_source': 'system' if self.path == SYSTEM_POLICY else 'user'")
+sequence("kervlo_policy", "main", "add_mutually_exclusive_group()", "'--install'", "'--output'",
+         "if args.install:", "install_policy(raw)", "else:", "os.open(out, flags,")
+sequence("kervlo_policy", "install_policy", "not system_policy_present()", "account_directory(path, create=True)",
+         "publish_policy(", "read_policy(", "not system_policy_present()")
+sequence("kervlo_policy", "publish_policy", "os.O_EXCL", "os.O_NOFOLLOW", "os.fsync(",
+         "not system_policy_present()", "os.link(", "os.unlink(")
 sequence("kervlo", "arguments", "'--all'", "add_mutually_exclusive_group", "'--functional'",
          "'--acceptance'", "new.startswith(option)", "parser.parse_args()", "args.all and args.names")
 sequence("kervlo", "main", "arguments()", "Policy.load()", "host_platform()", "prepare(", "run_build_test(")
@@ -446,6 +472,20 @@ controls = [
     ("audit", "artifacts", "info.st_size > 68 and stream.read(8) == b'!<arch>\\n'"),
     ("audit", "artifacts", "relative in contract['optional'] and lookup(path) is None"),
     ("audit", "artifacts", "info.st_mode & 0o100 and os.access(path, os.X_OK)"),
+    ("test_policy", "account_policy_path", "sys.platform == 'linux' and UID == os.geteuid() != 0"),
+    ("test_policy", "account_policy_path", "pwd.getpwuid(UID).pw_dir"),
+    ("test_policy", "system_policy_present", "info.st_uid == 0"),
+    ("test_policy", "system_policy_present", "lookup(SYSTEM_POLICY) is not None"),
+    ("test_policy", "account_directory", "os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW"),
+    ("test_policy", "account_directory", "info.st_uid in owners and not info.st_mode & 0o7022"),
+    ("test_policy", "account_directory", "stat.S_IMODE(info.st_mode) == 0o700"),
+    ("test_policy", "read_policy", "expected.st_uid == owner"),
+    ("test_policy", "read_policy", "expected.st_nlink == 1"),
+    ("test_policy", "read_policy", "stat.S_IMODE(expected.st_mode) == 0o600"),
+    ("test_policy", "read_policy", "latest.st_ctime_ns == info.st_ctime_ns"),
+    ("kervlo_policy", "publish_policy", "os.link(temp, path.name, src_dir_fd=fd, dst_dir_fd=fd, follow_symlinks=False)"),
+    ("kervlo_policy", "case_scopes", "FIXTURES[CASES[label]].scopes"),
+    ("kervlo_policy", "local_cases", 'FIXTURES[fixture].probe != "transfer"'),
     ("test_runner", "check", "history.observe(current, phase, now)"),
     ("test_runner", "observe", "self.pending.items()"),
     ("test_runner", "authorize", "policy.check(phase)"),
@@ -1084,11 +1124,29 @@ for key, case in self.pending.items():
     ("self.check_host(current, phase, now)", "pass"),
     ("now < self.case_expires[key]", "True"),
 ])
+contract("test_policy", "policy_bytes", """
+if system_policy_present():
+    return SYSTEM_POLICY, read_policy(SYSTEM_POLICY, 0)
+path = account_policy_path()
+with account_directory(path) as fd:
+    content = read_policy(path, UID, fd=fd)
+    require(same_directory(path.parent, fd) and not system_policy_present(), "policy source changed")
+    return path, content
+""", [
+    ("return SYSTEM_POLICY, read_policy(SYSTEM_POLICY, 0)", "pass"),
+    ("read_policy(path, UID, fd=fd)", "read_policy(path, 0, fd=fd)"),
+    ("not system_policy_present()", "True"),
+])
 contract("test_runner", "check_host", """
-if self.lost or current.identifier != self.policy.identifier or now >= self.host_expires or now >= current.expires:
+if (self.lost or current.path != self.policy.path or current.identifier != self.policy.identifier
+        or now >= self.host_expires or now >= current.expires):
     self.lose_host(phase, now, current)
     raise ValueError("dedicated host permission lost")
-""", [(f"now >= {deadline}", f"now > {deadline}") for deadline in ("self.host_expires", "current.expires")])
+""", [
+    ("current.path != self.policy.path", "False"),
+    ("now >= self.host_expires", "now > self.host_expires"),
+    ("now >= current.expires", "now > current.expires"),
+])
 contract("test_runner", "lose_host", """
 self.lost = True
 for key in self.pending:
@@ -1528,7 +1586,7 @@ ordering = [
 for module, method, change in ordering:
     reject(function(module, method), predicates[module, method], change, method)
 
-check(len(controls) == 148 and len(follow_up) == 93, "missing regression controls")
+check(len(controls) == 162 and len(follow_up) == 97, "missing regression controls")
 print(f"N04: {len(keys)} registrations, 6 probes, 3 invalid registries, 1 wrong binding, "
       f"{len(controls)} guards ({guard_count} mutations), {len(follow_up)} PR follow-up mutations, "
       f"{len(ordering)} ordering and scope mutations, {len(predicates)} positive controls")

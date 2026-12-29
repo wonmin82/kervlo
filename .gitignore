@@ -1,5 +1,9 @@
 # Repository-local verification artifacts
 /work/codex-watch/
+build-test.local.json
+build-test.zlib.json
+build-test.all.json
+kervlo_equipment.json
 __pycache__/
 *.pyc
 *.pyo

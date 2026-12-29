@@ -444,7 +444,39 @@ Each new native build rereads CPU limits just before the worker starts. The cons
 
 Functional selection runs only the first level. Acceptance selection runs the functional phase first and then additional cases, each once. For example, `kervlo build-test repo --acceptance` tests just Repo after installing its dependencies. `kervlo build-test meson --acceptance` may install Ninja once under a separate auxiliary HOME if authorized and absent from the primary plan. A failed primary tool cannot be replaced by a host executable or retried by the test runner.
 
-The operator supplies a root-owned policy at `/etc/kervlo/build-test.json` (physical `/private/etc/kervlo/build-test.json` on macOS). Every parent must be a root-owned real directory without group or other write permission. Use a single-link regular UTF-8 file up to 1 MiB without special or group/other write bits. The CLI has no policy override. The following expired example illustrates the shape only.
+#### Quick start on a dedicated Linux host
+
+From a trusted checkout, use Python 3.11+ as the dedicated test account. Choose a lifetime long enough for installation and testing. The clock starts at generation. The following command installs a private policy without `sudo`. It grants loopback transfers, terminal and locale checks, and LLDB launch and attach to a dedicated child. Use it only where these operations are authorized.
+
+```bash
+python3 -I -S -B tools/kervlo_policy.py local --hours 24 --install
+```
+
+For a draft only, replace `--install` with `--output "$HOME/build-test.local.json"`. Keep drafts and completed equipment files outside the checkout. Use `--locale` or `--term` to select an installed non-C UTF-8 locale or terminal entry. The tool neither provisions services nor changes OS security settings.
+
+Run the tests separately. Package builds can still require network access. For a functional-only run use `./bin/kervlo build-test --all --functional`. To include the additional acceptance cases, run the following instead.
+
+```bash
+./bin/kervlo build-test --all --acceptance
+```
+
+The local profile covers 56 of 65 cases (27 functional and 29 additional). Even if all 56 pass, the other nine remain `NOT_RUN` and Kervlo returns 1. Inspect the result with the actual run directory. A successful local review leaves the full acceptance verdict unchanged.
+
+```bash
+python3 -I -S -B tools/kervlo_policy.py report-local "$HOME/kervlo-test-runs/<actual-run-id>"
+```
+
+Use `zlib` for just the two zlib cases. To add a signed local Repo mirror to `local`, pass `--repo-equipment FILE` with only the completed `repo/client` entry. For all 65 cases, complete a private copy of the [equipment template](../tools/kervlo_equipment.example.json) and use `all --equipment FILE`. Set `redirect_blocked` to 1 only after enforcing the required filtering.
+
+#### Policy locations and precedence
+
+The root-owned system policy at `/etc/kervlo/build-test.json` (physical `/private/etc/kervlo/build-test.json` on macOS) takes precedence. Every parent must be a root-owned real directory without group or other write permission. An invalid, inaccessible, expired or wrong-UID system policy blocks the run. macOS requires the system policy.
+
+Only when the system policy is absent can a Linux operator authorize the dedicated account through `~/.config/kervlo/build-test.json`. The runner and installer use the account database home, ignoring `HOME` and `XDG_CONFIG_HOME` for policy lookup. The account must own its home, `.config`, the private `kervlo` directory (0700) and the file (0600). Use real directories with trusted owners and no group or other write permissions. Both policies require a single-link regular UTF-8 file up to 1 MiB without special or group/other write bits.
+
+The `--install` option refuses to overwrite any policy. To retire a user policy, stop active runs, verify the account file and move it aside. Run the installer again for a new lifetime. The run records `tests.policy_source` as `user` or `system`. A change of policy path during a run revokes authorization even if the policy IDs match. The CLI has no policy override.
+
+The following expired example illustrates the shape only.
 
 ```json
 {
