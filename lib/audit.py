@@ -12,6 +12,8 @@ import subprocess
 import sys
 import time
 from collections import Counter
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -616,9 +618,46 @@ def check_i386_shared_runtime(file, logical, expected, allowed, image, prefix, p
             and (0x6ffffffe in tags) == bool(requirements), f"invalid i386 symbol version metadata: {logical}")
 
 
+WARNING_SINK = ContextVar("optional_interpreter_warning", default=None)
+
+
+def warning_text(build, script, interpreter):
+    return (f"kervlo: optional host interpreter {interpreter} is unavailable for "
+            f"{build[0]}:{script}; this helper requires it to run")
+
+
+@contextmanager
+def interpreter_warnings(forward=None):
+    counts = Counter()
+
+    def observe(build, script, interpreter):
+        key = (tuple(build), script, interpreter)
+        counts[key] += 1
+        if counts[key] == 1:
+            print(warning_text(*key), file=sys.stderr)
+
+    token = WARNING_SINK.set(forward or observe)
+    try:
+        yield
+    finally:
+        WARNING_SINK.reset(token)
+        for (build, script, interpreter), count in counts.items():
+            if count > 1:
+                print(f"kervlo: {build[0]}:{build[2]} {script}: {interpreter} unavailable "
+                      f"({count - 1} additional observations)", file=sys.stderr)
+
+
+def warn_interpreter(build, script, interpreter):
+    sink = WARNING_SINK.get()
+    if sink is None:
+        print(warning_text(build, script, interpreter), file=sys.stderr)
+    else:
+        sink(build, script, interpreter)
+
+
 class Audit:
     def __init__(self, host, image, prefix, runtime, *, package_root, external=None,
-                 package=None, version=None, optional=None, workspace=None):
+                 package=None, version=None, optional=None, workspace=None, build=None):
         self.os = host["os"]
         self.arch = host["arch"]
         self.prefix = prefix
@@ -634,6 +673,7 @@ class Audit:
         self.workspace = workspace
         self.policy = audit_policy(package, version, host)
         self.binary_types = {}
+        self.build = build
         self.optional = optional or {}
         self.script_tools = set()
         self.subject = (None, "package_inspection")
@@ -861,8 +901,7 @@ class Audit:
             if optional and optional_host_absent(interpreter):
                 self.script_tools.discard(interpreter)
                 relative = file.relative_to(self.prefix)
-                print(f"kervlo: optional host interpreter {interpreter} is unavailable for "
-                      f"{self.package}:{relative}; this helper requires it to run", file=sys.stderr)
+                warn_interpreter(self.build, str(relative), str(interpreter))
                 return
             resolved = host_file(interpreter, executable=True)
             require(not optional or (str(resolved.parent) in SYSTEM_TOOL_DIRS and resolved.name != "env"

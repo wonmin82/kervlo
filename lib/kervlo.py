@@ -29,7 +29,7 @@ from planner import Catalog, artifact_contract, offline, resolve
 from engine import PYTHON_COMMANDS, shared_tools, reserved_commands
 from engine import LLVM_STAGES, BuildContext, BuildIdentity, Paths, freeze, providers
 from audit import (LLVM_TARGET_READELF, READELF_REQUIRED, Audit, VerifiedBuild, audit_policy, check_readelf, output,
-                   readelf_common, readelf_missing, readelf_tool)
+                   interpreter_warnings, readelf_common, readelf_missing, readelf_tool)
 from build_diagnostics import ERRORS as DIAGNOSTIC_ERRORS, UNCHANGED, FailureDiagnostics, redact
 from build_test import run_build_test
 from test_install import child_channel, prepare
@@ -1130,7 +1130,7 @@ class Builder:
             driver_configs(context, image, verify=True)
         self.progress.step("staging_audit")
         audit = Audit(self.host, image, prefix, runtime, package_root=self.store.packages, external=identity["external"],
-                      package=build[0], version=build[1], optional=identity["optional_interpreters"], workspace=work)
+                      build=build, package=build[0], version=build[1], optional=identity["optional_interpreters"], workspace=work)
         inspect_build(audit, image, self.store, declared, failure=self.progress)
         self.progress.step("publication")
         self.store.structure()
@@ -1348,7 +1348,7 @@ def verify_builds(store, builds, host, verified=None, *, diagnostics=False, fail
         if failure is not None:
             failure.step("installed_audit")
         audit = Audit(host, prefix, prefix, runtime, package_root=store.packages, external=identity.get("external"),
-                      package=build[0], version=build[1], optional=identity.get("optional_interpreters"))
+                      build=build, package=build[0], version=build[1], optional=identity.get("optional_interpreters"))
         inspect_build(audit, prefix, store, record["exports"], diagnostics=diagnostics, failure=failure)
         verified.add(build)
         references[build] = VerifiedBuild(*build, prefix)
@@ -2212,7 +2212,8 @@ if __name__ == "__main__":
     os.umask(0o077)
     signal.signal(signal.SIGTERM, interrupted)
     try:
-        sys.exit(main())
+        with interpreter_warnings():
+            sys.exit(main())
     except KeyboardInterrupt:
         print("kervlo: interrupted", file=sys.stderr)
         sys.exit(130)

@@ -209,7 +209,7 @@ sequence("build_test", "extended", "name not in plan", "name not in prepared", "
 sequence("build_test", "install_child", "channel.fileno()", "check_paths(active=bool(active))",
          "authorize()", "validate()", "stop.check()", "Popen(")
 sequence("kervlo", "update_packages", "store.locked(True)", "builder.execute(", "apply_selection(", "child.confirm(")
-sequence("test_install", "receipt", "receive(", "ref(", "store.locked(False)", "verify=True", "fields = dict(", "return (fields,")
+sequence("test_install", "receipt", "stream.message()", "ref(", "store.locked(False)", "verify=True", "fields = dict(", "return (fields,")
 sequence("test_install", "read_installation", "store.locked(False)", "request.audit(", "store.active()",
          "build in store.profile(", "Installation(")
 sequence("test_runner", "run_tests", "dispatch(", "journal.reconcile(")
@@ -1047,7 +1047,7 @@ if not self.sent:
      "{'started': progress.new_builds, 'completed': len(progress.completed), 'integrity_failed': self.integrity_failed}"),
 ])
 contract("test_install", "failed_counts", """
-message = receive(stream)
+message = stream.message()
 require(isinstance(message, dict) and set(message) == {"started", "completed", "integrity_failed", "cleanup_confirmed"}
         and type(message["cleanup_confirmed"]) is bool and type(message["integrity_failed"]) is bool
         and type(message["started"]) is int and type(message["completed"]) is int
@@ -1061,7 +1061,7 @@ self.compare()
 ...
 """, [("progress.cleanup_confirmed is True", "True")])
 contract("test_install", "receipt", """
-message = receive(stream)
+message = stream.message()
 require(isinstance(message, list) and len(message) == 3 and message[2] is True,
         "invalid child receipt or unconfirmed cleanup")
 ...
