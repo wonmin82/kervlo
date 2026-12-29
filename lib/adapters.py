@@ -5,7 +5,7 @@ import os
 from pathlib import Path
 import stat
 
-from build_profiles import cppcheck_options, curl_options, executable, git_options, lua_options, runtime, vim_options
+from build_profiles import cppcheck_options, curl_options, executable, git_options, lua_options, runtime, vim_options, vim_version_flags
 from engine import OPENSSL_TARGETS, DependencyPrefix, python_launcher, relative, validate_arguments
 from llvm_profile import cmake_arguments
 from host_tools import openssl_directory
@@ -182,6 +182,8 @@ def operation_path(context, command):
 
 
 def before_command(context, command):
+    if context.plan.recipe.profile == "vim" and command.operation == "configure":
+        vim_version_flags(context)
     if command.operation == "Configure":
         check_openssl_directory(context.plan, context.identity.record()["host"])
     if command.argv[1:2] == ("-C",):

@@ -60,6 +60,36 @@ def vim_options(context):
     return args, (("CPPFLAGS", f"{env['CPPFLAGS']} -I{include}"),), configure_only
 
 
+def vim_version_flags(context):
+    """Change the pathdef.c producer before configure or parallel Make can run."""
+    paths = context.paths
+    makefile = paths.source / "src/Makefile"
+    require(makefile.is_relative_to(paths.work) and makefile.resolve(strict=True) == makefile,
+            "unexpected Vim Makefile location")
+    work = os.fsencode(paths.work)
+    require(re.fullmatch(rb"/[A-Za-z0-9_./+-]+", work), "unsupported Make path for Vim compiler flags")
+    mapping = b"-ffile-prefix-map=" + work + b"=."
+    require(context.environment["CFLAGS"].split().count(os.fsdecode(mapping)) == 1,
+            "missing or ambiguous Vim workspace mapping")
+    target = b"auto/pathdef.c: Makefile auto/config.mk"
+    line = (b"""\t-@echo 'char_u *all_cflags = (char_u *)"$(CC) -c -I$(srcdir) $(ALL_CFLAGS)";' """
+            b"| $(QUOTESED) >>  $@")
+    with artifact(makefile, edit=True) as stream:
+        lines = stream.read().splitlines(keepends=True)
+        rules = [i for i, item in enumerate(lines) if item.startswith(b"auto/pathdef.c:")]
+        matches = [i for i, item in enumerate(lines) if b"char_u *all_cflags =" in item]
+        require(len(rules) == len(matches) == 1, "ambiguous Vim pathdef.c generator")
+        start, index = rules[0], matches[0]
+        require(lines[start].rstrip(b"\n") == target and start < index and lines[index] == line + b"\n"
+                and all(item.startswith(b"\t") for item in lines[start + 1:index])
+                and index + 1 < len(lines) and b"char_u *all_lflags =" in lines[index + 1],
+                "unexpected Vim pathdef.c generator")
+        lines[index] = lines[index].replace(b"$(ALL_CFLAGS)", b"$(filter-out " + mapping + b",$(ALL_CFLAGS))")
+        stream.seek(0)
+        stream.writelines(lines)
+        stream.truncate()
+
+
 def curl_options(context):
     env = context.environment
     # Automake already consumes CPPFLAGS. Remove only the matching trailing

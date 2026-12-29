@@ -999,3 +999,46 @@ for wrong_input in ('env["KERVLO_PYTHON_CONFIG"]', '"-lpython3.15"',
     binding.value = ast.parse(wrong_input, mode="eval").body
     expect_rejection(check_vim_link, changed, "Vim must link and load the same pinned library")
 print("Vim: distinct config and shared library inputs, Linux configure scope and 4 invalid link inputs")
+
+# The pinned Vim Makefile embeds this command in generated C for :version.
+# Match the producer as bytes, including real recipe tabs and line endings.
+display = function("build_profiles.vim_version_flags")
+expected_line = (b"""\t-@echo 'char_u *all_cflags = (char_u *)"$(CC) -c -I$(srcdir) $(ALL_CFLAGS)";' """
+                 b"| $(QUOTESED) >>  $@")
+check(any(isinstance(n, ast.Constant) and n.value == expected_line for n in ast.walk(display)),
+      "pinned Vim all_cflags recipe drift")
+requires("build_profiles.vim_version_flags", "makefile.is_relative_to(paths.work)",
+         "makefile.resolve(strict=True) == makefile", "len(rules) == len(matches) == 1",
+         "start < index", 'lines[index] == line + b"\\n"', 'item.startswith(b"\\t")',
+         'context.environment["CFLAGS"].split().count(os.fsdecode(mapping)) == 1')
+check(contains(display, 'artifact(makefile, edit=True)')
+      and contains(display, 'lines[index].replace(b"$(ALL_CFLAGS)", b"$(filter-out " + mapping + b",$(ALL_CFLAGS))")')
+      and contains(display, 'b"-ffile-prefix-map=" + work + b"=."')
+      and contains(function("kervlo.environment"), 'f"-ffile-prefix-map={workspace}=."'),
+      "filter only the exact workspace word from the displayed flags")
+hook = branch(function("adapters.before_command"), 'context.plan.recipe.profile == "vim" and command.operation == "configure"')
+check(matches_block(hook.body, "vim_version_flags(context)"), "prepare the generator before any regeneration")
+print("Vim: exact workspace word, pinned producer and configure-only hook")
+
+def check_display_rewrite(tree):
+    check(contains(tree, "len(rules) == len(matches) == 1")
+          and contains(tree, "start < index")
+          and contains(tree, 'lines[index].replace(b"$(ALL_CFLAGS)", b"$(filter-out " + mapping + b",$(ALL_CFLAGS))")')
+          and contains(tree, 'b"-ffile-prefix-map=" + work + b"=."'), "unsafe Vim display rewrite")
+
+
+for original, substitute in (
+        ("len(rules) == len(matches) == 1", "True"),
+        ("start < index", "True"),
+        ('b"-ffile-prefix-map=" + work + b"=."', 'b"-ffile-prefix-map=%"'),
+        ('b"$(filter-out " + mapping + b",$(ALL_CFLAGS))"', 'b""')):
+    changed = deepcopy(display)
+    old = only((n for n in ast.walk(changed) if ast.dump(n) == expression(original)), "single Vim rewrite operand")
+    for parent in ast.walk(changed):
+        for field, value in ast.iter_fields(parent):
+            if value is old:
+                setattr(parent, field, ast.parse(substitute, mode="eval").body)
+            elif isinstance(value, list) and old in value:
+                value[value.index(old)] = ast.parse(substitute, mode="eval").body
+    expect_rejection(check_display_rewrite, changed, "unsafe Vim display rewrite")
+print("Vim: reject four ambiguous, unscoped or destructive display mutations")
