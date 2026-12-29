@@ -2,6 +2,19 @@
 
 [Issue #13](https://github.com/wonmin82/kervlo/issues/13) extends the [N03 model](n03-evidence.md) and the [N02 installation audit](n02-evidence.md). The PR records the checked revisions and actual results. N04 implements the runner. The production TOML switch and verification of all declared inputs belong to N05. Before that switch the extended path rejects the legacy catalog. No test policy is installed by the repository.
 
+## PR #24 regression coverage
+
+N01 and N04 inspect source and mutate ASTs. N04 also checks literal debugger patterns and prompt split arithmetic. The following runtime controls require an authorized environment. Use disposable inputs and copies of saved reports for negative controls. The [N07 procedure](usage.md#quick-start-on-a-dedicated-linux-host) requires one fresh standard local run.
+
+| Area | Runtime controls pending |
+|---|---|
+| R14 | Confirm the compiler receives the exact workspace map. Check version output after parallel build and install regeneration. Preserve other flags and reject a changed or duplicate producer. |
+| R15 | With csh absent, check seven identical observations produce one warning and six repeats, including child and parent audits. Check another build and another invocation start fresh. Confirm interruption handling and rejection of unsafe paths and missing required interpreters. |
+| R16 | Check standard 56/9 and mirror 57/8. Reject attempted 25, FAIL count 1, boolean counts, abnormal exits, incorrect versions or IDs, duplicate or missing rows, failed audits, changed grants and runner errors. |
+| R17 | Compare trusted equipment with writable ancestors, redirected inputs, incorrect private key modes and missing executable access. No failed validation may publish a policy. |
+| R18 | Check exact 1 MiB worksheet and 16 MiB report limits and one byte over each. Reject links, pipes, devices, directories, changing inputs, invalid UTF-8, duplicate keys and excessive nesting without echoing input. |
+| R19–R20 | Check launch and attach, genuine denials and generic errors after unrelated permission text. Exercise split and repeated prompts, long unmatched output, idle waits, EOF, EIO, deadlines, cancellation and abort cleanup. |
+
 ## Checklist and source review
 
 1. See [argument parsing and dispatch](../lib/kervlo.py). Only the three new options require full spelling. The parser rejects conflicting levels and names with all. Empty names and all share a single request. Default runs retain the five-field fingerprint and ordinary children. AC32, AC45–47.

@@ -456,17 +456,30 @@ python3 -I -S -B tools/kervlo_policy.py local --hours 24 --install
 
 For a draft only, replace `--install` with `--output "$HOME/build-test.local.json"`. Keep drafts and completed equipment files outside the checkout. Use `--locale` or `--term` to select an installed non-C UTF-8 locale or terminal entry. The tool neither provisions services nor changes OS security settings.
 
-Run the tests separately. Package builds can still require network access. For a functional-only run use `./bin/kervlo build-test --all --functional`. To include the additional acceptance cases, run the following instead.
+Package builds can require network access. Use the following full acceptance procedure for N07 on a dedicated physical glibc Linux host. Record the candidate commit and tree. Check the remaining lifetime of the effective standard local policy before starting. Run full acceptance once, save its exit code, and select the directory printed by that invocation.
 
 ```bash
-./bin/kervlo build-test --all --acceptance
+git rev-parse HEAD 'HEAD^{tree}'
+build_status=0
+./bin/kervlo build-test --all --acceptance --diagnostics || build_status=$?
+printf 'build-test exit %d\n' "$build_status"
+read -r -p "Build test directory printed by this invocation: " RUN
+report_status=0
+python3 -I -S -B tools/kervlo_policy.py report-local "$RUN" || report_status=$?
+printf 'report-local exit %d\n' "$report_status"
 ```
 
-The local profile covers 56 of 65 cases (27 functional and 29 additional). Even if all 56 pass, the other nine remain `NOT_RUN` and Kervlo returns 1. Inspect the result with the actual run directory. A successful local review leaves the full acceptance verdict unchanged.
+The review cross-checks the initial plan and its execution fingerprint, all 26 normal child exits and receipts, the terminal cases and their installation references, the audit counts and both sets of totals. Expect 27 functional passes, 29 additional passes, nine initial exclusions, no runner or cleanup failures, and a successful local review. Expect local review exit 0 for 56/56. The full verdict must report FAIL and exit 1 solely for incomplete required evidence across 65 cases. With a local Repo mirror, the corresponding counts are 57 passes and eight exclusions. Reviewing a saved older run checks reader compatibility only.
+
+On the new Vim installation, inspect the actual executable listed under the Vim result's prefix.
 
 ```bash
-python3 -I -S -B tools/kervlo_policy.py report-local "$HOME/kervlo-test-runs/<actual-run-id>"
+VIM=$(python3 -I -S -B -c 'import json, sys; print(next(r["prefix"] for r in json.load(open(sys.argv[1]))["results"] if r["package"] == "vim") + "/bin/vim")' "$RUN/summary.json")
+readelf -d "$VIM" | grep -E 'NEEDED|RPATH|RUNPATH'
+strings "$VIM" | grep -E -- '-ffile-prefix-map=| -c -I'
 ```
+
+Check the displayed compilation flags for the run's temporary workspace. Check dynamic entries separately against the installed Vim, ncurses and Lua paths. Inspect the run's console and package logs when the optional csh interpreter is absent. Each build and helper should have one console warning and a final count of additional observations. Seven observations yield one warning and six repeats. The package log retains every child observation. Confirm that receipt, attachment and before/after integrity checks all completed in the same summary.
 
 For a focused retry, use `./bin/kervlo build-test vim tmux --acceptance`. Inspect `logs/vim.log` for configure errors and `tests/tmux/session.log` or `tests/tmux/panes.log` for cleanup errors. After each private server exits successfully, the runner accepts an absent socket or removes its verified leftover socket in the original private directory. A changed socket or directory stops the run. Inspect the named resource before reusing the account. Never delete all `/tmp/kv-*` directories.
 
@@ -479,9 +492,13 @@ To check the local acceptance probes for CMake, LLVM, Midnight Commander and Wge
 | `mc/editor.log` | Each editor, help and panel transition has a 20-second limit within the existing 180-second case budget. A failed transition records the pending `pty_stage`, `last_completed` and `stage_seconds`. |
 | `wget/archive.log` | The plain and compressed WARC commands use `TMPDIR=.` in the verified private working directory to fit Wget's temporary filename limit. This change is local to those two child commands. |
 
+LLDB classifies only error lines between the launch or attach request and its next prompt. A confirmed permission refusal, an explicit Linux ptrace policy rejection, another debugger error, and an unconfirmed stop have separate diagnostics. Earlier output stays available for final stack and resume checks.
+
 The JSON `observations` record command stages, exit codes, output byte counts and a fixed `failure_kind` for unexpected exits. The diagnostics omit raw streams, terminal input and command arguments. An accepted nonzero exit in a negative test is still evaluated against that test's own assertions.
 
 Use `zlib` for just the two zlib cases. To add a signed local Repo mirror to `local`, pass `--repo-equipment FILE` with only the completed `repo/client` entry. For all 65 cases, complete a private copy of the [equipment template](../tools/kervlo_equipment.example.json) and use `all --equipment FILE`. Set `redirect_blocked` to 1 only after enforcing the required filtering.
+
+Equipment JSON has a 1 MiB limit. Each saved report has a 16 MiB limit. Supply regular UTF-8 JSON files with unique keys. Generation checks equipment files and their parent directories, the private key mode, the GnuPG executable and the Repo mirror directories. The runner checks authorization and binds fresh inputs at use.
 
 #### Policy locations and precedence
 

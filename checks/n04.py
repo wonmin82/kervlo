@@ -946,6 +946,139 @@ repeated = {
 }
 
 
+# Each operand below is removed in turn. Keep examples data-only, without
+# importing the engine or opening live equipment, reports, children or PTYs.
+revision_controls = [
+    ("audit", "check_host_interpreter", "optional and optional_host_absent(interpreter)"),
+    ("audit", "check_host_interpreter", "host_file(interpreter, executable=True)"),
+    ("audit", "interpreter_warnings", "Counter()"),
+    ("audit", "interpreter_warnings", "(tuple(build), script, interpreter)"),
+    ("audit", "interpreter_warnings", "counts[key] == 1"),
+    ("audit", "interpreter_warnings", "count - 1"),
+    ("audit", "interpreter_warnings", "WARNING_SINK.reset(token)"),
+    ("test_install", "feed", "optional_interpreters({script: interpreter}, {'bin': [], 'helpers': []})"),
+    ("test_install", "feed", "warn_interpreter(build, script, interpreter)"),
+    ("build_test", "install_child", "reply.feed(data, log)"),
+    ("kervlo_policy", "installations", 'integer(report["attempted"], attempted)'),
+    ("kervlo_policy", "installations", 'integer(report["planned"], len(builds) - counts["SKIPPED"])'),
+    ("kervlo_policy", "installations", 'check_counts(report["counts"], counts, "summary.counts")'),
+    ("kervlo_policy", "installations", 'row["child_started"] is True'),
+    ("kervlo_policy", "installations", 'integer(row["exit_code"], 0)'),
+    ("kervlo_policy", "installations", '("completion", "normal_exit")'),
+    ("kervlo_policy", "installations", '("receipt_status", "PASS")'),
+    ("kervlo_policy", "installations", 'row["cleanup_confirmed"] is True'),
+    ("kervlo_policy", "installations", 'row.get("integrity_failed", False) is False'),
+    ("kervlo_policy", "installations", 'row.get("runner_error") is None'),
+    ("kervlo_policy", "installations", "name not in builds"),
+    ("kervlo_policy", "installations", "builds.keys() == packages"),
+    ("kervlo_policy", "installations", "build[:2] == [name, versions[name]]"),
+    ("kervlo_policy", "integer", "type(value) is int"),
+    ("kervlo_policy", "check_counts", "integer(actual[key], count)"),
+    ("kervlo_policy", "report_local", 'run["execution_fingerprint"] == digest'),
+    ("kervlo_policy", "report_local", 'tests["runner_errors"] == []'),
+    ("kervlo_policy", "planned_cases", "grants == expected"),
+    ("kervlo_policy", "terminal_results", 'row["installation"] == builds[row["package"]]'),
+    ("kervlo_policy", "terminal_results", 'row["post_audit"] == "PASS"'),
+    ("kervlo_policy", "terminal_results", 'denial["phase"] == "planning"'),
+    ("kervlo_policy", "terminal_results", 'row["first_denial"] is None'),
+    ("kervlo_policy", "terminal_results", "passed == local and omitted == excluded"),
+    ("kervlo_policy", "check_audits", 'integer(meter["completed"], expected_count)'),
+    ("host_tools", "equipment_file", "host_file(path) == path"),
+    ("host_tools", "equipment_file", "info.st_uid == os.getuid()"),
+    ("host_tools", "equipment_file", "stat.S_IMODE(info.st_mode) == 0o600"),
+    ("host_tools", "equipment_gpg_digest", "host_file(path, executable=True) == path"),
+    ("host_tools", "mirror_directories", "host_directory(path) == path"),
+    ("host_tools", "resolve_host_path", "check_host_directory(entry, info, selected=path)"),
+    ("kervlo_policy", "load_equipment", "equipment_file(p, k)"),
+    ("kervlo_policy", "load_equipment", "mirror_directories(p)"),
+    ("kervlo_policy", "load_equipment", "equipment_gpg_digest(p)"),
+    ("kervlo_policy", "read_json", "before.st_size <= limit"),
+    ("kervlo_policy", "read_json", "stat.S_ISREG(before.st_mode)"),
+    ("kervlo_policy", "read_json", "os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK"),
+    ("kervlo_policy", "read_json", "stamp(opened) == stamp(before)"),
+    ("kervlo_policy", "read_json", "stream.read(limit + 1)"),
+    ("kervlo_policy", "read_json", "len(raw) == opened.st_size <= limit"),
+    ("kervlo_policy", "read_json", "stamp(path.lstat()) == stamp(opened)"),
+    ("kervlo_policy", "read_json", 'raw.decode("utf-8")'),
+    ("kervlo_policy", "read_json", "depth <= 64"),
+    ("kervlo_policy", "load_equipment", 'read_json(path, 1 << 20, "equipment")'),
+    ("kervlo_policy", "report_local", 'read_json(directory / "run.json", 16 << 20, "run.json")'),
+    ("kervlo_policy", "report_local", 'read_json(directory / "summary.json", 16 << 20, "summary.json")'),
+    ("kervlo_policy", "report_local", 'tests["success"] is False'),
+    ("kervlo_policy", "report_local", 'report["interruption"] is None'),
+    ("kervlo_policy", "report_local", 'tests["runner_error"] is None'),
+    ("kervlo_policy", "report_local", 'report["runner_error"] is None'),
+    ("kervlo_policy", "terminal_results", 'row["run_id"] == run_id'),
+    ("kervlo_policy", "terminal_results", 'row["cleanup"] is True'),
+    ("kervlo_policy", "terminal_results", 'label not in passed'),
+    ("kervlo_policy", "terminal_results", 'label not in omitted'),
+    ("kervlo_policy", "terminal_results", 'row["fixture"] == fixture'),
+    ("kervlo_policy", "planned_cases", 'type(grant[2]) is bool'),
+    ("kervlo_policy", "planned_cases", 'type(grant[3]) is int'),
+    ("kervlo_policy", "planned_cases", 'planned.keys() == CASES.keys()'),
+    ("test_install", "child_channel", 'interpreter_warnings(forward=child.warning)'),
+    ("test_install", "message", 'self.closed and len(self.pending) <= 4096'),
+    ("test_runtime", "_pty", "len(data) > checked_end"),
+    ("test_runtime", "_pty", "max(stage_start, checked_end - len(marker) + 1)"),
+    ("test_runtime", "_pty", "bytes(memoryview(data)[stage_start:match])"),
+]
+controls.extend(revision_controls)
+repeated["host_tools", "equipment_file", "host_file(path) == path"] = 2
+sequence("kervlo_policy", "report_local", "installations(", "planned_cases(", "terminal_results(", "check_audits(",
+         "check_counts(", "LOCAL CHECK COMPLETE")
+sequence("kervlo_policy", "read_json", "path.lstat()", "stat.S_ISREG(", "os.open(", "os.fstat(", "stream.read(",
+         "stamp(path.lstat())", "json.loads(", "object_pairs_hook=unique_pairs", "except (ValueError, RecursionError)")
+sequence("test_install", "feed", "build = ref(build)", "optional_interpreters(", "log.write(", "warn_interpreter(")
+sequence("audit", "check_host_interpreter", "optional_host_absent(", "self.script_tools.discard(",
+         "warn_interpreter(", "return", "host_file(", "self.script_tools.add(")
+
+# Use only the literal patterns extracted from the stopped callback. An echo
+# or a reference in a filename cannot classify a failure from another command.
+stopped = nested(function("test_native", "debugger"), "stopped")
+patterns = {"fullmatch": [], "search": []}
+for call in ast.walk(stopped):
+    if isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute) and isinstance(call.func.value, ast.Name):
+        if call.func.value.id == "re":
+            patterns[call.func.attr].append(ast.literal_eval(call.args[0]))
+stop_pid, denied = patterns["search"]
+scope, = patterns["fullmatch"]
+check(re.search(stop_pid, b"Process 127 stopped") and re.search(denied, b"error: attach failed: Operation not permitted")
+      and re.search(denied, b"error: Permission denied") and not re.search(denied, b"error: denied/file is missing")
+      and not re.search(denied, b"error: Cannot launch '/tmp/permission denied'")
+      and re.fullmatch(scope, b"error: attach failed: The current value of ptrace_scope is 1, which prevents attaching")
+      and re.fullmatch(scope, b"error: attach failed: ptrace_scope=1 prevents attaching")
+      and not re.fullmatch(scope, b"error: attach failed: The current value of ptrace_scope is 1, which can cause ptrace to fail to attach")
+      and not re.match(scope, b"error: no such file: ptrace_scope"), "LLDB literal diagnostic categories")
+check((len(local), len(contracts) - len(local)) == (56, 9) and "repo/client" in needed
+      and (len(local) + 1, len(needed) - 1) == (57, 8), "standard and mirror partitions")
+# Exhaust the split positions of a multi-byte prompt with an earlier identical
+# screen, idle polls and a long mismatch. The source guards above pin both
+# cursors and the exclusive response boundary used by this arithmetic.
+marker = b"(lldb) "
+old = b"error: Permission denied\n" + marker + marker
+for split in range(len(marker) + 1):
+    screen = bytearray(old)
+    start = resume = end = len(screen)
+    scanned = []
+    for chunk in (b"", b"x" * 65536, marker[:split], b"", marker[split:]):
+        screen.extend(chunk)
+        if len(screen) == end:
+            continue
+        end = len(screen)
+        scanned.append(resume)
+        hit = screen.find(marker, resume)
+        if hit >= 0:
+            break
+        resume = max(start, end - len(marker) + 1)
+    check(hit == len(old) + 65536 and len(scanned) <= 3 and b"permission" not in screen[start:hit].lower()
+          and all(offset >= start for offset in scanned), "split marker, duplicate prompt or stale response")
+sequence("test_runtime", "_pty", "while selector.get_map() or waiting(child)", "self.checkpoint()", "progress.check_time()",
+         "checked_end = len(data)", "if match >= 0", "stage_start = search_from = checked_end", "self.authorize()",
+         "step = next(pending, None)", "search_from = max(", "errno.EIO", "selector.unregister(master)",
+         "self.collect(data, chunk)", "return bytes(data)")
+sequence("audit", "interpreter_warnings", "counts = Counter()", "key = (tuple(build), script, interpreter)",
+         "counts[key] += 1", "if counts[key] == 1", "yield", "finally:", "WARNING_SINK.reset(token)",
+         "if count > 1", "count - 1")
 guard_count = 0
 for module, method, expression in controls:
     tree = function(module, method)
@@ -1003,6 +1136,69 @@ def contract(module, method, pattern, changes, *, extra=None):
         reject(original, predicate, mutate, f"{method}: {label}")
         follow_up.append((method, label))
 
+
+# Tie the success path to the actual accumulator operands. A saved total
+# cannot replace the observed count, even if both are individually plausible.
+contract("kervlo_policy", "installations", """
+...
+counts = dict.fromkeys(("NOT_RUN", "RUNNING", "PASS", "FAIL", "SKIPPED", "INTERRUPTED"), 0)
+attempted = 0
+for row in report["results"]:
+    ...
+    for key, value in (("version", versions[name]), ("completion", "normal_exit"), ("status", "PASS"),
+                       ("receipt_status", "PASS")):
+        require(row[key] == value, f"results.{name}.{key}: inconsistent installation")
+    ...
+    counts[row["status"]] += 1
+    attempted += row["child_started"]
+require(builds.keys() == packages, "results.package: missing installation")
+check_counts(report["counts"], counts, "summary.counts")
+require(integer(report["planned"], len(builds) - counts["SKIPPED"]) and integer(report["attempted"], attempted)
+        and report["failed_logs"] == [], "summary.planned, attempted or failed_logs")
+return builds
+""", [
+    ('integer(report["attempted"], attempted)', 'integer(report["attempted"], 25)'),
+    ('check_counts(report["counts"], counts, "summary.counts")', 'pass'),
+    ('counts[row["status"]] += 1', 'counts["PASS"] += 1'),
+    ('row[key] == value', 'True'),
+    ('builds.keys() == packages', 'True'),
+])
+contract("kervlo_policy", "check_counts", """
+require(isinstance(actual, dict) and actual.keys() == expected.keys(), location + ": unexpected fields")
+for key, count in expected.items():
+    require(integer(actual[key], count), f"{location}.{key}: inconsistent count")
+""", [('integer(actual[key], count)', 'key == "FAIL" or integer(actual[key], count)')])
+contract("kervlo_policy", "integer", """
+return type(value) is int and value == expected
+""", [('type(value) is int', 'isinstance(value, int)')])
+
+# Seven observations of a missing interpreter give one warning and six
+# repeats. A different build or another invocation starts a new count.
+contract("audit", "interpreter_warnings", """
+counts = Counter()
+def observe(build, script, interpreter):
+    key = (tuple(build), script, interpreter)
+    counts[key] += 1
+    if counts[key] == 1:
+        print(warning_text(*key), file=sys.stderr)
+token = WARNING_SINK.set(forward or observe)
+try:
+    yield
+finally:
+    WARNING_SINK.reset(token)
+    for (build, script, interpreter), count in counts.items():
+        if count > 1:
+            print(f"kervlo: {build[0]}:{build[2]} {script}: {interpreter} unavailable ({count - 1} additional observations)",
+                  file=sys.stderr)
+""", [
+    ("Counter()", "shared_counts"),
+    ("tuple(build)", "build[0]"),
+    ("count - 1", "count"),
+    ("counts[key] == 1", "True"),
+    ("WARNING_SINK.reset(token)", "pass"),
+])
+revision_mutations = len(follow_up)
+check(revision_mutations == 12, "missing report or warning mutations")
 
 contract("kervlo", "spawn", """
 ...
@@ -1766,7 +1962,8 @@ ordering = [
 for module, method, change in ordering:
     reject(function(module, method), predicates[module, method], change, method)
 
-check(len(controls) == 194 and len(follow_up) == 120, "missing regression controls")
+check(len(revision_controls) == 72 and len(controls) == 194 + len(revision_controls)
+      and len(follow_up) == 120 + revision_mutations, "missing regression controls")
 print(f"N04: {len(keys)} registrations, 6 probes, 3 invalid registries, 1 wrong binding, "
       f"{len(controls)} guards ({guard_count} mutations), {len(follow_up)} PR follow-up mutations, "
       f"{len(ordering)} ordering and scope mutations, {len(predicates)} positive controls")
