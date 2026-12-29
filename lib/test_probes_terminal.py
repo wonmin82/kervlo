@@ -11,6 +11,7 @@ import time
 
 from host_tools import check_host_permissions, host_file, resolve_host_path
 from source import digest
+from store import lookup, opened_directory
 from test_runtime import Unavailable, Unsafe, check, guard
 from test_probes_transfer import endpoint, required, user_name
 
@@ -244,6 +245,13 @@ def socket_length(path, system):
     return size
 
 
+def verify_tmux_directory(root, stamp):
+    info = root.lstat()
+    guard(os.path.samestat(stamp, info) and stat.S_ISDIR(info.st_mode)
+          and info.st_uid == os.getuid() and stat.S_IMODE(info.st_mode) == 0o700,
+          "unsafe tmux directory")
+
+
 class Server:
     """Keep the server itself as a child (-D), with detached sessions (-d)."""
 
@@ -253,26 +261,20 @@ class Server:
         self.identity = None
         self.rejected = False
         self.argv = [rt.command("tmux"), "-S", self.socket, "-f", "/dev/null"]
-        self.verify_directory()
+        verify_tmux_directory(root, stamp)
         rt.record(socket=label, path_bytes=socket_length(self.socket, rt.system))
-        guard(not os.path.lexists(self.socket), "socket name occupied")
+        guard(lookup(self.socket) is None, "socket name occupied")
         self.process = rt.spawn([*self.argv, "-D"], env=env)
-        rt.defer(self.close)
+        rt.defer(self.close, label=f"tmux {label} server")
         self.ready()
         self.call("new-session", "-d", "-s", "sample", str(rt.host("sleep")), "600")
         self.query()
 
-    def verify_directory(self):
-        info = self.root.lstat()
-        guard(os.path.samestat(self.stamp, info) and stat.S_ISDIR(info.st_mode)
-              and info.st_uid == os.getuid() and info.st_mode & 0o077 == 0,
-              "unsafe tmux directory")
-
     def ready(self, cleaning=False):
         limit = time.monotonic() + 3
         while self.process.poll() is None:
-            self.verify_directory()
-            if os.path.lexists(self.socket):
+            verify_tmux_directory(self.root, self.stamp)
+            if lookup(self.socket) is not None:
                 self.verify_socket()
                 return
             if not cleaning:
@@ -283,9 +285,9 @@ class Server:
         check(False, "tmux server not ready")
 
     def verify_socket(self):
-        self.verify_directory()
+        verify_tmux_directory(self.root, self.stamp)
         info = self.socket.lstat()
-        guard(stat.S_ISSOCK(info.st_mode) and info.st_uid == os.getuid()
+        guard(stat.S_ISSOCK(info.st_mode) and info.st_uid == os.getuid() and info.st_nlink == 1
               and (self.identity is None or os.path.samestat(info, self.identity))
               and self.process.poll() is None, "unconfirmed tmux socket ownership")
         if self.identity is None:
@@ -321,16 +323,25 @@ class Server:
         self.rt.record(owned_server=self.process.pid, detached=True, control_check=cleaning)
 
     def close(self):
-        if self.process.poll() is None:
-            if self.identity is None:
-                self.ready(cleaning=True)
-            self.call("kill-server", cleaning=True)
-            check(self.process.wait(timeout=5) == 0, "tmux shutdown failed")
-        elif self.identity is not None:
-            guard(False, "dedicated server exited before shutdown")
-        self.verify_directory()
-        guard(not os.path.lexists(self.socket), "tmux socket not released")
-        self.rt.record(server_stopped=self.process.pid, socket_removed=True)
+        guard(self.process.poll() is None, "dedicated server exited before shutdown")
+        if self.identity is None:
+            self.ready(cleaning=True)
+        self.call("kill-server", cleaning=True)
+        check(self.process.wait(timeout=5) == 0, "tmux shutdown failed")
+        # A stopped tmux server can leave its socket name behind. Only remove
+        # the entry verified while that exact child was alive.
+        with opened_directory(self.root, expected=self.stamp) as fd:
+            verify_tmux_directory(self.root, self.stamp)
+            info = lookup(self.socket, fd)
+            stale = info is not None
+            if stale:
+                guard(self.identity is not None and stat.S_ISSOCK(info.st_mode)
+                      and info.st_uid == os.getuid() and info.st_nlink == 1
+                      and os.path.samestat(info, self.identity), "tmux socket changed before removal")
+                os.unlink(self.socket.name, dir_fd=fd)
+            verify_tmux_directory(self.root, self.stamp)
+            guard(lookup(self.socket, fd) is None, "tmux socket not released")
+        self.rt.record(server_stopped=self.process.pid, socket_removed=True, socket_unlinked=stale)
 
 
 def tmux(rt):
@@ -347,15 +358,15 @@ def tmux(rt):
     stamp = root.lstat()
 
     def remove():
-        guard(os.path.samestat(stamp, root.lstat()), "tmux directory changed")
+        verify_tmux_directory(root, stamp)
         root.rmdir()
 
-    rt.defer(remove)
+    rt.defer(remove, label="tmux socket directory")
     rt.record(socket_directory=root, device=stamp.st_dev, inode=stamp.st_ino)
     control = Server(rt, root, stamp, "control", env)
     # Cleanup is LIFO, so verify the control after the target's shutdown,
     # including when setup, a command, or the case itself is interrupted.
-    rt.defer(lambda: control.query(cleaning=True))
+    rt.defer(lambda: control.query(cleaning=True), label="tmux control session")
     target = Server(rt, root, stamp, "target", env)
     if rt.fixture == "tmux-utf8":
         target.confirm_server()

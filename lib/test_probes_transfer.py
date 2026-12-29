@@ -99,7 +99,7 @@ def loopback(rt, args):
         def confirm_shutdown():
             guard(not worker.is_alive() and listener.fileno() == -1, "unconfirmed HTTP cleanup")
 
-        rt.defer(confirm_shutdown)
+        rt.defer(confirm_shutdown, label="HTTP listener")
         worker.start()
         try:
             rt.run([*args, f"http://127.0.0.1:{port}/fixture"])

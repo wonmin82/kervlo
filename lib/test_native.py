@@ -203,7 +203,7 @@ def consumer(rt):
                 rt.record(remote_cleanup_unconfirmed=True)
                 raise Unsafe("remote SFTP cleanup unconfirmed")
 
-            rt.defer(confirm_unlink)
+            rt.defer(confirm_unlink, label="SFTP file")
         result = rt.run([program], env=env, codes=codes)
         check(result.returncode != 77, "setupterm rejected available system entry")
         if fixture == "curl-https":

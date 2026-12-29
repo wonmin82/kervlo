@@ -51,6 +51,18 @@ def guard(condition, reason):
         raise Unsafe(reason)
 
 
+def cleanup_failure(label, error):
+    # Only reviewed diagnostics are public. System and subprocess errors can
+    # contain private filenames, command arguments or program output.
+    if type(error) in (Unsafe, Mismatch):
+        detail = str(error)
+    elif isinstance(error, OSError):
+        detail = errno.errorcode.get(error.errno, "OSError")
+    else:
+        detail = type(error).__name__
+    return f"{label}: {detail}"
+
+
 def command(installation, name):
     """Use the verified public entry, including invocation aliases, or private bin."""
     entry = installation.record
@@ -477,26 +489,26 @@ class Runtime:
         if force or time.monotonic() >= self.next_check:
             self.authorize()
 
-    def defer(self, callback):
-        self.callbacks.append(callback)
+    def defer(self, callback, *, label):
+        self.callbacks.append((label, callback))
 
     def close(self):
         failures = []
-        for cleanup in reversed(self.callbacks):
+        for label, cleanup in reversed(self.callbacks):
             try:
                 cleanup()
             except (Exception, KeyboardInterrupt) as error:
-                failures.append(type(error).__name__)
+                failures.append(cleanup_failure(label, error))
         for child in self.children:
             try:
                 release(child)
             except (Exception, KeyboardInterrupt) as error:
-                failures.append(type(error).__name__)
+                failures.append(cleanup_failure("child process", error))
         try:
             removed = self.descendants.finish()
             self.record(adopted=removed, descendant_check=self.system, descendants_released=True)
         except (Exception, KeyboardInterrupt) as error:
-            failures.append(type(error).__name__)
+            failures.append(cleanup_failure("descendants", error))
         guard(not failures, "resource cleanup failed: " + ", ".join(failures))
         self.boundary()
 

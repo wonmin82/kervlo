@@ -364,10 +364,13 @@ def python_embedding(host):
     config_dir = Path(sysconfig.get_config_var("LIBPL") or "")
     prefix = Path(sys.prefix)
     library = python_library()
-    require(library and include.is_file() and platform_include.is_file() and config_dir.is_absolute()
-            and (config_dir / "Makefile").is_file()
-            and Path(sysconfig.get_path("stdlib")).is_dir(),
-            "Vim requires host Python development files, a shared library and standard library")
+    require(library is not None,
+            f"Vim requires a shared CPython library in LIBDIR ({sysconfig.get_config_var('LIBDIR')})"
+            " or a Python framework on macOS")
+    require(config_dir.is_absolute() and (config_dir / "Makefile").is_file(),
+            f"Vim requires a Python configuration Makefile in LIBPL ({config_dir})")
+    require(include.is_file() and platform_include.is_file() and Path(sysconfig.get_path("stdlib")).is_dir(),
+            "Vim requires host Python development headers and standard library")
     for path in (include, platform_include, config_dir, prefix, library):
         require(re.fullmatch(r"/[A-Za-z0-9_./+-]+", str(path))
                 and not any(part.startswith(("work-", "stage-", "bootstrap-")) for part in path.parts),
@@ -377,7 +380,11 @@ def python_embedding(host):
     headers = freeze({"header": fingerprint(include), "platform_header": fingerprint(platform_include)})
     inspector = Audit(host, prefix, prefix, [], package_root=prefix)
     if host["os"] == "Linux":
-        inspector.elf_arch(library)
+        soname = sysconfig.get_config_var("INSTSONAME") or library.name
+        abi = f"libpython{sys.version_info.major}.{sys.version_info.minor}{sys.abiflags}.so"
+        require(re.fullmatch(re.escape(abi) + r"(?:\.[0-9]+)*", soname),
+                f"Vim requires a shared {abi} for the selected interpreter, got {soname}")
+        inspector.elf_library(library, soname)
     else:
         require(host["arch"] in output("lipo", "-archs", str(library)).split(),
                 f"host Python library lacks the native architecture: {library}")

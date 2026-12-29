@@ -292,7 +292,10 @@ sequence("test_runtime", "pin_file", "self.anchors[parent] = directory(", "self.
 sequence("test_probes_terminal", "confirm_server", "self.verify_socket()", "self.rt.cleanup_run if cleaning",
          "'display-message'", "'#{pid}'", "self.verify_socket()", "self.process.pid", "self.rejected = True")
 sequence("test_probes_terminal", "call", "self.confirm_server(cleaning)", "run([*self.argv")
-sequence("test_probes_terminal", "close", "self.call('kill-server', cleaning=True)")
+sequence("test_probes_terminal", "__init__", "verify_tmux_directory(root, stamp)", "lookup(self.socket) is None",
+         "self.process = rt.spawn(", "rt.defer(self.close, label=", "tmux {label} server", "self.ready()")
+sequence("store", "lookup", "os.stat(path.name, dir_fd=fd, follow_symlinks=False)", "except FileNotFoundError:", "return None")
+sequence("store", "opened_directory", "os.O_DIRECTORY | os.O_NOFOLLOW", "os.path.samestat(info, opened)", "yield fd")
 sequence("test_probes_terminal", "tmux", "target.confirm_server()", "rt.pty(")
 check(ast.unparse(function("test_probes_terminal", "confirm_server")).count("self.rejected =") == 1,
       "do not reject before the read-only ownership verdict")
@@ -302,15 +305,25 @@ sequence("build_test", "attempt", "failed_counts(", "if result['integrity_failed
 sequence("test_runtime", "pty", "self.authorize()", "os.write(master, reply)")
 sequence("build_test", "publish_reports", "os.link(", "remove_own_file(", "validate()", "for name, writer in published",
          "regular_file(fd, name, os.fstat(writer.fileno()))", "expected = files[name]", "reader.read(", "checkpoint()")
-sequence("test_probes_terminal", "tmux", "rt.defer(remove)", "rt.record(socket_directory=root", "Server(")
-sequence("test_probes_terminal", "verify_socket", "socket_path=self.socket", "device=info.st_dev",
+sequence("test_probes_terminal", "tmux", "verify_tmux_directory(root, stamp)", "root.rmdir()",
+         "rt.defer(remove, label='tmux socket directory')", "rt.record(socket_directory=root",
+         "control = Server(rt, root, stamp, 'control', env)",
+         "rt.defer(lambda: control.query(cleaning=True), label='tmux control session')",
+         "target = Server(rt, root, stamp, 'target', env)")
+sequence("test_probes_terminal", "verify_socket", "verify_tmux_directory(self.root, self.stamp)",
+         "self.socket.lstat()", "stat.S_ISSOCK(info.st_mode)", "info.st_uid == os.getuid()", "info.st_nlink == 1",
+         "os.path.samestat(info, self.identity)", "self.process.poll() is None", "socket_path=self.socket", "device=info.st_dev",
          "inode=info.st_ino", "expected_server=self.process.pid", "self.identity = info")
 sequence("test_probes_terminal", "confirm_server", "raise Unsafe(", "verified_socket=self.socket",
          "owned_server=self.process.pid")
 sequence("test_runtime", "pty", "pty.openpty()", "terminal=os.ttyname(slave)", "self.foreground(")
 sequence("test_native", "consumer", "remote_basename=env['REMOTE']", "def confirm_unlink()",
-         "remote_cleanup_unconfirmed=True", "rt.defer(confirm_unlink)", "rt.run([program]")
-sequence("test_probes_transfer", "loopback", "rt.defer(confirm_shutdown)", "worker.start()")
+         "remote_cleanup_unconfirmed=True", "rt.defer(confirm_unlink, label='SFTP file')", "rt.run([program]")
+sequence("test_probes_transfer", "loopback", "rt.defer(confirm_shutdown, label='HTTP listener')", "worker.start()")
+sequence("test_runtime", "defer", "self.callbacks.append((label, callback))")
+sequence("test_runtime", "close", "for label, cleanup in reversed(self.callbacks):", "cleanup()",
+         "failures.append(cleanup_failure(label, error))", "failures.append(cleanup_failure('child process', error))",
+         "failures.append(cleanup_failure('descendants', error))", "guard(not failures,")
 sequence("test_runner", "run_tests", "for name in plan.targets", "os.dup(package_fd)", "journal.directories[name] = held",
          "journals.append(journal)", "dispatch(")
 sequence("test_runner", "log", "self.validate_directories()", "self.directories[package]", "save_file(")
@@ -849,6 +862,8 @@ predicates = {}
 def contract(module, method, pattern, changes, *, extra=None):
     owners = {"Permissions": {"observe", "check_host", "lose_host", "authorize"},
               "Journal": {"reconcile", "fail"}, "Child": {"confirm", "incomplete"}}
+    if module == "test_probes_terminal":
+        owners["Server"] = {"close"}
     owner = next((name for name, methods in owners.items() if method in methods), None)
     scope = modules[module]
     if owner:
@@ -1371,6 +1386,66 @@ while remaining:
 ...
 """, [("raise ValueError('observed host alias changed') from error", "pass")])
 
+contract("test_runtime", "cleanup_failure", """
+if type(error) in (Unsafe, Mismatch):
+    detail = str(error)
+elif isinstance(error, OSError):
+    detail = errno.errorcode.get(error.errno, "OSError")
+else:
+    detail = type(error).__name__
+return f"{label}: {detail}"
+""", [
+    ("type(error) in (Unsafe, Mismatch)", "isinstance(error, ValueError)"),
+    ("errno.errorcode.get(error.errno, 'OSError')", "str(error)"),
+    ("type(error).__name__", "repr(error)"),
+    ('return f"{label}: {detail}"', "return detail"),
+])
+contract("test_probes_terminal", "verify_tmux_directory", """
+info = root.lstat()
+guard(os.path.samestat(stamp, info) and stat.S_ISDIR(info.st_mode)
+      and info.st_uid == os.getuid() and stat.S_IMODE(info.st_mode) == 0o700,
+      "unsafe tmux directory")
+""", [
+    ("root.lstat()", "root.stat()"),
+    ("os.path.samestat(stamp, info)", "True"),
+    ("stat.S_ISDIR(info.st_mode)", "True"),
+    ("info.st_uid == os.getuid()", "True"),
+    ("stat.S_IMODE(info.st_mode) == 0o700", "True"),
+])
+contract("test_probes_terminal", "close", """
+guard(self.process.poll() is None, "dedicated server exited before shutdown")
+if self.identity is None:
+    self.ready(cleaning=True)
+self.call("kill-server", cleaning=True)
+check(self.process.wait(timeout=5) == 0, "tmux shutdown failed")
+with opened_directory(self.root, expected=self.stamp) as fd:
+    verify_tmux_directory(self.root, self.stamp)
+    info = lookup(self.socket, fd)
+    stale = info is not None
+    if stale:
+        guard(self.identity is not None and stat.S_ISSOCK(info.st_mode)
+              and info.st_uid == os.getuid() and info.st_nlink == 1
+              and os.path.samestat(info, self.identity), "tmux socket changed before removal")
+        os.unlink(self.socket.name, dir_fd=fd)
+    verify_tmux_directory(self.root, self.stamp)
+    guard(lookup(self.socket, fd) is None, "tmux socket not released")
+self.rt.record(server_stopped=self.process.pid, socket_removed=True, socket_unlinked=stale)
+""", [
+    ("self.process.poll() is None", "True"),
+    ("self.call('kill-server', cleaning=True)", "pass"),
+    ("self.process.wait(timeout=5) == 0", "True"),
+    ("opened_directory(self.root, expected=self.stamp)", "opened_directory(self.root)"),
+    ("info = lookup(self.socket, fd)", "info = None"),
+    ("info is not None", "True"),
+    ("self.identity is not None", "True"),
+    ("stat.S_ISSOCK(info.st_mode)", "True"),
+    ("info.st_uid == os.getuid()", "True"),
+    ("info.st_nlink == 1", "True"),
+    ("os.path.samestat(info, self.identity)", "True"),
+    ("os.unlink(self.socket.name, dir_fd=fd)", "pass"),
+    ("os.unlink(self.socket.name, dir_fd=fd)", "os.unlink(self.socket)"),
+    ("lookup(self.socket, fd) is None", "True"),
+])
 contract("test_probes_terminal", "terminal_env", """
 ...
 rt.authorize()
@@ -1586,7 +1661,7 @@ ordering = [
 for module, method, change in ordering:
     reject(function(module, method), predicates[module, method], change, method)
 
-check(len(controls) == 162 and len(follow_up) == 97, "missing regression controls")
+check(len(controls) == 162 and len(follow_up) == 120, "missing regression controls")
 print(f"N04: {len(keys)} registrations, 6 probes, 3 invalid registries, 1 wrong binding, "
       f"{len(controls)} guards ({guard_count} mutations), {len(follow_up)} PR follow-up mutations, "
       f"{len(ordering)} ordering and scope mutations, {len(predicates)} positive controls")

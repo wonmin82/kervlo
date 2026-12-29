@@ -47,11 +47,17 @@ def vim_options(context):
             "--enable-python3interp=dynamic", "--disable-rubyinterp", "--disable-tclinterp", "--disable-perlinterp",
             f"--with-local-dir={context.paths.prefix}", f"--with-lua-prefix={lua}",
             f"--with-python3-command={env['KERVLO_PYTHON']}", f"--with-python3-config-dir={env['KERVLO_PYTHON_CONFIG']}")
-    if context.plan.platform["os"] == "Darwin":
+    library = env["KERVLO_PYTHON_LIBRARY"]
+    configure_only = (("vi_cv_path_plain_lua", str(executable(lua / "bin/lua", lua))),
+                      ("vi_cv_dll_name_python3", library))
+    if context.plan.platform["os"] == "Linux":
+        # Vim otherwise searches LIBPL for -lpython, even when the shared
+        # object lives in LIBDIR. Supply the input to its link test, keeping
+        # the test itself and the dynamic loader on the same verified file.
+        configure_only += (("vi_cv_path_python3_plibs", library),)
+    elif context.plan.platform["os"] == "Darwin":
         args += ("--with-mac-arch=current",)
-    return args, (("vi_cv_path_plain_lua", str(executable(lua / "bin/lua", lua))),
-                  ("vi_cv_dll_name_python3", env["KERVLO_PYTHON_LIBRARY"]),
-                  ("CPPFLAGS", f"{env['CPPFLAGS']} -I{include}"))
+    return args, (("CPPFLAGS", f"{env['CPPFLAGS']} -I{include}"),), configure_only
 
 
 def curl_options(context):

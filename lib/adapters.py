@@ -130,7 +130,7 @@ def commands(context):
     elif recipe.system == "autotools":
         args += tuple(f"{key}={paths.prefix / value if isinstance(value, Path) else value}"
                       for key, value in generated)
-        before = ()
+        before = configure_only = ()
         if recipe.profile in ("ncurses", "zlib"):
             require(settings["env"]["CFLAGS"] == ("-fPIC",), "missing PIC declaration")
             make_env = (("CFLAGS", env["CFLAGS"] + " -fPIC"),)
@@ -143,9 +143,9 @@ def commands(context):
             make_env = (("PERL_FOR_BUILD", env["KERVLO_HOST_PERL"]), ("PERL", "/usr/bin/env perl"),
                         ("PYTHON", "/usr/bin/env python3"))
         elif recipe.profile == "vim":
-            args, make_env = vim_options(context)
+            args, make_env, configure_only = vim_options(context)
         yield Command("configure", src, ("./configure", *before, f"--prefix={prefix}", f"--libdir={prefix}/lib", *args),
-                      make_env)
+                      make_env + configure_only)
         if recipe.profile == "zlib":
             make_env = ()
         if "make_dir" in settings:

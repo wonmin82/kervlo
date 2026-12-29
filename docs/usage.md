@@ -18,6 +18,8 @@ Kervlo selects `python3` from the system tool path by default. Use an absolute `
 
 Python from Homebrew, mise, Python.org or another provider is eligible when its actual paths, ownership, permissions, version and ABI meet these conditions. Pick a compatible installation when a diagnostic identifies an unsafe path. Kervlo leaves host Python paths, ownership and permissions under your control. Vim also needs a compatible native shared Python library, development headers, config Makefile and matching standard library. It records the host development installation and uses the exact shared library at runtime.
 
+On Linux, `kervlo doctor vim` checks the selected Python's configuration Makefile in `LIBPL` separately from the shared library in `LIBDIR`. These directories can differ, including with mise and multiarch installations. Kervlo checks the ELF architecture, shared object type and any recorded SONAME. Vim's configure step links its test program with the same absolute library path used for dynamic loading. No global linker flags or extra symlinks are needed.
+
 ### Host tool and runtime permissions
 
 The engine requires regular host tool and runtime files owned by root or the current user, with executable access where needed. It rejects set-ID and sticky bits on these files and other-write permissions on files and directories. It checks the type, ownership and write permissions of path ancestors and the ownership of followed symlinks.
@@ -465,6 +467,8 @@ The local profile covers 56 of 65 cases (27 functional and 29 additional). Even 
 ```bash
 python3 -I -S -B tools/kervlo_policy.py report-local "$HOME/kervlo-test-runs/<actual-run-id>"
 ```
+
+For a focused retry, use `./bin/kervlo build-test vim tmux --acceptance`. Inspect `logs/vim.log` for configure errors and `tests/tmux/session.log` or `tests/tmux/panes.log` for cleanup errors. After each private server exits successfully, the runner accepts an absent socket or removes its verified leftover socket in the original private directory. A changed socket or directory stops the run. Inspect the named resource before reusing the account. Never delete all `/tmp/kv-*` directories.
 
 Use `zlib` for just the two zlib cases. To add a signed local Repo mirror to `local`, pass `--repo-equipment FILE` with only the completed `repo/client` entry. For all 65 cases, complete a private copy of the [equipment template](../tools/kervlo_equipment.example.json) and use `all --equipment FILE`. Set `redirect_blocked` to 1 only after enforcing the required filtering.
 
