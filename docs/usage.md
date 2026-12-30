@@ -461,7 +461,7 @@ Package builds can require network access. Use the following full acceptance pro
 ```bash
 git rev-parse HEAD 'HEAD^{tree}'
 build_status=0
-./bin/kervlo build-test --all --acceptance --diagnostics || build_status=$?
+./bin/kervlo build-test --all --acceptance || build_status=$?
 printf 'build-test exit %d\n' "$build_status"
 read -r -p "Build test directory printed by this invocation: " RUN
 report_status=0
@@ -469,7 +469,44 @@ python3 -I -S -B tools/kervlo_policy.py report-local "$RUN" || report_status=$?
 printf 'report-local exit %d\n' "$report_status"
 ```
 
-The review cross-checks the initial plan and its execution fingerprint, all 26 normal child exits and receipts, the terminal cases and their installation references, the audit counts and both sets of totals. Expect 27 functional passes, 29 additional passes, nine initial exclusions, no runner or cleanup failures, and a successful local review. Expect local review exit 0 for 56/56. The full verdict must report FAIL and exit 1 solely for incomplete required evidence across 65 cases. With a local Repo mirror, the corresponding counts are 57 passes and eight exclusions. Reviewing a saved older run checks reader compatibility only.
+For standard local success, record **both exits as 0**. Require 26 successful installs, 27 functional passes, and 29 approved additional passes including LLDB launch and attach. The additional phase still has 38 planned cases. Preserve each pass with `attempted=true` and each expected denial with `NOT_RUN`, `attempted=false` and its original reason.
+
+#### Acceptance verdicts and automation
+
+Omitted names, `--all` and all 26 distinct names in any order request the full catalog. Installed dependencies do not extend a focused request. The command can succeed with exclusions only for these two verified Linux x86_64 or arm64 profiles on a complete plan.
+
+| Request and evidence | Additional approved / planned coverage | Policy | Full acceptance | Exit |
+|---|---|---|---|---|
+| Standard local | 29/29 and 29/38 | PASS 56/56 | INCOMPLETE 56/65 | 0 |
+| Local mirror including Repo | 30/30 and 30/38 | PASS 57/57 | INCOMPLETE 57/65 | 0 |
+| Supported Linux all profile | 38/38 and 38/38 | PASS 65/65 | PASS 65/65 | 0 |
+| Git with all four passes | 3/3 and 3/3 | PASS 4/4 | NOT_EVALUATED | 0 |
+| Git under standard local | 1/3 and 1/3 | FAIL 2/4 | NOT_EVALUATED | 1 |
+| Full run with a required failure or invalid evidence | See case records | FAIL | FAIL | 1 |
+
+The standard `n07-linux-local` exclusions are `cmake/https`, `libcurl/transfer`, `git/https`, `git/ssh`, `libssh2/sftp`, `mc/sftp`, `repo/client`, `wget/tls` and `wget/ftp`. The `n07-linux-local-mirror` profile requires a passing `repo/client`. Only exact planning denials qualify. A changed grant, later expiry, missing equipment or failed cleanup cannot add an exclusion. Focused requests, macOS and custom policies require every requested case. An unregistered policy cannot certify the full catalog. An empty scope never passes.
+
+Both JSON documents keep top-level schema 1. New acceptance sections use `tests.schema = 2`. The initial `run.json` selection includes the authority digest and original `denials` by case. The summary links back through `tests.run_fingerprint`. Top-level `attempted` counts installation starts. Top-level `status` records the command result. In `summary.json`, `tests.success` requires every planned case, so it remains false on local success. The original `tests.counts` denominators include denied cases. Package `policy_exclusions` and functional-only `tests.exclusions` are separate.
+
+Migrate jobs that previously expected exit 1. Require the actual build exit 0 and inspect the saved verdict for the same run. For a job requiring full coverage, apply this additional check to the trusted summary. Local success alone establishes neither full acceptance nor release readiness.
+
+```bash
+test "$build_status" -eq 0 && python3 -I -S -B - "$RUN/summary.json" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as stream:
+    report = json.load(stream)
+tests = report["tests"]
+sys.exit(0 if report["status"] == "PASS" and tests["schema"] == 2
+         and tests["policy_result"]["status"] == "PASS" and tests["success"] is True
+         and tests["full_acceptance"] == {"status": "PASS", "passed": 65, "required": 65} else 1)
+PY
+```
+
+`report-local` reviews full Linux local and mirror runs only. It checks the recorded plan, fingerprints, receipts, tool references, attempts, audits, cleanup and totals against the registry. You can review copies of the two JSON files together without the original host, current policy or an unexpired grant today. Keep the original paths inside the records. The hashes check consistency and cannot authenticate a pair of deliberately rewritten files.
+
+Historical schema-1 local evidence retains command FAIL, reason `required test evidence incomplete` and exit 1. Valid historical local review still returns 0. Only v1 can omit `attempted` on every case. Once present it must be a correct boolean on every row. A historical review does not establish a new run.
 
 On the new Vim installation, inspect the actual executable listed under the Vim result's prefix.
 
@@ -483,7 +520,7 @@ Check the displayed compilation flags for the run's temporary workspace. Check d
 
 For a focused retry, use `./bin/kervlo build-test vim tmux --acceptance`. Inspect `logs/vim.log` for configure errors and `tests/tmux/session.log` or `tests/tmux/panes.log` for cleanup errors. After each private server exits successfully, the runner accepts an absent socket or removes its verified leftover socket in the original private directory. A changed socket or directory stops the run. Inspect the named resource before reusing the account. Never delete all `/tmp/kv-*` directories.
 
-To check the local acceptance probes for CMake, LLVM, Midnight Commander and Wget together, run `./bin/kervlo build-test cmake llvm mc wget --acceptance --diagnostics`. A focused run can still contain expected exclusions. Use `report-local` only for a full 26-package run.
+To check the local acceptance probes for CMake, LLVM, Midnight Commander and Wget together, run `./bin/kervlo build-test cmake llvm mc wget --acceptance --diagnostics`. Any focused denial fails the request. Use `report-local` only for a full 26-package run.
 
 | Case log under `tests/` | What to check |
 |---|---|
@@ -539,13 +576,13 @@ A same-identity renewal observed strictly before the previous host deadline can 
 
 Each installation child reports worker cleanup separately from input integrity and build counts. An unconfirmed cleanup or invalid child message stops new primary installations, auxiliary work and cases. The parent retains the observed exit and evidence. An ordinary build failure with confirmed cleanup allows independent work to continue. A successful receipt requires affirmative cleanup evidence.
 
-Extended `run.json` freezes a schema 1 tests section before installation. A dedicated child channel supplies the exact reference. The runner rechecks the store, profile, sources, providers and permissions. The 180-second budget starts after the pre-case installation audit and includes authorization, setup and execution. Mandatory cleanup and the final audit may extend elapsed time. Output is limited to 8 MiB and evidence logs to 256 KiB. Each file is subject to the stricter of inherited limits and 256 MiB, with periodic aggregate workspace checks. Launcher setup and exec errors fail independently of the expected command exit.
+Extended `run.json` freezes its tests section (functional schema 1, acceptance schema 2) before installation. A dedicated child channel supplies the exact reference. The runner rechecks the store, profile, sources, providers and permissions. The 180-second budget starts after the pre-case installation audit and includes authorization, setup and execution. Mandatory cleanup and the final audit may extend elapsed time. Output is limited to 8 MiB and evidence logs to 256 KiB. Each file is subject to the stricter of inherited limits and 256 MiB, with periodic aggregate workspace checks. Launcher setup and exec errors fail independently of the expected command exit.
 
 Each started tool preparation produces one tool outcome in `tests.tools` and the test journal when writable. A verified auxiliary receipt may survive interruption or audit failure without making the tool available. Publication errors stop further execution. The first runner failure stays in `tests.runner_error`. The ordered, distinct `tests.runner_errors` also include final validation failures.
 
 The summary field `tests.integrity_audits` aggregates attempts, completed checks, bytes sent to the stream hash, monotonic elapsed nanoseconds and any interruption location by phase. Primary and auxiliary receipt checks have separate phases `primary_receipt` and `auxiliary_receipt`. A child exit and its `receipt_status` are independent. An interrupted receipt never supplies a verified build. Case evidence records `post_audit` separately from cleanup and retains distinct runner failures in `tests.runner_errors`. Attachment and before/after checks each reopen the store and verify the full runtime closure. For eight successful LLVM cases expect 1 + 16 full checks, excluding child work. Source and policy rechecks do not replace them. Locks exclude cooperating writers only. Hashing checks cancellation every MiB and inspection waits poll every 200 ms. Filesystem calls and bounded host probes may delay interruption.
 
-Preserve `tests/events.jsonl` and `tests/NAME/ID.log` with the summaries. The tests summary has its own schema 1, per-level counts, tool evidence and case results. A missing or inconsistent result stays unresolved. A successful install remains successful when a test fails. Complete success returns 0, unsatisfied cases or runner failures return 1, and handled interruptions return 130. Inspect any unconfirmed cleanup in the dedicated environment before reuse. See [N04 evidence](n04-evidence.md) for verification boundaries.
+Preserve `tests/events.jsonl` and `tests/NAME/ID.log` with the summaries. The tests summary uses the same tests version as the plan and includes per-level counts, tool evidence and case results. A missing or inconsistent result stays unresolved. A successful install remains successful when a test fails. Verified policy success returns 0, unsatisfied requirements or runner failures return 1, and handled interruptions return 130. Inspect any unconfirmed cleanup in the dedicated environment before reuse. See [N04 evidence](n04-evidence.md) for verification boundaries.
 
 ### Installation-only examples
 
