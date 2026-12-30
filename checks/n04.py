@@ -994,7 +994,7 @@ revision_controls = [
     ("test_verdicts", "terminal_results", 'row["post_audit"] == "PASS"'),
     ("test_verdicts", "check_exclusion", 'denial["phase"] == "planning"'),
     ("test_verdicts", "terminal_results", 'row["first_denial"] is None'),
-    ("test_verdicts", "terminal_results", "passed == local and omitted == excluded"),
+    ("test_verdicts", "terminal_results", "passed == local and omitted == denied"),
     ("test_verdicts", "check_audits", 'integer(meter["completed"], expected_count)'),
     ("host_tools", "equipment_file", "host_file(path) == path"),
     ("host_tools", "equipment_file", "info.st_uid == os.getuid()"),
@@ -1115,6 +1115,8 @@ predicates = {}
 def contract(module, method, pattern, changes, *, extra=None):
     owners = {"Permissions": {"observe", "check_host", "lose_host", "authorize"},
               "Journal": {"reconcile", "fail"}, "Child": {"confirm", "incomplete"}}
+    if module == "kervlo":
+        owners["Builder"] = {"provenance"}
     if module == "test_runner":
         owners["Policy"] = {"selection"}
         owners["Permissions"].add("__init__")
@@ -1170,7 +1172,9 @@ attempted = 0
 for row in report["results"]:
     ...
     if run["tests"]["schema"] == 2:
-        check_installation(run, row, name)
+        check_installation(run, row, name, helpers)
+    else:
+        require("tool_inputs_digest" not in row, "Unexpected legacy tool digest")
     for key, value in (("version", versions[name]), ("completion", "normal_exit"), ("status", "PASS"),
                        ("receipt_status", "PASS")):
         require(row[key] == value, f"results.{name}.{key}: inconsistent installation")
@@ -1229,7 +1233,7 @@ def observe(build, script, interpreter):
     key = (tuple(build), script, interpreter)
     counts[key] += 1
     if counts[key] == 1:
-        print(warning_text(*key), file=sys.stderr)
+        interpreter_warning(warning_text(*key))
 token = WARNING_SINK.set(forward or observe)
 try:
     yield
@@ -1237,8 +1241,8 @@ finally:
     WARNING_SINK.reset(token)
     for (build, script, interpreter), count in counts.items():
         if count > 1:
-            print(f"kervlo: {build[0]}:{build[2]} {script}: {interpreter} unavailable ({count - 1} additional observations)",
-                  file=sys.stderr)
+            interpreter_warning(f"kervlo: {build[0]}:{build[2]} {script}: {interpreter} unavailable "
+                                f"({count - 1} additional observations)")
 """, [
     ("Counter()", "shared_counts"),
     ("tuple(build)", "build[0]"),
@@ -1310,6 +1314,14 @@ message = stream.message()
 require(isinstance(message, list) and len(message) == 3 and message[2] is True,
         "invalid child receipt or unconfirmed cleanup")
 ...
+with store.locked(False) as present:
+    ...
+    entry = store.record(build, verify=True)
+    ...
+    if request is not None and request.tests.level == "acceptance" and build[0] in request.tests.tools:
+        identity = entry["identity"]
+        fields["tool_inputs_digest"] = identity_hash([identity["source"], identity["patches"]])
+    return fields, {"build_id": build[2], **entry["provenance"]}
 """, [("message[2] is True", "True")])
 
 contract("build_test", "attempt", """
@@ -1318,6 +1330,8 @@ try:
     ...
     with exclusive_file(logs_fd, name) as stream, delivery(nodes, fingerprint) as (parent, child):
         ...
+        result.update(command=command, log=log_path)
+        ...
         if result["child_started"]:
             ...
             if result["status"] == "PASS" and not result.get("runner_error"):
@@ -1325,7 +1339,9 @@ try:
                     with measured(audits, stop, receipt_phase):
                         fields, observed = receipt(parent, run / "home", result, package, request)
                     result.update(fields, receipt_status="PASS")
-                    ...
+                    if request is None:
+                        ...
+                    result["installed_provenance"] = observed
                 except KeyboardInterrupt:
                     result["receipt_status"] = "INTERRUPTED"
                     if stop.signal is None:
@@ -1388,6 +1404,11 @@ with contextlib.ExitStack() as stack:
     ...
     with new_run(home) as (run, run_fd, logs_fd, validate), contextlib.ExitStack() as diagnostic_dirs:
         ...
+        initial = {"schema": 1, "run_id": run.name, "started_at": timestamp(), "host": host,
+                   "python": sys.executable, "source_fingerprint": source_fingerprint, "source_revision": None,
+                   "execution_fingerprint": execution_fingerprint, "options": options,
+                   "requested_names": args.names, "planned_builds": planned_builds, "policy_exclusions": exclusions,
+                   "available_bytes": available}
         if request is not None:
             initial["tests"] = selection
             if request.tests.level == "acceptance":
@@ -2299,7 +2320,7 @@ for row in tests["cases"]:
         check_exclusion(run, label, row)
         omitted.add(label)
 ...
-require(passed == local and omitted == excluded, "Incomplete terminal results")
+require(passed == local and omitted == denied, "Incomplete terminal results")
 return passed, omitted
 """, [
     ("check_tool_inputs(item, receipts[name])", "pass"),
@@ -2536,20 +2557,21 @@ if initial["tests"]["level"] == "acceptance":
     ...
     try:
         scope = verify_plan(run, wire)
-        excluded = scope[2]
+        excluded = scope.excluded
         confirmed = confirmed_exclusions(run, wire["tests"]["cases"], excluded)
         report["tests"]["confirmed_exclusions"] = confirmed
         wire["tests"]["confirmed_exclusions"] = confirmed
         computed = verify_evidence(run, wire, scope)
     except (ValueError, TypeError, KeyError, IndexError, AttributeError) as error:
-        ...
+        report["tests"]["evidence_error"] = str(error) if isinstance(error, ValueError) else "Malformed test evidence"
         computed = verdicts(run, tests["passed"], excluded, False)
     report["tests"].update(computed)
     success = computed["policy_result"]["status"] == "PASS"
 else:
     success = tests.get("success")
 if not success and status == "PASS":
-    report.update(status="FAIL", reason="required test evidence incomplete")
+    unmet = "policy_result" in report["tests"] and "evidence_error" not in report["tests"]
+    report.update(status="FAIL", reason="required tests did not pass" if unmet else "required test evidence incomplete")
 return report
 """, [
     ("verify_plan(run, wire)", "None"), ("verify_evidence(run, wire, scope)", "tests"),
@@ -2558,6 +2580,9 @@ return report
     ('tests.get("success")', "True"), ('not success and status == "PASS"', "not success"),
 ])
 contract("kervlo_policy", "report_local", """
+...
+require(plan["policy"] in (LOCAL_ID, LOCAL_MIRROR_ID) and full_request(run["requested_names"]),
+        "Expected a full local Linux acceptance run")
 ...
 scope = verify_plan(run, report)
 computed = verify_evidence(run, report, scope)
@@ -2591,22 +2616,25 @@ while True:
         return 130 if stop.signal is not None else 1
     break
 stop.published = True
+output = sys.stdout
 try:
     stop.mirroring = True
     try:
-        print(description, end="", flush=True)
+        if output is None:
+            raise OSError("standard output unavailable")
+        print(description, end="", file=output, flush=True)
     finally:
         stop.mirroring = False
 except (OSError, ValueError, KeyboardInterrupt) as error:
     stop.mirroring = False
-    discard_failed_output(sys.stdout)
+    discard_failed_output(output)
     ...
     report_warning(f"kervlo: console summary unavailable: {detail}; see {run / 'summary.txt'}\\n")
 if report["interruption"]:
     return 130
 return 0 if report["status"] == "PASS" else 1
 """, [
-    ("discard_failed_output(sys.stdout)", "pass"), ("stop.published = True", "pass"),
+    ("discard_failed_output(output)", "pass"), ("stop.published = True", "pass"),
     ("stop.check if signum is None else lambda: None", "lambda: None"),
     ('130 if stop.signal is not None else 1', "1"), ('report["status"] == "PASS"', "True"),
 ])
@@ -2616,7 +2644,7 @@ guards = {
     "verify_plan": [
         'integer(tests["schema"], version)', 'version in (1, 2)', 'len(names) == len(set(names))',
         'set(plan["targets"]) == targets', 'plan["authority_digest"] == identity_hash(expected)',
-        'tests["run_fingerprint"] == identity_hash(run)', 'plan["denials"].keys() == excluded',
+        'tests["run_fingerprint"] == identity_hash(run)', 'plan["denials"].keys() == denied',
         'run["host"]["arch"] in ("x86_64", "arm64")',
         'matches(ID, plan["equipment_digest"])', 'run["host"]["os"] == "Linux"',
         'plan["policy_source"] in ("user", "system")', '0 < started.timestamp() < plan["expires"]',
@@ -2624,7 +2652,7 @@ guards = {
     "planned_cases": ['planned.keys() == labels', 'grants == expected', 'label not in planned'],
     "terminal_results": [
         'item["installation"] == builds[name]', 'row["run_id"] == run_id', 'row["cleanup"] is True',
-        'row["post_audit"] == "PASS"', 'passed == local and omitted == excluded',
+        'row["post_audit"] == "PASS"', 'passed == local and omitted == denied',
     ],
     "check_exclusion": [
         'row["phase"] == "selection"', 'denial["phase"] == "planning"',
@@ -2651,7 +2679,7 @@ known = profile in (LOCAL_ID, LOCAL_MIRROR_ID, ALL_ID)
 if known:
     ...
 allowed = set(CASES) - exclusions(profile)
-excluded = exclusions(profile) if full_request(names) else set()
+denied = labels & exclusions(profile)
 ...
 if version == 2:
     check_planning(run, report)
@@ -2659,38 +2687,48 @@ if version == 2:
     if known:
         ...
         require(plan["authority_digest"] == identity_hash(expected), "Unexpected policy authority")
-    require(plan["denials"].keys() == excluded, "Unexpected planning denials")
+    require(plan["denials"].keys() == denied, "Unexpected planning denials")
 planned, helpers = planned_cases(plan, allowed if known else None, labels)
-return planned, helpers, excluded
+excluded = denied if full_request(names) else set()
+return VerifiedPlan(planned, helpers, denied, excluded)
 """, [
-    ("full_request(names)", "True"), ("exclusions(profile) if full_request(names) else set()", "set()"),
+    ("full_request(names)", "True"), ("denied if full_request(names) else set()", "set()"),
     ("allowed if known else None", "None"), ("version == 2", "False"),
-    ('plan["denials"].keys() == excluded', 'len(plan["denials"]) == len(excluded)'),
+    ('plan["denials"].keys() == denied', 'len(plan["denials"]) == len(denied)'),
 ])
 contract("test_verdicts", "verify_evidence", """
+plan, tests = run["tests"], report["tests"]
+planned, helpers, denied, excluded = scope
+local = set(planned) - denied
 ...
-builds = installations(run, report, packages)
+builds = installations(run, report, packages, helpers)
 ...
 receipts = {row["package"]: row for row in report["results"]}
 for name in plan["auxiliary"]:
     row = tests["auxiliary_installs"][name]
-    check_installation(run, row, name)
+    check_installation(run, row, name, helpers)
     receipts[name] = row
     ...
 ...
-passed, omitted = terminal_results(run, plan, tests, planned, helpers, builds, receipts, local, excluded)
+passed, omitted = terminal_results(run, plan, tests, planned, helpers, builds, receipts, local, denied)
 if plan["schema"] == 2:
-    require(integer(tests["confirmed_exclusions"], len(omitted)), "Inconsistent confirmed exclusions")
+    require(integer(tests["confirmed_exclusions"], len(omitted & excluded)), "Inconsistent confirmed exclusions")
 check_audits(tests, len(packages), len((targets | helpers) & packages), planned, passed)
+require(tests["success"] is (not omitted) and integer(tests["passed"], len(passed))
+        and integer(tests["planned"], len(planned)), "Unexpected aggregate result")
 ...
+for level, labels in (("functional", FUNCTIONAL & planned.keys()), ("acceptance", planned.keys() - FUNCTIONAL)):
+    check_counts(tests["counts"][level], dict(planned=len(labels), PASS=len(labels & passed),
+                 NOT_RUN=len(labels & omitted), FAIL=0, UNAVAILABLE=0, INTERRUPTED=0, unresolved=0),
+                 f"summary.tests.counts.{level}")
 return verdicts(run, len(passed), excluded, True)
 """, [
-    ("installations(run, report, packages)", "{}"),
-    ("check_installation(run, row, name)", "pass"),
-    ('integer(tests["confirmed_exclusions"], len(omitted))', "True"),
+    ("installations(run, report, packages, helpers)", "{}"),
+    ("check_installation(run, row, name, helpers)", "pass"),
+    ('integer(tests["confirmed_exclusions"], len(omitted & excluded))', "True"),
     ("check_audits(tests, len(packages), len((targets | helpers) & packages), planned, passed)", "pass"),
     ("verdicts(run, len(passed), excluded, True)", "tests"),
-])
+], extra=lambda tree: sum(isinstance(n, (ast.Return, ast.Raise)) for n in ast.walk(tree)) == 1)
 print("Issue #27: static policy partitions and verdict paths,", len(follow_up) - start + sum(map(len, guards.values())),
       "additional mutations")
 
@@ -2755,13 +2793,21 @@ require(datetime.fromtimestamp(start, timezone.utc).isoformat(timespec="millisec
     ("type(checked) is float", "True"), ("math.isfinite(start)", "True"),
     ('run["started_at"]', 'report["finished_at"]'),
 ])
-contract("test_verdicts", "check_installation", """
+contract("test_verdicts", "check_installation", r"""
+if name in helpers:
+    require(matches(ID, row.get("tool_inputs_digest")), "Missing or invalid managed tool digest")
+else:
+    require("tool_inputs_digest" not in row, "Unexpected non-tool digest")
 provenance = row["installed_provenance"]
 build = row["build"]
 ...
 build_provenance({key: value for key, value in provenance.items() if key != "build_id"})
 python, entry = run["python"], run["entrypoint"]
 ...
+interpreter = provenance["tools"]["python"]
+require(Path(interpreter["path"]) == Path(python), "Inconsistent installation Python path")
+version = re.fullmatch(r"3\.([1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:(?:a|b|rc)[0-9]+)?\+?", interpreter["version"])
+require(version is not None and int(version[1]) >= 11, "Unsupported installation Python version")
 flags = install_flags(run["options"])
 require(row["command"] == [python, "-E", "-s", "-S", "-B", entry, "install", name, *flags]
         and row["log"] == f"logs/{name}.log", "Inconsistent installation command or log")
@@ -2836,11 +2882,14 @@ if self.signal is None:
         raise KeyboardInterrupt
 """, [("self.mirroring", "True")])
 contract("build_test", "report_warning", """
+stream = sys.stderr
+if stream is None:
+    return
 try:
-    print(message, end="", file=sys.stderr, flush=True)
+    print(message, end="", file=stream, flush=True)
 except (OSError, ValueError, KeyboardInterrupt):
-    discard_failed_output(sys.stderr)
-""", [("discard_failed_output(sys.stderr)", "raise")])
+    discard_failed_output(stream)
+""", [("discard_failed_output(stream)", "raise")])
 contract("build_test", "discard_failed_output", """
 if stream is None:
     return
@@ -2857,16 +2906,17 @@ result = None
 try:
     with interpreter_warnings():
         result = main(stop)
-    if stop.published and sys.stderr is not None:
-        sys.stderr.flush()
+        stream = sys.stderr
+    if stop.published and stream is not None:
+        stream.flush()
 except (OSError, ValueError, KeyboardInterrupt):
     if result is None or not stop.published:
         raise
-    discard_failed_output(sys.stderr)
+    discard_failed_output(stream)
 return result
 """, [
     ("result is None or not stop.published", "True"), ("not stop.published", "False"),
-    ("discard_failed_output(sys.stderr)", "raise"), ("return result", "return 0"),
+    ("discard_failed_output(stream)", "raise"), ("return result", "return 0"),
 ])
 check(suite(modules["kervlo"], """
 ...
@@ -2890,7 +2940,7 @@ for module, method, before, after in [
     ("build_test", "run_build_test", 'request.policy.permissions.planned_at', "start"),
     ("build_test", "run_build_test", 'run_fingerprint = identity_hash(initial)', 'run_fingerprint = identity_hash(selection)'),
     ("test_verdicts", "verify_plan", "check_planning(run, report)", "pass"),
-    ("test_verdicts", "installations", "check_installation(run, row, name)", "pass"),
+    ("test_verdicts", "installations", "check_installation(run, row, name, helpers)", "pass"),
 ]:
     reject(function(module, method), predicates[module, method],
            lambda t: substitute(t, before, after), f"{method}: {before}")
@@ -2928,6 +2978,11 @@ if options["diagnostics"]:
 return flags
 """, [('options[key]', 'None'), ('flags.append("--diagnostics")', 'pass')])
 contract("test_runner", "describe", """
+lines = []
+for item in tests["cases"]:
+    label = item["package"] + "/" + item["id"]
+    lines.append(f"{item['level'].upper():12} {label:32} {item['status'] or 'UNRESOLVED':13} "
+                 f"{item['reason'] or ''}".rstrip())
 ...
 if "policy_result" in tests:
     policy = tests["policy_result"]
@@ -2964,3 +3019,96 @@ for method, change in (("publish_reports", omit_last_checkpoint), ("finalize_run
 
 print("PR #28: planning identity, receipts, actual exclusions and publication,", len(follow_up) - review_start,
       "additional mutations")
+
+
+# PR #28 R06-R09. Trace the producers and both consumers of v2 evidence.
+review_start = len(follow_up)
+check(suite(modules["kervlo"], """
+...
+if sys.version_info[0] != 3 or sys.version_info[:2] < (3, 11):
+    ...
+...
+"""), "PR #28: installation Python version gate changed")
+contract("kervlo", "provenance", """
+host = identity["host"]
+tools = {"python": {"path": sys.executable, "version": platform.python_version()}}
+...
+return {"tools": tools, "sdk": sdk, "jobs": settings.jobs, "link_jobs": settings.link_jobs}
+""", [("sys.executable", "paths['python']"), ("platform.python_version()", "''")])
+contract("test_contracts", "test_plan", """
+...
+cases = tuple(case for name in LEVELS for case in groups[name])
+tools = tuple(dict.fromkeys(tool for _, _, _, fixture, _ in cases for tool in fixture.tools))
+return TestPlan(tuple(targets), level, cases, tools, tuple(exclusions))
+""", [("fixture.tools", "targets")])
+contract("test_verdicts", "planned_cases", """
+...
+helpers = {tool for fixture in planned.values() for tool in FIXTURES[fixture].tools}
+require(plan["exclusions"] == [] and isinstance(plan["tools"], list)
+        and set(plan["tools"]) == helpers
+        and len(plan["tools"]) == len(helpers) and plan["provisioning"] == {
+            name: "auxiliary" if name in plan["auxiliary"] else "primary" for name in helpers},
+        "run.tests: inconsistent tool plan or exclusions")
+return planned, helpers
+""", [('set(plan["tools"]) == helpers', 'True'), ('FIXTURES[fixture].tools', 'plan["tools"]')])
+contract("audit", "interpreter_warning", """
+stream = sys.stderr
+if stream is not None:
+    print(message, file=stream, flush=True)
+""", [("stream is not None", "True"), ("sys.stderr", "sys.stdout"), ("True", "False")])
+contract("audit", "warn_interpreter", """
+sink = WARNING_SINK.get()
+if sink is None:
+    interpreter_warning(warning_text(build, script, interpreter))
+else:
+    sink(build, script, interpreter)
+""", [("sink is None", "True"), ("sink(build, script, interpreter)", "pass")])
+contract("test_verdicts", "check_audits", """
+case_audits = sum(1 + len(FIXTURES[planned[label]].tools) for label in passed)
+expected_audits = dict(primary_receipt=primary, attachment=attached, before=case_audits, after=case_audits)
+...
+""", [("passed", "planned")])
+
+# An unexpected direct return can skip the audit even when all its calls remain.
+def skip_denied_audits(tree):
+    tree.body.insert(3, ast.parse("if denied: return {}").body[0])
+
+
+reject(function("test_verdicts", "verify_evidence"), predicates["test_verdicts", "verify_evidence"],
+       skip_denied_audits, "PR #28: denial must not bypass evidence checks")
+follow_up.append(("verify_evidence", "denial bypass"))
+for module, method, before, after in [
+    ("kervlo_policy", "report_local", 'full_request(run["requested_names"])', 'True'),
+    ("test_verdicts", "verify_plan", 'plan["denials"].keys() == denied', 'not denied'),
+    ("test_verdicts", "verify_evidence", 'tests["success"] is (not omitted)', 'tests["success"] is (not excluded)'),
+    ("build_test", "attempt", 'result["installed_provenance"] = observed', "pass"),
+    ("test_verdicts", "check_installation", 'Path(interpreter["path"]) == Path(python)', "True"),
+    ("test_verdicts", "check_installation", 'version is not None and int(version[1]) >= 11', "True"),
+    ("test_verdicts", "check_installation", 'int(version[1]) >= 11', 'int(version[1]) >= 10'),
+    ("test_install", "receipt", 'build[0] in request.tests.tools', 'True'),
+    ("test_install", "receipt", 'request.tests.level == "acceptance"', 'True'),
+    ("test_verdicts", "installations", '"tool_inputs_digest" not in row', 'True'),
+    ("test_verdicts", "check_installation", '"tool_inputs_digest" not in row', 'row.get("tool_inputs_digest") is None'),
+    ("test_verdicts", "check_installation", 'matches(ID, row.get("tool_inputs_digest"))', 'True'),
+    ("test_verdicts", "check_installation", 'name in helpers', '"tool_inputs_digest" in row'),
+    ("audit", "interpreter_warnings", 'interpreter_warning(warning_text(*key))', 'print(warning_text(*key))'),
+    ("audit", "interpreter_warnings", 'count > 1', 'False'),
+    ("build_test", "report_warning", 'stream is None', 'False'),
+    ("build_test", "report_warning", 'discard_failed_output(stream)', 'discard_failed_output(sys.stdout)'),
+    ("build_test", "finalize_run", 'discard_failed_output(output)', 'discard_failed_output(sys.stderr)'),
+    ("kervlo", "cli", 'discard_failed_output(stream)', 'discard_failed_output(sys.stdout)'),
+    ("kervlo", "cli", 'stream.flush()', 'pass'),
+    ("test_verdicts", "verify_plan", 'labels & exclusions(profile)', 'exclusions(profile)'),
+    ("test_verdicts", "verify_plan", 'denied if full_request(names) else set()', 'denied'),
+    ("test_verdicts", "verify_evidence", 'set(planned) - denied', 'set(planned) - excluded'),
+    ("test_verdicts", "verify_evidence", 'len(omitted & excluded)', 'len(omitted)'),
+    ("test_verdicts", "verify_evidence", 'len(labels & omitted)', 'len(labels & excluded)'),
+    ("build_test", "report_model", 'scope.excluded', 'scope.denied'),
+    ("build_test", "report_model", 'computed = verify_evidence(run, wire, scope)', 'raise ValueError()'),
+    ("test_runner", "describe", 'item["reason"] or ""', '""'),
+]:
+    reject(function(module, method), predicates[module, method],
+           lambda t: substitute(t, before, after), f"{method}: {before}")
+    follow_up.append((method, before))
+print("PR #28 R06-R09: Python, tool roles, warning streams and focused denials,",
+      len(follow_up) - review_start, "additional mutations")
