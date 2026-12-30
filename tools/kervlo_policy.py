@@ -286,6 +286,8 @@ def installations(run, report, packages):
     require(versions.keys() == packages and run["policy_exclusions"] == [], "Incomplete installation plan")
 
     builds = {}
+    roots = set()
+    completed = 0
     counts = dict.fromkeys(("NOT_RUN", "RUNNING", "PASS", "FAIL", "SKIPPED", "INTERRUPTED"), 0)
     attempted = 0
     for row in report["results"]:
@@ -304,13 +306,22 @@ def installations(run, report, packages):
                 f"results.{name}.build: inconsistent receipt")
         require(type(row["new_builds"]) is int and row["new_builds"] >= 0
                 and integer(row["completed_builds"], row["new_builds"]), f"results.{name}: invalid build counts")
+        completed += row["completed_builds"]
         prefix = row["prefix"]
-        require(isinstance(prefix, str) and Path(prefix).is_absolute()
-                and Path(prefix).parts[-2:] == (name, versions[name] + "-" + build[2]), f"results.{name}.prefix")
+        require(isinstance(prefix, str) and re.fullmatch(r"/[A-Za-z0-9_./+-]+", prefix),
+                f"results.{name}.prefix: invalid path")
+        path = Path(prefix)
+        require(path.anchor == "/" and str(path) == prefix and ".." not in path.parts
+                and len(path.parts) >= 10
+                and path.parts[-8:] == ("kervlo-test-runs", run["run_id"], "home", ".local", "kervlo",
+                                        "packages", name, versions[name] + "-" + build[2]),
+                f"results.{name}.prefix: wrong run or build")
+        roots.add(path.parent.parent)
         builds[name] = dict(build_id=build[2], version=versions[name], prefix=prefix)
         counts[row["status"]] += 1
         attempted += row["child_started"]
     require(builds.keys() == packages, "results.package: missing installation")
+    require(len(roots) == 1 and completed >= len(builds), "Inconsistent fresh store or build total")
     check_counts(report["counts"], counts, "summary.counts")
     require(integer(report["planned"], len(builds) - counts["SKIPPED"]) and integer(report["attempted"], attempted)
             and report["failed_logs"] == [], "summary.planned, attempted or failed_logs")
