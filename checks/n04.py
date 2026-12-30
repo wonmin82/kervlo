@@ -2544,7 +2544,7 @@ while True:
         continue
     except RUN_ERRORS as error:
         ...
-        return 130 if failed["interruption"] else 1
+        return 130 if stop.signal is not None else 1
     break
 ...
 if report["interruption"]:
@@ -2552,7 +2552,7 @@ if report["interruption"]:
 return 0 if report["status"] == "PASS" else 1
 """, [
     ("stop.check if signum is None else lambda: None", "lambda: None"),
-    ('130 if failed["interruption"] else 1', "1"), ('report["status"] == "PASS"', "True"),
+    ('130 if stop.signal is not None else 1', "1"), ('report["status"] == "PASS"', "True"),
 ])
 
 # Each expression must be a condition of an actual require call.

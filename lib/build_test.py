@@ -136,6 +136,13 @@ class Interruption:
     def __init__(self):
         self.signal = None
         self.mirroring = False
+        self.published = False
+
+    def restore(self, signum, previous):
+        # This CLI performs one command. Keep latching late signals through
+        # the final interpreter warnings and stream flushes after publication.
+        if not self.published:
+            signal.signal(signum, previous)
 
     def receive(self, signum, _frame):
         if self.signal is None:
@@ -626,6 +633,23 @@ def describe_report(report):
     return "\n".join(rows) + "\n"
 
 
+def discard_failed_output(stream):
+    """Prevent a buffered retry from changing the process exit at shutdown."""
+    try:
+        with open(os.devnull, "wb") as sink:
+            os.dup2(sink.fileno(), stream.fileno())
+    except (OSError, ValueError, KeyboardInterrupt):
+        with contextlib.suppress(OSError, ValueError, KeyboardInterrupt):
+            stream.close()
+
+
+def report_warning(message):
+    try:
+        print(message, end="", file=sys.stderr, flush=True)
+    except (OSError, ValueError, KeyboardInterrupt):
+        discard_failed_output(sys.stderr)
+
+
 def finalize_run(run, run_fd, initial, results, started, runner_error, stop, validate, tests):
     while True:
         signum = stop.signal
@@ -642,23 +666,21 @@ def finalize_run(run, run_fd, initial, results, started, runner_error, stop, val
             if runner_error:
                 report_error = f"{runner_error}; {report_error}"
             failed = report_model(initial, results, started, report_error, stop.signal, tests)
-            with contextlib.suppress(OSError):
-                print(describe_report(failed), end="", file=sys.stderr, flush=True)
-            return 130 if failed["interruption"] else 1
+            report_warning(describe_report(failed))
+            return 130 if stop.signal is not None else 1
         break
+    stop.published = True
     try:
         stop.mirroring = True
-        print(description, end="", flush=True)
-    except (OSError, KeyboardInterrupt) as error:
-        # The retained reports already define the outcome after the completion boundary.
-        detail = str(error) or "late interruption"
-        with contextlib.suppress(OSError):
-            print(f"kervlo: console summary unavailable: {detail}; see {run / 'summary.txt'}", file=sys.stderr)
-            # Avoid retrying a failed buffered write at interpreter shutdown.
-            with open(os.devnull, "wb") as sink:
-                os.dup2(sink.fileno(), sys.stdout.fileno())
-    finally:
+        try:
+            print(description, end="", flush=True)
+        finally:
+            stop.mirroring = False
+    except (OSError, ValueError, KeyboardInterrupt) as error:
         stop.mirroring = False
+        discard_failed_output(sys.stdout)
+        detail = str(error) or "late interruption"
+        report_warning(f"kervlo: console summary unavailable: {detail}; see {run / 'summary.txt'}\n")
     if report["interruption"]:
         return 130
     return 0 if report["status"] == "PASS" else 1
@@ -671,7 +693,7 @@ def execution_digest(source, names, planned, exclusions, options, tests=None):
     return identity_hash(inputs)
 
 
-def run_build_test(root, home, host, args, overrides, recipes, plan, excluded, host_details, request=None):
+def run_build_test(root, home, host, args, overrides, recipes, plan, excluded, host_details, *, stop, request=None):
     require(Path(sys.executable).is_absolute(), "build-test requires the selected absolute Python path")
     options = {"jobs": args.jobs, "link_jobs": args.link_jobs, "diagnostics": args.diagnostics,
                "requested_limits": dict(zip(("jobs", "link_jobs"), overrides)),
@@ -705,12 +727,11 @@ def run_build_test(root, home, host, args, overrides, recipes, plan, excluded, h
                     "diagnostics": diagnostics_status("not_applicable")} for item in exclusions)
     cwd = Path.cwd()
     audits = {}
-    stop = Interruption()
     started = time.monotonic()
     runner_error = None
     with contextlib.ExitStack() as stack:
         for signum in (signal.SIGINT, signal.SIGTERM):
-            stack.callback(signal.signal, signum, signal.signal(signum, stop.receive))
+            stack.callback(stop.restore, signum, signal.signal(signum, stop.receive))
         stop.check()
         compare()
         with new_run(home) as (run, run_fd, logs_fd, validate), contextlib.ExitStack() as diagnostic_dirs:

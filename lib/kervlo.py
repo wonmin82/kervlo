@@ -31,7 +31,7 @@ from engine import LLVM_STAGES, BuildContext, BuildIdentity, Paths, freeze, prov
 from audit import (LLVM_TARGET_READELF, READELF_REQUIRED, Audit, VerifiedBuild, audit_policy, check_readelf, output,
                    interpreter_warnings, readelf_common, readelf_missing, readelf_tool)
 from build_diagnostics import ERRORS as DIAGNOSTIC_ERRORS, UNCHANGED, FailureDiagnostics, redact
-from build_test import run_build_test
+from build_test import Interruption, discard_failed_output, run_build_test
 from test_install import child_channel, prepare
 from test_runner import Policy
 from gcc_tools import check_gcc_inputs, gcc_development
@@ -1813,7 +1813,7 @@ def arguments():
     return args
 
 
-def main():
+def main(stop):
     require(os.geteuid() != 0 and os.geteuid() == os.getuid(), "run as an ordinary user")
     args = arguments()
     command = args.command
@@ -1839,7 +1839,7 @@ def main():
             plan, excluded, request = prepare(ROOT, host, args, policy, llvm_extra_target(host), verify_builds)
             return run_build_test(ROOT, home, host, args, overrides, None, plan, excluded,
                                   lambda env, checkpoint: build_test_host(host, overrides, plan, env, checkpoint,
-                                                                          request.resources), request=request)
+                                                                          request.resources), stop=stop, request=request)
         recipes = catalog(host, args.names, llvm_extra_target(host))
         excluded = {name: item for name, item in recipes.items() if "disabled" in item} if not args.names else {}
         targets = args.names or [name for name in recipes if name not in excluded]
@@ -1847,7 +1847,7 @@ def main():
         require(plan, "build-test has no executable targets")
         return run_build_test(ROOT, home, host, args, overrides, recipes, plan, excluded,
                               lambda env, checkpoint: build_test_host(host, overrides, plan, env, checkpoint,
-                                  {name: recipes.plans[name].policy for name in plan}))
+                                  {name: recipes.plans[name].policy for name in plan}), stop=stop)
     if command == "install-cli":
         install_cli(home)
         return 0
@@ -2238,12 +2238,27 @@ def interrupted(_signum, _frame):
     raise KeyboardInterrupt
 
 
+def cli():
+    stop = Interruption()
+    result = None
+    try:
+        with interpreter_warnings():
+            result = main(stop)
+        if stop.published:
+            sys.stderr.flush()
+    except (OSError, ValueError, KeyboardInterrupt):
+        # Only the warning context's final output can fail after main returns.
+        if result is None or not stop.published:
+            raise
+        discard_failed_output(sys.stderr)
+    return result
+
+
 if __name__ == "__main__":
     os.umask(0o077)
     signal.signal(signal.SIGTERM, interrupted)
     try:
-        with interpreter_warnings():
-            sys.exit(main())
+        sys.exit(cli())
     except KeyboardInterrupt:
         print("kervlo: interrupted", file=sys.stderr)
         sys.exit(130)
