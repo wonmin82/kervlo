@@ -11,7 +11,7 @@ import stat
 import sys
 
 from build_diagnostics import CONFIG_FILES, MAX_DEPTH, child_directory, exclusive_file, regular_file
-from dev_records import (failure_lines, inode, present, publish_once, record, required_logs, safe,
+from dev_records import (check_log, failure_lines, inode, present, publish_once, record, required_logs, safe,
                          validate_result, wire, write_record)
 from local_report import read_json
 from removal import cleanup_plan, retained
@@ -159,7 +159,7 @@ def compatibility(run, kind):
     if not isinstance(plan, dict):
         return "unknown test format"
     level, version = plan.get("level"), plan.get("schema")
-    if level == "functional" and version == 1 and kind != "verify":
+    if level == "functional" and type(version) is int and version == 1 and kind != "verify":
         return "functional v1, local acceptance reread not applicable"
     if level != "acceptance" or type(version) is not int or version not in (1, 2):
         return "current reread unavailable (test format)"
@@ -193,6 +193,8 @@ def remainder(pair, operation):
 
 
 def damage(error):
+    if isinstance(error, OSError) and error.filename:
+        return type(error).__name__ + " checking " + safe(Path(error.filename).name)[:80]
     if isinstance(error, KeyError):
         return safe("missing " + str(error))[:100]
     if isinstance(error, ValueError):
@@ -280,7 +282,12 @@ def show(pair, operation):
         if kind == "verify":
             files.extend(("verify.log", "verify.json"))
         for name in files:
-            print(name, "present" if lookup(root / name) else "missing")
+            if name == "logs":
+                info = lookup(root / name)
+                found = info is not None and stat.S_ISDIR(info.st_mode)
+            else:
+                found = present(fd, name)
+            print(name, "present" if found else "missing or unsafe")
 
 
 def history(home, args):
@@ -387,7 +394,7 @@ def check_scope(pair, fd, entries, logs, *, retry=False):
     complete = None
     if not pair.legacy and lookup(pair.logs / "complete.json"):
         complete = record(pair.fd, "complete.json")
-        if not retry or not complete["originals"]:
+        if not retry or not logs or not complete["originals"]:
             originals = validate_result(pair.fd, pair.marker, complete)
             if not originals:
                 require(complete["engine"]["status"] == "NOT_RUN" and complete["code"] in (1, 130)
@@ -449,6 +456,16 @@ def check_scope(pair, fd, entries, logs, *, retry=False):
                         for row in summary["results"]), "insufficient legacy provenance")
     homes = ["home", *sorted("auxiliary-" + n + "/home" for n in auxiliary)] if not logs else []
     if logs or pair.legacy:
+        if not pair.legacy and complete is None:
+            # A failed completion can leave a closed verify.log. Require
+            # the original verification record to authenticate its prefix.
+            if "verify.json" in entries or "verify.log" in entries:
+                require(pair.marker["kind"] == "verify" and "verify.json" in entries
+                        and "verify.log" in entries, "unbound verification files")
+                candidate = record(fd, "verify.json")
+                require(candidate["kind"] == "verify" and candidate["generation"] == pair.marker["generation"]
+                        and candidate["run_id"] == root.name, "wrong verification files")
+                check_log(fd, candidate["log"])
         files.update(("run.json", "summary.json", "summary.txt", "results.jsonl"))
         packages = {item["package"] for item in run["planned_builds"]}
         for row in summary["results"]:
@@ -531,7 +548,7 @@ def lock_remainders(pair, entries):
         lock(fd, True)
 
 
-def remove_tree(parent, name, expected, entries, checkpoint, legacy=False):
+def remove_tree(parent, name, expected, entries, checkpoint, legacy=False, after_homes=None):
     """Use only enumerated names and re-open every directory relative to a pinned parent."""
     def descend(fd, prefix, only=None):
         def priority(item):
@@ -572,6 +589,7 @@ def remove_tree(parent, name, expected, entries, checkpoint, legacy=False):
                     with child_directory(fd, auxiliary, private=True) as aux:
                         require(signature(os.fstat(aux)) == entries[auxiliary], "auxiliary replaced")
                         descend(aux, auxiliary + "/", only="home")
+            after_homes()
         descend(fd, "")
     require(inode(os.stat(name, dir_fd=parent, follow_symlinks=False)) == expected, "run changed")
     os.rmdir(name, dir_fd=parent)
@@ -590,7 +608,8 @@ def removal_plan(pair, operation):
         entries = inventory(fd, logs=logs)
         check_scope(pair, fd, entries, logs)
         scopes[path.parent.name] = dict(root=inode(os.fstat(fd)), entries=entries)
-    return dict(schema=2, operation=operation, run_id=pair.logs.name, marker=pair.marker, binding=identity_hash([operation, pair.marker, scopes]),
+    return dict(schema=2, operation=operation, run_id=pair.logs.name, marker=pair.marker,
+                binding=identity_hash([operation, pair.marker, scopes]),
                 legacy=pair.legacy, scopes=scopes, phase="environment")
 
 
@@ -624,7 +643,8 @@ def recheck(pair, plan, *, partial=True):
     require(plan["run_id"] == pair.logs.name and wire(plan["marker"]) == wire(pair.marker) and plan["legacy"] is pair.legacy,
             "wrong removal identity")
     pair.validate()
-    require(plan["phase"] == "environment" or (pair.env_fd is None and not pair.legacy and plan["operation"] == "purge"),
+    require(plan["phase"] == "environment" or (plan["operation"] == "purge" and
+            (pair.legacy or pair.env_fd is None)),
             "contradictory recovery phase")
     require(plan["scopes"].keys() <= {RUNS, LOGS} and (pair.env_fd is not None or pair.legacy or
             RUNS in plan["scopes"] or pair.cleaned() or plan["phase"] == "logs"), "unknown recovery scope")
@@ -637,6 +657,10 @@ def recheck(pair, plan, *, partial=True):
         elif path.parent.name in plan["scopes"]:
             scope = plan["scopes"][path.parent.name]
             current = inventory(fd, logs=path == pair.logs)
+            if plan["phase"] == "logs" and pair.legacy:
+                require(not any(key == "home" or key.endswith("/home") for key in current), "legacy home remains")
+            if path == pair.logs and plan["phase"] == "environment":
+                require(current == scope["entries"], "evidence changed before environment removal")
             require(partial or current == scope["entries"], "removal scope changed")
             require(inode(os.fstat(fd)) == scope["root"] and all(scope["entries"].get(k) == v
                     for k, v in current.items()), "unverified removal remainder")
@@ -657,6 +681,12 @@ def recover(pair, plan, *, acquire):
 
 
 def apply(pair, plan, checkpoint, resume=False, verify=None):
+    def after_homes():
+        require(read_plan(pair) == plan, "legacy removal changed")
+        if plan["phase"] == "environment":
+            plan["phase"] = "logs"
+            persist(pair, plan)
+
     inventory_names = pair.remaining if resume else {path: plan["scopes"][path.parent.name]["entries"]
         for path in (pair.environment, pair.logs) if path.parent.name in plan["scopes"]}
     recheck(pair, plan, partial=resume)
@@ -693,7 +723,12 @@ def apply(pair, plan, checkpoint, resume=False, verify=None):
         require(inventory(fd, logs=path == pair.logs) == inventory_names[path], "changed removal selection")
         if verify:
             verify()
-        remove_tree(pair.parents[path.parent], path.name, scope["root"], scope["entries"], checkpoint, pair.legacy)
+        elif path == pair.environment and not pair.legacy:
+            # Clean excludes the log tree from its deletion inventory. Reopen
+            # the independent worker and ownership records after the prompt.
+            check_scope(pair, fd, inventory_names[path], False, retry=True)
+        remove_tree(pair.parents[path.parent], path.name, scope["root"], scope["entries"], checkpoint,
+                    pair.legacy, after_homes)
         if path == pair.environment:
             pair.env_fd = None
     require(read_plan(pair) == plan, "removal record replaced")

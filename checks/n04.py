@@ -252,14 +252,16 @@ for step in (engine, reader):
 review(4, "dev_engine", "run_engine", """
 ...
 def authorize():
+    first = args.action == "verify" and not results[0]["child_started"]
+    if first:
+        compare()
     current, now = request.policy.check()
-    if args.action == "verify" and not results[0]["child_started"]:
+    if first:
         policy = request.policy
         require(now < selection["expires"] and current.expires == policy.expires
                 and current.grants == policy.grants and current.equipment == policy.equipment
                 and {"/".join(key) for key in policy.permissions.blocked} == selection["denials"].keys(),
                 "standard authorization changed before installation")
-        compare()
 ...
 """, "current.grants == policy.grants", "True")
 review(5, "kervlo", "main", """
@@ -290,6 +292,8 @@ if sys.platform == "darwin":
     rename, flag = libc.renameatx_np, 4
 else:
     rename, flag = libc.renameat2, 1
+if checkpoint:
+    checkpoint()
 if rename(fd, os.fsencode(private), fd, os.fsencode(name), flag) != 0:
     raise OSError(ctypes.get_errno(), "exclusive publication failed")
 """, "rename, flag = libc.renameat2, 1", "rename, flag = libc.renameat2, 0")
@@ -2863,7 +2867,7 @@ try:
     ...
     if code != 130:
         self.stop.check()
-    publish_once(self.fd, private, "complete.json")
+    publish_once(self.fd, private, "complete.json", self.stop.check if code != 130 else None)
     self.stop.published = True
     self.code = code
 finally:
@@ -3425,6 +3429,8 @@ review = report_local(self.fd, invocation=(self.pair.logs.name, self.pair.genera
                            emit=self.notes.append)
 self.reader = review.code
 self.reason = review.reason
+require(review.status == stage(self.reader, True)["status"] and (review.reason is None) == (self.reader == 0),
+        "invalid reader response")
 """, [("self.compare()", "pass"), ("self.originals", "{}"), ("review.code", "0")])
 sequence("dev_records", "finish", "self.engine != 0", "elif self.verify:", "self.review()", "self.close_log()",
          "self.commit(code)", "code == 0 and self.verify and self.args.clean_on_success", "self.cleanup()")

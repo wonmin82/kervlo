@@ -694,14 +694,16 @@ def run_engine(root, home, host, args, overrides, recipes, plan, excluded, host_
         require(request.policy.now() < selection["expires"], "expired verification plan")
 
     def authorize():
+        first = args.action == "verify" and not results[0]["child_started"]
+        if first:
+            compare()
         current, now = request.policy.check()
-        if args.action == "verify" and not results[0]["child_started"]:
+        if first:
             policy = request.policy
             require(now < selection["expires"] and current.expires == policy.expires
                     and current.grants == policy.grants and current.equipment == policy.equipment
                     and {"/".join(key) for key in policy.permissions.blocked} == selection["denials"].keys(),
                     "standard authorization changed before installation")
-            compare()
 
     results = [{**item, "status": "NOT_RUN", "child_started": False,
                 "diagnostics": diagnostics_status("not_applicable")} for item in planned_builds]

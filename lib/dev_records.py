@@ -43,6 +43,8 @@ def inode(info):
 
 
 def record(fd, name, expected=UNBOUND):
+    if expected is not UNBOUND:
+        check_digest(expected, name)
     with regular_file(fd, name) as stream:
         file_info(fd, name, stream)
         return read_json(name, 16 << 20, name, fd=fd, expected=expected)
@@ -94,6 +96,9 @@ def log_index(fd, created):
     """Bind the original writer identities, including incomplete stages."""
     stamps = {}
     for relative, expected in created.items():
+        require(re.fullmatch(r"(?:(?:auxiliary-[a-z0-9-]+/)?(?:results\.jsonl|logs/[a-z0-9-]+\.log)"
+                             r"|tests/(?:events\.jsonl|[a-z0-9-]+/[a-z0-9-]+\.log))", relative),
+                "unexpected log index path")
         parts = relative.split("/")
         parent = fd
         with contextlib.ExitStack() as stack:
@@ -135,6 +140,8 @@ def validate_stages(kind, completion, raw):
         require((number is None or (type(number) is int and number in (0, 1, 130)))
                 and (step["status"] != "NOT_RUN" or number is None)
                 and step == stage(number, step["status"] != "NOT_RUN"), "inconsistent stage")
+    require(completion["engine_started"] is (engine["status"] != "NOT_RUN")
+            and completion["reader_started"] is (reader["status"] != "NOT_RUN"), "inconsistent entry flags")
     require((engine["status"] != "NOT_RUN") == ("run.json" in raw)
             and (engine["code"] is not None) == ("summary.json" in raw), "unobserved engine result")
     if engine["code"] is not None:
@@ -187,6 +194,12 @@ def validate_result(fd, marker, completion, *, exact=False):
     validate_stages(kind, completion, raw)
     if "run.json" in raw:
         run = raw["run.json"]
+        for key in ("execution_fingerprint", "source_fingerprint"):
+            require(isinstance(run[key], str) and re.fullmatch("[a-f0-9]{64}", run[key]), "invalid " + key)
+        if "tests" in run:
+            expected = {"functional": 1, "acceptance": 2}.get(run["tests"]["level"])
+            require(type(run["tests"]["schema"]) is int and run["tests"]["schema"] == expected,
+                    "invalid run.json test schema")
         selected = scope(run)
         require(wire(selected) == wire(completion["selection"]), "wrong run scope")
         if kind == "verify":
@@ -217,7 +230,7 @@ def validate_result(fd, marker, completion, *, exact=False):
     return raw
 
 
-def publish_once(fd, private, name):
+def publish_once(fd, private, name, checkpoint=None):
     """Move the closed private file atomically, with no second public link."""
     import ctypes
     libc = ctypes.CDLL(None, use_errno=True)
@@ -225,6 +238,8 @@ def publish_once(fd, private, name):
         rename, flag = libc.renameatx_np, 4  # RENAME_EXCL
     else:
         rename, flag = libc.renameat2, 1  # RENAME_NOREPLACE
+    if checkpoint:
+        checkpoint()
     if rename(fd, os.fsencode(private), fd, os.fsencode(name), flag) != 0:
         raise OSError(ctypes.get_errno(), "exclusive publication failed")
 
@@ -362,6 +377,8 @@ class Command:
                                    emit=self.notes.append)
         self.reader = review.code
         self.reason = review.reason
+        require(review.status == stage(self.reader, True)["status"] and (review.reason is None) == (self.reader == 0),
+                "invalid reader response")
 
     def commit(self, code):
         marker = self.pair.marker
@@ -369,6 +386,7 @@ class Command:
         value.update(code=code, status=stage(code, True)["status"], reason=self.reason,
                      failed_phase=self.phase if code else None, originals=self.originals,
                      absent={name: self.reason for name in ("run.json", "summary.json") if name not in self.originals},
+                     engine_started=self.engine_started, reader_started=self.reading,
                      selection=scope(self.initial or {}), engine=stage(self.engine, self.engine_started),
                      reader=stage(self.reader, self.reading), log=self.prefix, summary_text=self.text_identity)
         self.validate()
@@ -390,7 +408,7 @@ class Command:
                     "completion changed")
             if code != 130:
                 self.stop.check()
-            publish_once(self.fd, private, "complete.json")
+            publish_once(self.fd, private, "complete.json", self.stop.check if code != 130 else None)
             self.stop.published = True
             self.code = code
         finally:
@@ -417,7 +435,8 @@ class Command:
             except (Exception, KeyboardInterrupt) as failure:
                 if isinstance(failure, KeyboardInterrupt):
                     error = failure
-                self.reason = "saved evidence check failed (" + type(failure).__name__ + ")"
+                self.reason = ("inputs changed or unavailable, start a new run" if not self.reading else
+                               "saved evidence check failed (" + type(failure).__name__ + ")")
         if self.stop.signal is not None or isinstance(error, KeyboardInterrupt):
             if self.phase == "publication" and self.engine == 0:
                 self.phase = "completion"
@@ -450,6 +469,7 @@ class Command:
             message = "Optional cleanup incomplete. " + remainder(self.pair, "clean")
             self.warn(message)
             with contextlib.suppress(Exception, KeyboardInterrupt):
+                require(visible(self.pair.logs, self.fd), "log path replaced")
                 self.append_warning(message)
 
     def display(self):
@@ -495,8 +515,9 @@ class Command:
                 lines.append("Environment ~/kervlo-test-runs/" + identifier)
             if interactive:
                 width = columns(output)
-                lines = [line if i == 0 or "/" in line and not line.startswith(("Logs ", "Environment "))
-                         else line[:width] for i, line in enumerate(lines)]
+                # Let critical facts wrap intact. Shorten only secondary metadata.
+                lines = [line[:width] if line.startswith("Policy ") and "expires " in line else line
+                         for line in lines]
             print("\n".join(lines), file=output, flush=True)
         except (Exception, KeyboardInterrupt):
             self.discard(output)
@@ -510,6 +531,6 @@ class Command:
                 self.code = 130 if self.stop.signal or isinstance(failure, KeyboardInterrupt) else 1
                 self.phase = "completion"
                 self.reason = "interrupted" if self.code == 130 else "mandatory evidence unavailable or changed"
-            self.warning("Check retained command records before cleanup.\n")
+            self.warning("Check retained command records before cleanup. Start a new run after input changes.\n")
         self.display()
         return True
