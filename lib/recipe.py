@@ -61,12 +61,16 @@ def structure(value, kind, location, tables, enums, origins=None):
         if kind == "expect":
             check(value, "empty expectation")
         allowed = tables[kind]
+        for key in value:
+            if key.endswith("!") or (key not in allowed and key + "!" not in allowed):
+                field = key if re.fullmatch(r"[A-Za-z0-9_-]{1,32}", key) else ascii(key[:32])
+                suffix = "..." if len(key) > 32 else ""
+                raise ValueError(f"{location}.{field}{suffix}: unknown field")
         for key in allowed:
             if key.endswith("!"):
                 check(key[:-1] in value, f"missing {key[:-1]}")
         for key, item in value.items():
             sub = allowed.get(key) or allowed.get(key + "!")
-            check(sub is not None and not key.endswith("!"), "unknown field")
             if key.startswith("append_"):
                 check(key[7:] not in value, f"{key} conflicts with replacement")
             structure(item, sub, f"{location}.{key}", tables, enums, origins)

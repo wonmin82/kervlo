@@ -389,3 +389,25 @@ for module in ("planner", "recipe"):
 print(f"N03: editor schema, {len(catalog)} recipes, {len(contracts)} contracts, {len(examples)} examples, {len(controls)} negative controls")
 
 includes("planner", "artifacts", 'artifact_contract(node.recipe.name, node.recipe.declaration, node.platform["os"], node.platform["arch"], node.recipe.profile == "llvm-bootstrap")')
+
+# Issue #25 R05 and R06. Check the private inventory and diagnostic operands.
+check(literal("planner", "PRIVATE_OUTPUTS")["gettext"] == ("bin/gettext", "bin/ngettext"),
+      "#25 R05: missing private translation tool")
+includes("planner", "artifact_contract", "required.extend(PRIVATE_OUTPUTS.get(name, ()))")
+includes("audit", "artifacts", 'contract["required"] + contract["optional"]',
+         "checked(target, stat.S_ISREG)", 'relative.startswith("bin/") and not relative.endswith(".cfg")',
+         "info.st_mode & 0o100 and os.access(path, os.X_OK)")
+includes("recipe", "structure", 'structure(item, kind[:-2], f"{location}[{i}]", tables, enums)',
+         'structure(item, sub, f"{location}.{key}", tables, enums, origins)')
+unknown = ast.parse('''
+for key in value:
+    if key.endswith("!") or (key not in allowed and key + "!" not in allowed):
+        field = key if re.fullmatch(r"[A-Za-z0-9_-]{1,32}", key) else ascii(key[:32])
+        suffix = "..." if len(key) > 32 else ""
+        raise ValueError(f"{location}.{field}{suffix}: unknown field")
+''').body[0]
+validator, = (node for node in tree("recipe").body if isinstance(node, ast.FunctionDef) and node.name == "structure")
+loops = [node for node in ast.walk(validator) if isinstance(node, ast.For)]
+check(any(ast.dump(node) == ast.dump(unknown) and node.lineno < required.lineno
+          for node in loops for required in loops if ast.unparse(required.iter) == "allowed"),
+      "#25 R06: report a bounded escaped key before checking missing fields")

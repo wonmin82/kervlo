@@ -226,7 +226,7 @@ def as_dict(value):
 
 # Logical installation paths. No lookup or claim of their current presence.
 PRIVATE_OUTPUTS = {
-    "gettext": ("bin/gettext",), "lua": ("bin/lua", "lib/liblua.a"),
+    "gettext": ("bin/gettext", "bin/ngettext"), "lua": ("bin/lua", "lib/liblua.a"),
     "meson": ("bin/meson", "share/meson/meson.py"), "pkgconf": ("bin/pkgconf",),
     "libcurl": ("bin/curl-config",), "ncurses": ("lib/libncursesw.a",),
     "openssl": ("lib/libssl.a", "lib/libcrypto.a"), "zlib": ("lib/libz.a",),
