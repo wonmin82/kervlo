@@ -5,7 +5,8 @@ import math
 from pathlib import Path
 import re
 
-from store import ID, VERSION, identity_hash, matches, require
+from source import https, valid_input_path
+from store import ID, VERSION, build_provenance, identity_hash, matches, require
 from test_contracts import CONTRACTS, FIXTURES
 
 
@@ -45,6 +46,48 @@ def check_counts(actual, expected, location):
         require(integer(actual[key], count), f"{location}.{key}: inconsistent count")
 
 
+def install_flags(options):
+    flags = []
+    for key, flag in (("jobs", "--jobs"), ("link_jobs", "--link-jobs")):
+        value = options[key]
+        if value is not None:
+            require(type(value) is int and 1 <= value <= 1024, "Invalid job option")
+            flags.extend((flag, str(value)))
+    require(type(options["diagnostics"]) is bool, "Invalid diagnostics option")
+    if options["diagnostics"]:
+        flags.append("--diagnostics")
+    return flags
+
+
+def check_installation(run, row, name):
+    """Check recorded paths lexically, even when the original checkout is gone."""
+    provenance = row["installed_provenance"]
+    build = row["build"]
+    require(isinstance(build, list) and len(build) == 3 and build[:2] == [name, row["version"]]
+            and matches(VERSION, row["version"]) and matches(ID, build[2])
+            and isinstance(provenance, dict) and provenance["build_id"] == build[2], "Invalid build reference")
+    build_provenance({key: value for key, value in provenance.items() if key != "build_id"})
+    python, entry = run["python"], run["entrypoint"]
+    require(isinstance(python, str) and Path(python).is_absolute() and "\0" not in python
+            and isinstance(entry, str) and Path(entry).anchor == "/" and str(Path(entry)) == entry
+            and "\0" not in entry and ".." not in Path(entry).parts and Path(entry).parts[-2:] == ("lib", "kervlo.py"),
+            "Invalid recorded command paths")
+    flags = install_flags(run["options"])
+    require(row["command"] == [python, "-E", "-s", "-S", "-B", entry, "install", name, *flags]
+            and row["log"] == f"logs/{name}.log", "Inconsistent installation command or log")
+
+
+def check_tool_inputs(item, receipt):
+    sources, patches = item["source"], item["patches"]
+    require(isinstance(sources, list) and sources, "Missing tool sources")
+    for source in sources:
+        require(isinstance(source, list) and len(source) == 2 and matches(ID, source[1]), "Invalid tool source")
+        https(source[0], "tool source")
+    require(isinstance(patches, dict) and all(valid_input_path(path) and matches(ID, digest)
+                                              for path, digest in patches.items()), "Invalid tool patches")
+    require(receipt["tool_inputs_digest"] == identity_hash([sources, patches]), "Tool inputs differ from receipt")
+
+
 def installations(run, report, packages):
     require(isinstance(run["planned_builds"], list) and isinstance(report["results"], list),
             "Expected planned_builds and results arrays")
@@ -64,6 +107,8 @@ def installations(run, report, packages):
     for row in report["results"]:
         name = row["package"]
         require(name in versions and name not in builds, "results.package: unexpected or duplicate installation")
+        if run["tests"]["schema"] == 2:
+            check_installation(run, row, name)
         for key, value in (("version", versions[name]), ("completion", "normal_exit"), ("status", "PASS"),
                            ("receipt_status", "PASS")):
             require(row[key] == value, f"results.{name}.{key}: inconsistent installation")
@@ -141,7 +186,7 @@ def matches_planning(run, label, denial):
     return identity_hash(denial) == identity_hash(expected)
 
 
-def terminal_results(run, plan, tests, planned, helpers, builds, local, excluded):
+def terminal_results(run, plan, tests, planned, helpers, builds, receipts, local, excluded):
     run_id = run["run_id"]
     require(isinstance(tests["cases"], list) and isinstance(tests["tools"], list)
             and isinstance(tests["auxiliary_installs"], dict)
@@ -153,9 +198,10 @@ def terminal_results(run, plan, tests, planned, helpers, builds, local, excluded
         require(name in helpers and name not in available and item["available"] is True
                 and item["installation"] == builds[name] and item.get("failure") is None, "summary.tests.tools")
         if tests["schema"] == 2:
+            check_tool_inputs(item, receipts[name])
             require(item["reason"] == f"verified {plan['provisioning'][name]} installation"
-                    and isinstance(item["source"], list) and item["source"] and isinstance(item["patches"], dict)
-                    and "interrupted_at" not in item and ("receipt" not in item or item["receipt"] == builds[name]),
+                    and "interrupted_at" not in item and (item["receipt"] == builds[name]
+                    if name in plan["auxiliary"] else "receipt" not in item),
                     "Invalid tool evidence")
         available.add(name)
     require(available == helpers, "Incomplete tool records")
@@ -268,9 +314,11 @@ def verify_plan(run, report):
     allowed = set(CASES) - exclusions(profile)
     excluded = exclusions(profile) if full_request(names) else set()
     if version == 1:
-        require("planning" not in run and "planning" not in report, "Mixed planning evidence")
+        require({"planning", "entrypoint"}.isdisjoint(run) and {"planning", "entrypoint"}.isdisjoint(report),
+                "Mixed planning evidence")
     if version == 2:
         check_planning(run, report)
+        require(run["entrypoint"] == report["entrypoint"], "Inconsistent entry point")
         require(tests["run_fingerprint"] == identity_hash(run), "Run identity mismatch")
         started = datetime.fromisoformat(run["started_at"])
         require(started.tzinfo is not None and 0 < started.timestamp() < plan["expires"],
@@ -299,8 +347,11 @@ def verify_evidence(run, report, scope):
     require(list(builds) == [row["package"] for row in run["planned_builds"]]
             and plan["targets"] == [name for name in builds if name in targets],
             "Installation or target order changed")
+    receipts = {row["package"]: row for row in report["results"]}
     for name in plan["auxiliary"]:
         row = tests["auxiliary_installs"][name]
+        check_installation(run, row, name)
+        receipts[name] = row
         # The auxiliary store has its own HOME beneath the same run.
         build = row["build"]
         root = Path(next(iter(builds.values()))["prefix"]).parents[5]
@@ -317,7 +368,7 @@ def verify_evidence(run, report, scope):
         builds[name] = dict(build_id=build[2], version=row["version"], prefix=row["prefix"])
     require(report["runner_error"] is None and tests["runner_error"] is None and tests["runner_errors"] == []
             and report["interruption"] is None, "Runner error or interruption")
-    passed, omitted = terminal_results(run, plan, tests, planned, helpers, builds, local, excluded)
+    passed, omitted = terminal_results(run, plan, tests, planned, helpers, builds, receipts, local, excluded)
     check_audits(tests, len(packages), len((targets | helpers) & packages), planned, passed)
     require(tests["success"] is (not omitted) and integer(tests["passed"], len(passed))
             and integer(tests["planned"], len(planned)), "Unexpected aggregate result")

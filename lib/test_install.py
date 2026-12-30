@@ -284,4 +284,7 @@ def receipt(stream, home, result, package, request):
             require(entry["identity"]["engine"] == request.inputs["engine"], "wrong child engine")
         fields = dict(cleanup_confirmed=True, build=build, prefix=str(store.prefix(build)),
                       new_builds=count, completed_builds=count)
+        if request is not None and request.tests.level == "acceptance" and build[0] in request.tests.tools:
+            identity = entry["identity"]
+            fields["tool_inputs_digest"] = identity_hash([identity["source"], identity["patches"]])
         return fields, {"build_id": build[2], **entry["provenance"]}

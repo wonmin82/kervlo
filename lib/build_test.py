@@ -19,7 +19,7 @@ from build_diagnostics import FD_KEY, diagnostic_result, exclusive_file, file_in
 from host_tools import SYSTEM_PATH
 from source import AUDIT_METER, audit_checkpoint
 from test_install import CHANNEL, compare_inputs, delivery, failed_counts, read_installation, receipt, snapshot
-from test_verdicts import verify_evidence, verdicts, verify_plan
+from test_verdicts import install_flags, verdicts, verify_evidence, verify_plan
 from test_runner import describe, remember_failure, run_tests
 from store import (GENERATION, MARKER, cache_snapshot, directory, identity_hash, lookup, observed_entry,
                    opened_directory, require, same_directory, store_snapshot)
@@ -693,12 +693,7 @@ def run_build_test(root, home, host, args, overrides, recipes, plan, excluded, h
         else:
             compare_inputs(root, inputs)
 
-    flags = []
-    for key, value in (("--jobs", args.jobs), ("--link-jobs", args.link_jobs)):
-        if value is not None:
-            flags.extend((key, str(value)))
-    if args.diagnostics:
-        flags.append("--diagnostics")
+    flags = install_flags(options)
     results = [{**item, "status": "NOT_RUN", "child_started": False,
                 "diagnostics": diagnostics_status("not_applicable")} for item in planned_builds]
     results.extend({**item, "version": excluded[item["package"]]["version"],
@@ -729,6 +724,7 @@ def run_build_test(root, home, host, args, overrides, recipes, plan, excluded, h
                 initial["tests"] = selection
                 if request.tests.level == "acceptance":
                     # Both readings use the policy clock, including its monotonic floor.
+                    initial["entrypoint"] = str(root / "lib/kervlo.py")
                     start = request.policy.now()
                     initial["planning"] = dict(checked=request.policy.permissions.planned_at, start=start)
                     initial["started_at"] = datetime.datetime.fromtimestamp(
