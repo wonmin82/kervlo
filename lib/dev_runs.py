@@ -10,8 +10,8 @@ import secrets
 import stat
 import sys
 
-from build_diagnostics import child_directory, exclusive_file, regular_file
-from dev_records import inode, record, safe, validate_result, wire, write_record
+from build_diagnostics import CONFIG_FILES, MAX_DEPTH, child_directory, exclusive_file, regular_file
+from dev_records import inode, publish_once, record, safe, validate_result, wire, write_record
 from local_report import read_json
 from removal import cleanup_plan, retained
 from store import (GENERATION, MARKER, UID, Store, directory, identity_hash, lookup, opened_directory,
@@ -101,14 +101,14 @@ class Pair:
                     stamp = os.stat(ROLE, dir_fd=fd, follow_symlinks=False)
                     seal = inode(stamp) + [stamp.st_ctime_ns]
                     require(self.seals.setdefault(role, seal) == seal, "role marker replaced")
-                    require(record(fd, ROLE) == dict(self.marker, role=role)
+                    require(wire(record(fd, ROLE)) == wire(dict(self.marker, role=role))
                             and inode(os.fstat(fd)) == self.marker[role], "run identity changed")
 
     def inspect(self):
         if lookup(self.logs):
             self.fd = self.hold(self.logs, self.parents[self.logs.parent])
             self.marker = record(self.fd, ROLE)
-            require(self.marker["role"] == "logs" and self.marker["schema"] == 1
+            require(self.marker["role"] == "logs" and type(self.marker["schema"]) is int and self.marker["schema"] == 1
                     and self.marker["run_id"] == self.logs.name and self.marker["kind"] in ("build", "verify")
                     and re.fullmatch("[0-9a-f]{32}", self.marker["generation"]), "invalid log marker")
         if lookup(self.environment):
@@ -289,19 +289,48 @@ def inventory(fd, *, logs=False):
     return entries
 
 
-def check_scope(pair, fd, entries, logs):
-    files = {ROLE, "run.json", "summary.json", "summary.txt", "results.jsonl", "logs", "tests", "diagnostics",
-             "verify.log", "verify.json", "complete.json", "clean.json"}
-    if pair.legacy:
-        files -= {ROLE, "verify.log", "verify.json", "complete.json", "clean.json"}
+def check_scope(pair, fd, entries, logs, *, retry=False):
+    """Derive removable names from the producer and independently bound originals."""
     root = pair.logs if logs else pair.environment
-    allowed = files if logs or pair.legacy else {ROLE, "tests", "home"}
-    if pair.legacy:
-        allowed.add("home")
-    run = record(fd if pair.legacy else pair.fd, "run.json")
-    summary = record(fd if pair.legacy else pair.fd, "summary.json")
+    evidence = pair.env_fd if pair.legacy else pair.fd
+    files = set() if pair.legacy else {ROLE}
+    directories = set()
+    if not logs:
+        directories.add("home")
+    if logs or pair.legacy:
+        directories.add("logs")
+        if not pair.legacy:
+            files.add("complete.json")
+            if pair.marker["kind"] == "verify":
+                files.update(("verify.log", "verify.json"))
+            if pair.cleaned():
+                files.add("clean.json")
+
+    if retry and (logs or pair.legacy) and set(os.listdir(evidence)) <= {"run.json", ROLE}:
+        # Only the final identity files may survive deletion of the summary.
+        require(set(os.listdir(fd)) <= ({"run.json"} if pair.legacy else {"run.json", ROLE}),
+                "unproven removal tail")
+        return
+    complete = None
+    if not pair.legacy and lookup(pair.logs / "complete.json"):
+        complete = record(pair.fd, "complete.json")
+        if not retry or not complete["originals"]:
+            originals = validate_result(pair.fd, pair.marker, complete)
+            if not originals:
+                require(complete["engine"]["status"] == "NOT_RUN" and complete["code"] in (1, 130)
+                        and not complete["created"] and (pair.env_fd is not None or retry or pair.cleaned())
+                        and (pair.env_fd is None or (set(os.listdir(pair.env_fd)) <= {ROLE, "home"}
+                             and (retry and not lookup(pair.environment / "home") or
+                                  empty_child(pair.env_fd, "home"))))
+                        and set(os.listdir(pair.fd)) <= files_for_early(pair)
+                        and empty_child(pair.fd, "logs"), "unproven early failure")
+                return
+    run = record(evidence, "run.json")
+    summary = record(evidence, "summary.json")
     require(run["run_id"] == summary["run_id"] == root.name and summary["status"] in ("PASS", "FAIL", "INTERRUPTED")
-            and run["execution_fingerprint"] == summary["execution_fingerprint"], "unproven run ownership")
+            and run["execution_fingerprint"] == summary["execution_fingerprint"]
+            and run["planned_builds"] == summary["planned_builds"]
+            and ("tests" in run) == ("tests" in summary), "unproven run ownership")
     if pair.legacy:
         require("generation" not in summary and "kind" not in summary and run["started_at"] == summary["started_at"]
                 and run["planned_builds"] == summary["planned_builds"] and run["source_fingerprint"] == summary["source_fingerprint"]
@@ -317,13 +346,22 @@ def check_scope(pair, fd, entries, logs):
         require(type(row["child_started"]) is bool and (not row["child_started"] or row.get("cleanup_confirmed") is True),
                 "worker cleanup unconfirmed")
     require(all(row.get("cleanup") is True for row in tests.get("cases", [])), "case cleanup unconfirmed")
-    for name in auxiliary:
-        require(re.fullmatch("[a-z][a-z0-9-]*", name), "invalid auxiliary name")
-        allowed.add("auxiliary-" + name)
-    require(set(os.listdir(fd)) <= allowed, "unmanaged run content")
-    for name in ("home", "tests", "logs", "diagnostics", *("auxiliary-" + n for n in auxiliary)):
-        if name in entries:
-            require(entries[name][2] == stat.S_IFDIR, "unexpected run entry type")
+    plan = run.get("tests", {})
+    require(set(auxiliary) <= set(plan.get("auxiliary", [])) & set(plan.get("tools", [])), "unexpected auxiliary")
+    if tests:
+        require(tests["level"] == plan["level"] and tests["level"] in ("functional", "acceptance"),
+                "unexpected test level")
+        directories.add("tests")
+    for name, row in auxiliary.items():
+        require(re.fullmatch("[a-z][a-z0-9-]*", name) and row["package"] == name, "invalid auxiliary name")
+        prefix = "auxiliary-" + name
+        directories.add(prefix)
+        if not logs:
+            directories.add(prefix + "/home")
+        if logs or pair.legacy:
+            directories.add(prefix + "/logs")
+            if row.get("log") == "logs/" + name + ".log":
+                files.update((prefix + "/results.jsonl", prefix + "/" + row["log"]))
     if not logs:
         for row in summary["results"]:
             if row.get("prefix"):
@@ -336,44 +374,103 @@ def check_scope(pair, fd, entries, logs):
         if pair.legacy:
             require(any(row.get("prefix") and Path(row["prefix"]).is_relative_to(root / "home/.local/kervlo/packages")
                         for row in summary["results"]), "insufficient legacy provenance")
-        for name in ["home", *("auxiliary-" + n + "/home" for n in auxiliary)]:
-            if name in entries:
-                check_store(root / name, pair.stack)
-        if not pair.legacy:
-            require(not any(p.startswith("tests/") for p in entries), "case workspace remains")
-    for name in auxiliary:
-        prefix = "auxiliary-" + name + "/"
-        children = {p[len(prefix):].split("/")[0] for p in entries if p.startswith(prefix)}
-        require(children <= ({"home", "logs", "results.jsonl"} if pair.legacy else
-                             {"logs", "results.jsonl"} if logs else {"home"}), "unmanaged auxiliary data")
+    homes = ["home", *sorted("auxiliary-" + n + "/home" for n in auxiliary)] if not logs else []
     if logs or pair.legacy:
-        paths = {"logs/" + row["package"] + ".log" for row in summary["results"]}
-        paths.update("tests/" + name for name in run.get("tests", {}).get("targets", []))
-        paths.update("tests/{package}/{id}.log".format(**row) for row in tests.get("cases", []))
-        paths.add("tests/events.jsonl")
-        for name in auxiliary:
-            paths.update("auxiliary-" + name + "/" + p for p in ("logs", "logs/" + name + ".log", "results.jsonl"))
-        paths.add("diagnostics/host.json")
+        files.update(("run.json", "summary.json", "summary.txt", "results.jsonl"))
+        packages = {item["package"] for item in run["planned_builds"]}
+        for row in summary["results"]:
+            name = row["package"]
+            if "log" in row:
+                require(name in packages and row["log"] == "logs/" + name + ".log", "wrong installation log")
+                files.add(row["log"])
+        if tests:
+            directories.update("tests/" + name for name in plan["targets"])
+            files.add("tests/events.jsonl")
+            planned = {(pkg, key) for pkg, key, *_ in plan["cases"]}
+            for row in tests["cases"]:
+                require((row["package"], row["id"]) in planned, "unplanned case")
+                path = "tests/{package}/{id}.log".format(**row)
+                if row.get("log") == path or (complete and path in complete["created"]):
+                    files.add(path)
+        if complete:
+            files -= {path for path in files if path.endswith((".log", ".jsonl")) and path != "verify.log"
+                      and path not in complete["created"]}
+        if "host_diagnostics" in summary:
+            directories.add("diagnostics")
+            if summary["host_diagnostics"]["path"] == "diagnostics/host.json":
+                files.add("diagnostics/host.json")
         for row in [*summary["results"], *auxiliary.values()]:
             base = "diagnostics/" + row["package"]
-            paths.update((base, base + "/metadata.json"))
-            for relative in row.get("diagnostics", {}).get("collected_files", []):
-                path = Path(base) / relative
-                paths.update(str(p) for p in (path, *path.parents))
-        for path in entries:
-            home_data = path.startswith("home/") or any(path == "auxiliary-" + name + "/home" or
-                        path.startswith("auxiliary-" + name + "/home/") for name in auxiliary)
-            if "/" in path and not (pair.legacy and home_data):
-                require(path in paths, "unmanaged evidence")
+            diagnostics = row.get("diagnostics", {})
+            if row["child_started"] and row["status"] != "PASS" and diagnostics.get("directory") == base:
+                directories.add(base)
+                for relative in diagnostics["collected_files"]:
+                    item = Path(relative)
+                    require(relative in ("metadata.json", "audit.json") or (
+                        2 <= len(item.parts) <= MAX_DEPTH and item.parts[0] == "work"
+                        and ".." not in item.parts and item.name in CONFIG_FILES), "unexpected diagnostic")
+                    path = Path(base) / item
+                    files.add(str(path))
+                    directories.update(str(parent) for parent in path.parents)
+    for path, stamp in entries.items():
+        if any(path.startswith(home + "/") for home in homes):
+            continue
+        require((path in directories and stamp[2] == stat.S_IFDIR)
+                or (path in files and stamp[2] == stat.S_IFREG), "unmanaged run entry or wrong type")
+    for home in homes:
+        if home in entries and not retry:
+            check_store(root / home, pair.stack)
+
+
+def empty_child(fd, name):
+    with child_directory(fd, name, private=True) as child:
+        return not os.listdir(child)
+
+
+def files_for_early(pair):
+    files = {ROLE, "logs", "complete.json"}
+    if pair.marker["kind"] == "verify":
+        files.update(("verify.log", "verify.json"))
+    if pair.cleaned():
+        files.add("clean.json")
+    return files
+
+
+def lock_remainders(pair, entries):
+    """Partial stores may lack their marker. Never initialize or repair them."""
+    homes = [key for key in entries if key == "home" or re.fullmatch("auxiliary-[a-z0-9-]+/home", key)]
+    for home in sorted(homes, key=lambda path: (path != "home", path)):
+        key = home + "/.local/kervlo/state/lock"
+        if key not in entries:
+            # The lock is the last leaf removed. Only empty ancestors can survive.
+            require(all(path in {str(p) for p in Path(key).parents}
+                        for path in entries if path.startswith(home + "/")), "unlocked store remainder")
+            continue
+        parent = pair.env_fd
+        with contextlib.ExitStack() as handles:
+            for part in key.split("/")[:-1]:
+                parent = handles.enter_context(child_directory(parent, part))
+            fd = os.open("lock", os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+            pair.stack.callback(os.close, fd)
+        info = os.fstat(fd)
+        require(stat.S_ISREG(info.st_mode) and stat.S_IMODE(info.st_mode) == 0o600 and info.st_nlink == 1
+                and signature(info) == entries[key], "changed recovery lock")
+        lock(fd, True)
 
 
 def remove_tree(parent, name, expected, entries, checkpoint, legacy=False):
     """Use only enumerated names and re-open every directory relative to a pinned parent."""
     def descend(fd, prefix, only=None):
         def priority(item):
+            if prefix.endswith("home/") and item == ".local":
+                return 6
+            if prefix.endswith("home/.local/kervlo/") and item == "state":
+                return 6
+            if prefix.endswith("home/.local/kervlo/state/") and item == "lock":
+                return 6
             if item == "home" or item.startswith("auxiliary-"):
                 return 0
-            return {"summary.json": 2, "run.json": 3, ROLE: 4}.get(item, 1)
+            return {"complete.json": 2, "summary.json": 3, "run.json": 4, ROLE: 5}.get(item, 1)
         for child in sorted(os.listdir(fd), key=priority):
             if only and only != child:
                 continue
@@ -420,7 +517,7 @@ def removal_plan(pair, operation):
         entries = inventory(fd, logs=logs)
         check_scope(pair, fd, entries, logs)
         scopes[path.parent.name] = dict(root=inode(os.fstat(fd)), entries=entries)
-    return dict(schema=1, operation=operation, run_id=pair.logs.name, marker=pair.marker,
+    return dict(schema=2, operation=operation, run_id=pair.logs.name, marker=pair.marker, binding=identity_hash([operation, pair.marker, scopes]),
                 legacy=pair.legacy, scopes=scopes, phase="environment")
 
 
@@ -440,19 +537,24 @@ def persist(pair, plan):
         os.fsync(stream.fileno())
     require(read_json(temp, 512 << 20, "removal plan", fd=parent) == plan, "invalid removal plan")
     if plan["phase"] == "environment":
-        os.link(temp, pair.recovery.name, src_dir_fd=parent, dst_dir_fd=parent, follow_symlinks=False)
-        os.unlink(temp, dir_fd=parent)
+        publish_once(parent, temp, pair.recovery.name)
     else:
         os.replace(temp, pair.recovery.name, src_dir_fd=parent, dst_dir_fd=parent)
     require(read_plan(pair) == plan, "recovery record changed")
 
 
 def recheck(pair, plan, *, partial=True):
-    require(plan["schema"] == 1 and plan["phase"] in ("environment", "logs")
+    require(type(plan["schema"]) is int and plan["schema"] == 2
+            and plan["binding"] == identity_hash([plan["operation"], pair.marker, plan["scopes"]])
+            and plan["phase"] in ("environment", "logs")
             and plan["operation"] in ("clean", "purge"), "invalid removal phase")
-    require(plan["run_id"] == pair.logs.name and plan["marker"] == pair.marker and plan["legacy"] == pair.legacy,
+    require(plan["run_id"] == pair.logs.name and wire(plan["marker"]) == wire(pair.marker) and plan["legacy"] is pair.legacy,
             "wrong removal identity")
     pair.validate()
+    require(plan["phase"] == "environment" or (pair.env_fd is None and not pair.legacy and plan["operation"] == "purge"),
+            "contradictory recovery phase")
+    require(plan["scopes"].keys() <= {RUNS, LOGS} and (pair.env_fd is not None or pair.legacy or
+            RUNS in plan["scopes"] or pair.cleaned() or plan["phase"] == "logs"), "unknown recovery scope")
     require((LOGS in plan["scopes"]) == (not pair.legacy and plan["operation"] == "purge")
             and (pair.env_fd is None or RUNS in plan["scopes"]),
             "incomplete removal scope")
@@ -467,8 +569,28 @@ def recheck(pair, plan, *, partial=True):
                     for k, v in current.items()), "unverified removal remainder")
 
 
+def recover(pair, plan, *, acquire):
+    pair.remaining = {}
+    recheck(pair, plan)
+    for path, fd in ((pair.environment, pair.env_fd), (pair.logs, pair.fd)):
+        if fd is None or path.parent.name not in plan["scopes"]:
+            continue
+        entries = inventory(fd, logs=path == pair.logs)
+        pair.remaining[path] = entries
+        if path == pair.environment and acquire:
+            lock_remainders(pair, entries)
+        check_scope(pair, fd, entries, path == pair.logs, retry=True)
+    recheck(pair, plan)
+
+
 def apply(pair, plan, checkpoint, resume=False, verify=None):
+    inventory_names = pair.remaining if resume else {path: plan["scopes"][path.parent.name]["entries"]
+        for path in (pair.environment, pair.logs) if path.parent.name in plan["scopes"]}
     recheck(pair, plan, partial=resume)
+    if resume:
+        for path, entries in inventory_names.items():
+            fd = pair.fd if path == pair.logs else pair.env_fd
+            require(inventory(fd, logs=path == pair.logs) == entries, "remainder changed after approval")
     checkpoint()
     if not resume:
         persist(pair, plan)
@@ -486,6 +608,8 @@ def apply(pair, plan, checkpoint, resume=False, verify=None):
                     write_record(pair.fd, "clean.json", dict(pair.marker, removed=True))
                 require(pair.cleaned(), "cannot prove removal")
                 break
+            pair.anchors.pop(pair.environment, None)
+            recheck(pair, plan, partial=resume)
             plan["phase"] = "logs"
             persist(pair, plan)
         if fd is None:
@@ -493,6 +617,7 @@ def apply(pair, plan, checkpoint, resume=False, verify=None):
         checkpoint()
         scope = plan["scopes"][path.parent.name]
         require(read_plan(pair) == plan and same_directory(path.parent, pair.parents[path.parent]), "scope changed")
+        require(inventory(fd, logs=path == pair.logs) == inventory_names[path], "changed removal selection")
         if verify:
             verify()
         remove_tree(pair.parents[path.parent], path.name, scope["root"], scope["entries"], checkpoint, pair.legacy)
@@ -524,11 +649,12 @@ def manual(pair, args):
     if resume:
         plan = read_plan(pair)
         require(plan["operation"] == args.operation, "resume the original removal operation")
-        recheck(pair, plan)
+        recover(pair, plan, acquire=True)
     else:
         plan = removal_plan(pair, args.operation)
-    print(args.operation, pair.environment, pair.logs if args.operation == "purge" and not pair.legacy else "",
-          flush=True)
+    for path in (pair.environment, pair.logs):
+        if path.parent.name in plan["scopes"]:
+            print(args.operation, safe(path), "remaining" if lookup(path) else "already absent", flush=True)
     if args.dry_run:
         return 0
     if not args.yes:
