@@ -2269,6 +2269,11 @@ sequence("test_probes_transfer", "loopback", "rt.authorize()", "rt.attempt()", "
 sequence("test_probes_transfer", "repo_init", "rt.authorize()", "rt.attempt()", "mirror_directories(mirror)")
 print("Issue #25: Apple server trust, fresh receipts, authorization attempts and auxiliary validation")
 
+terminal = function("test_verdicts", "terminal_results")
+check(contains(terminal, "check_tool_inputs(item, receipts[name])"), "PR #28: missing tool input check")
+check(contains(terminal, 'tests["schema"] == 2 or any("attempted" in row for row in tests["cases"])'),
+      "PR #28: v2 cannot omit all attempts")
+
 # PR #26 R12. Identity with a bool excludes absent keys, null, numbers and strings.
 contract("test_verdicts", "terminal_results", """
 ...
@@ -2692,6 +2697,18 @@ print("Issue #27: static policy partitions and verdict paths,", len(follow_up) -
 
 # PR #28 R01-R05. Exercise the same predicates on isolated AST mutations.
 review_start = len(follow_up)
+contract("test_runner", "dispatch", """
+...
+permissions = policy.permissions
+permissions.journal = journal
+for case in plan.cases:
+    loss = permissions.first.get(case[:2])
+    reason = loss["reason"] if loss and loss["phase"] == "planning" else None
+    journal.emit("authorization", case, phase="planning", policy=policy.identifier,
+                 checked=permissions.planned_at if plan.level == "acceptance" else policy.wall,
+                 granted=not reason, reason=reason, initial=[g.target for g in case[4]])
+...
+""", [('permissions.planned_at if plan.level == "acceptance" else policy.wall', 'policy.wall')])
 contract("test_runner", "__init__", """
 ...
 self.planned_at = policy.now()

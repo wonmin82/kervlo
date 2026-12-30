@@ -687,7 +687,8 @@ def dispatch(journal, plan, policy, installed, primary, verify, install_aux, val
     for case in plan.cases:
         loss = permissions.first.get(case[:2])
         reason = loss["reason"] if loss and loss["phase"] == "planning" else None
-        journal.emit("authorization", case, phase="planning", policy=policy.identifier, checked=policy.wall,
+        journal.emit("authorization", case, phase="planning", policy=policy.identifier,
+                     checked=permissions.planned_at if plan.level == "acceptance" else policy.wall,
                      granted=not reason, reason=reason, initial=[g.target for g in case[4]])
     tools = {}
     if not journal.error and stop.signal is None:
