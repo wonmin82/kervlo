@@ -198,11 +198,12 @@ sequence("kervlo", "arguments", "'--all'", "add_mutually_exclusive_group", "'--f
 sequence("kervlo", "main", "arguments()", "Policy.load()", "host_platform()", "prepare(", "run_build_test(")
 sequence("build_test", "run_build_test", "if request is None:", "snapshot(root, recipes.index, plan)",
          "recipes.index.recheck()", "source_fingerprint = identity_hash(inputs)", "new_run(",
-         "if request is not None:", "request.selection()", "if request is not None:", "tests = extended(")
+         "if request is not None:", "initial['tests'] = selection", "if request is not None:", "tests = extended(")
 sequence("test_install", "prepare", "resolve(", "selected =", "test_plan(", "for name in tests.tools",
          "if name not in primary", "snapshot(", "request.compare(")
 sequence("test_install", "snapshot", "index.source_inputs(nodes)", "engine_digests(root)")
-sequence("build_test", "run_build_test", "execution_digest(", "execution_digest(", "new_run(", "request.selection()",
+sequence("build_test", "run_build_test", "execution_digest(", "request.selection()", "execution_digest(", "new_run(",
+         "initial['tests'] = selection",
          "'run.json'", "'results.jsonl'", "attempt(", "extended(", "finalize_run(")
 sequence("build_test", "extended", "name not in plan", "name not in prepared", "attempt(", "audited(", "audited(",
          "run_tests(")
@@ -604,7 +605,7 @@ controls = [
     ("test_policy", "read_policy", "stat.S_IMODE(expected.st_mode) == 0o600"),
     ("test_policy", "read_policy", "latest.st_ctime_ns == info.st_ctime_ns"),
     ("kervlo_policy", "publish_policy", "os.link(temp, path.name, src_dir_fd=fd, dst_dir_fd=fd, follow_symlinks=False)"),
-    ("kervlo_policy", "case_scopes", "FIXTURES[CASES[label]].scopes"),
+    ("test_verdicts", "case_scopes", "FIXTURES[CASES[label]].scopes"),
     ("kervlo_policy", "local_cases", 'FIXTURES[fixture].probe != "transfer"'),
     ("test_runner", "check", "history.observe(current, phase, now)"),
     ("test_runner", "observe", "self.pending.items()"),
@@ -971,30 +972,30 @@ revision_controls = [
     ("test_install", "feed", "optional_interpreters({script: interpreter}, {'bin': [], 'helpers': []})"),
     ("test_install", "feed", "warn_interpreter(build, script, interpreter)"),
     ("build_test", "install_child", "reply.feed(data, log)"),
-    ("kervlo_policy", "installations", 'integer(report["attempted"], attempted)'),
-    ("kervlo_policy", "installations", 'integer(report["planned"], len(builds) - counts["SKIPPED"])'),
-    ("kervlo_policy", "installations", 'check_counts(report["counts"], counts, "summary.counts")'),
-    ("kervlo_policy", "installations", 'row["child_started"] is True'),
-    ("kervlo_policy", "installations", 'integer(row["exit_code"], 0)'),
-    ("kervlo_policy", "installations", '("completion", "normal_exit")'),
-    ("kervlo_policy", "installations", '("receipt_status", "PASS")'),
-    ("kervlo_policy", "installations", 'row["cleanup_confirmed"] is True'),
-    ("kervlo_policy", "installations", 'row.get("integrity_failed", False) is False'),
-    ("kervlo_policy", "installations", 'row.get("runner_error") is None'),
-    ("kervlo_policy", "installations", "name not in builds"),
-    ("kervlo_policy", "installations", "builds.keys() == packages"),
-    ("kervlo_policy", "installations", "build[:2] == [name, versions[name]]"),
-    ("kervlo_policy", "integer", "type(value) is int"),
-    ("kervlo_policy", "check_counts", "integer(actual[key], count)"),
-    ("kervlo_policy", "report_local", 'run["execution_fingerprint"] == digest'),
-    ("kervlo_policy", "report_local", 'tests["runner_errors"] == []'),
-    ("kervlo_policy", "planned_cases", "grants == expected"),
-    ("kervlo_policy", "terminal_results", 'row["installation"] == builds[row["package"]]'),
-    ("kervlo_policy", "terminal_results", 'row["post_audit"] == "PASS"'),
-    ("kervlo_policy", "terminal_results", 'denial["phase"] == "planning"'),
-    ("kervlo_policy", "terminal_results", 'row["first_denial"] is None'),
-    ("kervlo_policy", "terminal_results", "passed == local and omitted == excluded"),
-    ("kervlo_policy", "check_audits", 'integer(meter["completed"], expected_count)'),
+    ("test_verdicts", "installations", 'integer(report["attempted"], attempted)'),
+    ("test_verdicts", "installations", 'integer(report["planned"], len(builds) - counts["SKIPPED"])'),
+    ("test_verdicts", "installations", 'check_counts(report["counts"], counts, "summary.counts")'),
+    ("test_verdicts", "installations", 'row["child_started"] is True'),
+    ("test_verdicts", "installations", 'integer(row["exit_code"], 0)'),
+    ("test_verdicts", "installations", '("completion", "normal_exit")'),
+    ("test_verdicts", "installations", '("receipt_status", "PASS")'),
+    ("test_verdicts", "installations", 'row["cleanup_confirmed"] is True'),
+    ("test_verdicts", "installations", 'row.get("integrity_failed", False) is False'),
+    ("test_verdicts", "installations", 'row.get("runner_error") is None'),
+    ("test_verdicts", "installations", "name not in builds"),
+    ("test_verdicts", "installations", "builds.keys() == packages"),
+    ("test_verdicts", "installations", "build[:2] == [name, versions[name]]"),
+    ("test_verdicts", "integer", "type(value) is int"),
+    ("test_verdicts", "check_counts", "integer(actual[key], count)"),
+    ("test_verdicts", "verify_plan", 'run["execution_fingerprint"] == digest'),
+    ("test_verdicts", "verify_evidence", 'tests["runner_errors"] == []'),
+    ("test_verdicts", "planned_cases", "grants == expected"),
+    ("test_verdicts", "terminal_results", 'row["installation"] == builds[row["package"]]'),
+    ("test_verdicts", "terminal_results", 'row["post_audit"] == "PASS"'),
+    ("test_verdicts", "terminal_results", 'denial["phase"] == "planning"'),
+    ("test_verdicts", "terminal_results", 'row["first_denial"] is None'),
+    ("test_verdicts", "terminal_results", "passed == local and omitted == excluded"),
+    ("test_verdicts", "check_audits", 'integer(meter["completed"], expected_count)'),
     ("host_tools", "equipment_file", "host_file(path) == path"),
     ("host_tools", "equipment_file", "info.st_uid == os.getuid()"),
     ("host_tools", "equipment_file", "stat.S_IMODE(info.st_mode) == 0o600"),
@@ -1017,17 +1018,17 @@ revision_controls = [
     ("kervlo_policy", "report_local", 'read_json(directory / "run.json", 16 << 20, "run.json")'),
     ("kervlo_policy", "report_local", 'read_json(directory / "summary.json", 16 << 20, "summary.json")'),
     ("kervlo_policy", "report_local", 'tests["success"] is False'),
-    ("kervlo_policy", "report_local", 'report["interruption"] is None'),
-    ("kervlo_policy", "report_local", 'tests["runner_error"] is None'),
-    ("kervlo_policy", "report_local", 'report["runner_error"] is None'),
-    ("kervlo_policy", "terminal_results", 'row["run_id"] == run_id'),
-    ("kervlo_policy", "terminal_results", 'row["cleanup"] is True'),
-    ("kervlo_policy", "terminal_results", 'label not in passed'),
-    ("kervlo_policy", "terminal_results", 'label not in omitted'),
-    ("kervlo_policy", "terminal_results", 'row["fixture"] == fixture'),
-    ("kervlo_policy", "planned_cases", 'type(grant[2]) is bool'),
-    ("kervlo_policy", "planned_cases", 'type(grant[3]) is int'),
-    ("kervlo_policy", "planned_cases", 'planned.keys() == CASES.keys()'),
+    ("test_verdicts", "verify_evidence", 'report["interruption"] is None'),
+    ("test_verdicts", "verify_evidence", 'tests["runner_error"] is None'),
+    ("test_verdicts", "verify_evidence", 'report["runner_error"] is None'),
+    ("test_verdicts", "terminal_results", 'row["run_id"] == run_id'),
+    ("test_verdicts", "terminal_results", 'row["cleanup"] is True'),
+    ("test_verdicts", "terminal_results", 'label not in passed'),
+    ("test_verdicts", "terminal_results", 'label not in omitted'),
+    ("test_verdicts", "terminal_results", 'row["fixture"] == fixture'),
+    ("test_verdicts", "planned_cases", 'type(grant[2]) is bool'),
+    ("test_verdicts", "planned_cases", 'type(grant[3]) is int'),
+    ("test_verdicts", "planned_cases", 'planned.keys() == labels'),
     ("test_install", "child_channel", 'interpreter_warnings(forward=child.warning)'),
     ("test_install", "message", 'self.closed and len(self.pending) <= 4096'),
     ("test_runtime", "_pty", "len(data) > checked_end"),
@@ -1036,8 +1037,10 @@ revision_controls = [
 ]
 controls.extend(revision_controls)
 repeated["host_tools", "equipment_file", "host_file(path) == path"] = 2
-sequence("kervlo_policy", "report_local", "installations(", "planned_cases(", "terminal_results(", "check_audits(",
-         "check_counts(", "LOCAL CHECK COMPLETE")
+sequence("kervlo_policy", "report_local", "verify_plan(", "verify_evidence(", "LOCAL CHECK COMPLETE")
+sequence("test_verdicts", "verify_plan", "planned_cases(")
+sequence("test_verdicts", "verify_evidence", "installations(", "terminal_results(", "check_audits(",
+         "check_counts(", "verdicts(")
 sequence("kervlo_policy", "read_json", "path.lstat()", "stat.S_ISREG(", "os.open(", "os.fstat(", "stream.read(",
          "stamp(path.lstat())", "json.loads(", "object_pairs_hook=unique_pairs", "except (ValueError, RecursionError)")
 sequence("test_install", "feed", "build = ref(build)", "optional_interpreters(", "log.write(", "warn_interpreter(")
@@ -1153,7 +1156,7 @@ def contract(module, method, pattern, changes, *, extra=None):
 
 # Tie the success path to the actual accumulator operands. A saved total
 # cannot replace the observed count, even if both are individually plausible.
-contract("kervlo_policy", "installations", """
+contract("test_verdicts", "installations", """
 ...
 roots = set()
 completed = 0
@@ -1202,12 +1205,12 @@ return builds
     ('completed += row["completed_builds"]', 'completed += 1'),
     ('row["new_builds"] >= 0', 'row["new_builds"] == 1'),
 ])
-contract("kervlo_policy", "check_counts", """
+contract("test_verdicts", "check_counts", """
 require(isinstance(actual, dict) and actual.keys() == expected.keys(), location + ": unexpected fields")
 for key, count in expected.items():
     require(integer(actual[key], count), f"{location}.{key}: inconsistent count")
 """, [('integer(actual[key], count)', 'key == "FAIL" or integer(actual[key], count)')])
-contract("kervlo_policy", "integer", """
+contract("test_verdicts", "integer", """
 return type(value) is int and value == expected
 """, [('type(value) is int', 'isinstance(value, int)')])
 
@@ -1391,7 +1394,8 @@ with contextlib.ExitStack() as stack:
         if request is not None:
             tests = extended(root, home, host, run, run_fd, validate_run, storage, compare, request, results,
                              plan, flags, stop, runner_error, diagnostic_dirs, auxiliary_evidence, journals, audits)
-            initial["tests"] = tests
+            if request.tests.level == "acceptance":
+                tests["run_fingerprint"] = run_fingerprint
             runner_error = runner_error or tests.get("runner_error")
         try:
             validate_run()
@@ -1402,7 +1406,7 @@ with contextlib.ExitStack() as stack:
             else:
                 runner_error = runner_error or str(error)
         return finalize_run(run, run_fd, initial, results, started, runner_error, stop,
-                            validate if runner_error else validate_run)
+                            validate if runner_error else validate_run, tests)
 """, [
     ("runner_error or stop.signal is not None", "stop.signal is not None"),
     ("'primary_receipt'", "'attachment'"),
@@ -2235,9 +2239,9 @@ sequence("test_probes_transfer", "repo_init", "rt.authorize()", "rt.attempt()", 
 print("Issue #25: Apple server trust, fresh receipts, authorization attempts and auxiliary validation")
 
 # PR #26 R12. Identity with a bool excludes absent keys, null, numbers and strings.
-contract("kervlo_policy", "terminal_results", """
+contract("test_verdicts", "terminal_results", """
 ...
-has_attempts = any("attempted" in row for row in tests["cases"])
+has_attempts = tests["schema"] == 2 or any("attempted" in row for row in tests["cases"])
 passed, omitted = set(), set()
 for row in tests["cases"]:
     label = row["package"] + "/" + row["id"]
@@ -2250,11 +2254,12 @@ for row in tests["cases"]:
     else:
         ...
         omitted.add(label)
+...
 require(passed == local and omitted == excluded, "Incomplete terminal results")
 return passed, omitted
 """, [
     ('any("attempted" in row for row in tests["cases"])', 'all("attempted" in row for row in tests["cases"])'),
-    ('has_attempts = any("attempted" in row for row in tests["cases"])', 'has_attempts = False'),
+    ('has_attempts = tests["schema"] == 2 or any("attempted" in row for row in tests["cases"])', 'has_attempts = False'),
     ('row.get("attempted") is (label in local)', 'row.get("attempted") == (label in local)'),
     ('row.get("attempted")', 'row.get("attempted", False)'),
     ('row.get("attempted") is (label in local)', 'True'),

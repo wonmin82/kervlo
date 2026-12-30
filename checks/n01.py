@@ -198,7 +198,7 @@ check(contains(initial, '{"source": source, "names": names, "plan": planned, "ex
                         '"options": options}') and initial.targets[0].id == "inputs"
       and isinstance(extension, ast.If) and expression("tests is not None") == ast.dump(extension.test)
       and not extension.orelse and len(extension.body) == 1
-      and ast.dump(extension.body[0]) == ast.dump(ast.parse('inputs["selection"] = tests.selection()').body[0])
+      and ast.dump(extension.body[0]) == ast.dump(ast.parse('inputs["selection"] = tests').body[0])
       and isinstance(result, ast.Return) and ast.dump(result.value) == expression("identity_hash(inputs)"),
       "ordinary execution must hash just the original five fields")
 check(len(calls(function("build_test.run_build_test"), "execution_digest")[0].args) == 5,
@@ -358,7 +358,10 @@ check(not calls(plan, "sorted") and contains(plan, 'exclusions.append((package, 
       and any(isinstance(n, ast.ListComp) and contains(n.generators[0].iter, "self.cases")
               and contains(n.elt, "(g.scope, g.target, g.granted, g.expires)")
               for n in ast.walk(function("test_contracts.selection")))
-      and contains(digest, "tests.selection()"), "ordered case permissions must reach the extended digest")
+      and len(calls(function("build_test.run_build_test"), "request.selection")) == 1
+      and contains(function("build_test.run_build_test"), "json.loads(json_line(request.selection()))")
+      and ast.unparse(calls(function("build_test.run_build_test"), "execution_digest")[1].args[-1]) == "selection",
+      "ordered case permissions must reach the extended digest")
 print("R15 functional phase, acceptance phase and first-use tool order")
 
 for name in ("guard_write", "structure", "check_root", "generation", "marker"):

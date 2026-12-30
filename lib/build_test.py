@@ -19,6 +19,7 @@ from build_diagnostics import FD_KEY, diagnostic_result, exclusive_file, file_in
 from host_tools import SYSTEM_PATH
 from source import AUDIT_METER, audit_checkpoint
 from test_install import CHANNEL, compare_inputs, delivery, failed_counts, read_installation, receipt, snapshot
+from test_verdicts import verify_evidence, verdicts, verify_plan
 from test_runner import describe, remember_failure, run_tests
 from store import (GENERATION, MARKER, cache_snapshot, directory, identity_hash, lookup, observed_entry,
                    opened_directory, require, same_directory, store_snapshot)
@@ -548,23 +549,43 @@ def attempt(command, env, cwd, run, run_fd, logs_fd, validate, storage, events, 
     return result.get("runner_error")
 
 
-def report_model(initial, results, started, runner_error, signum):
+def report_model(initial, results, started, runner_error, signum, tests):
     counts = {status: sum(result["status"] == status for result in results) for status in STATES}
     interruption = signal.Signals(signum).name if signum is not None else None
     status = "INTERRUPTED" if signum is not None else "FAIL" if runner_error or (
         counts["PASS"] + counts["SKIPPED"] != len(results)
     ) else "PASS"
     reason = runner_error or (f"received signal {interruption}" if interruption else None)
-    if "tests" in initial and not initial["tests"].get("success") and status == "PASS":
-        status = "FAIL"
-        reason = "required test evidence incomplete"
-    return {**initial, "status": status, "reason": reason, "runner_error": runner_error,
-            "interruption": interruption,
-            "finished_at": timestamp(), "duration_seconds": elapsed(started), "counts": counts,
-            "planned": len(results) - counts["SKIPPED"],
-            "attempted": sum(result["child_started"] for result in results),
-            "failed_logs": [result["log"] for result in results if result["status"] == "FAIL"],
-            "results": results}
+    report = {**initial, "status": status, "reason": reason, "runner_error": runner_error,
+              "interruption": interruption, "finished_at": timestamp(), "duration_seconds": elapsed(started),
+              "counts": counts, "planned": len(results) - counts["SKIPPED"],
+              "attempted": sum(result["child_started"] for result in results),
+              "failed_logs": [result["log"] for result in results if result["status"] == "FAIL"],
+              "results": results}
+    if tests is None:
+        return report
+    report["tests"] = dict(tests)
+    if initial["tests"]["level"] == "acceptance":
+        # Use the wire representation for tuples in grants, plans and receipts.
+        # Host diagnostics were collected only after run.json was sealed.
+        run = {key: value for key, value in initial.items() if key != "host_diagnostics"}
+        wire = json.loads(json_line(report))
+        excluded = set()
+        try:
+            scope = verify_plan(run, wire)
+            excluded = scope[2]
+            computed = verify_evidence(run, wire, scope)
+        except (ValueError, TypeError, KeyError, IndexError, AttributeError) as error:
+            if isinstance(error, ValueError):
+                report["tests"]["evidence_error"] = str(error)
+            computed = verdicts(run, tests["passed"], excluded, False)
+        report["tests"].update(computed)
+        success = computed["policy_result"]["status"] == "PASS"
+    else:
+        success = tests.get("success")
+    if not success and status == "PASS":
+        report.update(status="FAIL", reason="required test evidence incomplete")
+    return report
 
 
 def describe_report(report):
@@ -592,13 +613,19 @@ def describe_report(report):
             rows.append(f"  Diagnostics {evidence['status']}{location}{phase}")
     if "tests" in report:
         rows.extend(describe(report["tests"]))
+        if "policy_result" in report["tests"]:
+            if "evidence_error" in report["tests"]:
+                rows.append(f"Evidence: {report['tests']['evidence_error']}")
+            rows.append(f"Installation {report['counts']['PASS']}/{report['planned']}")
+            code = 130 if report["interruption"] else 0 if report["status"] == "PASS" else 1
+            rows.append(f"Result {report['status']} | Exit code {code}")
     return "\n".join(rows) + "\n"
 
 
-def finalize_run(run, run_fd, initial, results, started, runner_error, stop, validate):
+def finalize_run(run, run_fd, initial, results, started, runner_error, stop, validate, tests):
     while True:
         signum = stop.signal
-        report = report_model(initial, results, started, runner_error, signum)
+        report = report_model(initial, results, started, runner_error, signum, tests)
         description = describe_report(report)
         try:
             files = {"summary.json": json_line(report), "summary.txt": description.encode("utf-8", "backslashreplace")}
@@ -610,7 +637,7 @@ def finalize_run(run, run_fd, initial, results, started, runner_error, stop, val
             report_error = f"report publication failed or incomplete in {run}: {error}"
             if runner_error:
                 report_error = f"{runner_error}; {report_error}"
-            failed = report_model(initial, results, started, report_error, stop.signal)
+            failed = report_model(initial, results, started, report_error, stop.signal, tests)
             with contextlib.suppress(OSError):
                 print(describe_report(failed), end="", file=sys.stderr, flush=True)
             return 130 if failed["interruption"] else 1
@@ -636,7 +663,7 @@ def finalize_run(run, run_fd, initial, results, started, runner_error, stop, val
 def execution_digest(source, names, planned, exclusions, options, tests=None):
     inputs = {"source": source, "names": names, "plan": planned, "exclusions": exclusions, "options": options}
     if tests is not None:
-        inputs["selection"] = tests.selection()
+        inputs["selection"] = tests
     return identity_hash(inputs)
 
 
@@ -656,8 +683,9 @@ def run_build_test(root, home, host, args, overrides, recipes, plan, excluded, h
     if request is None:
         execution_fingerprint = execution_digest(source_fingerprint, args.names, planned_builds, exclusions, options)
     else:
+        selection = json.loads(json_line(request.selection()))
         execution_fingerprint = execution_digest(source_fingerprint, args.names, planned_builds, exclusions, options,
-                                                 request)
+                                                 selection)
 
     def compare():
         if request is not None:
@@ -698,7 +726,9 @@ def run_build_test(root, home, host, args, overrides, recipes, plan, excluded, h
                        "requested_names": args.names, "planned_builds": planned_builds, "policy_exclusions": exclusions,
                        "available_bytes": available}
             if request is not None:
-                initial["tests"] = request.selection()
+                initial["tests"] = selection
+                run_fingerprint = identity_hash(initial)
+            tests = None
             env = test_environment(home, run / "home")
             storage = TestStorePaths(run / "home")
             evidence = Evidence(run_fd)
@@ -766,7 +796,8 @@ def run_build_test(root, home, host, args, overrides, recipes, plan, excluded, h
             if request is not None:
                 tests = extended(root, home, host, run, run_fd, validate_run, storage, compare, request, results,
                                  plan, flags, stop, runner_error, diagnostic_dirs, auxiliary_evidence, journals, audits)
-                initial["tests"] = tests
+                if request.tests.level == "acceptance":
+                    tests["run_fingerprint"] = run_fingerprint
                 runner_error = runner_error or tests.get("runner_error")
             try:
                 validate_run()
@@ -777,7 +808,7 @@ def run_build_test(root, home, host, args, overrides, recipes, plan, excluded, h
                 else:
                     runner_error = runner_error or str(error)
             return finalize_run(run, run_fd, initial, results, started, runner_error, stop,
-                                validate if runner_error else validate_run)
+                                validate if runner_error else validate_run, tests)
 
 
 def validation_failure(report, stage, error):
