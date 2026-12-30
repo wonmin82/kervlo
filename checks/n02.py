@@ -170,6 +170,37 @@ except {kind} as error:
           and contains(function(apple, "select_server"), "candidate(developer, sdk) == (provider, chosen, path, walk)")
           and not any(isinstance(n, ast.Try) for n in ast.walk(function(apple, "candidate"))),
           "Apple search integrity")
+    # R13. Directory entries can change the parent times and size. Only
+    # the immediate parent of a missing regular leaf gets that exception.
+    absent = function(apple, "confirm_absence")
+    expected = syntax("""
+for entry, stamp in previous.walk:
+    try:
+        info = entry.lstat()
+    except FileNotFoundError as error:
+        _, _, mode, _, _ = stamp[0]
+        if entry == previous.path and stat.S_ISREG(mode):
+            return
+        raise HostPathError("Apple search component missing", "search component disappeared") from error
+    if entry == previous.path.parent and stat.S_ISDIR(info.st_mode):
+        boundary(trust(info) == stamp[0], "server parent replaced")
+    else:
+        boundary(identity(info) == stamp, "previous search component changed")
+boundary(False, "previous server still present after search miss")
+""")
+    statements = absent.body[1:] if ast.get_docstring(absent) is not None else absent.body
+    check(list(map(structure, statements)) == list(map(structure, expected.body))
+          and structure(function(apple, "trust").body[0]) == structure(syntax(
+              "return info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_gid").body[0])
+          and structure(function(apple, "identity").body[0]) == structure(syntax(
+              "return trust(info), info.st_ctime_ns, info.st_mtime_ns, info.st_size").body[0]),
+          "prior server walk")
+    roots = function(apple, "server_roots")
+    check(contains(roots, "pinned.get(entry) == stamp")
+          and contains(roots, "host_directory(developer, observe=observe)")
+          and contains(roots, "host_directory(sdk, observe=observe)")
+          and contains(roots, "expected is None or anchors == expected")
+          and calls(walker, "observe")[0] < calls(walker, "os.readlink")[0], "pinned developer and SDK")
     ordered(cli, "preflight", "requirements", "select_server", "self.store.prepare_cache")
     check(calls(function(cli, "doctor"), "select_server") and not any(
           calls(function(cli, f), "select_server") or calls(function(cli, f), "self.check_server")
@@ -250,6 +281,10 @@ sources = {key: Path("lib", key + ".py").read_text() for key in
            ("llvm_contract", "llvm_profile", "apple_server", "engine", "adapters", "audit", "gcc_tools", "kervlo", "host_tools")}
 review(sources)
 controls = (
+    ("apple_server", "entry == previous.path and stat.S_ISREG(mode)", "True", "prior server walk"),
+    ("apple_server", "trust(info) == stamp[0]", "identity(info) == stamp", "prior server walk"),
+    ("apple_server", "identity(info) == stamp,", "True,", "prior server walk"),
+    ("apple_server", "pinned.get(entry) == stamp", "True", "pinned developer and SDK"),
     ("host_tools", 'reason = "observed host alias changed"', 'reason = str(error)', "observed host path failure"),
     ("host_tools", 'reason = "host file disappeared after resolution"',
      'reason = "observed host alias changed"', "observed host path failure"),

@@ -421,7 +421,7 @@ sequence("test_probes", "cmake", "answer=42", "lookup(report) is None", "'--no-t
          "'ZIP'", "archive.testzip() is None")
 sequence("test_probes", "check_ctest_report", "evidence_bytes(", "not in data", "ET.fromstring(",
          "suite.tag", "case = suite[0]", "case.tag", "case.findtext(")
-sequence("test_native", "debugger", "process_image(rt.system, pid)", "server_candidate(rt) != selection",
+sequence("test_native", "debugger", "process_image(rt.system, pid)", "server_candidate(rt, selection[1]) != selection",
          "if rt.system == 'Linux':", "child = attach_target(rt, target, pid)", "process_image(rt.system, pid)",
          "process_image(rt.system, child.pid) == target", "process attach --pid", "process_audit_required=True",
          "scope_error", "path == candidate", "stages=stages", "detach not confirmed", "child.returncode == 0")
@@ -2037,6 +2037,20 @@ if second:
     return f"{provider} PrivateFrameworks", *second
 raise MissingServer(f"missing Apple debugserver for {developer} (SDK {sdk})")
 """), "#25 R01: missing server classification")
+
+
+path_error, = (n for n in modules["host_tools"].body if isinstance(n, ast.ClassDef) and n.name == "HostPathError")
+check(suite(nested(path_error, "__init__"), """
+super().__init__(message)
+self.reason = reason
+"""), "R14: keep the safe reason independent of the full error message")
+
+
+def swallow_integrity_error(tree):
+    outer, = (stmt for stmt in tree.body if isinstance(stmt, ast.Try))
+    outer.handlers[0].type = ast.Name(id="ValueError", ctx=ast.Load())
+
+
 contract("test_native", "server_candidate", """
 if rt.system == "Linux":
     return rt.command("lldb-server").resolve(strict=True), None
@@ -2045,13 +2059,25 @@ selected = False
 ...
 try:
     ...
-    provider, chosen, path, walk = candidate(developer, sdk)
+    requested = developer, sdk
+    expected = previous.anchors if previous is not None else None
+    developer, sdk, anchors = server_roots(*requested, expected=expected)
+    stage = "candidate path or link"
+    try:
+        provider, chosen, path, walk = candidate(developer, sdk)
+    except MissingServer:
+        if server_roots(*requested, expected=anchors) != (developer, sdk, anchors):
+            raise Unsafe("Apple developer or SDK changed during search")
+        if previous is not None:
+            confirm_absence(previous)
+        raise
     selected = True
     paths = developer, sdk, chosen, path
     before = tuple(map(file_identity, paths))
     ...
     digest = checked_tool_digest(path, {})
-    if (tuple(map(file_identity, paths)) != before
+    if (server_roots(*requested, expected=anchors) != (developer, sdk, anchors)
+                or tuple(map(file_identity, paths)) != before
                 or candidate(developer, sdk) != (provider, chosen, path, walk)):
         raise Unsafe("Apple debugserver changed during verification")
 except MissingServer as error:
@@ -2065,24 +2091,89 @@ except HostPathError as error:
 except (OSError, ValueError, RuntimeError, Unavailable) as error:
     raise Unsafe(f"Apple debugserver {stage} failed: {type(error).__name__}") from error
 ...
-return path, (provider, paths, before, digest, walk)
-""", [("MissingServer", "ValueError"), ("(provider, paths, before, digest, walk)", "path"),
+return path, AppleServer(developer, sdk, provider, chosen, path, rt.arch, before, digest, walk, anchors)
+""", [swallow_integrity_error, ("previous.anchors", "None"), ("confirm_absence(previous)", "pass"),
+      ("selected", "False"),
+      ('raise Unavailable("Apple debugserver absent") from error', 'raise Unsafe("changed") from error'),
+      ("(provider, chosen, path, walk)", "(provider, chosen, path, ())"),
+      ("AppleServer(developer, sdk, provider, chosen, path, rt.arch, before, digest, walk, anchors)", "path"),
       ("error.reason", "str(error)"), ("error.reason", "type(error).__name__"),
       ('raise Unsafe(f"Apple debugserver {stage}: {error.reason}") from error',
        'raise Unavailable("Apple debugserver absent") from error')])
+contract("apple_server", "server_roots", """
+seen = {}
+if expected is not None:
+    prior_developer, prior_sdk, entries, _, _ = expected
+    boundary((developer, sdk) == (prior_developer, prior_sdk), "developer or SDK selection changed")
+    pinned = dict(entries)
+def observe(entry, info):
+    stamp = trust(info) if stat.S_ISDIR(info.st_mode) else identity(info)
+    if expected is not None:
+        boundary(pinned.get(entry) == stamp, "developer or SDK path changed")
+    boundary(seen.setdefault(entry, stamp) == stamp, "developer or SDK component replaced")
+tools = host_directory(developer, observe=observe)
+platform = host_directory(sdk, observe=observe)
+anchors = developer, sdk, tuple(seen.items()), file_identity(tools), file_identity(platform)
+boundary(expected is None or anchors == expected, "developer or SDK identity changed")
+return tools, platform, anchors
+""", [("identity(info)", "trust(info)"), ("tuple(seen.items())", "()"), ("anchors == expected", "True")])
+server, = (n for n in modules["apple_server"].body if isinstance(n, ast.ClassDef) and n.name == "AppleServer")
+check(structure(server.decorator_list, ast.parse("@dataclass(frozen=True)\nclass Server: pass").body[0].decorator_list)
+      and [n.target.id for n in server.body if isinstance(n, ast.AnnAssign)] ==
+      ["developer", "sdk", "provider", "candidate", "path", "arch", "identity", "sha256", "walk", "anchors"]
+      and all(n.value is None or isinstance(n.value, ast.Tuple) for n in server.body if isinstance(n, ast.AnnAssign))
+      and not any(isinstance(n, ast.FunctionDef) and n.name == "__eq__" for n in server.body),
+      "R13: preserve value comparison of the complete immutable selection")
 debugger = function("test_native", "debugger")
+
+
 def repeats_selection(tree):
-    return len(calls_to(tree, "server_candidate")) == 2 and suite(nested(tree, "begin"), """
+    return len(calls_to(tree, "server_candidate")) == 2 and suite(tree, """
 ...
-if not os.path.samestat(original, target.lstat()) or server_candidate(rt) != selection:
+selection = server_candidate(rt)
+candidate = selection[0]
+...
+if attach:
+    actions = [begin, stopped, b"process detach\\n", b"quit\\n"]
+    ...
+else:
+    actions = [b"target create ./debug\\n", b"breakpoint set --name caller\\n", begin, stopped,
+               b"thread step-in\\n", b"frame variable value\\n", b"thread backtrace\\n", b"thread step-over\\n",
+               b"frame variable value\\n", b"continue\\n", b"quit\\n"]
+    ...
+output = rt.pty([lldb, "-x", "--no-use-colors"], env={"TERM": "dumb"},
+                steps=[(prompt, action) for action in actions], stages=stages, abort=abort, attempt_step=begin)
+...
+""") and suite(nested(tree, "begin"), """
+...
+if not os.path.samestat(original, target.lstat()):
     raise Unsafe("debug input changed")
+if server_candidate(rt, selection[1]) != selection:
+    raise Unsafe("debug server selection changed")
 ...
 """)
 
 
 check(repeats_selection(debugger), "#25 R01: repeat and compare the entire selection before launch or attach")
-reject(debugger, repeats_selection, lambda t: substitute(t, "server_candidate(rt) != selection", "False"),
+reject(debugger, repeats_selection, lambda t: substitute(t, "server_candidate(rt, selection[1]) != selection", "False"),
        "R08: missing second selection")
+reject(debugger, repeats_selection, lambda t: substitute(t, "server_candidate(rt, selection[1])", "server_candidate(rt)"),
+       "R13: previous selection not passed to the second lookup")
+reject(debugger, repeats_selection, lambda t: substitute(t, "server_candidate(rt, selection[1]) != selection",
+                                                         "server_candidate(rt, selection[1])[0] != candidate"),
+       "R13: second lookup compared only paths")
+abort_handler, = (node for node in ast.walk(function("test_runtime", "_pty"))
+                  if isinstance(node, ast.FunctionDef) and node.name == "on_abort")
+check(suite(abort_handler, """
+if error is not None:
+    try:
+        abort_terminal(child, master, data, abort)
+    except (Exception, KeyboardInterrupt) as failure:
+        if isinstance(error, Unsafe):
+            self.launch_failures.append("terminal abort failed")
+        else:
+            raise Unsafe("terminal abort failed") from failure
+"""), "R13: preserve the first integrity error if PTY cleanup also fails")
 contract("apple_server", "candidate_path", """
 ...
 for part in relative.parts:

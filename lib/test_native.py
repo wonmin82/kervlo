@@ -491,11 +491,11 @@ def runtimes(rt):
             rt.record(archive=archive, extracted=True)
 
 
-def server_candidate(rt):
+def server_candidate(rt, previous=None):
     if rt.system == "Linux":
         return rt.command("lldb-server").resolve(strict=True), None
-    from apple_server import MissingServer, candidate, file_identity
-    from host_tools import HostPathError, checked_tool_digest, host_directory
+    from apple_server import AppleServer, MissingServer, candidate, confirm_absence, file_identity, server_roots
+    from host_tools import HostPathError, checked_tool_digest
 
     selected = False
     stage = "developer and SDK selection"
@@ -504,9 +504,18 @@ def server_candidate(rt):
         developer = Path(rt.run([rt.host("xcode-select"), "-p"], setup=True).stdout.strip().decode())
         if str(sdk) != rt.identity["host"]["sdk"]:
             raise Unsafe("changed Apple SDK")
-        developer, sdk = host_directory(developer), host_directory(sdk)
+        requested = developer, sdk
+        expected = previous.anchors if previous is not None else None
+        developer, sdk, anchors = server_roots(*requested, expected=expected)
         stage = "candidate path or link"
-        provider, chosen, path, walk = candidate(developer, sdk)
+        try:
+            provider, chosen, path, walk = candidate(developer, sdk)
+        except MissingServer:
+            if server_roots(*requested, expected=anchors) != (developer, sdk, anchors):
+                raise Unsafe("Apple developer or SDK changed during search")
+            if previous is not None:
+                confirm_absence(previous)
+            raise
         selected = True
         paths = developer, sdk, chosen, path
         before = tuple(map(file_identity, paths))
@@ -518,7 +527,8 @@ def server_candidate(rt):
               "wrong Apple server architecture")
         stage = "file identity"
         digest = checked_tool_digest(path, {})
-        if (tuple(map(file_identity, paths)) != before
+        if (server_roots(*requested, expected=anchors) != (developer, sdk, anchors)
+                or tuple(map(file_identity, paths)) != before
                 or candidate(developer, sdk) != (provider, chosen, path, walk)):
             raise Unsafe("Apple debugserver changed during verification")
     except MissingServer as error:
@@ -532,7 +542,7 @@ def server_candidate(rt):
     except (OSError, ValueError, RuntimeError, Unavailable) as error:
         raise Unsafe(f"Apple debugserver {stage} failed: {type(error).__name__}") from error
     rt.record(provider=provider, apple_signature=True, server_sha256=digest)
-    return path, (provider, paths, before, digest, walk)
+    return path, AppleServer(developer, sdk, provider, chosen, path, rt.arch, before, digest, walk, anchors)
 
 
 def process_image(system, pid):
@@ -623,8 +633,10 @@ def debugger(rt):
     def begin(pid, transcript):
         nonlocal child
         check(process_image(rt.system, pid) == lldb.resolve(strict=True), "wrong active debugger")
-        if not os.path.samestat(original, target.lstat()) or server_candidate(rt) != selection:
+        if not os.path.samestat(original, target.lstat()):
             raise Unsafe("debug input changed")
+        if server_candidate(rt, selection[1]) != selection:
+            raise Unsafe("debug server selection changed")
         if attach:
             if rt.system == "Linux":
                 child = attach_target(rt, target, pid)

@@ -806,7 +806,11 @@ class Runtime:
                         try:
                             abort_terminal(child, master, data, abort)
                         except (Exception, KeyboardInterrupt) as failure:
-                            raise Unsafe("terminal abort failed") from failure
+                            if isinstance(error, Unsafe):
+                                # Keep the integrity error primary and report cleanup separately.
+                                self.launch_failures.append("terminal abort failed")
+                            else:
+                                raise Unsafe("terminal abort failed") from failure
                 stack.push(on_abort)
             selector.register(master, selectors.EVENT_READ)
             while selector.get_map() or waiting(child):

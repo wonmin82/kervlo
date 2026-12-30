@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+import stat
 import subprocess
 
 from host_tools import HostPathError, checked_tool_digest, host_directory, host_file, probe
@@ -19,6 +20,8 @@ class AppleServer:
     arch: str
     identity: tuple
     sha256: str
+    walk: tuple
+    anchors: tuple = ()
 
     def report(self):
         return (f"{datetime.now(timezone.utc).isoformat()} Apple debugserver ({self.provider}) {self.candidate} -> {self.path} | {self.arch} | "
@@ -114,8 +117,54 @@ def file_identity(path):
     return identity(path.lstat())
 
 
+def trust(info):
+    return info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_gid
+
+
 def identity(info):
-    return info.st_dev, info.st_ino, info.st_ctime_ns, info.st_mtime_ns, info.st_size
+    return trust(info), info.st_ctime_ns, info.st_mtime_ns, info.st_size
+
+
+def server_roots(developer, sdk, *, expected=None):
+    """Pin the selected directories and aliases, including the SDK link chain."""
+    seen = {}
+    if expected is not None:
+        prior_developer, prior_sdk, entries, _, _ = expected
+        boundary((developer, sdk) == (prior_developer, prior_sdk), "developer or SDK selection changed")
+        pinned = dict(entries)
+
+    def observe(entry, info):
+        # Unrelated changes to siblings above the tools do not replace an ancestor.
+        stamp = trust(info) if stat.S_ISDIR(info.st_mode) else identity(info)
+        if expected is not None:
+            boundary(pinned.get(entry) == stamp, "developer or SDK path changed")
+        boundary(seen.setdefault(entry, stamp) == stamp, "developer or SDK component replaced")
+
+    tools = host_directory(developer, observe=observe)
+    platform = host_directory(sdk, observe=observe)
+    anchors = developer, sdk, tuple(seen.items()), file_identity(tools), file_identity(platform)
+    boundary(expected is None or anchors == expected, "developer or SDK identity changed")
+    return tools, platform, anchors
+
+
+def confirm_absence(previous):
+    """Only unlinking the regular leaf can explain a trusted second miss."""
+    # The walk records physical entries in resolution order. Check each
+    # ancestor before inspecting children, never resolving a saved alias.
+    for entry, stamp in previous.walk:
+        try:
+            info = entry.lstat()
+        except FileNotFoundError as error:
+            _, _, mode, _, _ = stamp[0]
+            if entry == previous.path and stat.S_ISREG(mode):
+                return
+            raise HostPathError("Apple search component missing", "search component disappeared") from error
+        if entry == previous.path.parent and stat.S_ISDIR(info.st_mode):
+            # Removing a child can change the directory times and size.
+            boundary(trust(info) == stamp[0], "server parent replaced")
+        else:
+            boundary(identity(info) == stamp, "previous search component changed")
+    boundary(False, "previous server still present after search miss")
 
 
 def select_server(native):
@@ -134,6 +183,6 @@ def select_server(native):
         require(selection(native) == (developer, sdk) and candidate(developer, sdk) == (provider, chosen, path, walk)
                 and tuple(map(file_identity, (developer, sdk, chosen, path))) == before,
                 f"Apple tools or debugserver changed during preflight: {chosen}")
-        return AppleServer(developer, sdk, provider, chosen, path, arch, (before, walk), checksum)
+        return AppleServer(developer, sdk, provider, chosen, path, arch, before, checksum, walk)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         raise ValueError(f"{datetime.now(timezone.utc).isoformat()} Apple debugserver unavailable: {error}") from error
