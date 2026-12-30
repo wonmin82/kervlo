@@ -21,6 +21,31 @@ import tarfile
 import time
 from pathlib import Path
 
+# Record the exact bytes compiled for developer runs, even with stale bytecode
+# caches. Other commands keep the normal importer.
+LOADED = {}
+if sys.argv[1:3] in (["dev", "build"], ["dev", "verify"]):
+    import hashlib
+    import importlib.machinery as machinery
+
+    class EngineLoader(machinery.SourceFileLoader):
+        def get_code(self, fullname):
+            data = self.get_data(self.path)
+            LOADED["lib/" + Path(self.path).name] = hashlib.sha256(data).hexdigest()
+            return self.source_to_code(data, self.path)
+
+    class EngineFinder:
+        @staticmethod
+        def find_spec(fullname, path, target=None):
+            if path is None:
+                spec = machinery.PathFinder.find_spec(fullname, [str(Path(__file__).parent)])
+                if spec and isinstance(spec.loader, machinery.SourceFileLoader):
+                    spec.loader = EngineLoader(fullname, spec.origin)
+                    return spec
+            return None
+
+    sys.meta_path.insert(sys.meta_path.index(machinery.PathFinder), EngineFinder)
+
 from source import audit_checkpoint
 from apple_server import select_server
 from build_profiles import finish_install
@@ -1798,7 +1823,13 @@ def arguments():
     verify.set_defaults(level="acceptance", names=[])
     verify.add_argument("--progress", choices=["full"])
     verify.add_argument("--clean-on-success", action="store_true")
+    # Only the inherited resource and diagnostic flags accepted unique prefixes.
     for execution in (build, verify):
+        for option in ("--jobs", "--link-jobs", "--diagnostics"):
+            prefixes = [option[:end] for end in range(3, len(option))]
+            options = {"action": "store_true"} if option == "--diagnostics" else {"type": job_count}
+            execution.add_argument(*prefixes, dest=option[2:].replace("-", "_"), default=argparse.SUPPRESS,
+                                   help=argparse.SUPPRESS, **options)
         execution.add_argument("-j", "--jobs", metavar="N", type=job_count)
         execution.add_argument("--link-jobs", metavar="N", type=job_count)
         execution.add_argument("--diagnostics", action="store_true", help="add advisory binary path scans")
@@ -1842,7 +1873,11 @@ def main(stop):
     command = args.command
     if command == "dev" and args.action == "runs":
         return history(mode_safe_home(), args)
-    policy = Policy.load() if command == "dev" and args.level else None
+    if command == "dev":
+        args.engine = engine_digests(ROOT)
+        args.loaded = LOADED
+        require(LOADED and all(args.engine.get(name) == stamp for name, stamp in LOADED.items()),
+                "loaded engine changed, start a new run")
     if command in ("recipe", "plan"):
         write_stdout(offline(ROOT, args).encode("utf-8"))
         return 0
@@ -1863,12 +1898,14 @@ def main(stop):
         args.store_snapshot = store_snapshot(home / ".local", allow_empty=command == "install")
     if command == "dev":
         if args.action == "verify":
-            require(host["os"] == "Linux" and policy.identifier == LOCAL_ID,
+            require(host["os"] == "Linux" and host["arch"] in ("arm64", "x86_64"),
                     "verify requires Linux and the standard local policy")
             with open(os.devnull, "w") as sink, contextlib.redirect_stdout(sink), contextlib.redirect_stderr(sink):
                 require(doctor(host, [], overrides) == 0, "host preflight failed, inspect kervlo doctor")
 
+        policy = Policy.load() if args.level else None
         if policy is not None:
+            require(args.action != "verify" or policy.identifier == LOCAL_ID, "standard local policy required")
             plan, excluded, request = prepare(ROOT, host, args, policy, llvm_extra_target(host), verify_builds)
             return run_engine(ROOT, home, host, args, overrides, None, plan, excluded,
                                   lambda env, checkpoint: developer_host(host, overrides, plan, env, checkpoint,

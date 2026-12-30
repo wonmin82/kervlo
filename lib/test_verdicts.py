@@ -1,5 +1,6 @@
 """Acceptance evidence shared by the live runner and the saved-report reader."""
 
+from dataclasses import asdict
 from datetime import datetime, timezone
 import math
 from pathlib import Path
@@ -21,6 +22,11 @@ LOCAL_EXCLUSIONS = {
     "cmake/https", "libcurl/transfer", "git/https", "git/ssh", "libssh2/sftp",
     "mc/sftp", "repo/client", "wget/tls", "wget/ftp",
 }
+
+
+def registry_identity():
+    fixtures = {label: (name, asdict(FIXTURES[name]), case_scopes(label)) for label, name in CASES.items()}
+    return dict(version=1, digest=identity_hash(fixtures))
 
 
 def exclusions(profile):
@@ -345,6 +351,26 @@ def verify_plan(run, report):
                                 plan=run["planned_builds"], exclusions=run["policy_exclusions"],
                                 options=run["options"], selection=plan))
     require(run["execution_fingerprint"] == digest, "execution_fingerprint: plan mismatch")
+    if version == 1:
+        require({"planning", "entrypoint"}.isdisjoint(run) and {"planning", "entrypoint"}.isdisjoint(report),
+                "Mixed planning evidence")
+    if version == 2:
+        check_planning(run, report)
+        require(run["entrypoint"] == report["entrypoint"], "Inconsistent entry point")
+        require(tests["run_fingerprint"] == identity_hash(run), "Run identity mismatch")
+        started = datetime.fromisoformat(run["started_at"])
+        require(started.tzinfo is not None and 0 < started.timestamp() < plan["expires"],
+                "Policy expired at start")
+    if "generation" in run:
+        require(all(run[key] == report[key] for key in ("kind", "generation", "registry")),
+                "Inconsistent developer run")
+        require(run["registry"] in (registry_identity(), identity_hash(CASES)), "Different case registry")
+    return selection_scope(run)
+
+
+def selection_scope(run):
+    plan = run["tests"]
+    version = plan["schema"]
     require(type(plan["uid"]) is int and plan["uid"] > 0 and matches(ID, plan["equipment_digest"])
             and plan["policy_source"] in ("user", "system"), "run.tests: invalid policy metadata")
     require(type(plan["expires"]) is int and 0 < plan["expires"] < 2**63, "Invalid expiry")
@@ -363,25 +389,12 @@ def verify_plan(run, report):
                 "Invalid Linux profile host")
     allowed = set(CASES) - exclusions(profile)
     denied = labels & exclusions(profile)
-    if version == 1:
-        require({"planning", "entrypoint"}.isdisjoint(run) and {"planning", "entrypoint"}.isdisjoint(report),
-                "Mixed planning evidence")
     if version == 2:
-        check_planning(run, report)
-        require(run["entrypoint"] == report["entrypoint"], "Inconsistent entry point")
-        require(tests["run_fingerprint"] == identity_hash(run), "Run identity mismatch")
-        started = datetime.fromisoformat(run["started_at"])
-        require(started.tzinfo is not None and 0 < started.timestamp() < plan["expires"],
-                "Policy expired at start")
         if known:
             expected = {label: {scope: (target, True, plan["expires"])
                                 for scope, target in case_scopes(label).items()} for label in allowed}
             require(plan["authority_digest"] == identity_hash(expected), "Unexpected policy authority")
         require(plan["denials"].keys() == denied, "Unexpected planning denials")
-    if "generation" in run:
-        require(all(run[key] == report[key] for key in ("kind", "generation", "registry")),
-                "Inconsistent developer run")
-        require(run["registry"] == identity_hash(CASES), "Different case registry")
     planned, helpers = planned_cases(plan, allowed if known else None, labels)
     # A focused denial is valid evidence, but the case remains required.
     excluded = denied if full_request(names) else set()
@@ -462,8 +475,8 @@ def standard_plan(run, packages):
     require(run["requested_names"] == [] and plan["policy"] == LOCAL_ID and plan["schema"] == 2
             and plan["targets"] == list(packages) and set(packages) == PACKAGES
             and not run["policy_exclusions"] and not plan["auxiliary"], "Expected the full local plan")
-    projection = dict(run, tests=dict(schema=2, level="acceptance", run_fingerprint=identity_hash(run)))
-    scope = verify_plan(run, projection)
+    require(plan["level"] == "acceptance" and integer(plan["schema"], 2), "Wrong verification level")
+    scope = selection_scope(run)
     ordered = [name + "/" + case["id"] for level in ("functional", "acceptance")
                for name, package in packages.items() for case in package["tests"] if case["level"] == level]
     require(list(scope.planned) == ordered, "Unexpected case order")

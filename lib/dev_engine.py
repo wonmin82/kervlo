@@ -19,7 +19,7 @@ from build_diagnostics import FD_KEY, diagnostic_result, exclusive_file, file_in
 from dev_records import Command, revision, safe
 from dev_runs import new_run
 from local_report import digest
-from test_verdicts import CASES, standard_plan
+from test_verdicts import registry_identity, standard_plan
 from host_tools import SYSTEM_PATH
 from source import AUDIT_METER, audit_checkpoint
 from test_install import CHANNEL, compare_inputs, delivery, failed_counts, read_installation, receipt, snapshot
@@ -677,12 +677,28 @@ def run_engine(root, home, host, args, overrides, recipes, plan, excluded, host_
                                                  selection)
 
     def compare():
+        require(inputs["engine"] == args.engine and all(args.engine.get(name) == stamp
+                for name, stamp in args.loaded.items()), "engine changed, start a new run")
         if request is not None:
             request.compare(root)
         else:
             compare_inputs(root, inputs)
 
     flags = install_flags(options)
+    if args.action == "verify":
+        standard_plan(dict(tests=selection, host=host, requested_names=args.names, policy_exclusions=exclusions), plan)
+        require(request.policy.now() < selection["expires"], "expired verification plan")
+
+    def authorize():
+        current, now = request.policy.check()
+        if args.action == "verify" and not results[0]["child_started"]:
+            policy = request.policy
+            require(now < selection["expires"] and current.expires == policy.expires
+                    and current.grants == policy.grants and current.equipment == policy.equipment
+                    and {"/".join(key) for key in policy.permissions.blocked} == selection["denials"].keys(),
+                    "standard authorization changed before installation")
+            compare()
+
     results = [{**item, "status": "NOT_RUN", "child_started": False,
                 "diagnostics": diagnostics_status("not_applicable")} for item in planned_builds]
     results.extend({**item, "version": excluded[item["package"]]["version"],
@@ -714,7 +730,7 @@ def run_engine(root, home, host, args, overrides, recipes, plan, excluded, host_
                 initial = {"schema": 1, "run_id": run.name, "started_at": timestamp(), "host": host,
                            "python": sys.executable, "source_fingerprint": source_fingerprint, "source_revision": revision(root),
                            "entrypoint": str(root / "lib/kervlo.py"), "kind": args.action,
-                           "generation": pair.generation, "registry": identity_hash(CASES),
+                           "generation": pair.generation, "registry": registry_identity(),
                            "execution_fingerprint": execution_fingerprint, "options": options,
                            "requested_names": args.names, "planned_builds": planned_builds, "policy_exclusions": exclusions,
                            "available_bytes": available}
@@ -729,7 +745,8 @@ def run_engine(root, home, host, args, overrides, recipes, plan, excluded, host_
                     run_fingerprint = identity_hash(initial)
                 command_state.initial = initial
                 if args.action == "verify":
-                    standard_plan(initial, plan)
+                    verify_plan(initial, dict(initial, tests=dict(schema=2, level="acceptance",
+                                                                 run_fingerprint=run_fingerprint)))
                     command_state.notes.append("Validated the complete ordered local plan")
                     command_state.progress(f"Policy expires {selection['expires']} UTC epoch")
                 tests = None
@@ -790,7 +807,7 @@ def run_engine(root, home, host, args, overrides, recipes, plan, excluded, host_
                                        "install", name, *flags]
                             runner_error = attempt(command, env, cwd, run, run_fd, logs_fd, validate_run, storage, events,
                                                    result, plan[name], stop, compare, diagnostics_fd, diagnostic_warning,
-                                                   evidence, request, request.policy.check if request else None,
+                                                   evidence, request, authorize if request else None,
                                                    audits=audits, receipt_phase="primary_receipt",
                                                    nodes=request.nodes if request else tuple(plan), fingerprint=source_fingerprint)
                             if runner_error or stop.signal is not None:
