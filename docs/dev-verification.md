@@ -24,17 +24,17 @@ The tables refer to [issue #29](https://github.com/wonmin82/kervlo/issues/29). S
 | AD01 | Command.finish and run_engine | N04 | NOT RUN |
 | AD02 | main, doctor, toolchain and Policy | N04 | NOT RUN |
 | AD03 | standard_plan and full_request | N04 | NOT RUN |
-| AD04 | revision, snapshot and execution_digest | N01 | NOT RUN |
-| AD05 | Candidate procedure below | review | NOT RUN |
+| AD04 | EngineLoader, revision, snapshot and execution_digest | N01 | NOT RUN |
+| AD05 | Candidate procedure above | review | NOT RUN |
 | AD06 | policy_bytes and Policy.load | N04 | NOT RUN |
-| AD07 | prepare, standard_plan and verify_plan | N04 | NOT RUN |
+| AD07 | prepare, standard_plan and selection_scope | N04 | NOT RUN |
 | AD08 | main and run_engine | N03/N04 | NOT RUN |
-| AD09 | Command.review and report_local | N04 | NOT RUN |
+| AD09 | Command.review, report_local and read_report | N04 | NOT RUN |
 | AD10 | stage, finish and commit | N04 | NOT RUN |
 | AD11 | Command.display | N04 and layout review | NOT RUN |
 | AD12 | progress and Interruption.console | N01/N04 | NOT RUN |
 | AD13 | display, report_model and describe_report | review | NOT RUN |
-| AD14 | commit and validate_result | N04 | NOT RUN |
+| AD14 | commit, validate_stages and validate_result | N04 | NOT RUN |
 | AD15 | new_run and exclusive_file | N04 | NOT RUN |
 | AD16 | Combined candidate checklist | review | NOT RUN |
 | AD17 | Pair and new_run | N04 | NOT RUN |
@@ -45,7 +45,7 @@ The tables refer to [issue #29](https://github.com/wonmin82/kervlo/issues/29). S
 | AD22 | commit and cleanup | N04 | NOT RUN |
 | AD23 | history and apply | review | NOT RUN |
 | AD24 | local_report and check_installation | N04 | NOT RUN |
-| AD25 | history and show | review | NOT RUN |
+| AD25 | history, show and compatibility | N04 | NOT RUN |
 | AD26 | Pair.inspect and report_local | N04 | NOT RUN |
 | AD27 | arguments and main | N04 | NOT RUN |
 | AD28 | arguments and dependency_order | N03/N04 | NOT RUN |
@@ -54,7 +54,7 @@ The tables refer to [issue #29](https://github.com/wonmin82/kervlo/issues/29). S
 | AD31 | arguments and parser.exit | N04 | NOT RUN |
 | AD32 | Command.cleanup | N04 | NOT RUN |
 | AD33 | arguments, child_channel and FailureDiagnostics | N01/N03/N04 and grep | NOT RUN |
-| AD34 | arguments, job_overrides and install_flags | N04 | NOT RUN |
+| AD34 | arguments, job_overrides and install_flags | N03/N04 | NOT RUN |
 | AD35 | validate_result and show | N04 | NOT RUN |
 | AD36 | Command.cleanup and manual | N04 | NOT RUN |
 | AD37 | manual and apply | N04 | NOT RUN |
@@ -104,7 +104,7 @@ The tables refer to [issue #29](https://github.com/wonmin82/kervlo/issues/29). S
 | AC08 | commit, validate_result and Interruption | N04 | NOT RUN |
 | AC09 | Pair, extended and report_local | N04 | NOT RUN |
 | AC10 | Command.cleanup and apply | N04 | NOT RUN |
-| AC11 | manual, check_store and recheck | N04 | NOT RUN |
+| AC11 | manual, check_store, recover and recheck | N04 | NOT RUN |
 | AC12 | Pair.inspect, show and local_report | N04 | NOT RUN |
 
 </details>
@@ -135,5 +135,29 @@ The tables refer to [issue #29](https://github.com/wonmin82/kervlo/issues/29). S
 | 19 | 10, 11 | Noninteractive automatic and manual cleanup plus a new store user after confirmation. Apply proper approval and exclusion. | NOT RUN |
 | 20 | 11, 12 | Interrupt legacy purge during auxiliary removal. Resume only with proof and renewed approval. | NOT RUN |
 | 21 | 07, 09 | Redirect each stream separately with ANSI, CR and spoofed IDs. Preserve file bytes and sanitize displays. | NOT RUN |
+
+</details>
+
+<details>
+<summary>PR #30 review findings and additional disposable checks</summary>
+
+Each row links the new PR finding to the frozen acceptance criteria and original regression numbers. N04 checks the positive source path and a mutated AST in each row. Runtime observations require separate approval.
+
+| PR finding | AC / cases | Implementation and static check | Additional disposable check | Runtime |
+| --- | --- | --- | --- | --- |
+| PR-R01 | 10–11 / 10, 11, 19, 20 | manual → recover → lock_remainders, held descriptors and exact surviving inventory | Stop after journal creation. Hold just one primary or auxiliary shared lock. Require refusal even with approval, then release and reapprove. Include legacy purge. | NOT RUN |
+| PR-R02 | 09–11 / 02, 09, 16, 20 | check_scope and inventory, producer names and file types before purge | Inject verify-only files into install-only build, empty directories at file paths and foreign logs. Check preview and approved refusal with both roots intact. Compare valid verify. | NOT RUN |
+| PR-R03 | 08, 12 / 05, 12, 17, 18 | check_digest, validate_result and validate_stages, strict lengths, hashes and entry flags | Drop or null each binding, try boolean and float lengths and pair NOT_RUN with zero. Expect indeterminate history and lookup exit 0. | NOT RUN |
+| PR-R04 | 04, 06 / 03 | main and run_engine.authorize, fresh policy after doctor and before spawn | Revoke one required grant during doctor and again after planning in separate trials. Require zero children and exit 1. | NOT RUN |
+| PR-R05 | 03, 04, 08 / 05 | EngineLoader.get_code, main and compare, N01 measured bytes through commit | Replace reader code during doctor or after snapshot. Require a fresh run. Compare stable dirty sources and stale bytecode. | NOT RUN |
+| PR-R06 | 04, 09, 11 / 03, 09, 17 | standard_plan and selection_scope before new_run, check_scope for proven early absence | Reject plan drift without ID or roots. Contrast an empty pre-engine failure with later loss of either original. | NOT RUN |
+| PR-R07 | 08, 10 / 07, 17, 18 | publish_once and Command.commit, exclusive rename and signal latch | Fail publication on each platform, interrupt on both sides and add an unknown link. Verify readable single-link success after ancillary failure. | NOT RUN |
+| PR-R08 | 08, 12 / 05, 08, 12 | Command.track, Journal.log and log_index, all outcomes | Lose an event, auxiliary log or case file after rejection and interruption. Contrast a stage never entered and optional diagnostic loss. | NOT RUN |
+| PR-R09 | 05, 08 / 05, 07, 14 | read_report → report_local → Command.review or main → sys.exit | Compare PASS/0, FAIL/1, NOT_RUN/null and NO_RETURN/null across both entry points. Preserve raw PASS on rejection and historical v1 FAIL on successful review. | NOT RUN |
+| PR-R10 | 06–07, 12 / 02, 04, 12 | confirmed_labels, failures and failure_lines, exact exemption membership | Fail LLDB attach, a primary install, auxiliary install and reader separately. Verify first file, missing notices, affected counts and three-example limit. | NOT RUN |
+| PR-R11 | 10–12 / 11, 12, 19, 20 | show, remainder and Command.cleanup, separate recovery and command results | Interrupt legacy purge in each phase. Fail the clean receipt after removal. Check paths, retained exit and safe warning append. | NOT RUN |
+| PR-R12 | 06, 12 / 13, 14 | registry_identity and compatibility, versioned fixture and target contract | Change probe, minimum level, tool or scope alone. Distinguish incompatible contracts from unknown historical identity. | NOT RUN |
+| PR-R13 | 07, 09 / 04, 06, 15, 21 | Command.progress and display, synchronous ordinals and stdout-only ID | Try all four TTY pairs, narrow and 80×24 output, broken channels, spoofed IDs, large output and reversed completion. Count wrapped lines. | NOT RUN |
+| PR-R14 | 01–02, 11 / 01, 16 | arguments, N03 exact parser defaults and limited prefix registration | Test --jo 2, --link-j=1, --diag, -j, invalid counts and -- boundaries. Reject --al, --fun, --ac, --cl, --y and --dry with 2. Preview wins in either approval order. | NOT RUN |
 
 </details>

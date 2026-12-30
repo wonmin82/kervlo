@@ -442,7 +442,7 @@ Each new native build rereads CPU limits just before the worker starts. The cons
 
 ## Native build tests
 
-The old `build-test` command has been removed. Keep existing policy filenames and legacy results. Use `dev build` for focused work and other policies. Use `dev verify` for one full standard local acceptance run and its independent check. Both support `-j N`, `--jobs N`, `--link-jobs N` and `--diagnostics`. Only verify accepts `--progress=full` for detailed stderr and `--clean-on-success` for automatic environment removal.
+The old `build-test` command has been removed. Keep existing policy filenames and legacy results. Use `dev build` for focused work and other policies. Use `dev verify` for one full standard local acceptance run and its independent check. Both support `-j N`, `--jobs N`, `--link-jobs N` and `--diagnostics`. Only these inherited long resource and diagnostic options accept unique prefixes such as `--jo 2`, `--link-j=1` and `--diag`. Use exact spellings for selection, progress, cleanup and confirmation. Only verify accepts `--progress=full` for detailed stderr and `--clean-on-success` for automatic environment removal.
 
 A single validated invoking HOME determines both directories. Keep the same HOME for subsequent lookup. The UTC ID and generation tie private role records together.
 
@@ -458,6 +458,40 @@ Use `dev runs list`, `dev runs show ID` or `dev runs logs ID` without policy or 
 Use `dev runs clean ID --dry-run` before removing a disposable environment with `dev runs clean ID`. Only `dev runs purge ID` also removes evidence. Each requires interactive confirmation or `-y` / `--yes`. Dry-run always wins. Keep other users of the isolated installation stopped. Locks coordinate cooperating commands. If deletion stops, preserve the private removal journal beside the environment directory. Inspect both paths and repeat the same operation with fresh approval. Never recreate missing markers. Unknown data, unconfirmed worker cleanup, changed identities or insufficient legacy provenance can block recovery. Legacy clean is refused. Legacy purge removes homes first. There is no automatic expiry, upload or compression.
 
 A separate `complete.json` binds each command to its originals. Verify also records the closed `verify.log` prefix and binds `verify.json` by length and SHA-256. Raw publication alone cannot establish final success. A late optional removal failure leaves a warning and preserves the committed result. Automatic cleanup never purges logs.
+
+
+### Reading developer outcomes
+
+Verify checks the current policy after doctor, validates the ordered local plan before assigning an ID and checks the frozen grants again before launching the first install. A plan rejection leaves no ID. Stable uncommitted sources are allowed for development. A change to the loaded reader or pinned inputs requires a fresh run.
+
+| Observation | Record or exit |
+| --- | --- |
+| Reader accepted or rejected saved evidence | `PASS` / 0 or `FAIL` / 1, also the direct report command exit |
+| Stage skipped or entered without returning | `NOT_RUN` / null or `NO_RETURN` / null |
+| Command committed successfully | 0, even if optional cleanup later fails |
+| Operational or publication failure | 1 |
+| Invalid arguments or malformed ID | 2 |
+| Handled interruption before commitment | 130 |
+| Readable history, including INDETERMINATE | lookup 0, missing or ambiguous root 1 |
+
+Both terminals enable a width-limited progress line. With either stream redirected, stderr receives stage transitions, warnings and failure details including up to three examples. With stdout redirected, count the ID line on stdout alone. An illustrative excerpt for successful local verification follows.
+
+```text
+RUN_ID=20261230T120000Z-123456789abc
+...
+functional 27/27 required of 27
+acceptance 29/29 required of 38
+Initial exclusions 9/9
+Policy PASS 56/56
+Full INCOMPLETE 56/65
+Saved report PASS
+```
+
+Use `dev runs logs ID` to check locations and missing files. For example, inspect `tests/llvm/lldb-attach.log` for an attach failure or `verify.log` for a reader rejection. Only validated full-request exclusions are omitted from affected counts. A focused Git selection with two initial denials fails at 2/4. A successful offline check of historical v1 evidence leaves the original failed command intact.
+
+Completion uses exclusive rename on Linux or macOS. Missing platform support prevents commitment. Installation logs, event files and case logs are indexed from creation even on failure or interruption. A missing binding or changed mandatory log makes the command indeterminate. Raw status remains visible separately. Optional diagnostic loss does not invalidate a completed command. Installation-only and functional runs have no local acceptance reread. Historical fixture identities may lack enough detail to establish compatibility. Changes to probes, levels, grants, targets or tool requirements can prevent current rereading without changing the stored verdict.
+
+Purge checks both roots before deleting the environment. Build evidence cannot include verification files. Test and auxiliary paths must correspond to the recorded selection and reached stages. A pre-engine failure without originals requires a verified completion explaining their absence, no started engine, matching role markers and an empty environment. Preserve ambiguous remains for inspection. Recovery rechecks surviving objects and reacquires existing exclusive store locks without creating replacements. Use `dev runs show ID` for the last verified phase and remaining paths. Stop other users, preview the same operation and give fresh approval. A missing or changed lock with surviving payload blocks retry. Never use purge to recover a failed clean. An optional cleanup warning may extend the original verified log prefix only while it is still intact.
 
 
 ### Declarative tests on a dedicated host
