@@ -133,7 +133,8 @@ if sys.argv[1:] == ["--schema"]:
     print(json.dumps(editor, indent=2))
     raise SystemExit(0)
 
-check(json.loads(Path("schemas/recipe-v1.schema.json").read_bytes()) == editor, "editor schema drift")
+committed = json.loads(Path("schemas/recipe-v1.schema.json").read_bytes())
+check(committed == editor, "editor schema drift")
 check(len(contracts) == 65 and len({row[:2] for row in contracts.values()}) == 65
       and len({row[0] for row in contracts.values()}) == 26
       and Counter(row[2] for row in contracts.values()) == {"functional": 27, "acceptance": 38}
@@ -185,6 +186,35 @@ for path in sorted(Path("packages").glob("*.toml")):
     catalog[path.stem] = tomllib.loads(path.read_bytes().decode("utf-8"))
     check(accepts(catalog[path.stem], editor), f"invalid declaration: {path}")
 check(set(catalog) == {row[0] for row in contracts.values()}, "catalog and test registry disagree")
+
+# PR #26 R16. Read the public names independently from the committed alternatives.
+build_schemas = [branch["properties"]["build"] for branch in committed["oneOf"]]
+systems = Counter(spec["properties"]["system"]["const"] for spec in build_schemas)
+check(adapters.keys() - systems.keys() == {"llvm"} and systems.keys() <= adapters.keys()
+      and systems["cmake"] == 2, "R16: public systems and internal adapters disagree")
+for name, adapter in (("git", "make"), ("expat", "cmake"), ("llvm", "llvm")):
+    build = catalog[name]["build"]
+    matches = [spec for spec in build_schemas if accepts(build, spec)]
+    check(len(matches) == 1 and matches[0]["properties"]["profile"]["enum"] == adapters[adapter][1],
+          f"R16: wrong build branch for {name}")
+
+# Vary only the build table on copies. The AST checks below establish first-error order.
+for extra in ({}, {"generator": "ninja"}):
+    invalid = deepcopy(catalog["git"])
+    invalid["build"].update(system="llvm", **extra)
+    check(not accepts(invalid, committed), "R16: exposed internal LLVM system")
+for wrong in (1, True, [], {}, "", "unregistered"):
+    invalid = deepcopy(catalog["git"])
+    invalid["build"]["system"] = wrong
+    check(not accepts(invalid, committed), "R16: invalid ordinary system accepted")
+for name, key, replacement in (("git", "system", {}), ("git", "system", {"systme": "make"}),
+                               ("git", "system", {"system": "make", "generatr": "ninja"}),
+                               ("llvm", "system", {}), ("llvm", "system", {"system": "llvm"}),
+                               ("llvm", "generator", {}), ("llvm", "generator", {"generator": "make"})):
+    invalid = deepcopy(catalog[name])
+    del invalid["build"][key]
+    invalid["build"].update(replacement)
+    check(not accepts(invalid, committed), f"R16: invalid {name} build fields accepted")
 
 single = deepcopy(catalog["repo"])
 single["source"]["patches"] = []
@@ -386,7 +416,6 @@ for module in ("planner", "recipe"):
                 "run", "Popen", "exec", "eval", "system", "Store", "catalog", "current_plan", "metadata",
                 "write_text", "write_bytes", "mkdir", "host_platform", "openssl_directory",
             }, f"unexpected side effect in {module}")
-print(f"N03: editor schema, {len(catalog)} recipes, {len(contracts)} contracts, {len(examples)} examples, {len(controls)} negative controls")
 
 includes("planner", "artifacts", 'artifact_contract(node.recipe.name, node.recipe.declaration, node.platform["os"], node.platform["arch"], node.recipe.profile == "llvm-bootstrap")')
 
@@ -426,7 +455,8 @@ else:
     require("system" in build, "recipe.build.system: required field missing")
     adapter = build["system"]
     require(type(adapter) is str, "recipe.build.system: string required")
-    require(adapter in ADAPTER_FIELDS, "recipe.build.system: unsupported adapter")
+    require(adapter in ADAPTER_FIELDS and public_system(adapter) == adapter,
+            "recipe.build.system: unsupported adapter")
 structure(data, "recipe", "recipe", *fields(adapter, registry))
 ''').body
     top = ast.dump(ast.parse('check_keys(data, TABLES["recipe"], "recipe")').body[0])
@@ -443,10 +473,11 @@ for offset, statement in enumerate(decode.body):
     late = deepcopy(decode)
     late.body.append(late.body.pop(offset))
     check(not early_keys(late), "R11: accepted a late typo check")
-# R15. Mutate the actual selector and the schema call without running the decoder.
+# R15 and R16. Mutate the actual selector and the schema call without running the decoder.
 selector = next(i for i, stmt in enumerate(decode.body) if isinstance(stmt, ast.If)
                 and ast.unparse(stmt.test) == "build.get('profile') == 'llvm-bootstrap'")
-for change in ("merged", "early lookup", "disclosure", "lost profile", "open schema"):
+for change in ("merged", "early lookup", "disclosure", "lost profile", "open schema",
+               "registration only", "unregistered name", "late diagnostic"):
     modified = deepcopy(decode)
     branch = modified.body[selector]
     ordinary = branch.orelse
@@ -459,11 +490,35 @@ for change in ("merged", "early lookup", "disclosure", "lost profile", "open sch
         ordinary[3].value.args[1] = ast.parse('f"unsupported {adapter}"', mode="eval").body
     elif change == "lost profile":
         branch.test = ast.Constant(False)
-    else:
+    elif change == "open schema":
         del modified.body[selector + 1]
-    check(not early_keys(modified), f"R15: accepted {change}")
-includes("recipe", "fields", '{"system!": "system", "profile" + ("!" if "default" not in profiles else ""): "profile", **settings}',
-         '["cmake" if adapter == "llvm" else adapter]')
+    elif change == "late diagnostic":
+        modified.body.insert(selector + 2, ordinary.pop())
+    else:
+        guard = ordinary[3].value
+        guard.args[0] = guard.args[0].values[0 if change == "registration only" else 1]
+    check(not early_keys(modified), f"R15/R16: accepted {change}")
+
+
+# A rejected schema alone cannot prove which error precedes the generator check.
+def public_names(mapping, fields):
+    expected = ast.parse('def public_system(adapter): return "cmake" if adapter == "llvm" else adapter').body[0]
+    result = ast.parse('return tables, {**ENUMS, "profile": profiles, "system": [public_system(adapter)], '
+                       '"fixture": registry}').body[0]
+    return (ast.dump(mapping) == ast.dump(expected) and ast.dump(fields.body[-1]) == ast.dump(result)
+            and sum(isinstance(n, ast.Return) for n in ast.walk(fields)) == 1)
+
+
+mapping, fields = functions["public_system"], functions["fields"]
+check(public_names(mapping, fields), "R16: selection and field definitions must share the public name")
+exposed = deepcopy(mapping)
+exposed.body[0].value = ast.Name(id="adapter", ctx=ast.Load())
+check(not public_names(exposed, fields), "R16: accepted internal names as public systems")
+disconnected = deepcopy(fields)
+system_list, = (node for node in ast.walk(disconnected.body[-1]) if isinstance(node, ast.List))
+system_list.elts[0] = ast.Name(id="adapter", ctx=ast.Load())
+check(not public_names(mapping, disconnected), "R16: fields bypassed the public mapping")
+includes("recipe", "fields", '{"system!": "system", "profile" + ("!" if "default" not in profiles else ""): "profile", **settings}')
 includes("recipe", "fields", "ADAPTER_FIELDS[adapter]", 'generator == "ninja"')
 includes("recipe", "structure", 'key[:-1] in value')
 table, = (node for node in ast.walk(functions["structure"]) if isinstance(node, ast.If)
@@ -472,3 +527,6 @@ block = [ast.unparse(node) for node in table.body]
 check(block.index("check_keys(value, allowed, location)") < next(
     i for i, node in enumerate(table.body) if isinstance(node, ast.For) and ast.unparse(node.iter) == "allowed"),
     "R11: unknown nested keys must precede missing required fields")
+
+print(f"N03: editor schema, {len(catalog)} recipes, {len(contracts)} contracts, {len(examples)} examples, "
+      f"{len(controls)} LLVM controls, public system and diagnostic checks passed")
