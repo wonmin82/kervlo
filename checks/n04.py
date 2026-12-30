@@ -2436,8 +2436,8 @@ for profile, value in (("LOCAL_ID", "n07-linux-local"), ("LOCAL_MIRROR_ID", "n07
 sequence("test_install", "prepare", "roots = args.names or index.names()", "if name in roots",
          "test_plan(selected,", "policy.watch(tests)")
 sequence("test_runner", "selection", "if plan.level == 'acceptance':", "in self.equipment}",
-         "in self.grants.items()", "grant.target, grant.granted, grant.expires", "identity_hash(authority)",
-         "self.permissions.first.items()", "'schema': 2 if evidence else 1")
+         "in self.grants.items()", "grant.target, grant.granted, grant.expires", "self.permissions.first.items()",
+         "identity_hash(authority)", "'schema': 2 if evidence else 1")
 sequence("test_runner", "summary", "if item is None:", "'status': None", "cases.append(item)",
          "'schema': 2 if plan.level == 'acceptance' else 1")
 sequence("build_test", "run_build_test", "selection = json.loads(json_line(request.selection()))",
@@ -2564,7 +2564,7 @@ guards = {
     "terminal_results": [
         'item["installation"] == builds[name]', 'row["run_id"] == run_id', 'row["cleanup"] is True',
         'row["phase"] == "selection"', 'denial["phase"] == "planning"',
-        'identity_hash(denial) == identity_hash(plan["denials"][label])',
+        'matches_planning(run, label, denial)',
         'denial["current"] == dict.fromkeys(scopes)', 'denial["initial"] == dict.fromkeys(scopes, "")',
         'row["status"] == "NOT_RUN"', 'row["post_audit"] == "PASS"', 'passed == local and omitted == excluded',
     ],
@@ -2603,7 +2603,7 @@ contract("test_verdicts", "verify_evidence", """
 ...
 builds = installations(run, report, packages)
 ...
-passed, omitted = terminal_results(run["run_id"], plan, tests, planned, helpers, builds, local, excluded)
+passed, omitted = terminal_results(run, plan, tests, planned, helpers, builds, local, excluded)
 check_audits(tests, len(packages), len((targets | helpers) & packages), planned, passed)
 ...
 return verdicts(run, len(passed), excluded, True)

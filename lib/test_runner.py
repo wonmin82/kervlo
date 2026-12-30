@@ -92,8 +92,13 @@ class Policy:
             authority = {f"{pkg}/{key}": {} for pkg, key in self.equipment}
             for (pkg, key, scope), grant in self.grants.items():
                 authority[f"{pkg}/{key}"][scope] = (grant.target, grant.granted, grant.expires)
-            evidence = dict(authority_digest=identity_hash(authority),
-                            denials={f"{pkg}/{key}": loss for (pkg, key), loss in self.permissions.first.items()})
+            denials = {}
+            for (pkg, key), loss in self.permissions.first.items():
+                require(loss["phase"] == "planning" and loss["checked"] == self.permissions.planned_at,
+                        "inconsistent planning observation")
+                denials[f"{pkg}/{key}"] = dict(reason=loss["reason"], phase=loss["phase"], policy=loss["policy"],
+                                               initial=dict(loss["initial"]), current=dict(loss["current"]))
+            evidence = dict(authority_digest=identity_hash(authority), denials=denials)
         return {"schema": 2 if evidence else 1, **evidence, **plan.selection(), "policy": self.identifier,
                 "policy_source": "system" if self.path == SYSTEM_POLICY else "user",
                 "equipment_digest": identity_hash(equipment),
@@ -167,7 +172,8 @@ class Permissions:
         self.host_expires = policy.expires
         self.case_expires = {}
         self.denials = set()
-        self.observe(policy, "planning", policy.now())
+        self.planned_at = policy.now()
+        self.observe(policy, "planning", self.planned_at)
 
     def block(self, key, reason, phase, now, current=None):
         self.blocked.add(key)

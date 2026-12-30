@@ -727,6 +727,12 @@ def run_build_test(root, home, host, args, overrides, recipes, plan, excluded, h
                        "available_bytes": available}
             if request is not None:
                 initial["tests"] = selection
+                if request.tests.level == "acceptance":
+                    # Both readings use the policy clock, including its monotonic floor.
+                    start = request.policy.now()
+                    initial["planning"] = dict(checked=request.policy.permissions.planned_at, start=start)
+                    initial["started_at"] = datetime.datetime.fromtimestamp(
+                        start, datetime.timezone.utc).isoformat(timespec="milliseconds")
                 run_fingerprint = identity_hash(initial)
             tests = None
             env = test_environment(home, run / "home")

@@ -1,6 +1,7 @@
 """Acceptance evidence shared by the live runner and the saved-report reader."""
 
-from datetime import datetime
+from datetime import datetime, timezone
+import math
 from pathlib import Path
 import re
 
@@ -135,7 +136,13 @@ def planned_cases(plan, local, labels):
     return planned, helpers
 
 
-def terminal_results(run_id, plan, tests, planned, helpers, builds, local, excluded):
+def matches_planning(run, label, denial):
+    expected = dict(run["tests"]["denials"][label], checked=run["planning"]["checked"])
+    return identity_hash(denial) == identity_hash(expected)
+
+
+def terminal_results(run, plan, tests, planned, helpers, builds, local, excluded):
+    run_id = run["run_id"]
     require(isinstance(tests["cases"], list) and isinstance(tests["tools"], list)
             and isinstance(tests["auxiliary_installs"], dict)
             and set(tests["auxiliary_installs"]) == set(plan["auxiliary"]),
@@ -182,7 +189,7 @@ def terminal_results(run_id, plan, tests, planned, helpers, builds, local, exclu
                     and row["reason"] == denial["reason"] == "missing or changed authorization: case"
                     and denial["phase"] == "planning" and denial["policy"] == plan["policy"]
                     and type(denial["checked"]) in (float, int) and 0 < denial["checked"] < plan["expires"]
-                    and (tests["schema"] == 1 or identity_hash(denial) == identity_hash(plan["denials"][label]))
+                    and (tests["schema"] == 1 or matches_planning(run, label, denial))
                     and denial["initial"] == dict.fromkeys(scopes, "") and denial["current"] == dict.fromkeys(scopes),
                     f"summary.tests.{label}: unexpected exclusion")
             omitted.add(label)
@@ -209,6 +216,21 @@ def check_audits(tests, primary, attached, planned, passed):
 
 def full_request(names):
     return not names or set(names) == PACKAGES
+
+
+def check_planning(run, report):
+    observation = run["planning"]
+    plan = run["tests"]
+    require(isinstance(observation, dict) and observation.keys() == {"checked", "start"}
+            and identity_hash(observation) == identity_hash(report["planning"]), "Invalid planning observation")
+    checked, start = observation["checked"], observation["start"]
+    require(type(checked) is float and type(start) is float and math.isfinite(checked) and math.isfinite(start)
+            and 0 < checked <= start < plan["expires"], "Invalid planning time")
+    require(datetime.fromtimestamp(start, timezone.utc).isoformat(timespec="milliseconds") == run["started_at"],
+            "Inconsistent run start")
+    require(isinstance(plan["denials"], dict) and all(
+        isinstance(loss, dict) and loss.keys() == {"reason", "phase", "policy", "initial", "current"}
+        for loss in plan["denials"].values()), "Invalid planning denial fields")
 
 
 def verify_plan(run, report):
@@ -245,7 +267,10 @@ def verify_plan(run, report):
                 "Invalid Linux profile host")
     allowed = set(CASES) - exclusions(profile)
     excluded = exclusions(profile) if full_request(names) else set()
+    if version == 1:
+        require("planning" not in run and "planning" not in report, "Mixed planning evidence")
     if version == 2:
+        check_planning(run, report)
         require(tests["run_fingerprint"] == identity_hash(run), "Run identity mismatch")
         started = datetime.fromisoformat(run["started_at"])
         require(started.tzinfo is not None and 0 < started.timestamp() < plan["expires"],
@@ -292,7 +317,7 @@ def verify_evidence(run, report, scope):
         builds[name] = dict(build_id=build[2], version=row["version"], prefix=row["prefix"])
     require(report["runner_error"] is None and tests["runner_error"] is None and tests["runner_errors"] == []
             and report["interruption"] is None, "Runner error or interruption")
-    passed, omitted = terminal_results(run["run_id"], plan, tests, planned, helpers, builds, local, excluded)
+    passed, omitted = terminal_results(run, plan, tests, planned, helpers, builds, local, excluded)
     check_audits(tests, len(packages), len((targets | helpers) & packages), planned, passed)
     require(tests["success"] is (not omitted) and integer(tests["passed"], len(passed))
             and integer(tests["planned"], len(planned)), "Unexpected aggregate result")
