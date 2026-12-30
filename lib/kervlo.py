@@ -1969,7 +1969,7 @@ def update_packages(args, home, host, recipes, roots, overrides, failure, progre
                     f"installed exports differ from the planned exports: {exact(build)}")
             if name not in changes:
                 print(f"installed private package {name} {build[2]}")
-        status = apply_selection(store, host, active, selected, changes, verified=builder.verified,
+        status = apply_selection(store, host, active, selected, changes, verified=builder.verified, requested=root_builds,
                                  diagnostics=args.diagnostics, failure=progress)
         if child and status == 0:
             child.confirm(builder.plan[roots[0]].build, progress)
@@ -1977,19 +1977,27 @@ def update_packages(args, home, host, recipes, roots, overrides, failure, progre
 
 
 def apply_selection(store, host, active, selected, changes=None, removed=(), *, verified=None, diagnostics=False,
-                    failure=None):
+                    failure=None, requested=None):
     """Verify the scope a request needs and switch the active profile at most once."""
     changes = changes or {}
     result = {name: build for name, build in selected.items() if name not in removed}
     result.update(changes)
+    scope = changes.values() if result == selected else result.values()
+    verify_builds(store, scope, host, verified, diagnostics=diagnostics, failure=failure)
+    if requested is not None:
+        # Installation audits can predate a long build. Refresh only external
+        # pins, including private requests when no profile switch is needed.
+        failure.common("runtime_revalidation")
+        roots = requested if result == selected else result.values()
+        for build, record in store.dependencies(roots).items():
+            identity = record["identity"]
+            failure.step("runtime_revalidation", build, identity)
+            verify_external(identity["external"], host)
     if result == selected:
-        # Verify the requested builds and their runtime closures, not unrelated active packages.
-        verify_builds(store, changes.values(), host, verified, diagnostics=diagnostics, failure=failure)
         for name, build in changes.items():
             print(f"{name} already active at {build[2]}")
         print("active profile unchanged")
         return 0
-    verify_builds(store, result.values(), host, verified, diagnostics=diagnostics, failure=failure)
     if failure is not None:
         failure.step("activation", None)
     print(f"active profile {store.activate(result.values(), active)}")

@@ -1042,3 +1042,22 @@ for original, substitute in (
                 value[value.index(old)] = ast.parse(substitute, mode="eval").body
     expect_rejection(check_display_rewrite, changed, "unsafe Vim display rewrite")
 print("Vim: reject four ambiguous, unscoped or destructive display mutations")
+
+# Issue #25 R02. Only install/upgrade carries the earlier verification cache.
+selection = function("kervlo.apply_selection")
+refresh = branch(selection, "requested is not None")
+check(statements(selection,
+                 "scope = changes.values() if result == selected else result.values()",
+                 "verify_builds(store, scope, host, verified, diagnostics=diagnostics, failure=failure)",
+                 """if requested is not None:
+    failure.common("runtime_revalidation")
+    roots = requested if result == selected else result.values()
+    for build, record in store.dependencies(roots).items():
+        identity = record["identity"]
+        failure.step("runtime_revalidation", build, identity)
+        verify_external(identity["external"], host)""")
+      and refresh.end_lineno < calls(selection, "store.activate")[0].lineno
+      and contains(function("kervlo.update_packages"),
+                   "apply_selection(store, host, active, selected, changes, verified=builder.verified, "
+                   "requested=root_builds, diagnostics=args.diagnostics, failure=progress)"),
+      "#25 R02: recheck exact runtime pins after cached audits and before profile decisions")
