@@ -2092,7 +2092,7 @@ for module, method, change in ordering:
     reject(function(module, method), predicates[module, method], change, method)
 
 check(len(revision_controls) == 72 and len(controls) == 194 + len(revision_controls)
-      and len(follow_up) == 124 + revision_mutations, "missing regression controls")
+      and len(follow_up) == 125 + revision_mutations, "missing regression controls")
 print(f"N04: {len(keys)} registrations, 6 probes, 3 invalid registries, 1 wrong binding, "
       f"{len(controls)} guards ({guard_count} mutations), {len(follow_up)} PR follow-up mutations, "
       f"{len(ordering)} ordering and scope mutations, {len(predicates)} positive controls")
