@@ -198,11 +198,12 @@ sequence("kervlo", "arguments", "'--all'", "add_mutually_exclusive_group", "'--f
 sequence("kervlo", "main", "arguments()", "Policy.load()", "host_platform()", "prepare(", "run_build_test(")
 sequence("build_test", "run_build_test", "if request is None:", "snapshot(root, recipes.index, plan)",
          "recipes.index.recheck()", "source_fingerprint = identity_hash(inputs)", "new_run(",
-         "if request is not None:", "request.selection()", "if request is not None:", "tests = extended(")
+         "if request is not None:", "initial['tests'] = selection", "if request is not None:", "tests = extended(")
 sequence("test_install", "prepare", "resolve(", "selected =", "test_plan(", "for name in tests.tools",
          "if name not in primary", "snapshot(", "request.compare(")
 sequence("test_install", "snapshot", "index.source_inputs(nodes)", "engine_digests(root)")
-sequence("build_test", "run_build_test", "execution_digest(", "execution_digest(", "new_run(", "request.selection()",
+sequence("build_test", "run_build_test", "execution_digest(", "request.selection()", "execution_digest(", "new_run(",
+         "initial['tests'] = selection",
          "'run.json'", "'results.jsonl'", "attempt(", "extended(", "finalize_run(")
 sequence("build_test", "extended", "name not in plan", "name not in prepared", "attempt(", "audited(", "audited(",
          "run_tests(")
@@ -604,7 +605,7 @@ controls = [
     ("test_policy", "read_policy", "stat.S_IMODE(expected.st_mode) == 0o600"),
     ("test_policy", "read_policy", "latest.st_ctime_ns == info.st_ctime_ns"),
     ("kervlo_policy", "publish_policy", "os.link(temp, path.name, src_dir_fd=fd, dst_dir_fd=fd, follow_symlinks=False)"),
-    ("kervlo_policy", "case_scopes", "FIXTURES[CASES[label]].scopes"),
+    ("test_verdicts", "case_scopes", "FIXTURES[CASES[label]].scopes"),
     ("kervlo_policy", "local_cases", 'FIXTURES[fixture].probe != "transfer"'),
     ("test_runner", "check", "history.observe(current, phase, now)"),
     ("test_runner", "observe", "self.pending.items()"),
@@ -971,30 +972,30 @@ revision_controls = [
     ("test_install", "feed", "optional_interpreters({script: interpreter}, {'bin': [], 'helpers': []})"),
     ("test_install", "feed", "warn_interpreter(build, script, interpreter)"),
     ("build_test", "install_child", "reply.feed(data, log)"),
-    ("kervlo_policy", "installations", 'integer(report["attempted"], attempted)'),
-    ("kervlo_policy", "installations", 'integer(report["planned"], len(builds) - counts["SKIPPED"])'),
-    ("kervlo_policy", "installations", 'check_counts(report["counts"], counts, "summary.counts")'),
-    ("kervlo_policy", "installations", 'row["child_started"] is True'),
-    ("kervlo_policy", "installations", 'integer(row["exit_code"], 0)'),
-    ("kervlo_policy", "installations", '("completion", "normal_exit")'),
-    ("kervlo_policy", "installations", '("receipt_status", "PASS")'),
-    ("kervlo_policy", "installations", 'row["cleanup_confirmed"] is True'),
-    ("kervlo_policy", "installations", 'row.get("integrity_failed", False) is False'),
-    ("kervlo_policy", "installations", 'row.get("runner_error") is None'),
-    ("kervlo_policy", "installations", "name not in builds"),
-    ("kervlo_policy", "installations", "builds.keys() == packages"),
-    ("kervlo_policy", "installations", "build[:2] == [name, versions[name]]"),
-    ("kervlo_policy", "integer", "type(value) is int"),
-    ("kervlo_policy", "check_counts", "integer(actual[key], count)"),
-    ("kervlo_policy", "report_local", 'run["execution_fingerprint"] == digest'),
-    ("kervlo_policy", "report_local", 'tests["runner_errors"] == []'),
-    ("kervlo_policy", "planned_cases", "grants == expected"),
-    ("kervlo_policy", "terminal_results", 'row["installation"] == builds[row["package"]]'),
-    ("kervlo_policy", "terminal_results", 'row["post_audit"] == "PASS"'),
-    ("kervlo_policy", "terminal_results", 'denial["phase"] == "planning"'),
-    ("kervlo_policy", "terminal_results", 'row["first_denial"] is None'),
-    ("kervlo_policy", "terminal_results", "passed == local and omitted == excluded"),
-    ("kervlo_policy", "check_audits", 'integer(meter["completed"], expected_count)'),
+    ("test_verdicts", "installations", 'integer(report["attempted"], attempted)'),
+    ("test_verdicts", "installations", 'integer(report["planned"], len(builds) - counts["SKIPPED"])'),
+    ("test_verdicts", "installations", 'check_counts(report["counts"], counts, "summary.counts")'),
+    ("test_verdicts", "installations", 'row["child_started"] is True'),
+    ("test_verdicts", "installations", 'integer(row["exit_code"], 0)'),
+    ("test_verdicts", "installations", '("completion", "normal_exit")'),
+    ("test_verdicts", "installations", '("receipt_status", "PASS")'),
+    ("test_verdicts", "installations", 'row["cleanup_confirmed"] is True'),
+    ("test_verdicts", "installations", 'row.get("integrity_failed", False) is False'),
+    ("test_verdicts", "installations", 'row.get("runner_error") is None'),
+    ("test_verdicts", "installations", "name not in builds"),
+    ("test_verdicts", "installations", "builds.keys() == packages"),
+    ("test_verdicts", "installations", "build[:2] == [name, versions[name]]"),
+    ("test_verdicts", "integer", "type(value) is int"),
+    ("test_verdicts", "check_counts", "integer(actual[key], count)"),
+    ("test_verdicts", "verify_plan", 'run["execution_fingerprint"] == digest'),
+    ("test_verdicts", "verify_evidence", 'tests["runner_errors"] == []'),
+    ("test_verdicts", "planned_cases", "grants == expected"),
+    ("test_verdicts", "terminal_results", 'row["installation"] == builds[row["package"]]'),
+    ("test_verdicts", "terminal_results", 'row["post_audit"] == "PASS"'),
+    ("test_verdicts", "check_exclusion", 'denial["phase"] == "planning"'),
+    ("test_verdicts", "terminal_results", 'row["first_denial"] is None'),
+    ("test_verdicts", "terminal_results", "passed == local and omitted == denied"),
+    ("test_verdicts", "check_audits", 'integer(meter["completed"], expected_count)'),
     ("host_tools", "equipment_file", "host_file(path) == path"),
     ("host_tools", "equipment_file", "info.st_uid == os.getuid()"),
     ("host_tools", "equipment_file", "stat.S_IMODE(info.st_mode) == 0o600"),
@@ -1017,17 +1018,17 @@ revision_controls = [
     ("kervlo_policy", "report_local", 'read_json(directory / "run.json", 16 << 20, "run.json")'),
     ("kervlo_policy", "report_local", 'read_json(directory / "summary.json", 16 << 20, "summary.json")'),
     ("kervlo_policy", "report_local", 'tests["success"] is False'),
-    ("kervlo_policy", "report_local", 'report["interruption"] is None'),
-    ("kervlo_policy", "report_local", 'tests["runner_error"] is None'),
-    ("kervlo_policy", "report_local", 'report["runner_error"] is None'),
-    ("kervlo_policy", "terminal_results", 'row["run_id"] == run_id'),
-    ("kervlo_policy", "terminal_results", 'row["cleanup"] is True'),
-    ("kervlo_policy", "terminal_results", 'label not in passed'),
-    ("kervlo_policy", "terminal_results", 'label not in omitted'),
-    ("kervlo_policy", "terminal_results", 'row["fixture"] == fixture'),
-    ("kervlo_policy", "planned_cases", 'type(grant[2]) is bool'),
-    ("kervlo_policy", "planned_cases", 'type(grant[3]) is int'),
-    ("kervlo_policy", "planned_cases", 'planned.keys() == CASES.keys()'),
+    ("test_verdicts", "verify_evidence", 'report["interruption"] is None'),
+    ("test_verdicts", "verify_evidence", 'tests["runner_error"] is None'),
+    ("test_verdicts", "verify_evidence", 'report["runner_error"] is None'),
+    ("test_verdicts", "terminal_results", 'row["run_id"] == run_id'),
+    ("test_verdicts", "terminal_results", 'row["cleanup"] is True'),
+    ("test_verdicts", "terminal_results", 'label not in passed'),
+    ("test_verdicts", "terminal_results", 'label not in omitted'),
+    ("test_verdicts", "terminal_results", 'row["fixture"] == fixture'),
+    ("test_verdicts", "planned_cases", 'type(grant[2]) is bool'),
+    ("test_verdicts", "planned_cases", 'type(grant[3]) is int'),
+    ("test_verdicts", "planned_cases", 'planned.keys() == labels'),
     ("test_install", "child_channel", 'interpreter_warnings(forward=child.warning)'),
     ("test_install", "message", 'self.closed and len(self.pending) <= 4096'),
     ("test_runtime", "_pty", "len(data) > checked_end"),
@@ -1036,8 +1037,10 @@ revision_controls = [
 ]
 controls.extend(revision_controls)
 repeated["host_tools", "equipment_file", "host_file(path) == path"] = 2
-sequence("kervlo_policy", "report_local", "installations(", "planned_cases(", "terminal_results(", "check_audits(",
-         "check_counts(", "LOCAL CHECK COMPLETE")
+sequence("kervlo_policy", "report_local", "verify_plan(", "verify_evidence(", "LOCAL CHECK COMPLETE")
+sequence("test_verdicts", "verify_plan", "planned_cases(")
+sequence("test_verdicts", "verify_evidence", "installations(", "terminal_results(", "check_audits(",
+         "check_counts(", "verdicts(")
 sequence("kervlo_policy", "read_json", "path.lstat()", "stat.S_ISREG(", "os.open(", "os.fstat(", "stream.read(",
          "stamp(path.lstat())", "json.loads(", "object_pairs_hook=unique_pairs", "except (ValueError, RecursionError)")
 sequence("test_install", "feed", "build = ref(build)", "optional_interpreters(", "log.write(", "warn_interpreter(")
@@ -1112,6 +1115,13 @@ predicates = {}
 def contract(module, method, pattern, changes, *, extra=None):
     owners = {"Permissions": {"observe", "check_host", "lose_host", "authorize"},
               "Journal": {"reconcile", "fail"}, "Child": {"confirm", "incomplete"}}
+    if module == "kervlo":
+        owners["Builder"] = {"provenance"}
+    if module == "test_runner":
+        owners["Policy"] = {"selection"}
+        owners["Permissions"].add("__init__")
+    if module == "build_test":
+        owners["Interruption"] = {"restore", "receive"}
     if module == "test_runtime":
         owners["Runtime"] = {"attempt", "start", "abandon"}
     if module == "test_probes_terminal":
@@ -1153,7 +1163,7 @@ def contract(module, method, pattern, changes, *, extra=None):
 
 # Tie the success path to the actual accumulator operands. A saved total
 # cannot replace the observed count, even if both are individually plausible.
-contract("kervlo_policy", "installations", """
+contract("test_verdicts", "installations", """
 ...
 roots = set()
 completed = 0
@@ -1161,6 +1171,10 @@ counts = dict.fromkeys(("NOT_RUN", "RUNNING", "PASS", "FAIL", "SKIPPED", "INTERR
 attempted = 0
 for row in report["results"]:
     ...
+    if run["tests"]["schema"] == 2:
+        check_installation(run, row, name, helpers)
+    else:
+        require("tool_inputs_digest" not in row, "Unexpected legacy tool digest")
     for key, value in (("version", versions[name]), ("completion", "normal_exit"), ("status", "PASS"),
                        ("receipt_status", "PASS")):
         require(row[key] == value, f"results.{name}.{key}: inconsistent installation")
@@ -1202,12 +1216,12 @@ return builds
     ('completed += row["completed_builds"]', 'completed += 1'),
     ('row["new_builds"] >= 0', 'row["new_builds"] == 1'),
 ])
-contract("kervlo_policy", "check_counts", """
+contract("test_verdicts", "check_counts", """
 require(isinstance(actual, dict) and actual.keys() == expected.keys(), location + ": unexpected fields")
 for key, count in expected.items():
     require(integer(actual[key], count), f"{location}.{key}: inconsistent count")
 """, [('integer(actual[key], count)', 'key == "FAIL" or integer(actual[key], count)')])
-contract("kervlo_policy", "integer", """
+contract("test_verdicts", "integer", """
 return type(value) is int and value == expected
 """, [('type(value) is int', 'isinstance(value, int)')])
 
@@ -1219,7 +1233,7 @@ def observe(build, script, interpreter):
     key = (tuple(build), script, interpreter)
     counts[key] += 1
     if counts[key] == 1:
-        print(warning_text(*key), file=sys.stderr)
+        interpreter_warning(warning_text(*key))
 token = WARNING_SINK.set(forward or observe)
 try:
     yield
@@ -1227,8 +1241,8 @@ finally:
     WARNING_SINK.reset(token)
     for (build, script, interpreter), count in counts.items():
         if count > 1:
-            print(f"kervlo: {build[0]}:{build[2]} {script}: {interpreter} unavailable ({count - 1} additional observations)",
-                  file=sys.stderr)
+            interpreter_warning(f"kervlo: {build[0]}:{build[2]} {script}: {interpreter} unavailable "
+                                f"({count - 1} additional observations)")
 """, [
     ("Counter()", "shared_counts"),
     ("tuple(build)", "build[0]"),
@@ -1300,6 +1314,14 @@ message = stream.message()
 require(isinstance(message, list) and len(message) == 3 and message[2] is True,
         "invalid child receipt or unconfirmed cleanup")
 ...
+with store.locked(False) as present:
+    ...
+    entry = store.record(build, verify=True)
+    ...
+    if request is not None and request.tests.level == "acceptance" and build[0] in request.tests.tools:
+        identity = entry["identity"]
+        fields["tool_inputs_digest"] = identity_hash([identity["source"], identity["patches"]])
+    return fields, {"build_id": build[2], **entry["provenance"]}
 """, [("message[2] is True", "True")])
 
 contract("build_test", "attempt", """
@@ -1308,6 +1330,8 @@ try:
     ...
     with exclusive_file(logs_fd, name) as stream, delivery(nodes, fingerprint) as (parent, child):
         ...
+        result.update(command=command, log=log_path)
+        ...
         if result["child_started"]:
             ...
             if result["status"] == "PASS" and not result.get("runner_error"):
@@ -1315,7 +1339,9 @@ try:
                     with measured(audits, stop, receipt_phase):
                         fields, observed = receipt(parent, run / "home", result, package, request)
                     result.update(fields, receipt_status="PASS")
-                    ...
+                    if request is None:
+                        ...
+                    result["installed_provenance"] = observed
                 except KeyboardInterrupt:
                     result["receipt_status"] = "INTERRUPTED"
                     if stop.signal is None:
@@ -1360,22 +1386,49 @@ finally:
 
 contract("build_test", "run_build_test", """
 ...
+if request is None:
+    execution_fingerprint = execution_digest(source_fingerprint, args.names, planned_builds, exclusions, options)
+else:
+    selection = json.loads(json_line(request.selection()))
+    execution_fingerprint = execution_digest(source_fingerprint, args.names, planned_builds, exclusions, options, selection)
 def compare():
     if request is not None:
         request.compare(root)
     else:
         compare_inputs(root, inputs)
+flags = install_flags(options)
 ...
 with contextlib.ExitStack() as stack:
+    for signum in (signal.SIGINT, signal.SIGTERM):
+        stack.callback(stop.restore, signum, signal.signal(signum, stop.receive))
     ...
     with new_run(home) as (run, run_fd, logs_fd, validate), contextlib.ExitStack() as diagnostic_dirs:
         ...
+        initial = {"schema": 1, "run_id": run.name, "started_at": timestamp(), "host": host,
+                   "python": sys.executable, "source_fingerprint": source_fingerprint, "source_revision": None,
+                   "execution_fingerprint": execution_fingerprint, "options": options,
+                   "requested_names": args.names, "planned_builds": planned_builds, "policy_exclusions": exclusions,
+                   "available_bytes": available}
+        if request is not None:
+            initial["tests"] = selection
+            if request.tests.level == "acceptance":
+                initial["entrypoint"] = str(root / "lib/kervlo.py")
+                start = request.policy.now()
+                initial["planning"] = dict(checked=request.policy.permissions.planned_at, start=start)
+                initial["started_at"] = datetime.datetime.fromtimestamp(
+                    start, datetime.timezone.utc).isoformat(timespec="milliseconds")
+            run_fingerprint = identity_hash(initial)
+        ...
         try:
+            ...
+            with exclusive_file(run_fd, "run.json") as stream:
+                evidence.append("run.json", stream, json_line(initial))
             ...
             with exclusive_file(run_fd, "results.jsonl") as events:
                 ...
                 for result in results[:len(plan)]:
                     ...
+                    command = [sys.executable, "-E", "-s", "-S", "-B", str(root / "lib/kervlo.py"), "install", name, *flags]
                     runner_error = attempt(command, env, cwd, run, run_fd, logs_fd, validate_run, storage, events,
                                            result, plan[name], stop, compare, diagnostics_fd, diagnostic_warning,
                                            evidence, request, request.policy.check if request else None,
@@ -1391,7 +1444,8 @@ with contextlib.ExitStack() as stack:
         if request is not None:
             tests = extended(root, home, host, run, run_fd, validate_run, storage, compare, request, results,
                              plan, flags, stop, runner_error, diagnostic_dirs, auxiliary_evidence, journals, audits)
-            initial["tests"] = tests
+            if request.tests.level == "acceptance":
+                tests["run_fingerprint"] = run_fingerprint
             runner_error = runner_error or tests.get("runner_error")
         try:
             validate_run()
@@ -1402,7 +1456,7 @@ with contextlib.ExitStack() as stack:
             else:
                 runner_error = runner_error or str(error)
         return finalize_run(run, run_fd, initial, results, started, runner_error, stop,
-                            validate if runner_error else validate_run)
+                            validate if runner_error else validate_run, tests)
 """, [
     ("runner_error or stop.signal is not None", "stop.signal is not None"),
     ("'primary_receipt'", "'attachment'"),
@@ -1411,6 +1465,8 @@ with contextlib.ExitStack() as stack:
 contract("build_test", "extended", """
 ...
 def install_aux(name, authorize, outcome):
+    ...
+    command = [sys.executable, "-E", "-s", "-S", "-B", str(root / "lib/kervlo.py"), "install", name, *flags]
     ...
     with exclusive_file(fd, "results.jsonl") as events:
         ...
@@ -2234,10 +2290,22 @@ sequence("test_probes_transfer", "loopback", "rt.authorize()", "rt.attempt()", "
 sequence("test_probes_transfer", "repo_init", "rt.authorize()", "rt.attempt()", "mirror_directories(mirror)")
 print("Issue #25: Apple server trust, fresh receipts, authorization attempts and auxiliary validation")
 
+terminal = function("test_verdicts", "terminal_results")
+check(contains(terminal, "check_tool_inputs(item, receipts[name])"), "PR #28: missing tool input check")
+check(contains(terminal, 'tests["schema"] == 2 or any("attempted" in row for row in tests["cases"])'),
+      "PR #28: v2 cannot omit all attempts")
+
 # PR #26 R12. Identity with a bool excludes absent keys, null, numbers and strings.
-contract("kervlo_policy", "terminal_results", """
+contract("test_verdicts", "terminal_results", """
 ...
-has_attempts = any("attempted" in row for row in tests["cases"])
+for item in tests["tools"]:
+    ...
+    if tests["schema"] == 2:
+        check_tool_inputs(item, receipts[name])
+        ...
+    available.add(name)
+...
+has_attempts = tests["schema"] == 2 or any("attempted" in row for row in tests["cases"])
 passed, omitted = set(), set()
 for row in tests["cases"]:
     label = row["package"] + "/" + row["id"]
@@ -2249,12 +2317,17 @@ for row in tests["cases"]:
         passed.add(label)
     else:
         ...
+        check_exclusion(run, label, row)
         omitted.add(label)
-require(passed == local and omitted == excluded, "Incomplete terminal results")
+...
+require(passed == local and omitted == denied, "Incomplete terminal results")
 return passed, omitted
 """, [
+    ("check_tool_inputs(item, receipts[name])", "pass"),
     ('any("attempted" in row for row in tests["cases"])', 'all("attempted" in row for row in tests["cases"])'),
-    ('has_attempts = any("attempted" in row for row in tests["cases"])', 'has_attempts = False'),
+    ('tests["schema"] == 2 or any("attempted" in row for row in tests["cases"])',
+     'any("attempted" in row for row in tests["cases"])'),
+    ('has_attempts = tests["schema"] == 2 or any("attempted" in row for row in tests["cases"])', 'has_attempts = False'),
     ('row.get("attempted") is (label in local)', 'row.get("attempted") == (label in local)'),
     ('row.get("attempted")', 'row.get("attempted", False)'),
     ('row.get("attempted") is (label in local)', 'True'),
@@ -2407,3 +2480,635 @@ self.boundary()
       and "wget-ftp" not in ast.literal_eval(assignment("test_runner", "INPUT_FILES")),
       "R09: retain cleanup failures and start FTP without prior equipment access")
 print("PR #26: checked launcher, execution handoff, failed startup cleanup and terminal attempt flags")
+
+
+# Issue #27. Count the independent registry partitions, then pin the
+# decisions and both callers to the guards that make those counts meaningful.
+fixed = ast.literal_eval(assignment("test_verdicts", "LOCAL_EXCLUSIONS"))
+registered = ast.literal_eval(assignment("test_contracts", "CONTRACTS")).values()
+catalog = {f"{p}/{key}" for p, key, *_ in registered}
+packages = sorted({p for p, *_ in registered})
+git_cases = {label for label in catalog if label.startswith("git/")}
+mirror = fixed - {"repo/client"}
+check(fixed == set(needed) and len(packages) == 26 and len(catalog) == 65
+      and len(catalog - fixed) == 56 and len(catalog - mirror) == 57
+      and "repo/client" in catalog - mirror and len(git_cases) == 4
+      and git_cases - fixed == {"git/commit", "git/roundtrip"}, "wrong coverage partitions")
+check(fixed != mirror | {"git/commit"} and len(fixed) == len(mirror | {"git/commit"}),
+      "same-size substitution control")
+for profile, value in (("LOCAL_ID", "n07-linux-local"), ("LOCAL_MIRROR_ID", "n07-linux-local-mirror"),
+                       ("ALL_ID", "n07-linux-all")):
+    check(ast.literal_eval(assignment("test_verdicts", profile)) == value, "profile drift")
+sequence("test_install", "prepare", "roots = args.names or index.names()", "if name in roots",
+         "test_plan(selected,", "policy.watch(tests)")
+sequence("test_runner", "selection", "if plan.level == 'acceptance':", "in self.equipment}",
+         "in self.grants.items()", "grant.target, grant.granted, grant.expires", "self.permissions.first.items()",
+         "identity_hash(authority)", "'schema': 2 if evidence else 1")
+sequence("test_runner", "summary", "if item is None:", "'status': None", "cases.append(item)",
+         "'schema': 2 if plan.level == 'acceptance' else 1")
+sequence("build_test", "run_build_test", "selection = json.loads(json_line(request.selection()))",
+         "options, selection)", "initial['tests'] = selection", "run_fingerprint = identity_hash(initial)",
+         "evidence.append('run.json', stream, json_line(initial))", "tests = extended(", "finalize_run(")
+
+start = len(follow_up)
+contract("test_verdicts", "full_request", "return not names or set(names) == PACKAGES", [
+    ("not names", "False"), ("set(names) == PACKAGES", "len(names) == 26"),
+    ("set(names) == PACKAGES", "names == sorted(PACKAGES)"),
+])
+contract("test_verdicts", "exclusions", """
+if profile == LOCAL_ID:
+    return LOCAL_EXCLUSIONS
+if profile == LOCAL_MIRROR_ID:
+    return LOCAL_EXCLUSIONS - {"repo/client"}
+return set()
+""", [
+    ('LOCAL_EXCLUSIONS - {"repo/client"}', "LOCAL_EXCLUSIONS"),
+    ('LOCAL_EXCLUSIONS - {"repo/client"}', 'LOCAL_EXCLUSIONS - {"git/ssh"}'),
+    ('return set()', 'return LOCAL_EXCLUSIONS'),
+])
+contract("test_verdicts", "verdicts", """
+names = run["requested_names"]
+full = full_request(names)
+required = sum(full or label.split("/")[0] in names for label in CASES) - len(excluded)
+success = valid and passed == required > 0
+policy = dict(status="PASS" if success else "FAIL", required=required, passed=passed, excluded=len(excluded))
+if not full:
+    acceptance = dict(status="NOT_EVALUATED")
+else:
+    status = "FAIL"
+    if success and excluded:
+        status = "INCOMPLETE"
+    elif success and run["tests"]["policy"] == ALL_ID and passed == len(CASES):
+        status = "PASS"
+    acceptance = dict(status=status, required=len(CASES), passed=passed)
+return dict(policy_result=policy, full_acceptance=acceptance)
+""", [
+    ("full_request(names)", "True"), ("passed == required > 0", "passed == required"),
+    ("valid and passed == required > 0", "passed > 0"), ("success and excluded", "excluded"),
+    ('run["tests"]["policy"] == ALL_ID', "True"), ("passed == len(CASES)", "True"),
+    ('dict(status="NOT_EVALUATED")', 'dict(status="PASS")'),
+])
+contract("build_test", "report_model", """
+...
+if tests is None:
+    return report
+report["tests"] = dict(tests)
+if initial["tests"]["level"] == "acceptance":
+    ...
+    try:
+        scope = verify_plan(run, wire)
+        excluded = scope.excluded
+        confirmed = confirmed_exclusions(run, wire["tests"]["cases"], excluded)
+        report["tests"]["confirmed_exclusions"] = confirmed
+        wire["tests"]["confirmed_exclusions"] = confirmed
+        computed = verify_evidence(run, wire, scope)
+    except (ValueError, TypeError, KeyError, IndexError, AttributeError) as error:
+        report["tests"]["evidence_error"] = str(error) if isinstance(error, ValueError) else "Malformed test evidence"
+        computed = verdicts(run, tests["passed"], excluded, False)
+    report["tests"].update(computed)
+    success = computed["policy_result"]["status"] == "PASS"
+else:
+    success = tests.get("success")
+if not success and status == "PASS":
+    unmet = "policy_result" in report["tests"] and "evidence_error" not in report["tests"]
+    report.update(status="FAIL", reason="required tests did not pass" if unmet else "required test evidence incomplete")
+return report
+""", [
+    ("verify_plan(run, wire)", "None"), ("verify_evidence(run, wire, scope)", "tests"),
+    ('verdicts(run, tests["passed"], excluded, False)', 'verdicts(run, tests["passed"], excluded, True)'),
+    ('computed["policy_result"]["status"] == "PASS"', 'tests["success"]'),
+    ('tests.get("success")', "True"), ('not success and status == "PASS"', "not success"),
+])
+contract("kervlo_policy", "report_local", """
+...
+require(plan["policy"] in (LOCAL_ID, LOCAL_MIRROR_ID) and full_request(run["requested_names"]),
+        "Expected a full local Linux acceptance run")
+...
+scope = verify_plan(run, report)
+computed = verify_evidence(run, report, scope)
+...
+if plan["schema"] == 1:
+    require(fields.isdisjoint(tests) and {"denials", "authority_digest"}.isdisjoint(plan)
+            and report["status"] == "FAIL" and report["reason"] == "required test evidence incomplete",
+            "Invalid legacy result")
+    ...
+else:
+    require(report["status"] == "PASS" and report["reason"] is None
+            and all(identity_hash(tests[key]) == identity_hash(value) for key, value in computed.items()),
+            "Contradictory verdict")
+    ...
+...
+""", [
+    ("verify_evidence(run, report, scope)", "{}"), ('plan["schema"] == 1', "True"),
+    ("fields.isdisjoint(tests)", "True"), ('report["status"] == "FAIL"', "True"),
+    ('report["reason"] is None', "True"), ("identity_hash(tests[key]) == identity_hash(value)", "True"),
+])
+contract("build_test", "finalize_run", """
+while True:
+    ...
+    try:
+        ...
+        publish_reports(run_fd, files, validate, stop.check if signum is None else lambda: None)
+    except KeyboardInterrupt:
+        continue
+    except RUN_ERRORS as error:
+        ...
+        return 130 if stop.signal is not None else 1
+    break
+stop.published = True
+output = sys.stdout
+try:
+    stop.mirroring = True
+    try:
+        if output is None:
+            raise OSError("standard output unavailable")
+        print(description, end="", file=output, flush=True)
+    finally:
+        stop.mirroring = False
+except (OSError, ValueError, KeyboardInterrupt) as error:
+    stop.mirroring = False
+    discard_failed_output(output)
+    ...
+    report_warning(f"kervlo: console summary unavailable: {detail}; see {run / 'summary.txt'}\\n")
+if report["interruption"]:
+    return 130
+return 0 if report["status"] == "PASS" else 1
+""", [
+    ("discard_failed_output(output)", "pass"), ("stop.published = True", "pass"),
+    ("stop.check if signum is None else lambda: None", "lambda: None"),
+    ('130 if stop.signal is not None else 1', "1"), ('report["status"] == "PASS"', "True"),
+])
+
+# Each expression must be a condition of an actual require call.
+guards = {
+    "verify_plan": [
+        'integer(tests["schema"], version)', 'version in (1, 2)', 'len(names) == len(set(names))',
+        'set(plan["targets"]) == targets', 'plan["authority_digest"] == identity_hash(expected)',
+        'tests["run_fingerprint"] == identity_hash(run)', 'plan["denials"].keys() == denied',
+        'run["host"]["arch"] in ("x86_64", "arm64")',
+        'matches(ID, plan["equipment_digest"])', 'run["host"]["os"] == "Linux"',
+        'plan["policy_source"] in ("user", "system")', '0 < started.timestamp() < plan["expires"]',
+    ],
+    "planned_cases": ['planned.keys() == labels', 'grants == expected', 'label not in planned'],
+    "terminal_results": [
+        'item["installation"] == builds[name]', 'row["run_id"] == run_id', 'row["cleanup"] is True',
+        'row["post_audit"] == "PASS"', 'passed == local and omitted == denied',
+    ],
+    "check_exclusion": [
+        'row["phase"] == "selection"', 'denial["phase"] == "planning"',
+        'matches_planning(run, label, denial)',
+        'denial["current"] == dict.fromkeys(scopes)', 'denial["initial"] == dict.fromkeys(scopes, "")',
+        'row["status"] == "NOT_RUN"', 'row.get("attempted") is False',
+        'row["post_audit"] == "NOT_RUN"', 'row["cleanup"] is True', 'denial["policy"] == plan["policy"]',
+        'row["reason"] == denial["reason"] == "missing or changed authorization: case"',
+    ],
+    "check_audits": ['integer(meter["attempts"], expected_count)', 'integer(meter["completed"], expected_count)'],
+    "verify_evidence": ['packages == PACKAGES', 'tests["success"] is (not omitted)', 'tests["runner_errors"] == []'],
+}
+for method, expressions in guards.items():
+    tree = function("test_verdicts", method)
+    for expr in expressions:
+        def guarded(node):
+            return any(contains(call.args[0], expr) for call in calls_to(node, "require"))
+
+        check(guarded(tree), f"{method}: missing guard {expr}")
+        reject(tree, guarded, lambda t: substitute(t, expr, "True"), f"{method}: {expr}")
+contract("test_verdicts", "verify_plan", """
+...
+known = profile in (LOCAL_ID, LOCAL_MIRROR_ID, ALL_ID)
+if known:
+    ...
+allowed = set(CASES) - exclusions(profile)
+denied = labels & exclusions(profile)
+...
+if version == 2:
+    check_planning(run, report)
+    ...
+    if known:
+        ...
+        require(plan["authority_digest"] == identity_hash(expected), "Unexpected policy authority")
+    require(plan["denials"].keys() == denied, "Unexpected planning denials")
+planned, helpers = planned_cases(plan, allowed if known else None, labels)
+excluded = denied if full_request(names) else set()
+return VerifiedPlan(planned, helpers, denied, excluded)
+""", [
+    ("full_request(names)", "True"), ("denied if full_request(names) else set()", "set()"),
+    ("allowed if known else None", "None"), ("version == 2", "False"),
+    ('plan["denials"].keys() == denied', 'len(plan["denials"]) == len(denied)'),
+])
+contract("test_verdicts", "verify_evidence", """
+plan, tests = run["tests"], report["tests"]
+planned, helpers, denied, excluded = scope
+local = set(planned) - denied
+...
+builds = installations(run, report, packages, helpers)
+...
+receipts = {row["package"]: row for row in report["results"]}
+for name in plan["auxiliary"]:
+    row = tests["auxiliary_installs"][name]
+    check_installation(run, row, name, helpers)
+    receipts[name] = row
+    ...
+...
+passed, omitted = terminal_results(run, plan, tests, planned, helpers, builds, receipts, local, denied)
+if plan["schema"] == 2:
+    require(integer(tests["confirmed_exclusions"], len(omitted & excluded)), "Inconsistent confirmed exclusions")
+check_audits(tests, len(packages), len((targets | helpers) & packages), planned, passed)
+require(tests["success"] is (not omitted) and integer(tests["passed"], len(passed))
+        and integer(tests["planned"], len(planned)), "Unexpected aggregate result")
+...
+for level, labels in (("functional", FUNCTIONAL & planned.keys()), ("acceptance", planned.keys() - FUNCTIONAL)):
+    check_counts(tests["counts"][level], dict(planned=len(labels), PASS=len(labels & passed),
+                 NOT_RUN=len(labels & omitted), FAIL=0, UNAVAILABLE=0, INTERRUPTED=0, unresolved=0),
+                 f"summary.tests.counts.{level}")
+return verdicts(run, len(passed), excluded, True)
+""", [
+    ("installations(run, report, packages, helpers)", "{}"),
+    ("check_installation(run, row, name, helpers)", "pass"),
+    ('integer(tests["confirmed_exclusions"], len(omitted & excluded))', "True"),
+    ("check_audits(tests, len(packages), len((targets | helpers) & packages), planned, passed)", "pass"),
+    ("verdicts(run, len(passed), excluded, True)", "tests"),
+], extra=lambda tree: sum(isinstance(n, (ast.Return, ast.Raise)) for n in ast.walk(tree)) == 1)
+print("Issue #27: static policy partitions and verdict paths,", len(follow_up) - start + sum(map(len, guards.values())),
+      "additional mutations")
+
+
+# PR #28 R01-R05. Exercise the same predicates on isolated AST mutations.
+review_start = len(follow_up)
+contract("test_runner", "dispatch", """
+...
+permissions = policy.permissions
+permissions.journal = journal
+for case in plan.cases:
+    loss = permissions.first.get(case[:2])
+    reason = loss["reason"] if loss and loss["phase"] == "planning" else None
+    journal.emit("authorization", case, phase="planning", policy=policy.identifier,
+                 checked=permissions.planned_at if plan.level == "acceptance" else policy.wall,
+                 granted=not reason, reason=reason, initial=[g.target for g in case[4]])
+...
+""", [('permissions.planned_at if plan.level == "acceptance" else policy.wall', 'policy.wall')])
+contract("test_runner", "__init__", """
+...
+self.planned_at = policy.now()
+self.observe(policy, "planning", self.planned_at)
+""", [('self.observe(policy, "planning", self.planned_at)', 'self.observe(policy, "planning", policy.now())')])
+contract("test_runner", "selection", """
+...
+if plan.level == "acceptance":
+    ...
+    denials = {}
+    for (pkg, key), loss in self.permissions.first.items():
+        require(loss["phase"] == "planning" and loss["checked"] == self.permissions.planned_at,
+                "inconsistent planning observation")
+        denials[f"{pkg}/{key}"] = dict(reason=loss["reason"], phase=loss["phase"], policy=loss["policy"],
+                                       initial=dict(loss["initial"]), current=dict(loss["current"]))
+    evidence = dict(authority_digest=identity_hash(authority), denials=denials)
+return {"schema": 2 if evidence else 1, **evidence, **plan.selection(), "policy": self.identifier,
+        "policy_source": "system" if self.path == SYSTEM_POLICY else "user",
+        "equipment_digest": identity_hash(equipment),
+        "uid": UID, "expires": self.expires, "limits": dict(LIMITS)}
+""", [
+    ('dict(reason=loss["reason"], phase=loss["phase"], policy=loss["policy"], '
+     'initial=dict(loss["initial"]), current=dict(loss["current"]))', "loss"),
+    ('loss["checked"] == self.permissions.planned_at', "True"),
+    ("identity_hash(equipment)", "equipment"),
+])
+contract("test_verdicts", "matches_planning", """
+expected = dict(run["tests"]["denials"][label], checked=run["planning"]["checked"])
+return identity_hash(denial) == identity_hash(expected)
+""", [
+    ('run["planning"]["checked"]', 'denial["checked"]'),
+    ("identity_hash(denial) == identity_hash(expected)", "True"),
+])
+contract("test_verdicts", "check_planning", """
+...
+checked, start = observation["checked"], observation["start"]
+require(type(checked) is float and type(start) is float and math.isfinite(checked) and math.isfinite(start)
+        and 0 < checked <= start < plan["expires"], "Invalid planning time")
+require(datetime.fromtimestamp(start, timezone.utc).isoformat(timespec="milliseconds") == run["started_at"],
+        "Inconsistent run start")
+...
+""", [
+    ('0 < checked <= start < plan["expires"]', '0 < checked < plan["expires"]'),
+    ("type(checked) is float", "True"), ("math.isfinite(start)", "True"),
+    ('run["started_at"]', 'report["finished_at"]'),
+])
+contract("test_verdicts", "check_installation", r"""
+if name in helpers:
+    require(matches(ID, row.get("tool_inputs_digest")), "Missing or invalid managed tool digest")
+else:
+    require("tool_inputs_digest" not in row, "Unexpected non-tool digest")
+provenance = row["installed_provenance"]
+build = row["build"]
+...
+build_provenance({key: value for key, value in provenance.items() if key != "build_id"})
+python, entry = run["python"], run["entrypoint"]
+...
+interpreter = provenance["tools"]["python"]
+require(Path(interpreter["path"]) == Path(python), "Inconsistent installation Python path")
+version = re.fullmatch(r"3\.([1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:(?:a|b|rc)[0-9]+)?\+?", interpreter["version"])
+require(version is not None and int(version[1]) >= 11, "Unsupported installation Python version")
+flags = install_flags(run["options"])
+require(row["command"] == [python, "-E", "-s", "-S", "-B", entry, "install", name, *flags]
+        and row["log"] == f"logs/{name}.log", "Inconsistent installation command or log")
+""", [
+    ('build_provenance({key: value for key, value in provenance.items() if key != "build_id"})', "pass"),
+    ('install_flags(run["options"])', "[]"), ('f"logs/{name}.log"', '"logs/git.log"'),
+    ('[python, "-E", "-s", "-S", "-B", entry, "install", name, *flags]', 'row["command"]'),
+])
+contract("test_verdicts", "check_tool_inputs", """
+sources, patches = item["source"], item["patches"]
+require(isinstance(sources, list) and sources, "Missing tool sources")
+for source in sources:
+    require(isinstance(source, list) and len(source) == 2 and matches(ID, source[1]), "Invalid tool source")
+    https(source[0], "tool source")
+require(isinstance(patches, dict) and all(valid_input_path(path) and matches(ID, digest)
+                                          for path, digest in patches.items()), "Invalid tool patches")
+require(receipt["tool_inputs_digest"] == identity_hash([sources, patches]), "Tool inputs differ from receipt")
+""", [
+    ("isinstance(source, list)", "True"), ("len(source) == 2", "True"),
+    ('https(source[0], "tool source")', "pass"), ("matches(ID, source[1])", "True"),
+    ("valid_input_path(path)", "True"), ("matches(ID, digest)", "True"),
+    ('receipt["tool_inputs_digest"] == identity_hash([sources, patches])', "True"),
+])
+contract("test_verdicts", "confirmed_exclusions", """
+candidates = {}
+for row in rows:
+    ...
+    label = f"{row.get('package')}/{row.get('id')}"
+    if label in excluded:
+        candidates[label] = None if label in candidates else row
+count = 0
+for label, row in candidates.items():
+    if row is None:
+        continue
+    try:
+        check_exclusion(run, label, row)
+    except (KeyError, TypeError, ValueError):
+        continue
+    count += 1
+return count
+""", [
+    ("label in excluded", "True"), ("None if label in candidates else row", "row"),
+    ("check_exclusion(run, label, row)", "pass"), ("return count", "return len(excluded)"),
+])
+contract("build_test", "publish_reports", """
+...
+with contextlib.ExitStack() as stack:
+    try:
+        ...
+        validate()
+        for name, writer in published:
+            with regular_file(fd, name, os.fstat(writer.fileno())) as reader:
+                file_info(fd, name, reader)
+                expected = files[name]
+                require(reader.read(len(expected) + 1) == expected, f"published report changed: {name}")
+        checkpoint()
+    except ATTEMPT_ERRORS as error:
+        ...
+        raise
+""", [
+    ("reader.read(len(expected) + 1) == expected", "True"),
+    ("file_info(fd, name, reader)", "pass"),
+])
+contract("build_test", "restore", """
+if not self.published:
+    signal.signal(signum, previous)
+""", [("not self.published", "True")])
+contract("build_test", "receive", """
+if self.signal is None:
+    self.signal = signum
+    if self.mirroring:
+        raise KeyboardInterrupt
+""", [("self.mirroring", "True")])
+contract("build_test", "report_warning", """
+stream = sys.stderr
+if stream is None:
+    return
+try:
+    print(message, end="", file=stream, flush=True)
+except (OSError, ValueError, KeyboardInterrupt):
+    discard_failed_output(stream)
+""", [("discard_failed_output(stream)", "raise")])
+contract("build_test", "discard_failed_output", """
+if stream is None:
+    return
+try:
+    with open(os.devnull, "wb") as sink:
+        os.dup2(sink.fileno(), stream.fileno())
+except (OSError, ValueError, KeyboardInterrupt):
+    with contextlib.suppress(OSError, ValueError, KeyboardInterrupt):
+        stream.close()
+""", [("stream.fileno()", "sys.stdout.fileno()"), ("stream.close()", "raise")])
+contract("kervlo", "cli", """
+stop = Interruption()
+result = None
+try:
+    with interpreter_warnings():
+        result = main(stop)
+        stream = sys.stderr
+    if stop.published and stream is not None:
+        stream.flush()
+except (OSError, ValueError, KeyboardInterrupt):
+    if result is None or not stop.published:
+        raise
+    discard_failed_output(stream)
+return result
+""", [
+    ("result is None or not stop.published", "True"), ("not stop.published", "False"),
+    ("discard_failed_output(stream)", "raise"), ("return result", "return 0"),
+])
+check(suite(modules["kervlo"], """
+...
+if __name__ == "__main__":
+    ...
+    try:
+        sys.exit(cli())
+    except KeyboardInterrupt:
+        ...
+        sys.exit(130)
+    except (ValueError, OSError, subprocess.SubprocessError, tarfile.TarError, RuntimeError) as error:
+        ...
+        sys.exit(1)
+"""), "CLI must exit with the protected command result")
+dispatches = calls_to(function("kervlo", "main"), "run_build_test")
+check(len(dispatches) == 2 and all(any(k.arg == "stop" and ast.unparse(k.value) == "stop"
+                                       for k in call.keywords) for call in dispatches), "missing CLI signal latch")
+
+for module, method, before, after in [
+    ("build_test", "run_build_test", 'initial["tests"] = selection', 'initial["tests"] = request.selection()'),
+    ("build_test", "run_build_test", 'request.policy.permissions.planned_at', "start"),
+    ("build_test", "run_build_test", 'run_fingerprint = identity_hash(initial)', 'run_fingerprint = identity_hash(selection)'),
+    ("test_verdicts", "verify_plan", "check_planning(run, report)", "pass"),
+    ("test_verdicts", "installations", "check_installation(run, row, name, helpers)", "pass"),
+]:
+    reject(function(module, method), predicates[module, method],
+           lambda t: substitute(t, before, after), f"{method}: {before}")
+    follow_up.append((method, before))
+
+for module, method, operands in [
+    ("store", "build_provenance", [
+        'set(value) == {"tools", "sdk", "jobs", "link_jobs"}', '"python" in value["tools"]',
+        'Path(entry["path"]).is_absolute()', 'isinstance(entry["version"], str)',
+        'type(value[key]) is int', '1 <= value[key] <= 1024', 'set(sdk) == {"path", "version"}',
+    ]),
+    ("test_verdicts", "check_installation", [
+        'provenance["build_id"] == build[2]', 'Path(entry).parts[-2:] == ("lib", "kervlo.py")',
+    ]),
+]:
+    tree = function(module, method)
+    for operand in operands:
+        def required(node):
+            return any(contains(call.args[0], operand) for call in calls_to(node, "require"))
+
+        check(required(tree), f"{method}: missing {operand}")
+        reject(tree, required, lambda t: substitute(t, operand, "True"), f"{method}: {operand}")
+        follow_up.append((method, operand))
+
+contract("test_verdicts", "install_flags", """
+flags = []
+for key, flag in (("jobs", "--jobs"), ("link_jobs", "--link-jobs")):
+    value = options[key]
+    if value is not None:
+        ...
+        flags.extend((flag, str(value)))
+...
+if options["diagnostics"]:
+    flags.append("--diagnostics")
+return flags
+""", [('options[key]', 'None'), ('flags.append("--diagnostics")', 'pass')])
+contract("test_runner", "describe", """
+lines = []
+for item in tests["cases"]:
+    label = item["package"] + "/" + item["id"]
+    lines.append(f"{item['level'].upper():12} {label:32} {item['status'] or 'UNRESOLVED':13} "
+                 f"{item['reason'] or ''}".rstrip())
+...
+if "policy_result" in tests:
+    policy = tests["policy_result"]
+    ...
+    required = extra.get("planned", 0) - policy["excluded"]
+    ...
+    if policy["excluded"]:
+        omitted = tests["confirmed_exclusions"]
+        lines.append(f"Initial policy exclusions NOT_RUN {omitted}/{policy['excluded']} expected")
+    ...
+return lines
+""", [
+    ('tests["confirmed_exclusions"]', 'policy["excluded"]'),
+    ('extra.get("planned", 0) - policy["excluded"]', 'extra.get("planned", 0) - tests["confirmed_exclusions"]'),
+])
+
+
+def omit_last_checkpoint(tree):
+    block, = (node for node in ast.walk(tree) if isinstance(node, ast.Try)
+              and calls_to(node, "checkpoint"))
+    check(ast.unparse(block.body[-1]) == "checkpoint()", "missing final report checkpoint")
+    block.body.pop()
+
+
+def premature_publication(tree):
+    boundary = tree.body.pop(1)
+    check(ast.unparse(boundary) == "stop.published = True", "missing publication latch")
+    tree.body.insert(0, boundary)
+
+
+for method, change in (("publish_reports", omit_last_checkpoint), ("finalize_run", premature_publication)):
+    reject(function("build_test", method), predicates["build_test", method], change, change.__name__)
+    follow_up.append((method, change.__name__))
+
+print("PR #28: planning identity, receipts, actual exclusions and publication,", len(follow_up) - review_start,
+      "additional mutations")
+
+
+# PR #28 R06-R09. Trace the producers and both consumers of v2 evidence.
+review_start = len(follow_up)
+check(suite(modules["kervlo"], """
+...
+if sys.version_info[0] != 3 or sys.version_info[:2] < (3, 11):
+    ...
+...
+"""), "PR #28: installation Python version gate changed")
+contract("kervlo", "provenance", """
+host = identity["host"]
+tools = {"python": {"path": sys.executable, "version": platform.python_version()}}
+...
+return {"tools": tools, "sdk": sdk, "jobs": settings.jobs, "link_jobs": settings.link_jobs}
+""", [("sys.executable", "paths['python']"), ("platform.python_version()", "''")])
+contract("test_contracts", "test_plan", """
+...
+cases = tuple(case for name in LEVELS for case in groups[name])
+tools = tuple(dict.fromkeys(tool for _, _, _, fixture, _ in cases for tool in fixture.tools))
+return TestPlan(tuple(targets), level, cases, tools, tuple(exclusions))
+""", [("fixture.tools", "targets")])
+contract("test_verdicts", "planned_cases", """
+...
+helpers = {tool for fixture in planned.values() for tool in FIXTURES[fixture].tools}
+require(plan["exclusions"] == [] and isinstance(plan["tools"], list)
+        and set(plan["tools"]) == helpers
+        and len(plan["tools"]) == len(helpers) and plan["provisioning"] == {
+            name: "auxiliary" if name in plan["auxiliary"] else "primary" for name in helpers},
+        "run.tests: inconsistent tool plan or exclusions")
+return planned, helpers
+""", [('set(plan["tools"]) == helpers', 'True'), ('FIXTURES[fixture].tools', 'plan["tools"]')])
+contract("audit", "interpreter_warning", """
+stream = sys.stderr
+if stream is not None:
+    print(message, file=stream, flush=True)
+""", [("stream is not None", "True"), ("sys.stderr", "sys.stdout"), ("True", "False")])
+contract("audit", "warn_interpreter", """
+sink = WARNING_SINK.get()
+if sink is None:
+    interpreter_warning(warning_text(build, script, interpreter))
+else:
+    sink(build, script, interpreter)
+""", [("sink is None", "True"), ("sink(build, script, interpreter)", "pass")])
+contract("test_verdicts", "check_audits", """
+case_audits = sum(1 + len(FIXTURES[planned[label]].tools) for label in passed)
+expected_audits = dict(primary_receipt=primary, attachment=attached, before=case_audits, after=case_audits)
+...
+""", [("passed", "planned")])
+
+# An unexpected direct return can skip the audit even when all its calls remain.
+def skip_denied_audits(tree):
+    tree.body.insert(3, ast.parse("if denied: return {}").body[0])
+
+
+reject(function("test_verdicts", "verify_evidence"), predicates["test_verdicts", "verify_evidence"],
+       skip_denied_audits, "PR #28: denial must not bypass evidence checks")
+follow_up.append(("verify_evidence", "denial bypass"))
+for module, method, before, after in [
+    ("kervlo_policy", "report_local", 'full_request(run["requested_names"])', 'True'),
+    ("test_verdicts", "verify_plan", 'plan["denials"].keys() == denied', 'not denied'),
+    ("test_verdicts", "verify_evidence", 'tests["success"] is (not omitted)', 'tests["success"] is (not excluded)'),
+    ("build_test", "attempt", 'result["installed_provenance"] = observed', "pass"),
+    ("test_verdicts", "check_installation", 'Path(interpreter["path"]) == Path(python)', "True"),
+    ("test_verdicts", "check_installation", 'version is not None and int(version[1]) >= 11', "True"),
+    ("test_verdicts", "check_installation", 'int(version[1]) >= 11', 'int(version[1]) >= 10'),
+    ("test_install", "receipt", 'build[0] in request.tests.tools', 'True'),
+    ("test_install", "receipt", 'request.tests.level == "acceptance"', 'True'),
+    ("test_verdicts", "installations", '"tool_inputs_digest" not in row', 'True'),
+    ("test_verdicts", "check_installation", '"tool_inputs_digest" not in row', 'row.get("tool_inputs_digest") is None'),
+    ("test_verdicts", "check_installation", 'matches(ID, row.get("tool_inputs_digest"))', 'True'),
+    ("test_verdicts", "check_installation", 'name in helpers', '"tool_inputs_digest" in row'),
+    ("audit", "interpreter_warnings", 'interpreter_warning(warning_text(*key))', 'print(warning_text(*key))'),
+    ("audit", "interpreter_warnings", 'count > 1', 'False'),
+    ("build_test", "report_warning", 'stream is None', 'False'),
+    ("build_test", "report_warning", 'discard_failed_output(stream)', 'discard_failed_output(sys.stdout)'),
+    ("build_test", "finalize_run", 'discard_failed_output(output)', 'discard_failed_output(sys.stderr)'),
+    ("kervlo", "cli", 'discard_failed_output(stream)', 'discard_failed_output(sys.stdout)'),
+    ("kervlo", "cli", 'stream.flush()', 'pass'),
+    ("test_verdicts", "verify_plan", 'labels & exclusions(profile)', 'exclusions(profile)'),
+    ("test_verdicts", "verify_plan", 'denied if full_request(names) else set()', 'denied'),
+    ("test_verdicts", "verify_evidence", 'set(planned) - denied', 'set(planned) - excluded'),
+    ("test_verdicts", "verify_evidence", 'len(omitted & excluded)', 'len(omitted)'),
+    ("test_verdicts", "verify_evidence", 'len(labels & omitted)', 'len(labels & excluded)'),
+    ("build_test", "report_model", 'scope.excluded', 'scope.denied'),
+    ("build_test", "report_model", 'computed = verify_evidence(run, wire, scope)', 'raise ValueError()'),
+    ("test_runner", "describe", 'item["reason"] or ""', '""'),
+]:
+    reject(function(module, method), predicates[module, method],
+           lambda t: substitute(t, before, after), f"{method}: {before}")
+    follow_up.append((method, before))
+print("PR #28 R06-R09: Python, tool roles, warning streams and focused denials,",
+      len(follow_up) - review_start, "additional mutations")

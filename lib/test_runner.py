@@ -86,7 +86,20 @@ class Policy:
                     for name, _, case, fixture, _ in plan.cases), "unsupported test handler")
         # Public labels alone do not distinguish two configurations of the same endpoint.
         equipment = {f"{name}/{key}": self.equipment.get((name, key), {}) for name, key, *_ in plan.cases}
-        return {"schema": 1, **plan.selection(), "policy": self.identifier,
+        evidence = {}
+        if plan.level == "acceptance":
+            # Include unselected entries and empty scope maps, without exposing equipment.
+            authority = {f"{pkg}/{key}": {} for pkg, key in self.equipment}
+            for (pkg, key, scope), grant in self.grants.items():
+                authority[f"{pkg}/{key}"][scope] = (grant.target, grant.granted, grant.expires)
+            denials = {}
+            for (pkg, key), loss in self.permissions.first.items():
+                require(loss["phase"] == "planning" and loss["checked"] == self.permissions.planned_at,
+                        "inconsistent planning observation")
+                denials[f"{pkg}/{key}"] = dict(reason=loss["reason"], phase=loss["phase"], policy=loss["policy"],
+                                               initial=dict(loss["initial"]), current=dict(loss["current"]))
+            evidence = dict(authority_digest=identity_hash(authority), denials=denials)
+        return {"schema": 2 if evidence else 1, **evidence, **plan.selection(), "policy": self.identifier,
                 "policy_source": "system" if self.path == SYSTEM_POLICY else "user",
                 "equipment_digest": identity_hash(equipment),
                 "uid": UID, "expires": self.expires, "limits": dict(LIMITS)}
@@ -159,7 +172,8 @@ class Permissions:
         self.host_expires = policy.expires
         self.case_expires = {}
         self.denials = set()
-        self.observe(policy, "planning", policy.now())
+        self.planned_at = policy.now()
+        self.observe(policy, "planning", self.planned_at)
 
     def block(self, key, reason, phase, now, current=None):
         self.blocked.add(key)
@@ -408,7 +422,7 @@ class Journal:
             cases.append(item)
             total[item["status"] or "unresolved"] += 1
         passed = sum(group["PASS"] for group in counts.values())
-        return {"schema": 1, "level": plan.level, "cases": cases, "counts": counts,
+        return {"schema": 2 if plan.level == "acceptance" else 1, "level": plan.level, "cases": cases, "counts": counts,
                 "tools": self.tools, "runner_error": self.error, "runner_errors": list(self.errors),
                 "passed": passed, "planned": len(cases),
                 "success": not self.error and passed == len(cases) > 0}
@@ -673,7 +687,8 @@ def dispatch(journal, plan, policy, installed, primary, verify, install_aux, val
     for case in plan.cases:
         loss = permissions.first.get(case[:2])
         reason = loss["reason"] if loss and loss["phase"] == "planning" else None
-        journal.emit("authorization", case, phase="planning", policy=policy.identifier, checked=policy.wall,
+        journal.emit("authorization", case, phase="planning", policy=policy.identifier,
+                     checked=permissions.planned_at if plan.level == "acceptance" else policy.wall,
                      granted=not reason, reason=reason, initial=[g.target for g in case[4]])
     tools = {}
     if not journal.error and stop.signal is None:
@@ -701,4 +716,17 @@ def describe(tests):
                      f"{item['reason'] or ''}".rstrip())
     for level, group in tests.get("counts", {}).items():
         lines.append(f"{level.upper()} {group['PASS']}/{group['planned']}")
+    if "policy_result" in tests:
+        policy = tests["policy_result"]
+        full = tests["full_acceptance"]
+        extra = tests["counts"].get("acceptance", {})
+        passed = extra.get("PASS", 0)
+        required = extra.get("planned", 0) - policy["excluded"]
+        lines.append(f"Additional acceptance (policy) {passed}/{required}")
+        if policy["excluded"]:
+            omitted = tests["confirmed_exclusions"]
+            lines.append(f"Initial policy exclusions NOT_RUN {omitted}/{policy['excluded']} expected")
+        lines.append(f"Policy {policy['status']} {policy['passed']}/{policy['required']}")
+        total = f" {full['passed']}/{full['required']}" if "required" in full else ""
+        lines.append(f"Full acceptance {full['status']}{total}")
     return lines

@@ -24,14 +24,14 @@ import time
 # Use the trusted checkout's case registry, including its additional scopes.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 from host_tools import equipment_file, equipment_gpg_digest, mirror_directories
-from store import ID, VERSION, identity_hash, matches, require, same_directory, unique_pairs
-from test_contracts import CONTRACTS, FIXTURES
+from store import identity_hash, require, same_directory, unique_pairs
+from test_contracts import FIXTURES
+from test_verdicts import (CASES, FUNCTIONAL, LOCAL_ID, LOCAL_MIRROR_ID, case_scopes, exclusions,
+                           full_request, verify_evidence, verify_plan)
 from test_policy import (POLICY_LIMIT, account_directory, account_policy_path,
                          read_policy, system_policy_present)
 
 
-CASES = {f"{package}/{key}": fixture for fixture, (package, key, *_) in CONTRACTS.items()}
-FUNCTIONAL = {label for label, fixture in CASES.items() if FIXTURES[fixture].minimum == "functional"}
 LOOPBACK = {"wget/download", "wget/archive"}
 # Required operator inputs. Credentials must never be embedded in the JSON.
 NEEDED = {
@@ -56,8 +56,6 @@ REPORT_FIELDS = {"host", "tests", "schema", "run_id", "planned_builds", "attempt
                  "package", "version", "build", "prefix", "child_started", "exit_code", "completion",
                  "status", "receipt_status", "cleanup_confirmed", "installation", "phase", "post_audit",
                  "cases", "first_denial", "runner_error", "runner_errors", "integrity_audits"}
-LOCAL_ID = "n07-linux-local"
-LOCAL_MIRROR_ID = "n07-linux-local-mirror"
 MESSAGE_LOCALE = r"[a-z]{2,3}_[A-Z]{2}\.[Uu][Tt][Ff]-?8"
 
 
@@ -196,12 +194,6 @@ def load_equipment(path, *, mirror_only=False):
     return data
 
 
-def case_scopes(label):
-    target = label.replace("/", ".")
-    return {scope: ("local" if scope == "case" else scope) + "-" + target
-            for scope in FIXTURES[CASES[label]].scopes}
-
-
 def generate(profile, uid, expires, equipment):
     if profile == "zlib":
         selected = {name for name in CASES if name.startswith("zlib/")}
@@ -264,197 +256,38 @@ def read_json(path, limit, label):
     return record
 
 
-def integer(value, expected):
-    return type(value) is int and value == expected
-
-
-def check_counts(actual, expected, location):
-    require(isinstance(actual, dict) and actual.keys() == expected.keys(), location + ": unexpected fields")
-    for key, count in expected.items():
-        require(integer(actual[key], count), f"{location}.{key}: inconsistent count")
-
-
-def installations(run, report, packages):
-    require(isinstance(run["planned_builds"], list) and isinstance(report["results"], list),
-            "Expected planned_builds and results arrays")
-    versions = {}
-    for row in run["planned_builds"]:
-        name = row["package"]
-        require(name in packages and name not in versions and matches(VERSION, row["version"]),
-                "planned_builds: unexpected package or version")
-        versions[name] = row["version"]
-    require(versions.keys() == packages and run["policy_exclusions"] == [], "Incomplete installation plan")
-
-    builds = {}
-    roots = set()
-    completed = 0
-    counts = dict.fromkeys(("NOT_RUN", "RUNNING", "PASS", "FAIL", "SKIPPED", "INTERRUPTED"), 0)
-    attempted = 0
-    for row in report["results"]:
-        name = row["package"]
-        require(name in versions and name not in builds, "results.package: unexpected or duplicate installation")
-        for key, value in (("version", versions[name]), ("completion", "normal_exit"), ("status", "PASS"),
-                           ("receipt_status", "PASS")):
-            require(row[key] == value, f"results.{name}.{key}: inconsistent installation")
-        require(row["child_started"] is True and integer(row["exit_code"], 0)
-                and row["cleanup_confirmed"] is True, f"results.{name}: child_started, exit_code or cleanup")
-        require(row.get("integrity_failed", False) is False and row.get("runner_error") is None
-                and row.get("counts_error") is None and row.get("error") is None, f"results.{name}: integrity or runner error")
-        build = row["build"]
-        require(isinstance(build, list) and len(build) == 3 and build[:2] == [name, versions[name]]
-                and matches(ID, build[2]) and row["installed_provenance"]["build_id"] == build[2],
-                f"results.{name}.build: inconsistent receipt")
-        require(type(row["new_builds"]) is int and row["new_builds"] >= 0
-                and integer(row["completed_builds"], row["new_builds"]), f"results.{name}: invalid build counts")
-        completed += row["completed_builds"]
-        prefix = row["prefix"]
-        require(isinstance(prefix, str) and re.fullmatch(r"/[A-Za-z0-9_./+-]+", prefix),
-                f"results.{name}.prefix: invalid path")
-        path = Path(prefix)
-        require(path.anchor == "/" and str(path) == prefix and ".." not in path.parts
-                and len(path.parts) >= 10
-                and path.parts[-8:] == ("kervlo-test-runs", run["run_id"], "home", ".local", "kervlo",
-                                        "packages", name, versions[name] + "-" + build[2]),
-                f"results.{name}.prefix: wrong run or build")
-        roots.add(path.parent.parent)
-        builds[name] = dict(build_id=build[2], version=versions[name], prefix=prefix)
-        counts[row["status"]] += 1
-        attempted += row["child_started"]
-    require(builds.keys() == packages, "results.package: missing installation")
-    require(len(roots) == 1 and completed >= len(builds), "Inconsistent fresh store or build total")
-    check_counts(report["counts"], counts, "summary.counts")
-    require(integer(report["planned"], len(builds) - counts["SKIPPED"]) and integer(report["attempted"], attempted)
-            and report["failed_logs"] == [], "summary.planned, attempted or failed_logs")
-    return builds
-
-
-def planned_cases(plan, local):
-    require(isinstance(plan["cases"], list) and isinstance(plan["levels"], list)
-            and len(plan["cases"]) == len(plan["levels"]) == len(CASES), "run.tests: incomplete cases or levels")
-    planned = {}
-    for entry, level in zip(plan["cases"], plan["levels"], strict=True):
-        require(isinstance(entry, list) and len(entry) == 5, "run.tests.cases: invalid entry")
-        pkg, key, probe, fixture, grants = entry
-        label = pkg + "/" + key
-        require(label not in planned and CASES.get(label) == fixture and fixture in FIXTURES
-                and FIXTURES[fixture].probe == probe and FIXTURES[fixture].minimum == level,
-                "run.tests.cases: unexpected or duplicate case")
-        expected = [[scope, target, True, plan["expires"]] if label in local else [scope, "", False, 0]
-                    for scope, target in case_scopes(label).items()]
-        require(grants == expected and all(type(grant[2]) is bool and type(grant[3]) is int for grant in grants),
-                f"run.tests.{label}: initial grants")
-        planned[label] = fixture
-    require(planned.keys() == CASES.keys(), "Incomplete initial plan")
-    helpers = {tool for fixture in planned.values() for tool in FIXTURES[fixture].tools}
-    require(plan["exclusions"] == [] and plan["auxiliary"] == [] and isinstance(plan["tools"], list)
-            and set(plan["tools"]) == helpers
-            and len(plan["tools"]) == len(helpers) and plan["provisioning"] == dict.fromkeys(helpers, "primary"),
-            "run.tests: inconsistent tool plan or exclusions")
-    return planned, helpers
-
-
-def terminal_results(run_id, policy, tests, planned, helpers, builds, local, excluded):
-    require(isinstance(tests["cases"], list) and isinstance(tests["tools"], list)
-            and tests["auxiliary_installs"] == {}, "summary.tests: invalid cases, tools or auxiliary installations")
-    available = set()
-    for item in tests["tools"]:
-        name = item["name"]
-        require(name in helpers and name not in available and item["available"] is True
-                and item["installation"] == builds[name] and item.get("failure") is None, "summary.tests.tools")
-        available.add(name)
-    require(available == helpers, "Incomplete tool records")
-    # Older runs omit the boolean everywhere. A single new row commits the
-    # entire report to explicit evidence, independent of installation counts.
-    has_attempts = any("attempted" in row for row in tests["cases"])
-    passed, omitted = set(), set()
-    for row in tests["cases"]:
-        label = row["package"] + "/" + row["id"]
-        require(label in planned and label not in passed and label not in omitted, "Unknown or duplicate terminal case")
-        fixture = planned[label]
-        require(row["event"] == "terminal" and integer(row["schema"], 1) and row["run_id"] == run_id
-                and row["fixture"] == fixture and row["level"] == FIXTURES[fixture].minimum
-                and row["cleanup"] is True and row["installation"] == builds[row["package"]]
-                and row["tools"] == {name: builds[name] for name in FIXTURES[fixture].tools},
-                f"summary.tests.{label}: terminal identity, installation, tools or cleanup")
-        if has_attempts:
-            require(row.get("attempted") is (label in local), f"summary.tests.{label}: inconsistent attempt")
-        if label in local:
-            require(row["status"] == "PASS" and row["phase"] == "execution" and row["post_audit"] == "PASS"
-                    and row["reason"] is None and row["first_denial"] is None, f"summary.tests.{label}: incomplete pass")
-            passed.add(label)
-        else:
-            denial = row["first_denial"]
-            scopes = case_scopes(label)
-            require(isinstance(denial, dict) and row["status"] == "NOT_RUN" and row["phase"] == "selection"
-                    and row["post_audit"] == "NOT_RUN"
-                    and row["reason"] == denial["reason"] == "missing or changed authorization: case"
-                    and denial["phase"] == "planning" and denial["policy"] == policy
-                    and denial["initial"] == dict.fromkeys(scopes, "") and denial["current"] == dict.fromkeys(scopes),
-                    f"summary.tests.{label}: unexpected exclusion")
-            omitted.add(label)
-    require(passed == local and omitted == excluded, "Incomplete terminal results")
-    return passed, omitted
-
-
-def check_audits(tests, builds, planned, passed):
-    case_audits = sum(1 + len(FIXTURES[planned[label]].tools) for label in passed)
-    expected_audits = dict(primary_receipt=len(builds), attachment=len(builds), before=case_audits, after=case_audits)
-    audits = tests["integrity_audits"]
-    require(audits.keys() == expected_audits.keys(), "summary.tests.integrity_audits: unexpected phases")
-    for phase, expected_count in expected_audits.items():
-        meter = audits[phase]
-        require(all(type(meter[k]) is int and meter[k] >= 0 for k in ("elapsed_ns", "hashed_bytes"))
-                and integer(meter["attempts"], expected_count) and integer(meter["completed"], expected_count)
-                and "interrupted_at" not in meter, f"summary.tests.integrity_audits.{phase}: incomplete")
-
-
 def report_local(directory):
-    """Review a single saved run against its initial grants and the current case registry."""
+    """Review one saved run without access to the original host."""
     run = read_json(directory / "run.json", 16 << 20, "run.json")
     report = read_json(directory / "summary.json", 16 << 20, "summary.json")
     plan, tests = run["tests"], report["tests"]
-    require(all(integer(obj["schema"], 1) for obj in (run, report, plan, tests)), "Unknown report schema")
-    for key in ("python", "started_at", "source_revision", "available_bytes", "run_id", "source_fingerprint",
-                "execution_fingerprint", "host", "planned_builds", "requested_names", "policy_exclusions", "options"):
-        require(identity_hash(run[key]) == identity_hash(report[key]), f"summary.{key}: differs from run.json")
-    require(re.fullmatch(r"[0-9]{8}T[0-9]{6}Z-[0-9a-f]{12}", run["run_id"])
-            and matches(ID, run["source_fingerprint"]), "Invalid run_id or source_fingerprint")
-    digest = identity_hash(dict(source=run["source_fingerprint"], names=run["requested_names"],
-                                plan=run["planned_builds"], exclusions=run["policy_exclusions"],
-                                options=run["options"], selection=plan))
-    require(run["execution_fingerprint"] == digest, "execution_fingerprint: plan mismatch")
-    require(type(plan["uid"]) is int and plan["uid"] > 0 and matches(ID, plan["equipment_digest"])
-            and plan["policy_source"] in ("user", "system"), "run.tests: invalid policy metadata")
-    require(run["host"]["os"] == "Linux" and run["host"]["arch"] in ("x86_64", "arm64")
-            and plan["policy"] in (LOCAL_ID, LOCAL_MIRROR_ID) and type(plan["expires"]) is int
-            and plan["expires"] > 0 and plan["level"] == tests["level"] == "acceptance",
-            "Expected a local Linux acceptance run")
+    require(plan["policy"] in (LOCAL_ID, LOCAL_MIRROR_ID) and full_request(run["requested_names"]),
+            "Expected a full local Linux acceptance run")
     local = local_cases(plan["policy"] == LOCAL_MIRROR_ID)
-    excluded = set(CASES) - local
-    packages = {label.split("/")[0] for label in CASES}
-    names = run["requested_names"]
-    require(isinstance(names, list) and (not names or set(names) == packages and len(names) == len(packages)),
-            "requested_names: incomplete or duplicate target")
-    require(isinstance(plan["targets"], list) and set(plan["targets"]) == packages
-            and len(plan["targets"]) == len(packages), "Incomplete test targets")
-    builds = installations(run, report, packages)
-    require(report["runner_error"] is None and tests["runner_error"] is None and tests["runner_errors"] == []
-            and report["interruption"] is None, "Runner error or interruption")
-    planned, helpers = planned_cases(plan, local)
-    passed, omitted = terminal_results(run["run_id"], plan["policy"], tests, planned, helpers, builds, local, excluded)
-    check_audits(tests, builds, planned, passed)
-    require(report["status"] == "FAIL" and report["reason"] == "required test evidence incomplete"
-            and tests["success"] is False and integer(tests["passed"], len(passed))
-            and integer(tests["planned"], len(CASES)), "Unexpected aggregate result")
-    require(isinstance(tests["counts"], dict) and set(tests["counts"]) == {"functional", "acceptance"},
-            "Unexpected test count levels")
-    for level, labels in (("functional", FUNCTIONAL), ("acceptance", set(CASES) - FUNCTIONAL)):
-        check_counts(tests["counts"][level], dict(planned=len(labels), PASS=len(labels & passed),
-                     NOT_RUN=len(labels & omitted), FAIL=0, UNAVAILABLE=0, INTERRUPTED=0, unresolved=0),
-                     f"summary.tests.counts.{level}")
-    print(f"Local cases {len(passed)}/{len(local)} | Expected exclusions {len(omitted)}/{len(excluded)}")
-    print(f"Kervlo overall: {report['status']} | {tests['passed']}/{tests['planned']}")
-    print("LOCAL CHECK COMPLETE | Full acceptance remains incomplete.")
+    require(set(CASES) - local == exclusions(plan["policy"]), "Unexpected local partition")
+    scope = verify_plan(run, report)
+    computed = verify_evidence(run, report, scope)
+    fields = {"policy_result", "full_acceptance", "run_fingerprint", "confirmed_exclusions"}
+    require(fields.isdisjoint(run) and fields.isdisjoint(report) and "evidence_error" not in tests
+            and fields.isdisjoint(plan) and {"denials", "authority_digest"}.isdisjoint(tests)
+            and tests["success"] is False, "Mixed report fields")
+    if plan["schema"] == 1:
+        require(fields.isdisjoint(tests) and {"denials", "authority_digest"}.isdisjoint(plan)
+                and report["status"] == "FAIL" and report["reason"] == "required test evidence incomplete",
+                "Invalid legacy result")
+        print("Historical command FAIL (exit 1) | Local review PASS")
+    else:
+        require(report["status"] == "PASS" and report["reason"] is None
+                and all(identity_hash(tests[key]) == identity_hash(value) for key, value in computed.items()),
+                "Contradictory verdict")
+        print("Command PASS (exit 0) | Policy PASS")
+    expected = len(CASES) - len(local)
+    confirmed = tests["confirmed_exclusions"] if plan["schema"] == 2 else expected
+    print(f"Local cases {tests['passed']}/{len(local)} | Initial policy exclusions NOT_RUN {confirmed}/{expected}")
+    print(f"Additional acceptance {len(local - FUNCTIONAL)}/{len(local - FUNCTIONAL)} approved "
+          f"| {len(local - FUNCTIONAL)}/{len(CASES) - len(FUNCTIONAL)} planned")
+    coverage = "INCOMPLETE" if plan["schema"] == 2 else "historically incomplete"
+    print(f"LOCAL CHECK COMPLETE | Full acceptance {coverage} {tests['passed']}/{tests['planned']}")
 
 
 def publish_policy(path, fd, raw):
@@ -547,7 +380,9 @@ def main():
         excluded = set(CASES) - allowed
         print(f"Functional {len(allowed & FUNCTIONAL)} | Additional acceptance {len(allowed - FUNCTIONAL)}")
         print("Not authorized: " + ", ".join(sorted(excluded)))
-        print(f"Full selection retains all {len(CASES)} cases. Expect {len(excluded)} NOT_RUN and exit 1.")
+        print(f"Full selection retains all {len(CASES)} cases. Expect {len(excluded)} initial NOT_RUN.")
+        print(f"Verified policy PASS {len(allowed)}/{len(allowed)} returns 0 with full acceptance "
+              f"INCOMPLETE {len(allowed)}/{len(CASES)}. Focused runs require every selected case.")
         print("Review local coverage separately with: report-local RUN_DIRECTORY")
     if not args.install:
         print("Review before installation. No host settings have changed.")
