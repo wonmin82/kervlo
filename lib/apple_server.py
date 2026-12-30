@@ -2,9 +2,7 @@
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
-import os
 from pathlib import Path
-import stat
 import subprocess
 
 from host_tools import HostPathError, checked_tool_digest, host_directory, host_file, probe
@@ -47,37 +45,61 @@ class MissingServer(ValueError):
     """All trusted search locations were checked and no candidate exists."""
 
 
+def boundary(valid, reason):
+    if not valid:
+        raise HostPathError(f"Apple debugserver: {reason}", reason)
+
+
 def candidate_path(root, relative):
-    # Fall through on a missing component only. Dangling links and unsafe ancestors fail closed.
+    # A missing original component permits fallback. A missing link target
+    # or a replacement during the walk is an integrity failure.
+    seen = {}
+
+    def check_link(entry, target):
+        boundary(inside(entry.parent, root), "search root replaced")
+        boundary(not target.is_absolute() and ".." not in target.parts, "unsafe link target")
+
+    def observe(entry, info):
+        if inside(entry, root):
+            stamp = identity(info)
+            boundary(seen.setdefault(entry, stamp) == stamp, "search component replaced")
+
+    def recheck():
+        for entry, stamp in seen.items():
+            try:
+                current = file_identity(entry)
+            except FileNotFoundError as error:
+                raise HostPathError("Apple search component missing", "search component disappeared") from error
+            boundary(current == stamp, "search component replaced")
+
+    resolved = host_directory(root, observe=observe, check_link=check_link)
+    boundary(resolved == root, "search root changed")
     path = root
-    resolved = host_directory(root)
-    require(resolved == root, "debugserver search root changed")
     chosen = root / relative
     for part in relative.parts:
-        parent = file_identity(resolved)
         path /= part
+        entry = resolved / part
         try:
-            info = path.lstat()
+            info = entry.lstat()
         except FileNotFoundError:
-            require(host_directory(path.parent) == resolved and file_identity(resolved) == parent,
-                    "debugserver search directory changed")
+            recheck()
             return None
-        if stat.S_ISLNK(info.st_mode):
-            target = Path(os.readlink(path))
-            if target.is_absolute() or ".." in target.parts:
-                raise HostPathError(f"unsafe debugserver link {path} -> {target}", "unsafe link target")
-        resolved = host_file(path, executable=True) if path == chosen else host_directory(path)
-        if not inside(resolved, root):
-            raise HostPathError(f"debugserver path outside {root}: {path} -> {resolved}", "search root escape")
-    return path, resolved
+        observe(entry, info)
+        if path == chosen:
+            resolved = host_file(path, executable=True, observe=observe, check_link=check_link)
+        else:
+            resolved = host_directory(path, observe=observe, check_link=check_link)
+        boundary(inside(resolved, root), "search root escape")
+    recheck()
+    return path, resolved, tuple(seen.items())
 
 
 def candidate(developer, sdk):
-    require(inside(sdk, developer), "SDK outside selected developer tools")
+    boundary(inside(sdk, developer), "SDK outside selected developer tools")
     suffix = Path("LLDB.framework/Resources/debugserver")
     if developer.name == "Developer" and developer.parent.name == "Contents":
-        require(inside(sdk, developer / "Platforms/MacOSX.platform/Developer/SDKs"),
-                f"SDK does not match Xcode developer directory: {sdk}")
+        boundary(inside(sdk, developer / "Platforms/MacOSX.platform/Developer/SDKs"),
+                 "SDK outside selected Xcode platform")
         first = candidate_path(developer.parent, "SharedFrameworks" / suffix)
         if first:
             return "Xcode SharedFrameworks", *first
@@ -89,7 +111,10 @@ def candidate(developer, sdk):
 
 
 def file_identity(path):
-    info = path.lstat()
+    return identity(path.lstat())
+
+
+def identity(info):
     return info.st_dev, info.st_ino, info.st_ctime_ns, info.st_mtime_ns, info.st_size
 
 
@@ -97,7 +122,7 @@ def select_server(native):
     require(native["os"] == "Darwin", "Apple debugserver requires macOS")
     try:
         developer, sdk = selection(native)
-        provider, chosen, path = candidate(developer, sdk)
+        provider, chosen, path, walk = candidate(developer, sdk)
         before = tuple(map(file_identity, (developer, sdk, chosen, path)))
         arch = native["arch"]
         slices = probe("/usr/bin/lipo", "-archs", str(path)).split()
@@ -106,9 +131,9 @@ def select_server(native):
         probe("/usr/bin/codesign", "--verify", "--strict", "--all-architectures",
               '-R=anchor apple and identifier "com.apple.debugserver"', str(path))
         checksum = checked_tool_digest(path, {})
-        require(selection(native) == (developer, sdk) and candidate(developer, sdk) == (provider, chosen, path)
+        require(selection(native) == (developer, sdk) and candidate(developer, sdk) == (provider, chosen, path, walk)
                 and tuple(map(file_identity, (developer, sdk, chosen, path))) == before,
                 f"Apple tools or debugserver changed during preflight: {chosen}")
-        return AppleServer(developer, sdk, provider, chosen, path, arch, before, checksum)
+        return AppleServer(developer, sdk, provider, chosen, path, arch, (before, walk), checksum)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         raise ValueError(f"{datetime.now(timezone.utc).isoformat()} Apple debugserver unavailable: {error}") from error

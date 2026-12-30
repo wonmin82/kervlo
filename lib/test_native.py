@@ -497,6 +497,7 @@ def server_candidate(rt):
     from apple_server import MissingServer, candidate, file_identity
     from host_tools import HostPathError, checked_tool_digest, host_directory
 
+    selected = False
     stage = "developer and SDK selection"
     try:
         sdk = Path(rt.run([rt.host("xcrun"), "--sdk", "macosx", "--show-sdk-path"], setup=True).stdout.strip().decode())
@@ -505,7 +506,8 @@ def server_candidate(rt):
             raise Unsafe("changed Apple SDK")
         developer, sdk = host_directory(developer), host_directory(sdk)
         stage = "candidate path or link"
-        provider, chosen, path = candidate(developer, sdk)
+        provider, chosen, path, walk = candidate(developer, sdk)
+        selected = True
         paths = developer, sdk, chosen, path
         before = tuple(map(file_identity, paths))
         stage = "signature"
@@ -516,18 +518,21 @@ def server_candidate(rt):
               "wrong Apple server architecture")
         stage = "file identity"
         digest = checked_tool_digest(path, {})
-        if tuple(map(file_identity, paths)) != before or chosen.resolve(strict=True) != path:
+        if (tuple(map(file_identity, paths)) != before
+                or candidate(developer, sdk) != (provider, chosen, path, walk)):
             raise Unsafe("Apple debugserver changed during verification")
     except MissingServer as error:
+        if selected:
+            raise Unsafe("Apple debugserver disappeared during verification") from error
         raise Unavailable("Apple debugserver absent") from error
     except Mismatch as error:
-        raise Unsafe(f"Apple debugserver {stage}: {error}") from error
+        raise Unsafe(f"Apple debugserver {stage} check failed") from error
     except HostPathError as error:
         raise Unsafe(f"Apple debugserver {stage}: {error.reason}") from error
     except (OSError, ValueError, RuntimeError, Unavailable) as error:
         raise Unsafe(f"Apple debugserver {stage} failed: {type(error).__name__}") from error
     rt.record(provider=provider, apple_signature=True, server_sha256=digest)
-    return path, (provider, paths, before, digest)
+    return path, (provider, paths, before, digest, walk)
 
 
 def process_image(system, pid):

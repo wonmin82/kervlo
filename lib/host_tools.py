@@ -78,7 +78,7 @@ def optional_host_absent(path):
     return resolve_host_path(path, optional_leaf=True) is None
 
 
-def resolve_host_path(path, *, optional_leaf=False, allow_parent=False, observe=None):
+def resolve_host_path(path, *, optional_leaf=False, allow_parent=False, observe=None, check_link=None):
     """Resolve host path components with ownership and directory checks at each hop."""
     require(path.is_absolute() and (allow_parent or ".." not in path.parts),
             f"expected stable absolute host path: {path}")
@@ -116,6 +116,8 @@ def resolve_host_path(path, *, optional_leaf=False, allow_parent=False, observe=
                 if observe is not None:
                     raise ValueError("observed host alias changed") from error
                 raise
+            if check_link is not None:
+                check_link(entry, target)
             if target.is_absolute():
                 parent = Path("/")
             remaining.extendleft(reversed(target.parts[1:] if target.is_absolute() else target.parts))
@@ -127,9 +129,9 @@ def resolve_host_path(path, *, optional_leaf=False, allow_parent=False, observe=
     return parent
 
 
-def host_file(path, *, executable=False, observe=None):
+def host_file(path, *, executable=False, observe=None, check_link=None):
     try:
-        resolved = resolve_host_path(path, observe=observe)
+        resolved = resolve_host_path(path, observe=observe, check_link=check_link)
         try:
             info = resolved.lstat()
         except FileNotFoundError as error:
@@ -169,8 +171,8 @@ def checked_tool_digest(path, cache):
         return actual
 
 
-def host_directory(path):
-    resolved = resolve_host_path(path)
+def host_directory(path, *, observe=None, check_link=None):
+    resolved = resolve_host_path(path, observe=observe, check_link=check_link)
     check_host_directory(resolved, resolved.lstat(), selected=path)
     return resolved
 

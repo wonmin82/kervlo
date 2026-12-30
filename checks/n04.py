@@ -2019,33 +2019,69 @@ contract("test_native", "server_candidate", """
 if rt.system == "Linux":
     return rt.command("lldb-server").resolve(strict=True), None
 ...
+selected = False
+...
 try:
     ...
-    provider, chosen, path = candidate(developer, sdk)
+    provider, chosen, path, walk = candidate(developer, sdk)
+    selected = True
     paths = developer, sdk, chosen, path
     before = tuple(map(file_identity, paths))
     ...
     digest = checked_tool_digest(path, {})
-    if tuple(map(file_identity, paths)) != before or chosen.resolve(strict=True) != path:
+    if (tuple(map(file_identity, paths)) != before
+                or candidate(developer, sdk) != (provider, chosen, path, walk)):
         raise Unsafe("Apple debugserver changed during verification")
 except MissingServer as error:
+    if selected:
+        raise Unsafe("Apple debugserver disappeared during verification") from error
     raise Unavailable("Apple debugserver absent") from error
 except Mismatch as error:
-    raise Unsafe(f"Apple debugserver {stage}: {error}") from error
+    raise Unsafe(f"Apple debugserver {stage} check failed") from error
 except HostPathError as error:
     raise Unsafe(f"Apple debugserver {stage}: {error.reason}") from error
 except (OSError, ValueError, RuntimeError, Unavailable) as error:
     raise Unsafe(f"Apple debugserver {stage} failed: {type(error).__name__}") from error
 ...
-return path, (provider, paths, before, digest)
-""", [("MissingServer", "ValueError"), ("(provider, paths, before, digest)", "path")])
+return path, (provider, paths, before, digest, walk)
+""", [("MissingServer", "ValueError"), ("(provider, paths, before, digest, walk)", "path")])
 debugger = function("test_native", "debugger")
-check(len(calls_to(debugger, "server_candidate")) == 2 and suite(nested(debugger, "begin"), """
+def repeats_selection(tree):
+    return len(calls_to(tree, "server_candidate")) == 2 and suite(nested(tree, "begin"), """
 ...
 if not os.path.samestat(original, target.lstat()) or server_candidate(rt) != selection:
     raise Unsafe("debug input changed")
 ...
-"""), "#25 R01: repeat and compare the entire selection before launch or attach")
+""")
+
+
+check(repeats_selection(debugger), "#25 R01: repeat and compare the entire selection before launch or attach")
+reject(debugger, repeats_selection, lambda t: substitute(t, "server_candidate(rt) != selection", "False"),
+       "R08: missing second selection")
+contract("apple_server", "candidate_path", """
+...
+for part in relative.parts:
+    path /= part
+    entry = resolved / part
+    try:
+        info = entry.lstat()
+    except FileNotFoundError:
+        recheck()
+        return None
+    observe(entry, info)
+    if path == chosen:
+        resolved = host_file(path, executable=True, observe=observe, check_link=check_link)
+    else:
+        resolved = host_directory(path, observe=observe, check_link=check_link)
+    boundary(inside(resolved, root), "search root escape")
+recheck()
+return path, resolved, tuple(seen.items())
+""", [("observe(entry, info)", "pass"), ("inside(resolved, root)", "True")])
+check(suite(function("apple_server", "boundary"), """
+if not valid:
+    raise HostPathError(f"Apple debugserver: {reason}", reason)
+"""), "R08: pass a fixed boundary reason without private paths")
+
 
 # Issue #25 R04. A launcher or workspace alone cannot establish use.
 contract("test_runtime", "attempt", """

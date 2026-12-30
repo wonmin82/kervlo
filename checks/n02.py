@@ -124,13 +124,37 @@ def review(sources):
             "selection", "candidate")
     check(contains(apple, '''probe("/usr/bin/codesign", "--verify", "--strict", "--all-architectures",
           '-R=anchor apple and identifier "com.apple.debugserver"', str(path))''')
-          and contains(apple, "arch in slices") and contains(apple, 'host_file(path, executable=True)')
+          and contains(apple, "arch in slices")
           and contains(apple, "inside(resolved, root)") and contains(apple, "inside(sdk, developer)"),
           "Apple provenance")
     check(contains(apple, 'candidate_path(developer.parent, "SharedFrameworks" / suffix)')
           and contains(apple, 'candidate_path(developer, "Library/PrivateFrameworks" / suffix)')
           and sources["apple_server"].index('"SharedFrameworks"') < sources["apple_server"].index('"Library/PrivateFrameworks"'),
           "Apple precedence")
+    # PR #26 R08. Every dequeued symlink passes the raw target to the
+    # candidate policy before expanding it, including links inside links.
+    host = trees["host_tools"]
+    walker = function(host, "resolve_host_path")
+    links = section(host, "resolve_host_path", "stat.S_ISLNK(info.st_mode)")
+    hook = section(host, "resolve_host_path", "check_link is not None")
+    path = function(apple, "candidate_path")
+    policy = function(path, "check_link")
+    check(any(isinstance(loop, ast.While) and links in loop.body for loop in walker.body)
+          and hook in links.body and not hook.orelse
+          and structure(hook.body[0]) == structure(syntax("check_link(entry, target)").body[0])
+          and calls(links, "os.readlink")[0] < calls(links, "check_link")[0] < calls(links, "remaining.extendleft")[0]
+          and contains(links, "Path(os.readlink(entry))")
+          and contains(policy, 'boundary(inside(entry.parent, root), "search root replaced")')
+          and contains(policy, 'boundary(not target.is_absolute() and ".." not in target.parts, "unsafe link target")')
+          and contains(path, "host_file(path, executable=True, observe=observe, check_link=check_link)")
+          and contains(path, "host_directory(path, observe=observe, check_link=check_link)")
+          and all(contains(function(host, f), "resolve_host_path(path, observe=observe, check_link=check_link)")
+                  for f in ("host_file", "host_directory")), "Apple link hops")
+    check(contains(path, 'boundary(current == stamp, "search component replaced")')
+          and contains(path, "seen.setdefault(entry, stamp) == stamp")
+          and contains(function(apple, "select_server"), "candidate(developer, sdk) == (provider, chosen, path, walk)")
+          and not any(isinstance(n, ast.Try) for n in ast.walk(function(apple, "candidate"))),
+          "Apple search integrity")
     ordered(cli, "preflight", "requirements", "select_server", "self.store.prepare_cache")
     check(calls(function(cli, "doctor"), "select_server") and not any(
           calls(function(cli, f), "select_server") or calls(function(cli, f), "self.check_server")
@@ -208,9 +232,13 @@ def review(sources):
 
 
 sources = {key: Path("lib", key + ".py").read_text() for key in
-           ("llvm_contract", "llvm_profile", "apple_server", "engine", "adapters", "audit", "gcc_tools", "kervlo")}
+           ("llvm_contract", "llvm_profile", "apple_server", "engine", "adapters", "audit", "gcc_tools", "kervlo", "host_tools")}
 review(sources)
 controls = (
+    ("host_tools", "check_link(entry, target)", "pass", "Apple link hops"),
+    ("apple_server", "not target.is_absolute()", "True", "Apple link hops"),
+    ("apple_server", '".." not in target.parts', "True", "Apple link hops"),
+    ("apple_server", "current == stamp", "True", "Apple search integrity"),
     ("audit", 'source.count("LLVM_DEFAULT_EXTERNAL_LIT") == 1', "True", "alternate lit assignments"),
     ("audit", 'artifact(f"lib/kervlo-cxx/{linker.name}", "linker")', 'confined(linker, image)', "linker subject"),
     ("audit", "re.finditer(LIT_SETTING, source)", "re.finditer(LIT_SETTING, source.splitlines()[0])", "multiline override"),
