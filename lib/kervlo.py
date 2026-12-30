@@ -35,7 +35,7 @@ from build_test import run_build_test
 from test_install import child_channel, prepare
 from test_runner import Policy
 from gcc_tools import check_gcc_inputs, gcc_development
-from host_tools import (SYSTEM_PATH, capture_runtime, check_fingerprint, checked_tool_digest, fingerprint,
+from host_tools import (SYSTEM_PATH, capture_runtime, check_fingerprint, checked_tool_digest, embedding_abi, fingerprint,
                         host_directory, host_file,
                         openssl_directory, perl_version, probe, python_library,
                         runtime_context, verify_external)
@@ -781,6 +781,21 @@ class Builder:
                     "exports": declared_exports(package)}
         self.plan[name] = BuildIdentity.capture(identity)
         return self.plan[name].build
+
+    def plan_configurations(self, roots):
+        # Use planned identities for pending builds and locked records for
+        # retained installations. These observations never enter a Build ID.
+        known = {item.build: {"identity": item.record()} for item in self.plan.values()}
+        configurations = {}
+        for build, record in self.store.dependencies(roots, known=known).items():
+            identity = record["identity"]
+            spec = identity["external"].get("python-embed")
+            if spec is not None:
+                self.progress.step("runtime_planning", build, identity)
+                abi, source = embedding_abi(spec, inspect_source=True)
+                require(abi == spec["abi"] and source is not None, "unverified planned CPython configuration")
+                configurations[build] = source
+        return configurations
 
     def resolve(self, roots):
         """Return the required, reusable and pending builds and the exact builds each root needs.
@@ -1955,6 +1970,10 @@ def update_packages(args, home, host, recipes, roots, overrides, failure, progre
                 declarations.append((name, exports))
         declarations += [(name, store.record(build)["exports"]) for name, build in selected.items()
                          if name not in changes]
+        progress.common("runtime_planning")
+        result = {**selected, **changes}
+        scope = root_builds if result == selected else result.values()
+        configurations = builder.plan_configurations(scope)
         prepared = builder.preflight(pending, declarations)
         builder.execute(pending, prepared)
         progress.common("input_revalidation")
@@ -1970,14 +1989,14 @@ def update_packages(args, home, host, recipes, roots, overrides, failure, progre
             if name not in changes:
                 print(f"installed private package {name} {build[2]}")
         status = apply_selection(store, host, active, selected, changes, verified=builder.verified, requested=root_builds,
-                                 diagnostics=args.diagnostics, failure=progress)
+                                 configurations=configurations, diagnostics=args.diagnostics, failure=progress)
         if child and status == 0:
             child.confirm(builder.plan[roots[0]].build, progress)
         return status
 
 
 def apply_selection(store, host, active, selected, changes=None, removed=(), *, verified=None, diagnostics=False,
-                    failure=None, requested=None):
+                    failure=None, requested=None, configurations=None):
     """Verify the scope a request needs and switch the active profile at most once."""
     changes = changes or {}
     result = {name: build for name, build in selected.items() if name not in removed}
@@ -1992,7 +2011,10 @@ def apply_selection(store, host, active, selected, changes=None, removed=(), *, 
         for build, record in store.dependencies(roots).items():
             identity = record["identity"]
             failure.step("runtime_revalidation", build, identity)
-            verify_external(identity["external"], host)
+            external = identity["external"]
+            if "python-embed" in external:
+                require(build in configurations, "missing planned CPython configuration")
+            verify_external(external, host, expected_config=configurations.get(build))
     if result == selected:
         for name, build in changes.items():
             print(f"{name} already active at {build[2]}")
