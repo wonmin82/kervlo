@@ -12,7 +12,7 @@
 
 Use ARM64 tools in an ARM64 shell on Apple Silicon. Kervlo targets native macOS and glibc Linux on ARM64 and x86-64. It rejects Rosetta and non-native compiler targets. Read-only listing and update checks do not probe compilers or SDKs. Planning a native build still identifies the native compiler and SDK for exact reuse. The build-tool prerequisites are checked only for planned builds that need to run.
 
-The CLI requires Python 3.11+ even for `shellenv`. Both the launcher and direct build-test children check the version before loading the engine. On an older system, use a prepared interpreter with an absolute path, for example `KERVLO_PYTHON=/opt/python/bin/python3.11 bin/kervlo --help`. Kervlo installs no interpreter and edits no shell configuration. Changing the selected path or version can change Build IDs. Keep existing installations with their original checkout and interpreter. See [N03 evidence](n03-evidence.md) for integration status and the separate parser requirements for deployment.
+The CLI requires Python 3.11+ even for `shellenv`. Both the launcher and direct dev build children check the version before loading the engine. On an older system, use a prepared interpreter with an absolute path, for example `KERVLO_PYTHON=/opt/python/bin/python3.11 bin/kervlo --help`. Kervlo installs no interpreter and edits no shell configuration. Changing the selected path or version can change Build IDs. Keep existing installations with their original checkout and interpreter. See [N03 evidence](n03-evidence.md) for integration status and the separate parser requirements for deployment.
 
 Kervlo selects `python3` from the system tool path by default. Use an absolute `KERVLO_PYTHON` path to select another Python 3 interpreter. The host's unversioned `python` has no role in that selection. In the isolated worker, `python` and `python3` both name the selected interpreter, including through `/usr/bin/env`. These aliases exist only during the build. Python 2 is unsupported. Recipes with a persistent Python reference require native CPython 3.9 or later, with any higher recipe minimum listed above. The executable path must be stable and use only ASCII letters, digits, slashes, dots, underscores, plus or hyphen. The resolved interpreter, its runtime files and both paths' ancestors follow the [host permission rules](#host-tool-and-runtime-permissions).
 
@@ -61,7 +61,9 @@ The optional `install-cli` command creates a symlink from `~/.local/bin/kervlo` 
 | `list` | Print recipe pins, unavailable recipes, installed build IDs and active builds | No |
 | `doctor [NAME ...] [-j N] [--link-jobs N]` | Inspect prerequisites and preview CPU-based job limits for the catalog or the named dependency graphs | No |
 | `check` | Read upstream release metadata and report newer candidates or failed lookups | No |
-| `build-test [NAME ...] [--all] [--functional or --acceptance] [-j N] [--link-jobs N] [--diagnostics]` | Test ordinary installing in a new private HOME and retain results | Test run only |
+| `dev verify [--progress=full] [--clean-on-success]` | Run and reread the full standard local plan | Test run only |
+| `dev runs list / show ID / logs ID / clean ID / purge ID` | Inspect results or remove an approved run scope | Only clean and purge |
+| `dev build [NAME ... or --all] [--functional or --acceptance] [-j N] [--link-jobs N] [--diagnostics]` | Test ordinary installing in a new private HOME and retain results | Test run only |
 | `install NAME [NAME ...] [-j N] [--link-jobs N] [--diagnostics]` | Build or reuse the reviewed pins in one plan, then activate the requested public packages in one profile switch | Yes |
 | `install --all [-j N] [--link-jobs N] [--diagnostics]` | Do the same for every enabled recipe with public exports | Yes |
 | `upgrade NAME [NAME ...] [-j N] [--link-jobs N] [--diagnostics]` | Require active public packages, build or reuse the reviewed pins and switch their exports once after verification | Yes |
@@ -124,7 +126,7 @@ Installation records, profile records, the store and cache layout and the intern
 | `verify` | `NAME` and `NAME:BUILD-ID`, mixed | An identical selector is rejected. Different IDs of one package and a name overlapping its exact selector are allowed | Every installed build |
 | `doctor` | `NAME ...`, or none for the catalog | A repeated name is rejected | Not available |
 
-Name-only commands reject exact selectors, and `activate` rejects names. `--all` cannot be combined with explicit targets, except in `remove NAME [NAME ...] --all`. Exact removal cannot be combined with names or `--all`, and removing every build of a named package requires `--all`. `build-test` also accepts explicit all and level selection and still runs one ordinary `install NAME` per planned package.
+Name-only commands reject exact selectors, and `activate` rejects names. `--all` cannot be combined with explicit targets, except in `remove NAME [NAME ...] --all`. Exact removal cannot be combined with names or `--all`, and removing every build of a named package requires `--all`. `dev build` also accepts explicit all and level selection and still runs one ordinary `install NAME` per planned package.
 
 Explicit targets that do not exist fail. `upgrade --all`, `deactivate --all` and `verify --all` succeed without a change when nothing is active or installed, including when the store does not exist. They then create no store, cache, lock, marker or scratch directory. An empty `upgrade --all` also skips the catalog, cache, download tool and build tool checks. The host, rootless and HOME checks still apply. `install --all` returns 1 when no enabled recipe declares public exports. `remove --all` keeps its existing empty-store behavior.
 
@@ -225,9 +227,9 @@ Within this generation, use `verify openssl:BUILD-ID` for an exact private build
 
 The report also names the requested packages affected by the actual failing build, which can be a runtime dependency of the reuse candidate being processed, and states whether a profile switch was attempted. A failure during reuse verification also lists the requested packages partly analyzed and not yet analyzed. Their need for the failed build is unknown, and Kervlo does not look further after the failure to find out. A failure of shared state, such as staging, the cache, a common host tool, an export conflict or the profile, is reported as common to the request and not attributed to a package. When a common host tool or interpreter fails while a build is being checked or built, the report names that build as the one being checked, does not count it as failed, and reports the remaining builds as not attempted. An interruption is not counted as a build failure either. These reports are console output only. Kervlo writes no report file for ordinary commands.
 
-On this integration branch, `input_revalidation` checks the entire plan before each new build and again after execution. The final input check and `store_revalidation` also run on reuse-only requests. Failure here stops the request before activation. Completed and verified builds stay installed. Pending builds remain unattempted. When evidence can be recorded, `metadata.json` has a null `failed_build` and the shared `failure_phase`. The build-test summary reports the child install result and available diagnostic phase. An input failure during stage setup, a command or publication retains the current build and step.
+On this integration branch, `input_revalidation` checks the entire plan before each new build and again after execution. The final input check and `store_revalidation` also run on reuse-only requests. Failure here stops the request before activation. Completed and verified builds stay installed. Pending builds remain unattempted. When evidence can be recorded, `metadata.json` has a null `failed_build` and the shared `failure_phase`. The dev build summary reports the child install result and available diagnostic phase. An input failure during stage setup, a command or publication retains the current build and step.
 
-A rejected boundary suppresses further failure evidence writes under `build-test`. The runner still runs one `install NAME` per package and collects evidence for that request only. Requests for several packages or `--all` collect no evidence files. When the build changes or a shared phase starts, the recorded identity, worker environment, audit, stage search roots and warnings are reset, and a shared phase such as cache setup or activation records no failing build. A single preflight failure keeps its build and check phase, a scratch cleanup failure is recorded in the `scratch_cleanup` phase, and a common host tool or interpreter failure records no failing build. With evidence collection the install verifies a new build before its workspace is cleaned up, and without it after the cleanup. Both paths report the build state from the store and the verification result in the same way.
+A rejected boundary suppresses further failure evidence writes under `dev build`. The runner still runs one `install NAME` per package and collects evidence for that request only. Requests for several packages or `--all` collect no evidence files. When the build changes or a shared phase starts, the recorded identity, worker environment, audit, stage search roots and warnings are reset, and a shared phase such as cache setup or activation records no failing build. A single preflight failure keeps its build and check phase, a scratch cleanup failure is recorded in the `scratch_cleanup` phase, and a common host tool or interpreter failure records no failing build. With evidence collection the install verifies a new build before its workspace is cleaned up, and without it after the cleanup. Both paths report the build state from the store and the verification result in the same way.
 
 ## Shell environment
 
@@ -409,7 +411,7 @@ A generator failure leaves `PATH` and `MANPATH` unchanged when its output is not
 
 ## Parallel builds
 
-`doctor` shows visible CPU limits, shared automatic build jobs, the default LLVM link pool, and effective settings for the selected recipes. `install`, `upgrade`, `doctor` and `build-test` support `-j N` or `--jobs N` and `--link-jobs N`. Each value resolves independently in this order.
+`doctor` shows visible CPU limits, shared automatic build jobs, the default LLVM link pool, and effective settings for the selected recipes. `install`, `upgrade`, `doctor` and `dev build` support `-j N` or `--jobs N` and `--link-jobs N`. Each value resolves independently in this order.
 
 1. Command-line option.
 2. Nonempty `KERVLO_JOBS` or `KERVLO_LINK_JOBS`, respectively.
@@ -440,11 +442,29 @@ Each new native build rereads CPU limits just before the worker starts. The cons
 
 ## Native build tests
 
+The old `build-test` command has been removed. Keep existing policy filenames and legacy results. Use `dev build` for focused work and other policies. Use `dev verify` for one full standard local acceptance run and its independent check. Both support `-j N`, `--jobs N`, `--link-jobs N` and `--diagnostics`. Only verify accepts `--progress=full` for detailed stderr and `--clean-on-success` for automatic environment removal.
+
+A single validated invoking HOME determines both directories. Keep the same HOME for subsequent lookup. The UTC ID and generation tie private role records together.
+
+| Location | Contents |
+| --- | --- |
+| `~/kervlo-test-logs/ID` | Original reports, events, raw installation logs, diagnostic files, case logs, auxiliary evidence and command records |
+| `~/kervlo-test-runs/ID` | Isolated home, installations, cache, transient test workspaces and auxiliary homes |
+
+Both directories remain until explicitly removed. Capture stdout separately from stderr. If stdout is redirected, extract the single anchored `RUN_ID=YYYYMMDDTHHMMSSZ-xxxxxxxxxxxx` line after allocation. The suffix has twelve lowercase hexadecimal digits. Never select by modification time. Detailed progress and warnings go to stderr. Changing presentation leaves execution identity unchanged with identical inputs and engine. Changing the engine can change Build IDs.
+
+Use `dev runs list`, `dev runs show ID` or `dev runs logs ID` without policy or installation checks. A successful lookup can show a failed, interrupted or indeterminate command. Missing completion or damaged mandatory evidence makes a modern result indeterminate. Full acceptance can be incomplete even with a committed local success. Legacy single-directory history keeps its original verdict. Registry compatibility is a separate concern.
+
+Use `dev runs clean ID --dry-run` before removing a disposable environment with `dev runs clean ID`. Only `dev runs purge ID` also removes evidence. Each requires interactive confirmation or `-y` / `--yes`. Dry-run always wins. Keep other users of the isolated installation stopped. Locks coordinate cooperating commands. If deletion stops, preserve the private removal journal beside the environment directory. Inspect both paths and repeat the same operation with fresh approval. Never recreate missing markers. Unknown data, unconfirmed worker cleanup, changed identities or insufficient legacy provenance can block recovery. Legacy clean is refused. Legacy purge removes homes first. There is no automatic expiry, upload or compression.
+
+A separate `complete.json` binds each command to its originals. Verify also records the closed `verify.log` prefix and binds `verify.json` by length and SHA-256. Raw publication alone cannot establish final success. A late optional removal failure leaves a warning and preserves the committed result. Automatic cleanup never purges logs.
+
+
 ### Declarative tests on a dedicated host
 
-`build-test` without names and `build-test --all` select the same enabled public and private packages. Spell out `--all`, `--functional` and `--acceptance`. Combining names with all or combining levels is a usage error (2). Leave out both levels for ordinary installs without any test policy, test workspace or helper installation. The extended levels require the full TOML catalog from N05 and a separately authorized, isolated test host. All levels pin the entire catalog, engine and relevant patches. A changed input stops the run. Keep the reports and use a fresh run after restoring the reviewed sources.
+`dev build` without names and `dev build --all` select the same enabled public and private packages. Spell out `--all`, `--functional` and `--acceptance`. Combining names with all or combining levels is a usage error (2). Leave out both levels for ordinary installs without any test policy, test workspace or helper installation. The extended levels require the full TOML catalog from N05 and a separately authorized, isolated test host. All levels pin the entire catalog, engine and relevant patches. A changed input stops the run. Keep the reports and use a fresh run after restoring the reviewed sources.
 
-Functional selection runs only the first level. Acceptance selection runs the functional phase first and then additional cases, each once. For example, `kervlo build-test repo --acceptance` tests just Repo after installing its dependencies. `kervlo build-test meson --acceptance` may install Ninja once under a separate auxiliary HOME if authorized and absent from the primary plan. A failed primary tool cannot be replaced by a host executable or retried by the test runner.
+Functional selection runs only the first level. Acceptance selection runs the functional phase first and then additional cases, each once. For example, `kervlo dev build repo --acceptance` tests just Repo after installing its dependencies. `kervlo dev build meson --acceptance` may install Ninja once under a separate auxiliary HOME if authorized and absent from the primary plan. A failed primary tool cannot be replaced by a host executable or retried by the test runner.
 
 #### Quick start on a dedicated Linux host
 
@@ -456,20 +476,15 @@ python3 -I -S -B tools/kervlo_policy.py local --hours 24 --install
 
 For a draft only, replace `--install` with `--output "$HOME/build-test.local.json"`. Keep drafts and completed equipment files outside the checkout. Use `--locale` or `--term` to select an installed non-C UTF-8 locale or terminal entry. The tool neither provisions services nor changes OS security settings.
 
-Package builds can require network access. Use the following full acceptance procedure for N07 on a dedicated physical glibc Linux host. Record the candidate commit and tree. Check the remaining lifetime of the effective standard local policy before starting. Run full acceptance once, save its exit code, and select the directory printed by that invocation.
+Package builds can require network access. The operator must approve a dedicated non-root account on physical glibc Linux x86-64 or ARM64. Kervlo checks observable prerequisites and the existing standard local policy. It cannot attest physical hardware. It never renews or issues a policy during execution. Use the [candidate procedure](dev-verification.md) for official evidence. Development runs can include uncommitted changes.
 
 ```bash
-git rev-parse HEAD 'HEAD^{tree}'
-build_status=0
-./bin/kervlo build-test --all --acceptance || build_status=$?
-printf 'build-test exit %d\n' "$build_status"
-read -r -p "Build test directory printed by this invocation: " RUN
-report_status=0
-python3 -I -S -B tools/kervlo_policy.py report-local "$RUN" || report_status=$?
-printf 'report-local exit %d\n' "$report_status"
+verify_status=0
+./bin/kervlo dev verify || verify_status=$?
+printf 'dev verify exit %d\n' "$verify_status"
 ```
 
-For standard local success, record **both exits as 0**. Require 26 successful installs, 27 functional passes, and 29 approved additional passes including LLDB launch and attach. The additional phase still has 38 planned cases. Preserve each pass with `attempted=true` and each expected denial with `NOT_RUN`, `attempted=false` and its original reason.
+Use the full ID printed by this invocation. Set `RUN="$HOME/kervlo-test-logs/$id"`. Confirm the engine and saved-report codes in `verify.json`, the matching completion and the actual shell result. All three codes must be zero. Require 26 successful installs, 27 functional passes, and 29 approved additional passes including LLDB launch and attach. The additional phase still has 38 planned cases. Preserve each pass with `attempted=true` and each expected denial with `NOT_RUN`, `attempted=false` and its original reason.
 
 #### Acceptance verdicts and automation
 
@@ -494,9 +509,9 @@ For v2, top-level `planning.checked` records the common observation time and `pl
 
 A focused request still records every initial denial in the selection and the phase totals. For example, under standard local policy, Git's commit and roundtrip pass while HTTPS and SSH retain their planning reasons and `NOT_RUN` status. With complete evidence this gives policy FAIL 2/4, zero planned and confirmed exemptions, full acceptance `NOT_EVALUATED` and exit 1. The summary omits `tests.evidence_error` in this case. All receipts, terminal records and audits still undergo validation.
 
-Top-level `attempted` counts installation starts. Top-level `status` records the command result. In `summary.json`, `tests.success` requires every planned case, so it remains false on local success. The original `tests.counts` denominators include denied cases. Package `policy_exclusions` and functional-only `tests.exclusions` are separate.
+Top-level `attempted` counts installation starts. Top-level `summary.json` status records the engine result. In `summary.json`, `tests.success` requires every planned case, so it remains false on local success. The original `tests.counts` denominators include denied cases. Package `policy_exclusions` and functional-only `tests.exclusions` are separate.
 
-Migrate jobs that previously expected exit 1. Require the actual build exit 0 and inspect the saved verdict for the same run. For a job requiring full coverage, apply this additional check to the trusted summary. Local success alone establishes neither full acceptance nor release readiness.
+For full-coverage automation, capture `build_status` from a separately authorized `dev build --all --acceptance` and use that invocation’s log directory as `RUN`. Require the actual build exit 0 and inspect the saved verdict for the same run. For a job requiring full coverage, apply this additional check to the trusted summary. Local success alone establishes neither full acceptance nor release readiness.
 
 ```bash
 test "$build_status" -eq 0 && python3 -I -S -B - "$RUN/summary.json" <<'PY'
@@ -528,9 +543,9 @@ strings "$VIM" | grep -E -- '-ffile-prefix-map=| -c -I'
 
 Check the displayed compilation flags for the run's temporary workspace. Check dynamic entries separately against the installed Vim, ncurses and Lua paths. Inspect the run's console and package logs when the optional csh interpreter is absent. Each build and helper should have one console warning and a final count of additional observations. Seven observations yield one warning and six repeats. The package log retains every child observation. Confirm that receipt, attachment and before/after integrity checks all completed in the same summary.
 
-For a focused retry, use `./bin/kervlo build-test vim tmux --acceptance`. Inspect `logs/vim.log` for configure errors and `tests/tmux/session.log` or `tests/tmux/panes.log` for cleanup errors. After each private server exits successfully, the runner accepts an absent socket or removes its verified leftover socket in the original private directory. A changed socket or directory stops the run. Inspect the named resource before reusing the account. Never delete all `/tmp/kv-*` directories.
+For a focused retry, use `./bin/kervlo dev build vim tmux --acceptance`. Inspect `logs/vim.log` for configure errors and `tests/tmux/session.log` or `tests/tmux/panes.log` for cleanup errors. After each private server exits successfully, the runner accepts an absent socket or removes its verified leftover socket in the original private directory. A changed socket or directory stops the run. Inspect the named resource before reusing the account. Never delete all `/tmp/kv-*` directories.
 
-To check the local acceptance probes for CMake, LLVM, Midnight Commander and Wget together, run `./bin/kervlo build-test cmake llvm mc wget --acceptance --diagnostics`. Any focused denial fails the request. Use `report-local` only for a full 26-package run.
+To check the local acceptance probes for CMake, LLVM, Midnight Commander and Wget together, run `./bin/kervlo dev build cmake llvm mc wget --acceptance --diagnostics`. Any focused denial fails the request. Use `report-local` only for a full 26-package run.
 
 | Case log under `tests/` | What to check |
 |---|---|
@@ -599,17 +614,17 @@ Preserve `tests/events.jsonl` and `tests/NAME/ID.log` with the summaries. The te
 Use a suitable non-root native environment.
 
 ```bash
-kervlo build-test git repo
-kervlo build-test
-kervlo build-test --diagnostics
-kervlo build-test llvm -j 8 --link-jobs 2
+kervlo dev build git repo
+kervlo dev build
+kervlo dev build --diagnostics
+kervlo dev build llvm -j 8 --link-jobs 2
 ```
 
 The runner plans the selected packages and all their build and runtime dependencies in deterministic dependency-first order. With no names it selects the available catalog and records independent disabled recipes as `SKIPPED`. Unknown or explicitly disabled names, missing or disabled dependencies, cycles and an empty executable plan fail before run creation. Invalid or duplicate names are CLI errors.
 
-Each run creates a private timestamped directory under `~/kervlo-test-runs/`. Ordinary `install` commands use that run's `home/.local/kervlo/` and `home/.cache/kervlo/`, so they can share dependencies within the run. Previous runs, the real store and cache, the user's active profile and shell configuration stay separate. The same selected Python executes the CLI engine from the invoking directory with system PATH, the original Rust discovery selectors and existing job/LLVM overrides. A missing Rust toolchain affects only recipes that need it. Path and environment isolation still lets trusted upstream code run with the user's permissions.
+Each run creates a private environment under `~/kervlo-test-runs/`. Ordinary `install` commands use that run's `home/.local/kervlo/` and `home/.cache/kervlo/`, so they can share dependencies within the run. Previous runs, the real store and cache, the user's active profile and shell configuration stay separate. The same selected Python executes the CLI engine from the invoking directory with system PATH, the original Rust discovery selectors and existing job/LLVM overrides. A missing Rust toolchain affects only recipes that need it. Path and environment isolation still lets trusted upstream code run with the user's permissions.
 
-The runner checks the isolated store and cache immediately before launching each child, periodically while it runs and again after it exits. It remembers directory identities and the first valid store generation, store owner and cache owner markers separately for the run. It checks their contents, file identities, modes, owners and change and modification times. Missing roots are allowed until first observed. Only a running child may have a new root awaiting its first complete marker. The parent creates no markers and a run may finish without a cache.
+The runner checks the isolated store and cache immediately before launching each child, periodically while it runs and again after it exits. It remembers directory identities and the first valid store generation, store owner and cache owner markers separately for the run. It checks their contents, file identities, modes, owners and change and modification times. Missing roots are allowed until first observed. Only a running child may have a new root awaiting its first complete marker. The parent creates no store or cache markers and a run may finish without a cache.
 
 A changed directory or a replaced, rewritten or missing pinned marker is a runner error. No further child starts after detection. Confirmed results remain in the report and unstarted packages remain `NOT_RUN`. Checks are periodic and cannot detect every change between observations.
 
@@ -626,7 +641,7 @@ An attempt counts only when the child process is created. A normal exit establis
 | `diagnostics/NAME/work/` | Selected configuration diagnostics arranged by path relative to the worker workspace |
 | `diagnostics/NAME/audit.json` | Failed binary inspection rule, relative path and expected architecture where available, original error and bounded readelf or otool output |
 
-The child reports its exact installation over a private socket. The parent checks the record for the build ID, recorded job counts and Rust tool data. Each attempted request reports new builds started and builds completed separately. An unavailable count is null. A reported preflight failure starts zero builds. Reused builds retain historic provenance. The source fingerprint covers the launcher, engine, complete recipe catalog and version-specific patches in the selected plan. The execution fingerprint adds the requested names, plan, exclusions, job settings, LLVM target and diagnostics. Both are report metadata outside package identity. The runner compares sources before and after attempts and can miss a change reverted between comparisons. The Git revision can remain unknown.
+The child reports its exact installation over a private socket. The parent checks the record for the build ID, recorded job counts and Rust tool data. Each attempted request reports new builds started and builds completed separately. An unavailable count is null. A reported preflight failure starts zero builds. Reused builds retain historic provenance. The source fingerprint covers the launcher, engine, complete recipe catalog and version-specific patches in the selected plan. The execution fingerprint adds the requested names, plan, exclusions, job settings, LLVM target and diagnostics. Both are report metadata outside package identity. The runner compares sources before and after attempts and can miss a change reverted between comparisons. Git HEAD, tree and dirty state are best-effort observations. Only pinned clean candidates can supply official evidence.
 
 Failed attempts collect diagnostics by default. `--diagnostics` still requests the advisory native binary path scan during installed verification. The install child saves evidence before cleaning its worker scratch directory. For an audit failure it inspects the offending file while the staging or installed image is still accessible, without running the file. If a requested install fails while building a dependency, the directory follows the attempted name from the summary and `failed_build` identifies the dependency. A failure in a shared phase, such as cache setup or activation, records no failing build. Evidence collection applies only to the single-package `install NAME` the runner issues. Worker launch settings and the last command checkpoint are separate from start-of-run host observations. The engine captures the operation, output directory and allowed environment values in memory immediately before launching a command. Unavailable host observations appear as empty fields with warnings when applicable.
 
@@ -636,7 +651,7 @@ Collection allows up to 64 configuration files, 2 MiB per file and 16 MiB of con
 
 In `summary.json`, each result's `diagnostics` object records `status`, `directory`, `collected_files`, `warnings` and `failure_phase`. File names are relative to the diagnostic directory. `complete` means selected evidence was collected without a reported limit or error. `partial` identifies gaps or an interrupted collection with evidence. `unavailable` can mean the install failed before relevant files existed. `failed` records a collection or manifest error. `not_applicable` covers successful and unattempted installs. `summary.txt` and the console show the directory and status for failed attempts. Collection status is independent of the install result.
 
-Exit codes are 0 for success, 1 for plan, install or runner failure, 2 for misuse and 130 for handled interruption. During installation the runner signals the child CLI first and bounds worker shutdown and output draining. During report staging and publication it checks interruption through the final path check after both reports are placed. A signal observed before that boundary cancels the in-progress publication and records exit 130 where publication can complete. After the boundary, the retained reports define the exit status even if console output, the final duplicate-warning summary or both output streams fail, or a late signal arrives. Optional interpreter and summary warnings are skipped when standard error is absent. They never fall back to standard output. If the console summary is unavailable, consult the saved `summary.txt` and `summary.json`. Reports are published one file at a time. Publication or cleanup failure can leave partial evidence.
+Exit codes are 0 for success, 1 for plan, install or runner failure, 2 for misuse and 130 for handled interruption. During installation the runner signals the child CLI first and bounds worker shutdown and output draining. The final no-replace publication of the completion record commits the exit status. Until then, handled SIGINT or SIGTERM returns 130 and operational failure returns 1. Late display failures and signals preserve the committed result. A forced termination can leave uncommitted evidence with no known exit code.
 
 Runs retain installations, profiles, downloads and logs. Disk usage can accumulate. Free space is informational, and existing scratch cleanup still applies.
 
@@ -651,6 +666,7 @@ HOME="$run/home" kervlo verify libcurl --diagnostics
 Read `summary.txt` first, then the package metadata and available configuration logs. Wget's primary `config.log` is under the extracted source directory. Vim's `src/auto/config.log` contains its configure compiler and linker probes. The source directory names depend on the upstream archives.
 
 ```bash
+run="$HOME/kervlo-test-logs/<actual-run-id>"
 cat "$run/summary.txt"
 find "$run/diagnostics/wget/work" "$run/diagnostics/vim/work" -type f -name config.log -print
 ```
@@ -728,7 +744,7 @@ Each use first applies the [host tool checks](#host-tool-and-runtime-permissions
 
 `-wN` (`--debug-dump=no-follow-links`) is optional. GNU Binutils added it in 2.37. Kervlo decides from the help text, not the version number, so a backport that lists the option is used. With `-wN`, the common options are `-W -wN` and `readelf` skips separate debug-file discovery, which can parse the input's DWARF to find links. The option does not disable every DWARF code path, and the audit requests no DWARF display. Without it, the common options are `-W`. This compatibility mode keeps the tool's own debug-link behavior, so Kervlo cannot ensure that separate debug files go unread or that DWARF warnings stay absent.
 
-In both modes, a launch failure, nonzero exit, any stderr output or a missing requested header, program-header or dynamic display fails the inspection. Kervlo runs each inspection once. It does not retry with other options, select another tool or suppress warnings. The error names the artifact, inspection, tool, options and debug-link mode, followed by the launch error, or the exit status and up to eight escaped stderr lines. A `readelf` inspection error or an i386 target dependency error is limited to 3,584 characters, so the 4,096-character excerpt kept by build-test diagnostics contains it whole. Long values and lists are shortened with the omission stated, and every entry is still checked. An i386 dependency error lists the counts of unexpected names, repeated names and their extra entries, allowed names and `DT_NEEDED` entries before the detail lists, so a shortened report still shows the scale. Other audit messages keep their existing form. Build-test failure diagnostics use the same common options and keep their bounded merged output. Existing builds are audited again under this policy, as described in [recovery after an ELF inspection change](#recover-after-an-elf-inspection-change). [Binutils 2.37 release notes](https://gnu.googlesource.com/binutils-gdb/+/refs/tags/binutils-2_37/binutils/NEWS), [GNU readelf reference](https://sourceware.org/binutils/docs-2.37/binutils.html#readelf).
+In both modes, a launch failure, nonzero exit, any stderr output or a missing requested header, program-header or dynamic display fails the inspection. Kervlo runs each inspection once. It does not retry with other options, select another tool or suppress warnings. The error names the artifact, inspection, tool, options and debug-link mode, followed by the launch error, or the exit status and up to eight escaped stderr lines. A `readelf` inspection error or an i386 target dependency error is limited to 3,584 characters, so the 4,096-character excerpt kept by dev build diagnostics contains it whole. Long values and lists are shortened with the omission stated, and every entry is still checked. An i386 dependency error lists the counts of unexpected names, repeated names and their extra entries, allowed names and `DT_NEEDED` entries before the detail lists, so a shortened report still shows the scale. Other audit messages keep their existing form. Developer build failure diagnostics use the same common options and keep their bounded merged output. Existing builds are audited again under this policy, as described in [recovery after an ELF inspection change](#recover-after-an-elf-inspection-change). [Binutils 2.37 release notes](https://gnu.googlesource.com/binutils-gdb/+/refs/tags/binutils-2_37/binutils/NEWS), [GNU readelf reference](https://sourceware.org/binutils/docs-2.37/binutils.html#readelf).
 
 On macOS the auditor uses `lipo` and `otool` for the native slice and Mach-O load commands. System loads may refer to libraries and frameworks in the dyld shared cache. Managed loads use a confined absolute install name, `@loader_path`, or `@rpath` resolved from the loading object's own LC_RPATH. `@executable_path` is supported in the main executable's own load commands. A library that needs a parent's context is rejected. LC_ID_DYLIB identifies a name and the audit resolves the corresponding load for each consumer.
 
@@ -748,7 +764,7 @@ Kervlo checks the interpreter in the Meson and Android Repo launchers and the de
 
 ### Optional binary path diagnostics
 
-Add `--diagnostics` to `install`, `upgrade`, `verify`, `activate`, `rollback`, `deactivate` or `build-test`. The default skips the advisory native byte scan. Required inventory, native loader, runtime fingerprint, and script/configuration checks run in both modes. Both staging and installed audits check the full managed work and staging roots. Newly published builds receive installed verification, and the advisory scan runs only on installed artifacts once per build per command.
+Add `--diagnostics` to `install`, `upgrade`, `verify`, `activate`, `rollback`, `deactivate` or `dev build`. The default skips the advisory native byte scan. Required inventory, native loader, runtime fingerprint, and script/configuration checks run in both modes. Both staging and installed audits check the full managed work and staging roots. Newly published builds receive installed verification, and the advisory scan runs only on installed artifacts once per build per command.
 
 The scan reads bounded blocks across chunk boundaries and reports up to ten distinct escaped temporary or undeclared managed prefixes per artifact. It recognizes managed build prefixes with the supported package, version and build-ID lengths. The reported bytes identify the matched prefix, without inferring an unobserved suffix or runtime use. Matches are advisory, and a requested scan I/O failure fails the operation. The switch is outside installation identity and provenance. Engine source changes still affect the engine-wide identity hash.
 
