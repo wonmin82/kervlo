@@ -23,15 +23,23 @@ PROBE_ENV = {"PATH": SYSTEM_PATH, "LC_ALL": "C"}
 GIT_PERL_MODULES = ("Digest::MD5", "File::Spec", "File::Temp", "Net::Domain", "Net::SMTP", "Time::HiRes")
 
 
+class HostPathError(ValueError):
+    """Keep the reviewed reason separate from paths and account details."""
+
+    def __init__(self, message, reason):
+        super().__init__(message)
+        self.reason = reason
+
+
 def host_path_error(path, info, kind, reason, selected):
     types = {stat.S_IFREG: "regular file", stat.S_IFDIR: "directory", stat.S_IFLNK: "symbolic link",
              stat.S_IFIFO: "FIFO", stat.S_IFSOCK: "socket", stat.S_IFCHR: "character device",
              stat.S_IFBLK: "block device"}
     origin = f" (selected path {selected})" if selected is not None and selected != path else ""
-    return ValueError(f"unsafe host {kind} {path}{origin}: {reason} "
-                      f"[type {types.get(stat.S_IFMT(info.st_mode), 'unknown')}, "
-                      f"mode {stat.S_IMODE(info.st_mode):04o}, owner UID {info.st_uid}, group GID {info.st_gid}, "
-                      f"current UID {os.getuid()}, primary GID {os.getgid()}]")
+    return HostPathError(f"unsafe host {kind} {path}{origin}: {reason} "
+                         f"[type {types.get(stat.S_IFMT(info.st_mode), 'unknown')}, "
+                         f"mode {stat.S_IMODE(info.st_mode):04o}, owner UID {info.st_uid}, group GID {info.st_gid}, "
+                         f"current UID {os.getuid()}, primary GID {os.getgid()}]", reason)
 
 
 def check_host_permissions(path, info, *, directory=False, selected=None):

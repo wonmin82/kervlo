@@ -576,11 +576,12 @@ def run_case(case, installed, tools, permissions, verify, validate, stop):
     except Denied as error:
         reason = failure(error)
     except KeyboardInterrupt:
-        reason = "interrupted"
+        reason = reason or "interrupted"
         cleaned = not active or not path.exists()
     except Exception as error:
-        reason = failure(error)
-        journal.fail(f"{phase} or cleanup failure: {reason}")
+        detail = failure(error)
+        reason = reason or detail
+        journal.fail(f"{phase} or cleanup failure: {detail}")
         status = "FAIL" if active else "NOT_RUN"
     finally:
         if active:

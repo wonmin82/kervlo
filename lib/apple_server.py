@@ -7,7 +7,7 @@ from pathlib import Path
 import stat
 import subprocess
 
-from host_tools import checked_tool_digest, host_directory, host_file, probe
+from host_tools import HostPathError, checked_tool_digest, host_directory, host_file, probe
 from store import inside, require
 
 
@@ -43,26 +43,37 @@ def selection(native):
     return developer, sdk
 
 
+class MissingServer(ValueError):
+    """All trusted search locations were checked and no candidate exists."""
+
+
 def candidate_path(root, relative):
     # Fall through on a missing component only. Dangling links and unsafe ancestors fail closed.
     path = root
+    resolved = host_directory(root)
+    require(resolved == root, "debugserver search root changed")
     chosen = root / relative
     for part in relative.parts:
+        parent = file_identity(resolved)
         path /= part
         try:
             info = path.lstat()
         except FileNotFoundError:
+            require(host_directory(path.parent) == resolved and file_identity(resolved) == parent,
+                    "debugserver search directory changed")
             return None
         if stat.S_ISLNK(info.st_mode):
             target = Path(os.readlink(path))
-            require(not target.is_absolute() and ".." not in target.parts,
-                    f"unsafe debugserver link {path} -> {target}")
+            if target.is_absolute() or ".." in target.parts:
+                raise HostPathError(f"unsafe debugserver link {path} -> {target}", "unsafe link target")
         resolved = host_file(path, executable=True) if path == chosen else host_directory(path)
-        require(inside(resolved, root), f"debugserver path outside {root}: {path} -> {resolved}")
+        if not inside(resolved, root):
+            raise HostPathError(f"debugserver path outside {root}: {path} -> {resolved}", "search root escape")
     return path, resolved
 
 
 def candidate(developer, sdk):
+    require(inside(sdk, developer), "SDK outside selected developer tools")
     suffix = Path("LLDB.framework/Resources/debugserver")
     if developer.name == "Developer" and developer.parent.name == "Contents":
         require(inside(sdk, developer / "Platforms/MacOSX.platform/Developer/SDKs"),
@@ -74,7 +85,7 @@ def candidate(developer, sdk):
     if second:
         provider = "Command Line Tools" if developer.name == "CommandLineTools" else "selected developer"
         return f"{provider} PrivateFrameworks", *second
-    raise ValueError(f"missing Apple debugserver for {developer} (SDK {sdk})")
+    raise MissingServer(f"missing Apple debugserver for {developer} (SDK {sdk})")
 
 
 def file_identity(path):

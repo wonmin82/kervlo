@@ -8,7 +8,7 @@ import shlex
 
 import test_native_sources as src
 from test_probes_transfer import endpoint
-from test_runtime import Unavailable, Unsafe, check
+from test_runtime import Mismatch, Unavailable, Unsafe, check
 
 
 def native_path(rt, path):
@@ -493,22 +493,41 @@ def runtimes(rt):
 
 def server_candidate(rt):
     if rt.system == "Linux":
-        return rt.command("lldb-server").resolve(strict=True)
-    from apple_server import candidate
-    from host_tools import host_directory
-    sdk = Path(rt.run([rt.host("xcrun"), "--sdk", "macosx", "--show-sdk-path"]).stdout.strip().decode())
-    developer = Path(rt.run([rt.host("xcode-select"), "-p"]).stdout.strip().decode())
-    check(str(sdk) == rt.identity["host"]["sdk"], "changed Apple SDK")
+        return rt.command("lldb-server").resolve(strict=True), None
+    from apple_server import MissingServer, candidate, file_identity
+    from host_tools import HostPathError, checked_tool_digest, host_directory
+
+    stage = "developer and SDK selection"
     try:
-        provider, _, path = candidate(host_directory(developer), host_directory(sdk))
-    except ValueError as error:
-        raise Unavailable("Apple server unavailable") from error
-    rt.run([rt.host("codesign"), "--verify", "--strict", "--all-architectures",
-            '-R=anchor apple and identifier "com.apple.debugserver"', path])
-    check(rt.arch.encode() in rt.run([rt.host("lipo"), "-archs", path]).stdout.split(),
-          "wrong Apple server architecture")
-    rt.record(provider=provider, apple_signature=True)
-    return path
+        sdk = Path(rt.run([rt.host("xcrun"), "--sdk", "macosx", "--show-sdk-path"]).stdout.strip().decode())
+        developer = Path(rt.run([rt.host("xcode-select"), "-p"]).stdout.strip().decode())
+        if str(sdk) != rt.identity["host"]["sdk"]:
+            raise Unsafe("changed Apple SDK")
+        developer, sdk = host_directory(developer), host_directory(sdk)
+        stage = "candidate path or link"
+        provider, chosen, path = candidate(developer, sdk)
+        paths = developer, sdk, chosen, path
+        before = tuple(map(file_identity, paths))
+        stage = "signature"
+        rt.run([rt.host("codesign"), "--verify", "--strict", "--all-architectures",
+                '-R=anchor apple and identifier "com.apple.debugserver"', path])
+        stage = "architecture"
+        check(rt.arch.encode() in rt.run([rt.host("lipo"), "-archs", path]).stdout.split(),
+              "wrong Apple server architecture")
+        stage = "file identity"
+        digest = checked_tool_digest(path, {})
+        if tuple(map(file_identity, paths)) != before or chosen.resolve(strict=True) != path:
+            raise Unsafe("Apple debugserver changed during verification")
+    except MissingServer as error:
+        raise Unavailable("Apple debugserver absent") from error
+    except Mismatch as error:
+        raise Unsafe(f"Apple debugserver {stage}: {error}") from error
+    except HostPathError as error:
+        raise Unsafe(f"Apple debugserver {stage}: {error.reason}") from error
+    except (OSError, ValueError, RuntimeError, Unavailable) as error:
+        raise Unsafe(f"Apple debugserver {stage} failed: {type(error).__name__}") from error
+    rt.record(provider=provider, apple_signature=True, server_sha256=digest)
+    return path, (provider, paths, before, digest)
 
 
 def process_image(system, pid):
@@ -590,7 +609,8 @@ def debugger(rt):
     check(lldb.resolve(strict=True) == native_path(rt, rt.prefix / "bin/lldb"), "inactive LLDB")
     version = rt.run([lldb, "-x", "--version"], stage="debug-version").stdout.decode().splitlines()[0]
     check("23.1.7" in version, "wrong LLDB version")
-    candidate = server_candidate(rt)
+    selection = server_candidate(rt)
+    candidate = selection[0]
     rt.record(version=version, candidate=candidate, target=target, compiler=clang,
               system=rt.system, arch=rt.arch, source=src.DEBUG, expected=[7, 9])
     # The runtime's whole-case process boundary is already active. Record
@@ -601,7 +621,7 @@ def debugger(rt):
     def begin(pid, transcript):
         nonlocal attempting, child
         check(process_image(rt.system, pid) == lldb.resolve(strict=True), "wrong active debugger")
-        if not os.path.samestat(original, target.lstat()) or server_candidate(rt) != candidate:
+        if not os.path.samestat(original, target.lstat()) or server_candidate(rt) != selection:
             raise Unsafe("debug input changed")
         if attach:
             if rt.system == "Linux":
@@ -655,6 +675,8 @@ def debugger(rt):
         server, path = server_process(rt.system, pid)
         rt.observe(server)
         rt.record(server_pid=server, server_image=path, matches_candidate=path == candidate, target_pid=inferior)
+        if rt.system == "Darwin" and path != candidate:
+            raise Unsafe("unexpected Apple debug server")
         check(path == candidate, "unexpected debug server")
         return b"thread backtrace\n"
 

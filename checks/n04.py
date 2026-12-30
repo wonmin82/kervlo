@@ -419,7 +419,7 @@ sequence("test_probes", "cmake", "answer=42", "lookup(report) is None", "'--no-t
          "'ZIP'", "archive.testzip() is None")
 sequence("test_probes", "check_ctest_report", "evidence_bytes(", "not in data", "ET.fromstring(",
          "suite.tag", "case = suite[0]", "case.tag", "case.findtext(")
-sequence("test_native", "debugger", "process_image(rt.system, pid)", "server_candidate(rt) != candidate",
+sequence("test_native", "debugger", "process_image(rt.system, pid)", "server_candidate(rt) != selection",
          "if rt.system == 'Linux':", "child = attach_target(rt, target, pid)", "process_image(rt.system, pid)",
          "process_image(rt.system, child.pid) == target", "process attach --pid", "process_audit_required=True",
          "scope_error", "path == candidate", "stages=stages", "detach not confirmed", "child.returncode == 0")
@@ -738,7 +738,8 @@ try:
             except Unavailable as error:
                 ...
             except Unsafe as error:
-                ...
+                status, reason = "FAIL", failure(error)
+                journal.fail(reason)
             except Exception as error:
                 ...
             finally:
@@ -1999,3 +2000,44 @@ check(len(revision_controls) == 72 and len(controls) == 194 + len(revision_contr
 print(f"N04: {len(keys)} registrations, 6 probes, 3 invalid registries, 1 wrong binding, "
       f"{len(controls)} guards ({guard_count} mutations), {len(follow_up)} PR follow-up mutations, "
       f"{len(ordering)} ordering and scope mutations, {len(predicates)} positive controls")
+
+# Issue #25 R01. Only exhausted trusted searches signal absence.
+check(suite(function("apple_server", "candidate"), """
+...
+second = candidate_path(developer, "Library/PrivateFrameworks" / suffix)
+if second:
+    ...
+    return f"{provider} PrivateFrameworks", *second
+raise MissingServer(f"missing Apple debugserver for {developer} (SDK {sdk})")
+"""), "#25 R01: missing server classification")
+contract("test_native", "server_candidate", """
+if rt.system == "Linux":
+    return rt.command("lldb-server").resolve(strict=True), None
+...
+try:
+    ...
+    provider, chosen, path = candidate(developer, sdk)
+    paths = developer, sdk, chosen, path
+    before = tuple(map(file_identity, paths))
+    ...
+    digest = checked_tool_digest(path, {})
+    if tuple(map(file_identity, paths)) != before or chosen.resolve(strict=True) != path:
+        raise Unsafe("Apple debugserver changed during verification")
+except MissingServer as error:
+    raise Unavailable("Apple debugserver absent") from error
+except Mismatch as error:
+    raise Unsafe(f"Apple debugserver {stage}: {error}") from error
+except HostPathError as error:
+    raise Unsafe(f"Apple debugserver {stage}: {error.reason}") from error
+except (OSError, ValueError, RuntimeError, Unavailable) as error:
+    raise Unsafe(f"Apple debugserver {stage} failed: {type(error).__name__}") from error
+...
+return path, (provider, paths, before, digest)
+""", [("MissingServer", "ValueError"), ("(provider, paths, before, digest)", "path")])
+debugger = function("test_native", "debugger")
+check(len(calls_to(debugger, "server_candidate")) == 2 and suite(nested(debugger, "begin"), """
+...
+if not os.path.samestat(original, target.lstat()) or server_candidate(rt) != selection:
+    raise Unsafe("debug input changed")
+...
+"""), "#25 R01: repeat and compare the entire selection before launch or attach")
