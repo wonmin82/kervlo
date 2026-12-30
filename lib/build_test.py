@@ -805,10 +805,13 @@ def extended(root, home, host, run, run_fd, validate, storage, compare, request,
             stage = "source inputs"
             compare()
             stage = "auxiliary store"
+            validated = set()
             for path, fd, auxiliary in auxiliary_stores:
                 directory(path, private=True)
                 require(same_directory(path, fd), "auxiliary workspace changed")
-                auxiliary.validate()
+                if auxiliary not in validated:
+                    auxiliary.validate()
+                    validated.add(auxiliary)
         except RUN_ERRORS as error:
             if final_report is None:
                 raise

@@ -791,10 +791,13 @@ def validate_all(*, final_report=None):
         stage = "source inputs"
         compare()
         stage = "auxiliary store"
+        validated = set()
         for path, fd, auxiliary in auxiliary_stores:
             directory(path, private=True)
             require(same_directory(path, fd), "auxiliary workspace changed")
-            auxiliary.validate()
+            if auxiliary not in validated:
+                auxiliary.validate()
+                validated.add(auxiliary)
     except RUN_ERRORS as error:
         if final_report is None:
             raise
@@ -897,6 +900,10 @@ boundaries = [
         lambda t: substitute(nested(t, "verify"), "validate_all()", "pass"),
         lambda t: substitute(nested(t, "verify"), "audited(item.home, item.build, phase)", "item"),
         lambda t: substitute(nested(t, "validate_all"), "compare()", "pass"),
+        # Issue #25 R07. Check every anchor even on a shared store.
+        lambda t: substitute(nested(t, "validate_all"), "same_directory(path, fd)", "True"),
+        lambda t: substitute(nested(t, "validate_all"), "auxiliary not in validated", "True"),
+        lambda t: substitute(nested(t, "validate_all"), "validated.add(auxiliary)", "pass"),
         miswire_validation,
     )),
     ("test_runner", "run_tests", forwarded, (
