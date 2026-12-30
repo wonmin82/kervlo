@@ -2259,6 +2259,8 @@ require(passed == local and omitted == excluded, "Incomplete terminal results")
 return passed, omitted
 """, [
     ('any("attempted" in row for row in tests["cases"])', 'all("attempted" in row for row in tests["cases"])'),
+    ('tests["schema"] == 2 or any("attempted" in row for row in tests["cases"])',
+     'any("attempted" in row for row in tests["cases"])'),
     ('has_attempts = tests["schema"] == 2 or any("attempted" in row for row in tests["cases"])', 'has_attempts = False'),
     ('row.get("attempted") is (label in local)', 'row.get("attempted") == (label in local)'),
     ('row.get("attempted")', 'row.get("attempted", False)'),
@@ -2412,3 +2414,203 @@ self.boundary()
       and "wget-ftp" not in ast.literal_eval(assignment("test_runner", "INPUT_FILES")),
       "R09: retain cleanup failures and start FTP without prior equipment access")
 print("PR #26: checked launcher, execution handoff, failed startup cleanup and terminal attempt flags")
+
+
+# Issue #27. Count the independent registry partitions, then pin the
+# decisions and both callers to the guards that make those counts meaningful.
+fixed = ast.literal_eval(assignment("test_verdicts", "LOCAL_EXCLUSIONS"))
+registered = ast.literal_eval(assignment("test_contracts", "CONTRACTS")).values()
+catalog = {f"{p}/{key}" for p, key, *_ in registered}
+packages = sorted({p for p, *_ in registered})
+git_cases = {label for label in catalog if label.startswith("git/")}
+mirror = fixed - {"repo/client"}
+check(fixed == set(needed) and len(packages) == 26 and len(catalog) == 65
+      and len(catalog - fixed) == 56 and len(catalog - mirror) == 57
+      and "repo/client" in catalog - mirror and len(git_cases) == 4
+      and git_cases - fixed == {"git/commit", "git/roundtrip"}, "wrong coverage partitions")
+check(fixed != mirror | {"git/commit"} and len(fixed) == len(mirror | {"git/commit"}),
+      "same-size substitution control")
+for profile, value in (("LOCAL_ID", "n07-linux-local"), ("LOCAL_MIRROR_ID", "n07-linux-local-mirror"),
+                       ("ALL_ID", "n07-linux-all")):
+    check(ast.literal_eval(assignment("test_verdicts", profile)) == value, "profile drift")
+sequence("test_install", "prepare", "roots = args.names or index.names()", "if name in roots",
+         "test_plan(selected,", "policy.watch(tests)")
+sequence("test_runner", "selection", "if plan.level == 'acceptance':", "in self.equipment}",
+         "in self.grants.items()", "grant.target, grant.granted, grant.expires", "identity_hash(authority)",
+         "self.permissions.first.items()", "'schema': 2 if evidence else 1")
+sequence("test_runner", "summary", "if item is None:", "'status': None", "cases.append(item)",
+         "'schema': 2 if plan.level == 'acceptance' else 1")
+sequence("build_test", "run_build_test", "selection = json.loads(json_line(request.selection()))",
+         "options, selection)", "initial['tests'] = selection", "run_fingerprint = identity_hash(initial)",
+         "evidence.append('run.json', stream, json_line(initial))", "tests = extended(", "finalize_run(")
+
+start = len(follow_up)
+contract("test_verdicts", "full_request", "return not names or set(names) == PACKAGES", [
+    ("not names", "False"), ("set(names) == PACKAGES", "len(names) == 26"),
+    ("set(names) == PACKAGES", "names == sorted(PACKAGES)"),
+])
+contract("test_verdicts", "exclusions", """
+if profile == LOCAL_ID:
+    return LOCAL_EXCLUSIONS
+if profile == LOCAL_MIRROR_ID:
+    return LOCAL_EXCLUSIONS - {"repo/client"}
+return set()
+""", [
+    ('LOCAL_EXCLUSIONS - {"repo/client"}', "LOCAL_EXCLUSIONS"),
+    ('LOCAL_EXCLUSIONS - {"repo/client"}', 'LOCAL_EXCLUSIONS - {"git/ssh"}'),
+    ('return set()', 'return LOCAL_EXCLUSIONS'),
+])
+contract("test_verdicts", "verdicts", """
+names = run["requested_names"]
+full = full_request(names)
+required = sum(full or label.split("/")[0] in names for label in CASES) - len(excluded)
+success = valid and passed == required > 0
+policy = dict(status="PASS" if success else "FAIL", required=required, passed=passed, excluded=len(excluded))
+if not full:
+    acceptance = dict(status="NOT_EVALUATED")
+else:
+    status = "FAIL"
+    if success and excluded:
+        status = "INCOMPLETE"
+    elif success and run["tests"]["policy"] == ALL_ID and passed == len(CASES):
+        status = "PASS"
+    acceptance = dict(status=status, required=len(CASES), passed=passed)
+return dict(policy_result=policy, full_acceptance=acceptance)
+""", [
+    ("full_request(names)", "True"), ("passed == required > 0", "passed == required"),
+    ("valid and passed == required > 0", "passed > 0"), ("success and excluded", "excluded"),
+    ('run["tests"]["policy"] == ALL_ID', "True"), ("passed == len(CASES)", "True"),
+    ('dict(status="NOT_EVALUATED")', 'dict(status="PASS")'),
+])
+contract("build_test", "report_model", """
+...
+if tests is None:
+    return report
+report["tests"] = dict(tests)
+if initial["tests"]["level"] == "acceptance":
+    ...
+    try:
+        scope = verify_plan(run, wire)
+        excluded = scope[2]
+        computed = verify_evidence(run, wire, scope)
+    except (ValueError, TypeError, KeyError, IndexError, AttributeError) as error:
+        ...
+        computed = verdicts(run, tests["passed"], excluded, False)
+    report["tests"].update(computed)
+    success = computed["policy_result"]["status"] == "PASS"
+else:
+    success = tests.get("success")
+if not success and status == "PASS":
+    report.update(status="FAIL", reason="required test evidence incomplete")
+return report
+""", [
+    ("verify_plan(run, wire)", "None"), ("verify_evidence(run, wire, scope)", "tests"),
+    ('verdicts(run, tests["passed"], excluded, False)', 'verdicts(run, tests["passed"], excluded, True)'),
+    ('computed["policy_result"]["status"] == "PASS"', 'tests["success"]'),
+    ('tests.get("success")', "True"), ('not success and status == "PASS"', "not success"),
+])
+contract("kervlo_policy", "report_local", """
+...
+scope = verify_plan(run, report)
+computed = verify_evidence(run, report, scope)
+...
+if plan["schema"] == 1:
+    require(fields.isdisjoint(tests) and {"denials", "authority_digest"}.isdisjoint(plan)
+            and report["status"] == "FAIL" and report["reason"] == "required test evidence incomplete",
+            "Invalid legacy result")
+    ...
+else:
+    require(report["status"] == "PASS" and report["reason"] is None
+            and all(identity_hash(tests[key]) == identity_hash(value) for key, value in computed.items()),
+            "Contradictory verdict")
+    ...
+...
+""", [
+    ("verify_evidence(run, report, scope)", "{}"), ('plan["schema"] == 1', "True"),
+    ("fields.isdisjoint(tests)", "True"), ('report["status"] == "FAIL"', "True"),
+    ('report["reason"] is None', "True"), ("identity_hash(tests[key]) == identity_hash(value)", "True"),
+])
+contract("build_test", "finalize_run", """
+while True:
+    ...
+    try:
+        ...
+        publish_reports(run_fd, files, validate, stop.check if signum is None else lambda: None)
+    except KeyboardInterrupt:
+        continue
+    except RUN_ERRORS as error:
+        ...
+        return 130 if failed["interruption"] else 1
+    break
+...
+if report["interruption"]:
+    return 130
+return 0 if report["status"] == "PASS" else 1
+""", [
+    ("stop.check if signum is None else lambda: None", "lambda: None"),
+    ('130 if failed["interruption"] else 1', "1"), ('report["status"] == "PASS"', "True"),
+])
+
+# Each expression must be a condition of an actual require call.
+guards = {
+    "verify_plan": [
+        'integer(tests["schema"], version)', 'version in (1, 2)', 'len(names) == len(set(names))',
+        'set(plan["targets"]) == targets', 'plan["authority_digest"] == identity_hash(expected)',
+        'tests["run_fingerprint"] == identity_hash(run)', 'plan["denials"].keys() == excluded',
+        'matches(ID, plan["equipment_digest"])', 'run["host"]["os"] == "Linux"',
+        'plan["policy_source"] in ("user", "system")', '0 < started.timestamp() < plan["expires"]',
+    ],
+    "planned_cases": ['planned.keys() == labels', 'grants == expected', 'label not in planned'],
+    "terminal_results": [
+        'item["installation"] == builds[name]', 'row["run_id"] == run_id', 'row["cleanup"] is True',
+        'row["phase"] == "selection"', 'denial["phase"] == "planning"',
+        'identity_hash(denial) == identity_hash(plan["denials"][label])',
+        'denial["current"] == dict.fromkeys(scopes)', 'denial["initial"] == dict.fromkeys(scopes, "")',
+        'row["status"] == "NOT_RUN"', 'row["post_audit"] == "PASS"', 'passed == local and omitted == excluded',
+    ],
+    "check_audits": ['integer(meter["attempts"], expected_count)', 'integer(meter["completed"], expected_count)'],
+    "verify_evidence": ['packages == PACKAGES', 'tests["success"] is (not omitted)', 'tests["runner_errors"] == []'],
+}
+for method, expressions in guards.items():
+    tree = function("test_verdicts", method)
+    for expr in expressions:
+        def guarded(node):
+            return any(contains(call.args[0], expr) for call in calls_to(node, "require"))
+
+        check(guarded(tree), f"{method}: missing guard {expr}")
+        reject(tree, guarded, lambda t: substitute(t, expr, "True"), f"{method}: {expr}")
+contract("test_verdicts", "verify_plan", """
+...
+known = profile in (LOCAL_ID, LOCAL_MIRROR_ID, ALL_ID)
+if known:
+    ...
+allowed = set(CASES) - exclusions(profile)
+excluded = exclusions(profile) if full_request(names) else set()
+if version == 2:
+    ...
+    if known:
+        ...
+        require(plan["authority_digest"] == identity_hash(expected), "Unexpected policy authority")
+    require(plan["denials"].keys() == excluded, "Unexpected planning denials")
+planned, helpers = planned_cases(plan, allowed if known else None, labels)
+return planned, helpers, excluded
+""", [
+    ("full_request(names)", "True"), ("exclusions(profile) if full_request(names) else set()", "set()"),
+    ("allowed if known else None", "None"), ("version == 2", "False"),
+    ('plan["denials"].keys() == excluded', 'len(plan["denials"]) == len(excluded)'),
+])
+contract("test_verdicts", "verify_evidence", """
+...
+builds = installations(run, report, packages)
+...
+passed, omitted = terminal_results(run["run_id"], plan, tests, planned, helpers, builds, local, excluded)
+check_audits(tests, len(packages), len((targets | helpers) & packages), planned, passed)
+...
+return verdicts(run, len(passed), excluded, True)
+""", [
+    ("installations(run, report, packages)", "{}"),
+    ("check_audits(tests, len(packages), len((targets | helpers) & packages), planned, passed)", "pass"),
+    ("verdicts(run, len(passed), excluded, True)", "tests"),
+])
+print("Issue #27: static policy partitions and verdict paths,", len(follow_up) - start + sum(map(len, guards.values())),
+      "additional mutations")
