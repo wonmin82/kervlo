@@ -297,7 +297,7 @@ check(ast.unparse(entry.body[1]) == "import sys" and isinstance(entry.body[2], a
       "version gate must precede all new imports")
 check('"$python" -E -s -S -B "$directory/../lib/kervlo.py"' in Path("bin/kervlo").read_text()
       and 'sys.executable, "-E", "-s", "-S", "-B", str(root / "lib/kervlo.py")'
-      in Path("lib/build_test.py").read_text(), "isolated CLI or child command changed")
+      in Path("lib/dev_engine.py").read_text(), "isolated CLI or child command changed")
 includes("recipe", "structure", "type(value) is int", "type(value) is bool", "key[7:] not in value")
 includes("recipe", "decode", 'tomllib.loads(raw.decode("utf-8"))', 'reason.strip() not in ("", "available")',
          'unicodedata.category(c) in ("Cc", "Zl", "Zp")', "pattern.groups == 1")

@@ -192,7 +192,7 @@ check(contains(abi, 'os.path.samefile(sys.executable, spec["file"]["resolved"])'
       "pinned Python aliases and static metadata")
 print("R04 pinned ABI and verified aliases")
 
-digest = function("build_test.execution_digest")
+digest = function("dev_engine.execution_digest")
 initial, extension, result = digest.body
 check(contains(initial, '{"source": source, "names": names, "plan": planned, "exclusions": exclusions, '
                         '"options": options}') and initial.targets[0].id == "inputs"
@@ -201,8 +201,8 @@ check(contains(initial, '{"source": source, "names": names, "plan": planned, "ex
       and ast.dump(extension.body[0]) == ast.dump(ast.parse('inputs["selection"] = tests').body[0])
       and isinstance(result, ast.Return) and ast.dump(result.value) == expression("identity_hash(inputs)"),
       "ordinary execution must hash just the original five fields")
-check(len(calls(function("build_test.run_build_test"), "execution_digest")[0].args) == 5,
-      "ordinary build-test must use the default fingerprint")
+check(len(calls(function("dev_engine.run_engine"), "execution_digest")[0].args) == 5,
+      "ordinary dev build must use the default fingerprint")
 print("R05 default and extended digest payloads")
 
 check(contains(function("test_contracts.selection"), "(g.scope, g.target, g.granted, g.expires)"),
@@ -358,11 +358,11 @@ check(not calls(plan, "sorted") and contains(plan, 'exclusions.append((package, 
       and any(isinstance(n, ast.ListComp) and contains(n.generators[0].iter, "self.cases")
               and contains(n.elt, "(g.scope, g.target, g.granted, g.expires)")
               for n in ast.walk(function("test_contracts.selection")))
-      and len(calls(function("build_test.run_build_test"), "request.selection")) == 1
-      and contains(function("build_test.run_build_test"), "json.loads(json_line(request.selection()))")
-      and ast.unparse(calls(function("build_test.run_build_test"), "execution_digest")[1].args[-1]) == "selection",
+      and len(calls(function("dev_engine.run_engine"), "request.selection")) == 1
+      and contains(function("dev_engine.run_engine"), "json.loads(json_line(request.selection()))")
+      and ast.unparse(calls(function("dev_engine.run_engine"), "execution_digest")[1].args[-1]) == "selection",
       "ordered case permissions must reach the extended digest")
-runner = function("build_test.run_build_test")
+runner = function("dev_engine.run_engine")
 check(statements(runner, "selection = json.loads(json_line(request.selection()))",
                  "execution_fingerprint = execution_digest(source_fingerprint, args.names, planned_builds,"
                  " exclusions, options, selection)")
@@ -680,7 +680,7 @@ check(len(restore.items) == 1 and ast.dump(restore.items[0].context_expr) == exp
       "defer_download_interrupts: restore before successful cancellation delivery")
 print("R20 deferred publication cancellation and restoration")
 
-paths = next(n for n in modules["build_test"].body if isinstance(n, ast.ClassDef) and n.name == "TestStorePaths")
+paths = next(n for n in modules["dev_engine"].body if isinstance(n, ast.ClassDef) and n.name == "TestStorePaths")
 observe_paths = next(n for n in paths.body if isinstance(n, ast.FunctionDef) and n.name == "validate")
 grace = branch(observe_paths, "active and root not in self.markers")
 check(statements(paths, "self.markers = {}")
@@ -693,11 +693,11 @@ check(statements(paths, "self.markers = {}")
       and contains(observe_paths, "snapshot[:2] == (self.directories[parent], self.directories[root])")
       and not any(isinstance(n, ast.Subscript) and isinstance(n.ctx, ast.Store) and contains(n, "self.markers")
                   for n in ast.walk(paths)), "pin both marker snapshots at first observation")
-child = function("build_test.install_child")
+child = function("dev_engine.install_child")
 spawn_scope = next(n for n in child.body if isinstance(n, ast.With))
 spawn_index = next(i for i, n in enumerate(spawn_scope.body) if calls(n, "subprocess.Popen"))
-attempt = function("build_test.attempt")
-runner = function("build_test.run_build_test")
+attempt = function("dev_engine.attempt")
+runner = function("dev_engine.run_engine")
 check(contains(spawn_scope.body[spawn_index - 2], "validate()")
       and contains(spawn_scope.body[spawn_index - 1], "stop.check()")
       and contains(branch(child, "now >= next_validation"), "validate(active=normal_exit is None)")

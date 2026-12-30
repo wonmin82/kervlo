@@ -193,21 +193,23 @@ sequence("kervlo_policy", "install_policy", "not system_policy_present()", "acco
          "publish_policy(", "read_policy(", "not system_policy_present()")
 sequence("kervlo_policy", "publish_policy", "os.O_EXCL", "os.O_NOFOLLOW", "os.fsync(",
          "not system_policy_present()", "os.link(", "os.unlink(")
-sequence("kervlo", "arguments", "'--all'", "add_mutually_exclusive_group", "'--functional'",
-         "'--acceptance'", "new.startswith(option)", "parser.parse_args()", "args.all and args.names")
-sequence("kervlo", "main", "arguments()", "Policy.load()", "host_platform()", "prepare(", "run_build_test(")
-sequence("build_test", "run_build_test", "if request is None:", "snapshot(root, recipes.index, plan)",
+sequence("kervlo", "arguments", "commands.add_parser('dev', allow_abbrev=False", "actions.add_parser('build', allow_abbrev=False",
+         "'--all'", "add_mutually_exclusive_group", "('functional', 'acceptance')", "'--' + level",
+         "actions.add_parser('verify', allow_abbrev=False", "'--clean-on-success'", "operations.add_parser(operation, allow_abbrev=False",
+         "parser.parse_args()", "args.all and args.names")
+sequence("kervlo", "main", "arguments()", "Policy.load()", "host_platform()", "prepare(", "run_engine(")
+sequence("dev_engine", "run_engine", "if request is None:", "snapshot(root, recipes.index, plan)",
          "recipes.index.recheck()", "source_fingerprint = identity_hash(inputs)", "new_run(",
          "if request is not None:", "initial['tests'] = selection", "if request is not None:", "tests = extended(")
 sequence("test_install", "prepare", "resolve(", "selected =", "test_plan(", "for name in tests.tools",
          "if name not in primary", "snapshot(", "request.compare(")
 sequence("test_install", "snapshot", "index.source_inputs(nodes)", "engine_digests(root)")
-sequence("build_test", "run_build_test", "execution_digest(", "request.selection()", "execution_digest(", "new_run(",
+sequence("dev_engine", "run_engine", "execution_digest(", "request.selection()", "execution_digest(", "new_run(",
          "initial['tests'] = selection",
          "'run.json'", "'results.jsonl'", "attempt(", "extended(", "finalize_run(")
-sequence("build_test", "extended", "name not in plan", "name not in prepared", "attempt(", "audited(", "audited(",
+sequence("dev_engine", "extended", "name not in plan", "name not in prepared", "attempt(", "audited(", "audited(",
          "run_tests(")
-sequence("build_test", "install_child", "channel.fileno()", "check_paths(active=bool(active))",
+sequence("dev_engine", "install_child", "channel.fileno()", "check_paths(active=bool(active))",
          "authorize()", "validate()", "stop.check()", "Popen(")
 sequence("kervlo", "update_packages", "store.locked(True)", "builder.execute(", "apply_selection(", "child.confirm(")
 sequence("test_install", "receipt", "stream.message()", "ref(", "store.locked(False)", "verify=True", "fields = dict(", "return (fields,")
@@ -216,7 +218,7 @@ sequence("test_install", "read_installation", "store.locked(False)", "request.au
 sequence("test_runner", "run_tests", "dispatch(", "journal.reconcile(")
 sequence("test_install", "prepare", "test_plan(", "policy.watch(tests)", "Request(policy, tests")
 sequence("test_runner", "watch", "self.permissions = Permissions(plan, self)")
-sequence("build_test", "run_build_test", "request.policy.check")
+sequence("dev_engine", "run_engine", "request.policy.check")
 sequence("test_runner", "check", "self.load()", "history.observe(current, phase, now)", "return (current, now)")
 sequence("test_runner", "observe", "self.pending.items()", "intersect_permissions(", "self.block(")
 sequence("test_runner", "dispatch", "permissions = policy.permissions", "prepare_tools(", "for case in plan.cases", "run_case(", "permissions.pending.pop(")
@@ -241,18 +243,18 @@ sequence("test_native", "debugger", "process_audit_required=True", "if not rt.at
 sequence("test_runner", "run_case", "def before_use", "validate()", "return permissions.authorize", "before_use, stop")
 sequence("test_runner", "bind_equipment", "runtime.authorize()", "equipment_file(path, name)", "runtime.authorize()",
          "os.O_EXCL", "runtime.inputs[dest]", "return freeze(bound)")
-sequence("build_test", "run_build_test", "evidence.check_files()", "evidence.append('run.json'",
+sequence("dev_engine", "run_engine", "evidence.check_files()", "evidence.append('run.json'",
          "evidence.append('results.jsonl'", "validate_run, storage", "validate_run()", "finalize_run(")
 sequence("test_runtime", "authorize", "self.recheck(self.remaining())", "self.boundary()", "self.remaining()", "check_expiry()")
-sequence("build_test", "attempt", "InstallLog(stream)", "install_child(", "log.flush()", "evidence.seal(")
+sequence("dev_engine", "attempt", "InstallLog(stream)", "install_child(", "log.flush()", "evidence.seal(")
 sequence("test_probes", "repo_help", "run_launcher(", "run_launcher(")
 sequence("test_probes_transfer", "repo_init", "run_launcher(")
 sequence("test_runtime", "start", "subprocess.Popen(", "before_spawn()", "self.checkpoint(force=True)",
          "self.remaining()", "self.check_expiry()", "parent.send(")
 sequence("test_install", "child_channel", "yield child", "child.incomplete(progress)")
-sequence("build_test", "attempt", "new_builds=None", "receipt(", "failed_counts(")
+sequence("dev_engine", "attempt", "new_builds=None", "receipt(", "failed_counts(")
 sequence("test_runner", "emit", "self.inspect_files()", "self.events.write(", "self.stamp = current")
-sequence("build_test", "run_build_test", "journal.inspect_files()", "extended(", "validate_run()", "finalize_run(")
+sequence("dev_engine", "run_engine", "journal.inspect_files()", "extended(", "validate_run()", "finalize_run(")
 sequence("test_install", "compare_inputs", "index.source_inputs(())", "engine_digests(root)",
          "sha256(index.read(Path(path))).hexdigest() == digest")
 for kind, expressions in {
@@ -303,9 +305,9 @@ check(ast.unparse(function("test_probes_terminal", "confirm_server")).count("sel
       "do not reject before the read-only ownership verdict")
 sequence("test_install", "child_channel", "child.compare()", "yield child", "child.incomplete(progress)")
 sequence("kervlo", "check_inputs", "self.test_child.compare()", "self.test_child.integrity_failed = True", "raise")
-sequence("build_test", "attempt", "failed_counts(", "if result['integrity_failed']:", "add_runner_error(")
+sequence("dev_engine", "attempt", "failed_counts(", "if result['integrity_failed']:", "add_runner_error(")
 sequence("test_runtime", "_pty", "self.authorize()", "os.write(master, reply)")
-sequence("build_test", "publish_reports", "os.link(", "remove_own_file(", "validate()", "for name, writer in published",
+sequence("dev_engine", "publish_reports", "os.link(", "remove_own_file(", "validate()", "for name, writer in published",
          "regular_file(fd, name, os.fstat(writer.fileno()))", "expected = files[name]", "reader.read(", "checkpoint()")
 sequence("test_probes_terminal", "tmux", "verify_tmux_directory(root, stamp)", "root.rmdir()",
          "rt.defer(remove, label='tmux socket directory')", "rt.record(socket_directory=root",
@@ -355,9 +357,9 @@ sequence("kervlo", "operate", "recipes.items()", "if not present:", "return 0", 
 sequence("kervlo", "spawn", "start_new_session=True", "os.WNOWAIT", "drain_worker(child)", "child.pid not in live_sessions()",
          "child.wait(", "confirm_group_exit(child.pid)", "child.pid not in live_sessions()", "store.reject()", "with contextlib.suppress(OSError, ValueError):", "print(",
          "CalledProcessError(child.returncode, command)")
-sequence("build_test", "stop_child", "while time.monotonic()", "if child.poll() is None:", "os.killpg(")
+sequence("dev_engine", "stop_child", "while time.monotonic()", "if child.poll() is None:", "os.killpg(")
 sequence("kervlo", "confirm_group_exit", "os.killpg(group, 0)", "except ProcessLookupError:", "return")
-shutdown = function("build_test", "stop_child")
+shutdown = function("dev_engine", "stop_child")
 signals = [n for n in ast.walk(shutdown) if isinstance(n, ast.Call) and ast.unparse(n.func) == "os.killpg"]
 check(len(signals) == 1 and any(isinstance(n, ast.If) and ast.unparse(n.test) == "child.poll() is None"
       and not n.orelse and signals[0] in ast.walk(n) for n in shutdown.body), "reaped group signal")
@@ -365,9 +367,9 @@ sequence("kervlo", "drain_worker", "signal.SIGTERM", "signal.SIGKILL", "worker_s
          "worker_state(child)", "raise RuntimeError")
 sequence("kervlo", "build", "detect_resources(", "parallelism(", "stage_settings(step.name, settings)",
          "KERVLO_JOBS=", "stage=step.name", "self.provenance(", "self.run_stage(")
-sequence("build_test", "measured", "AUDIT_METER.set(", "yield", "audit_checkpoint('completion')",
+sequence("dev_engine", "measured", "AUDIT_METER.set(", "yield", "audit_checkpoint('completion')",
          "totals['completed'] += 1", "AUDIT_METER.reset(")
-sequence("build_test", "extended", "with measured(audits, stop, phase)", "read_installation(", "report['integrity_audits']")
+sequence("dev_engine", "extended", "with measured(audits, stop, phase)", "read_installation(", "report['integrity_audits']")
 sequence("test_runtime", "start", "socket.socketpair()", "pass_fds=(peer.fileno(),)", "peer.close()",
          "for expected in (b'R', b'')", "parent.recv(2)")
 child_source = ast.literal_eval(assignment("test_runtime", "_CHILD"))
@@ -568,7 +570,7 @@ controls = [
     ("test_probes", "ninja", "rt.record(steps=observed)"),
     ("source", "stream_digest", "audit_checkpoint('hash', len(chunk))"),
     ("store", "walk", "audit_checkpoint('walk')"),
-    ("build_test", "extended", "stop.check()"),
+    ("dev_engine", "extended", "stop.check()"),
     ("test_runner", "run_case", "verify(installation, boundary)"),
     ("test_runtime", "start", "expected == b'' and response == b'E'"),
     ("test_runtime", "start", "Mismatch('test program exec failed')"),
@@ -611,10 +613,10 @@ controls = [
     ("test_runner", "observe", "self.pending.items()"),
     ("test_runner", "authorize", "policy.check(phase)"),
     ("test_runner", "run_case", "permissions.first.get(case[:2])"),
-    ("kervlo", "main", 'Policy.load() if command == "build-test" and args.level else None'),
-    ("build_test", "run_build_test", "compare_inputs(root, inputs)"),
-    ("build_test", "run_build_test", "request.nodes if request else tuple(plan)"),
-    ("build_test", "attempt", "delivery(nodes, fingerprint)"),
+    ("kervlo", "main", 'Policy.load() if command == "dev" and args.level else None'),
+    ("dev_engine", "run_engine", "compare_inputs(root, inputs)"),
+    ("dev_engine", "run_engine", "request.nodes if request else tuple(plan)"),
+    ("dev_engine", "attempt", "delivery(nodes, fingerprint)"),
     ("test_install", "delivery", "[nodes, fingerprint]"),
     ("test_contracts", "require_cases", '{case["level"] for case in cases} == set(LEVELS)'),
     ("test_contracts", "require_cases", 'declared.get(key) == (fixture, level)'),
@@ -624,11 +626,11 @@ controls = [
     ("test_native", "consumer", "(rt.work / 'pending').lstat()"),
     ("test_probes_transfer", "loopback", "not worker.is_alive() and listener.fileno() == -1"),
     ("test_probes_terminal", "verify_socket", "info.st_ino"),
-    ("build_test", "publish_reports", "reader.read(len(expected) + 1) == expected"),
+    ("dev_engine", "publish_reports", "reader.read(len(expected) + 1) == expected"),
     ("test_runtime", "start", "self.check_expiry()"),
     ("test_runner", "authorize", "phase == 'use'"),
     ("test_install", "failed_counts", "type(message['integrity_failed']) is bool"),
-    ("build_test", "attempt", "result['integrity_failed']"),
+    ("dev_engine", "attempt", "result['integrity_failed']"),
     ("test_probes_terminal", "confirm_server", "not self.rejected"),
     ("test_probes_terminal", "confirm_server", "reply.stdout.strip() != str(self.process.pid).encode()"),
     ("test_native", "transfer_environment", "endpoint(rt)"),
@@ -654,9 +656,9 @@ controls = [
     ("test_install", "prepare", "request.compare(root)"),
     ("test_runner", "inspect_files", "info.st_ctime_ns == expected.st_ctime_ns"),
     ("test_runner", "emit", "current.st_size == self.stamp.st_size + len(data)"),
-    ("build_test", "seal", "hashlib.file_digest(stream, 'sha256').digest() == log.digest.digest()"),
-    ("build_test", "check_files", "info.st_size == stamp.st_size"),
-    ("build_test", "install_child", "active is None and authorize"),
+    ("dev_engine", "seal", "hashlib.file_digest(stream, 'sha256').digest() == log.digest.digest()"),
+    ("dev_engine", "check_files", "info.st_size == stamp.st_size"),
+    ("dev_engine", "install_child", "active is None and authorize"),
     ("test_runner", "authorize", "checked >= expires"),
     ("test_runner", "authorize", "result.permissions if bind else result[0]"),
     ("test_runtime", "close", "self.descendants.finish()"),
@@ -668,7 +670,7 @@ controls = [
     ("test_runner", "selection", "identity_hash(equipment)"),
     ("test_native", "debugger", "child.returncode == 0"),
     ("test_runner", "run_tests", "journal.summary(plan, {})"),
-    ("build_test", "check_files", "stream.read(len(data) + 1) == data"),
+    ("dev_engine", "check_files", "stream.read(len(data) + 1) == data"),
     ("test_runner", "run_case", "permissions.authorize(case, 'use', left)"),
     ("test_install", "prepare", "name not in primary"),
     ("test_install", "read_installation", "identity['patches'] == expected"),
@@ -727,7 +729,7 @@ try:
         context = permissions.authorize(case, phase, deadline - time.monotonic(), bind=(installation.build, programs, path))
         ...
         active, cleaned = True, False
-        with workspace(journal.fd, path) as (fd, anchors, inputs):
+        with workspace(journal.work_fd, path) as (fd, anchors, inputs):
             runtime = Runtime(context, installation, declaration["fixture"], equipment, fd, anchors, inputs, deadline, before_use, stop)
             ...
             try:
@@ -817,13 +819,13 @@ try:
             stop.check()
             if row["status"] == "PASS" and row["package"] in (*request.tests.targets, *request.tests.tools):
                 validate_all()
-                installed[row["package"]] = audited(run / "home", row["build"], "attachment")
+                installed[row["package"]] = audited(storage.home, row["build"], "attachment")
 except KeyboardInterrupt:
     ...
 except RUN_ERRORS as error:
     ...
 report = run_tests(run, run_fd, request.tests, request.policy, installed, tuple(plan), verify,
-                   install_aux, validate_all, stop, runner_error, results, handles, journals)
+                   install_aux, validate_all, stop, runner_error, results, handles, journals, pair.environment, pair.env_fd)
 report["integrity_audits"] = audits
 report["auxiliary_installs"] = prepared
 validate_all(final_report=report)
@@ -854,6 +856,7 @@ def dispatched(tree):
 ...
 for case in plan.cases:
     try:
+        stop.progress("Testing " + case[0] + "/" + case[1])
         run_case(case, installed, tools, permissions, verify, validate, stop)
         permissions.pending.pop(case[:2])
     except (Exception, KeyboardInterrupt):
@@ -902,7 +905,7 @@ boundaries = [
         lambda t: substitute(t, "not installation", "False"),
         lambda t: substitute(t, "installation.build[0] == package", "True"),
     )),
-    ("build_test", "extended", extended_checks, (
+    ("dev_engine", "extended", extended_checks, (
         lambda t: substitute(nested(t, "verify"), "validate_all()", "pass"),
         lambda t: substitute(nested(t, "verify"), "audited(item.home, item.build, phase)", "item"),
         lambda t: substitute(nested(t, "validate_all"), "compare()", "pass"),
@@ -920,7 +923,7 @@ boundaries = [
     )),
 ]
 for method, parameters in (
-    ("run_tests", "run run_fd plan policy installed primary verify install_aux validate stop runner_error results handles journals"),
+    ("run_tests", "run run_fd plan policy installed primary verify install_aux validate stop runner_error results handles journals environment environment_fd"),
     ("dispatch", "journal plan policy installed primary verify install_aux validate stop runner_error"),
     ("run_case", "case installed tools permissions verify validate stop"),
 ):
@@ -933,9 +936,9 @@ check(suite(normalized(nested(request, "compare")), "compare_inputs(root, self.i
 check(suite(normalized(nested(modules["test_install"], "compare_inputs")), """
 index = Catalog(root)
 recipes, _ = index.source_inputs(())
-require(recipes == inputs["recipes"] and engine_digests(root) == inputs["engine"], "build-test inputs changed")
+require(recipes == inputs["recipes"] and engine_digests(root) == inputs["engine"], "dev build inputs changed")
 for path, digest in inputs["patches"].items():
-    require(sha256(index.read(Path(path))).hexdigest() == digest, "build-test patch changed")
+    require(sha256(index.read(Path(path))).hexdigest() == digest, "dev build patch changed")
 """), "incomplete input comparison")
 
 boundary_count = 0
@@ -952,7 +955,7 @@ print(f"N04: {boundary_count} case boundary mutations")
 # occurrence on its own copy, checking both the original and remaining count.
 repeated = {
     ("kervlo", "spawn", "child.pid not in live_sessions()"): 2,
-    ("build_test", "extended", "stop.check()"): 3,
+    ("dev_engine", "extended", "stop.check()"): 3,
     ("kervlo", "drain_worker", "worker_state(child) == (True, False)"): 2,
     ("test_runtime", "start", "self.check_expiry()"): 2,
     ("test_runtime", "check_workspace", "child.parent == path or child.parent in anchors"): 2,
@@ -971,7 +974,7 @@ revision_controls = [
     ("audit", "interpreter_warnings", "WARNING_SINK.reset(token)"),
     ("test_install", "feed", "optional_interpreters({script: interpreter}, {'bin': [], 'helpers': []})"),
     ("test_install", "feed", "warn_interpreter(build, script, interpreter)"),
-    ("build_test", "install_child", "reply.feed(data, log)"),
+    ("dev_engine", "install_child", "reply.feed(data, log)"),
     ("test_verdicts", "installations", 'integer(report["attempted"], attempted)'),
     ("test_verdicts", "installations", 'integer(report["planned"], len(builds) - counts["SKIPPED"])'),
     ("test_verdicts", "installations", 'check_counts(report["counts"], counts, "summary.counts")'),
@@ -1120,7 +1123,9 @@ def contract(module, method, pattern, changes, *, extra=None):
     if module == "test_runner":
         owners["Policy"] = {"selection"}
         owners["Permissions"].add("__init__")
-    if module == "build_test":
+    if module == "dev_records":
+        owners["Command"] = {"commit", "display", "review", "finish", "cleanup"}
+    if module == "dev_engine":
         owners["Interruption"] = {"restore", "receive"}
     if module == "test_runtime":
         owners["Runtime"] = {"attempt", "start", "abandon"}
@@ -1324,7 +1329,7 @@ with store.locked(False) as present:
     return fields, {"build_id": build[2], **entry["provenance"]}
 """, [("message[2] is True", "True")])
 
-contract("build_test", "attempt", """
+contract("dev_engine", "attempt", """
 ...
 try:
     ...
@@ -1337,7 +1342,7 @@ try:
             if result["status"] == "PASS" and not result.get("runner_error"):
                 try:
                     with measured(audits, stop, receipt_phase):
-                        fields, observed = receipt(parent, run / "home", result, package, request)
+                        fields, observed = receipt(parent, storage.home, result, package, request)
                     result.update(fields, receipt_status="PASS")
                     if request is None:
                         ...
@@ -1371,7 +1376,7 @@ return result.get("runner_error")
     ("result['receipt_status'] = 'INTERRUPTED'", "return"),
     ("start_recorded", "False"),
 ])
-contract("build_test", "measured", """
+contract("dev_engine", "measured", """
 ...
 token = AUDIT_METER.set(checkpoint)
 try:
@@ -1384,7 +1389,7 @@ finally:
     ...
 """, [("AUDIT_METER.reset(token)", "pass")])
 
-contract("build_test", "run_build_test", """
+contract("dev_engine", "run_engine", """
 ...
 if request is None:
     execution_fingerprint = execution_digest(source_fingerprint, args.names, planned_builds, exclusions, options)
@@ -1402,67 +1407,72 @@ with contextlib.ExitStack() as stack:
     for signum in (signal.SIGINT, signal.SIGTERM):
         stack.callback(stop.restore, signum, signal.signal(signum, stop.receive))
     ...
-    with new_run(home) as (run, run_fd, logs_fd, validate), contextlib.ExitStack() as diagnostic_dirs:
+    with new_run(home, args.action) as pair, contextlib.ExitStack() as diagnostic_dirs:
         ...
-        initial = {"schema": 1, "run_id": run.name, "started_at": timestamp(), "host": host,
-                   "python": sys.executable, "source_fingerprint": source_fingerprint, "source_revision": None,
-                   "execution_fingerprint": execution_fingerprint, "options": options,
-                   "requested_names": args.names, "planned_builds": planned_builds, "policy_exclusions": exclusions,
-                   "available_bytes": available}
-        if request is not None:
-            initial["tests"] = selection
-            if request.tests.level == "acceptance":
-                initial["entrypoint"] = str(root / "lib/kervlo.py")
-                start = request.policy.now()
-                initial["planning"] = dict(checked=request.policy.permissions.planned_at, start=start)
-                initial["started_at"] = datetime.datetime.fromtimestamp(
-                    start, datetime.timezone.utc).isoformat(timespec="milliseconds")
-            run_fingerprint = identity_hash(initial)
-        ...
-        try:
+        with command_state:
             ...
-            with exclusive_file(run_fd, "run.json") as stream:
-                evidence.append("run.json", stream, json_line(initial))
-            ...
-            with exclusive_file(run_fd, "results.jsonl") as events:
-                ...
-                for result in results[:len(plan)]:
-                    ...
-                    command = [sys.executable, "-E", "-s", "-S", "-B", str(root / "lib/kervlo.py"), "install", name, *flags]
-                    runner_error = attempt(command, env, cwd, run, run_fd, logs_fd, validate_run, storage, events,
-                                           result, plan[name], stop, compare, diagnostics_fd, diagnostic_warning,
-                                           evidence, request, request.policy.check if request else None,
-                                           audits=audits, receipt_phase="primary_receipt",
-                                           nodes=request.nodes if request else tuple(plan), fingerprint=source_fingerprint)
-                    if runner_error or stop.signal is not None:
-                        break
-            ...
-        except KeyboardInterrupt:
-            ...
-        except RUN_ERRORS as error:
-            runner_error = str(error)
-        if request is not None:
-            tests = extended(root, home, host, run, run_fd, validate_run, storage, compare, request, results,
-                             plan, flags, stop, runner_error, diagnostic_dirs, auxiliary_evidence, journals, audits)
-            if request.tests.level == "acceptance":
-                tests["run_fingerprint"] = run_fingerprint
-            runner_error = runner_error or tests.get("runner_error")
-        try:
-            validate_run()
-        except RUN_ERRORS as error:
+            initial = {"schema": 1, "run_id": run.name, "started_at": timestamp(), "host": host,
+                       "python": sys.executable, "source_fingerprint": source_fingerprint, "source_revision": revision(root),
+                       "entrypoint": str(root / "lib/kervlo.py"), "kind": args.action,
+                       "generation": pair.generation, "registry": identity_hash(CASES),
+                       "execution_fingerprint": execution_fingerprint, "options": options,
+                       "requested_names": args.names, "planned_builds": planned_builds, "policy_exclusions": exclusions,
+                       "available_bytes": available}
             if request is not None:
-                validation_failure(tests, "run evidence", error)
-                runner_error = runner_error or tests["runner_error"]
-            else:
-                runner_error = runner_error or str(error)
-        return finalize_run(run, run_fd, initial, results, started, runner_error, stop,
-                            validate if runner_error else validate_run, tests)
+                initial["tests"] = selection
+                if request.tests.level == "acceptance":
+                    start = request.policy.now()
+                    initial["planning"] = dict(checked=request.policy.permissions.planned_at, start=start)
+                    initial["started_at"] = datetime.datetime.fromtimestamp(
+                        start, datetime.timezone.utc).isoformat(timespec="milliseconds")
+                run_fingerprint = identity_hash(initial)
+            ...
+            try:
+                ...
+                with exclusive_file(run_fd, "run.json") as stream:
+                    evidence.append("run.json", stream, json_line(initial))
+                ...
+                with exclusive_file(run_fd, "results.jsonl") as events:
+                    ...
+                    for result in results[:len(plan)]:
+                        ...
+                        command = [sys.executable, "-E", "-s", "-S", "-B", str(root / "lib/kervlo.py"), "install", name, *flags]
+                        runner_error = attempt(command, env, cwd, run, run_fd, logs_fd, validate_run, storage, events,
+                                               result, plan[name], stop, compare, diagnostics_fd, diagnostic_warning,
+                                               evidence, request, request.policy.check if request else None,
+                                               audits=audits, receipt_phase="primary_receipt",
+                                               nodes=request.nodes if request else tuple(plan), fingerprint=source_fingerprint)
+                        if runner_error or stop.signal is not None:
+                            break
+                ...
+            except KeyboardInterrupt:
+                ...
+            except RUN_ERRORS as error:
+                runner_error = str(error)
+            if request is not None:
+                tests = extended(root, home, host, run, run_fd, validate_run, storage, compare, request, results,
+                                 plan, flags, stop, runner_error, diagnostic_dirs, auxiliary_evidence, journals, audits, pair)
+                if request.tests.level == "acceptance":
+                    tests["run_fingerprint"] = run_fingerprint
+                runner_error = runner_error or tests.get("runner_error")
+            try:
+                validate_run()
+            except RUN_ERRORS as error:
+                if request is not None:
+                    validation_failure(tests, "run evidence", error)
+                    runner_error = runner_error or tests["runner_error"]
+                else:
+                    runner_error = runner_error or str(error)
+            command_state.phase = "publication"
+            command_state.engine = finalize_run(run, run_fd, initial, results, started, runner_error, stop,
+                                validate if runner_error else validate_run, tests)
+        return command_state.code
 """, [
     ("runner_error or stop.signal is not None", "stop.signal is not None"),
     ("'primary_receipt'", "'attachment'"),
     ("validation_failure(tests, 'run evidence', error)", "pass"),
 ])
-contract("build_test", "extended", """
+contract("dev_engine", "extended", """
 ...
 def install_aux(name, authorize, outcome):
     ...
@@ -1485,7 +1495,7 @@ def install_aux(name, authorize, outcome):
     if result["status"] != "PASS":
         return None
     try:
-        return audited(path / "home", result["build"], "auxiliary")
+        return audited(local.home, result["build"], "auxiliary")
     except KeyboardInterrupt:
         outcome["interrupted_at"] = "audit"
         raise
@@ -1660,7 +1670,7 @@ return errors[0]
 """, [("reason not in errors", "True")])
 contract("test_runner", "fail", "self.error = remember_failure(self.errors, reason)",
          [("remember_failure(self.errors, reason)", "reason")])
-contract("build_test", "validation_failure", """
+contract("dev_engine", "validation_failure", """
 report["success"] = False
 reason = f"final {stage} validation failed: {type(error).__name__}"
 report["runner_error"] = remember_failure(report["runner_errors"], reason)
@@ -2065,14 +2075,14 @@ ordering = [
     ("test_runner", "observe", reverse_renewal),
     ("test_runner", "observe", lambda t: move_statement(t, "self.check_host(current, phase, now)", "def decoy():")),
     ("test_runner", "remember_failure", lambda t: substitute(t, "errors.append(reason)", "pass")),
-    ("build_test", "validation_failure", lambda t: substitute(
+    ("dev_engine", "validation_failure", lambda t: substitute(
         t, "report['runner_error'] = remember_failure(report['runner_errors'], reason)", "pass")),
-    ("build_test", "extended", lambda t: substitute(t, final_check, "pass")),
-    ("build_test", "extended", lambda t: move_statement(t, final_check, "after return")),
-    ("build_test", "extended", lambda t: move_statement(t, final_check, "def decoy():")),
-    ("build_test", "extended", lambda t: move_statement(t, final_check, "if False:")),
-    ("build_test", "extended", lambda t: move_statement(t, final_check, "string")),
-    ("build_test", "extended", lambda t: t.body.insert(0, ast.parse("if True: return None").body[0])),
+    ("dev_engine", "extended", lambda t: substitute(t, final_check, "pass")),
+    ("dev_engine", "extended", lambda t: move_statement(t, final_check, "after return")),
+    ("dev_engine", "extended", lambda t: move_statement(t, final_check, "def decoy():")),
+    ("dev_engine", "extended", lambda t: move_statement(t, final_check, "if False:")),
+    ("dev_engine", "extended", lambda t: move_statement(t, final_check, "string")),
+    ("dev_engine", "extended", lambda t: t.body.insert(0, ast.parse("if True: return None").body[0])),
     ("test_runner", "observe", lambda t: t.body.extend(ast.parse("self.check_host(current, phase, now)").body)),
 ]
 for module, method, change in ordering:
@@ -2506,7 +2516,7 @@ sequence("test_runner", "selection", "if plan.level == 'acceptance':", "in self.
          "identity_hash(authority)", "'schema': 2 if evidence else 1")
 sequence("test_runner", "summary", "if item is None:", "'status': None", "cases.append(item)",
          "'schema': 2 if plan.level == 'acceptance' else 1")
-sequence("build_test", "run_build_test", "selection = json.loads(json_line(request.selection()))",
+sequence("dev_engine", "run_engine", "selection = json.loads(json_line(request.selection()))",
          "options, selection)", "initial['tests'] = selection", "run_fingerprint = identity_hash(initial)",
          "evidence.append('run.json', stream, json_line(initial))", "tests = extended(", "finalize_run(")
 
@@ -2548,7 +2558,7 @@ return dict(policy_result=policy, full_acceptance=acceptance)
     ('run["tests"]["policy"] == ALL_ID', "True"), ("passed == len(CASES)", "True"),
     ('dict(status="NOT_EVALUATED")', 'dict(status="PASS")'),
 ])
-contract("build_test", "report_model", """
+contract("dev_engine", "report_model", """
 ...
 if tests is None:
     return report
@@ -2603,41 +2613,65 @@ else:
     ("fields.isdisjoint(tests)", "True"), ('report["status"] == "FAIL"', "True"),
     ('report["reason"] is None', "True"), ("identity_hash(tests[key]) == identity_hash(value)", "True"),
 ])
-contract("build_test", "finalize_run", """
-while True:
+contract("dev_engine", "finalize_run", """
+for retry in (False, True):
+    signum = stop.signal
     ...
     try:
-        ...
         publish_reports(run_fd, files, validate, stop.check if signum is None else lambda: None)
     except KeyboardInterrupt:
+        if retry or stop.signal is None:
+            raise
         continue
-    except RUN_ERRORS as error:
-        ...
-        return 130 if stop.signal is not None else 1
     break
-stop.published = True
-output = sys.stdout
-try:
-    stop.mirroring = True
-    try:
-        if output is None:
-            raise OSError("standard output unavailable")
-        print(description, end="", file=output, flush=True)
-    finally:
-        stop.mirroring = False
-except (OSError, ValueError, KeyboardInterrupt) as error:
-    stop.mirroring = False
-    discard_failed_output(output)
-    ...
-    report_warning(f"kervlo: console summary unavailable: {detail}; see {run / 'summary.txt'}\\n")
+stop.command.originals["summary.json"] = digest(files["summary.json"])
+stop.command.report = report
 if report["interruption"]:
     return 130
 return 0 if report["status"] == "PASS" else 1
 """, [
-    ("discard_failed_output(output)", "pass"), ("stop.published = True", "pass"),
     ("stop.check if signum is None else lambda: None", "lambda: None"),
-    ('130 if stop.signal is not None else 1', "1"), ('report["status"] == "PASS"', "True"),
+    ('return 130', 'return 1'), ('report["status"] == "PASS"', "True"),
+    ('digest(files["summary.json"])', '{}'),
 ])
+contract("dev_records", "commit", """
+...
+if self.verify:
+    value["verification"] = write_record(self.fd, "verify.json", value)
+...
+expected = write_record(self.fd, private, value)
+...
+try:
+    if code == 0:
+        self.compare()
+        self.validate()
+    self.pair.validate()
+    validate_result(self.fd, marker, record(self.fd, private, expected), exact=True)
+    ...
+    if code != 130:
+        self.stop.check()
+    os.link(private, "complete.json", src_dir_fd=self.fd, dst_dir_fd=self.fd, follow_symlinks=False)
+    self.stop.published = True
+    self.code = code
+finally:
+    ...
+...
+""", [
+    ("self.stop.published = True", "pass"), ("self.stop.check()", "pass"),
+    ("self.compare()", "pass"), ("self.validate()", "pass"), ("self.code = code", "self.code = 0"),
+])
+contract("dev_records", "display", """
+output = sys.stdout
+try:
+    ...
+    if output is None:
+        raise OSError("standard output unavailable")
+    ...
+    print("\\n".join(lines), file=output, flush=True)
+except (Exception, KeyboardInterrupt):
+    self.discard(output)
+    ...
+""", [("self.discard(output)", "pass"), ("output is None", "False")])
 
 # Each expression must be a condition of an actual require call.
 guards = {
@@ -2688,6 +2722,10 @@ if version == 2:
         ...
         require(plan["authority_digest"] == identity_hash(expected), "Unexpected policy authority")
     require(plan["denials"].keys() == denied, "Unexpected planning denials")
+if "generation" in run:
+    require(all(run[key] == report[key] for key in ("kind", "generation", "registry")),
+            "Inconsistent developer run")
+    require(run["registry"] == identity_hash(CASES), "Different case registry")
 planned, helpers = planned_cases(plan, allowed if known else None, labels)
 excluded = denied if full_request(names) else set()
 return VerifiedPlan(planned, helpers, denied, excluded)
@@ -2852,7 +2890,7 @@ return count
     ("label in excluded", "True"), ("None if label in candidates else row", "row"),
     ("check_exclusion(run, label, row)", "pass"), ("return count", "return len(excluded)"),
 ])
-contract("build_test", "publish_reports", """
+contract("dev_engine", "publish_reports", """
 ...
 with contextlib.ExitStack() as stack:
     try:
@@ -2871,17 +2909,17 @@ with contextlib.ExitStack() as stack:
     ("reader.read(len(expected) + 1) == expected", "True"),
     ("file_info(fd, name, reader)", "pass"),
 ])
-contract("build_test", "restore", """
+contract("dev_engine", "restore", """
 if not self.published:
     signal.signal(signum, previous)
 """, [("not self.published", "True")])
-contract("build_test", "receive", """
+contract("dev_engine", "receive", """
 if self.signal is None:
     self.signal = signum
     if self.mirroring:
         raise KeyboardInterrupt
 """, [("self.mirroring", "True")])
-contract("build_test", "report_warning", """
+contract("dev_engine", "report_warning", """
 stream = sys.stderr
 if stream is None:
     return
@@ -2890,7 +2928,7 @@ try:
 except (OSError, ValueError, KeyboardInterrupt):
     discard_failed_output(stream)
 """, [("discard_failed_output(stream)", "raise")])
-contract("build_test", "discard_failed_output", """
+contract("dev_engine", "discard_failed_output", """
 if stream is None:
     return
 try:
@@ -2931,14 +2969,14 @@ if __name__ == "__main__":
         ...
         sys.exit(1)
 """), "CLI must exit with the protected command result")
-dispatches = calls_to(function("kervlo", "main"), "run_build_test")
+dispatches = calls_to(function("kervlo", "main"), "run_engine")
 check(len(dispatches) == 2 and all(any(k.arg == "stop" and ast.unparse(k.value) == "stop"
                                        for k in call.keywords) for call in dispatches), "missing CLI signal latch")
 
 for module, method, before, after in [
-    ("build_test", "run_build_test", 'initial["tests"] = selection', 'initial["tests"] = request.selection()'),
-    ("build_test", "run_build_test", 'request.policy.permissions.planned_at', "start"),
-    ("build_test", "run_build_test", 'run_fingerprint = identity_hash(initial)', 'run_fingerprint = identity_hash(selection)'),
+    ("dev_engine", "run_engine", 'initial["tests"] = selection', 'initial["tests"] = request.selection()'),
+    ("dev_engine", "run_engine", 'request.policy.permissions.planned_at', "start"),
+    ("dev_engine", "run_engine", 'run_fingerprint = identity_hash(initial)', 'run_fingerprint = identity_hash(selection)'),
     ("test_verdicts", "verify_plan", "check_planning(run, report)", "pass"),
     ("test_verdicts", "installations", "check_installation(run, row, name, helpers)", "pass"),
 ]:
@@ -3008,13 +3046,15 @@ def omit_last_checkpoint(tree):
 
 
 def premature_publication(tree):
-    boundary = tree.body.pop(1)
-    check(ast.unparse(boundary) == "stop.published = True", "missing publication latch")
+    block, = (node for node in tree.body if isinstance(node, ast.Try))
+    boundary = block.body.pop(-2)
+    check(ast.unparse(boundary) == "self.stop.published = True", "missing publication latch")
     tree.body.insert(0, boundary)
 
 
-for method, change in (("publish_reports", omit_last_checkpoint), ("finalize_run", premature_publication)):
-    reject(function("build_test", method), predicates["build_test", method], change, change.__name__)
+for module, method, change in (("dev_engine", "publish_reports", omit_last_checkpoint),
+                               ("dev_records", "commit", premature_publication)):
+    reject(function(module, method), predicates[module, method], change, change.__name__)
     follow_up.append((method, change.__name__))
 
 print("PR #28: planning identity, receipts, actual exclusions and publication,", len(follow_up) - review_start,
@@ -3081,7 +3121,7 @@ for module, method, before, after in [
     ("local_report", "report_local", 'full_request(run["requested_names"])', 'True'),
     ("test_verdicts", "verify_plan", 'plan["denials"].keys() == denied', 'not denied'),
     ("test_verdicts", "verify_evidence", 'tests["success"] is (not omitted)', 'tests["success"] is (not excluded)'),
-    ("build_test", "attempt", 'result["installed_provenance"] = observed', "pass"),
+    ("dev_engine", "attempt", 'result["installed_provenance"] = observed', "pass"),
     ("test_verdicts", "check_installation", 'Path(interpreter["path"]) == Path(python)', "True"),
     ("test_verdicts", "check_installation", 'version is not None and int(version[1]) >= 11', "True"),
     ("test_verdicts", "check_installation", 'int(version[1]) >= 11', 'int(version[1]) >= 10'),
@@ -3093,9 +3133,9 @@ for module, method, before, after in [
     ("test_verdicts", "check_installation", 'name in helpers', '"tool_inputs_digest" in row'),
     ("audit", "interpreter_warnings", 'interpreter_warning(warning_text(*key))', 'print(warning_text(*key))'),
     ("audit", "interpreter_warnings", 'count > 1', 'False'),
-    ("build_test", "report_warning", 'stream is None', 'False'),
-    ("build_test", "report_warning", 'discard_failed_output(stream)', 'discard_failed_output(sys.stdout)'),
-    ("build_test", "finalize_run", 'discard_failed_output(output)', 'discard_failed_output(sys.stderr)'),
+    ("dev_engine", "report_warning", 'stream is None', 'False'),
+    ("dev_engine", "report_warning", 'discard_failed_output(stream)', 'discard_failed_output(sys.stdout)'),
+    ("dev_records", "display", 'self.discard(output)', 'self.discard(sys.stderr)'),
     ("kervlo", "cli", 'discard_failed_output(stream)', 'discard_failed_output(sys.stdout)'),
     ("kervlo", "cli", 'stream.flush()', 'pass'),
     ("test_verdicts", "verify_plan", 'labels & exclusions(profile)', 'exclusions(profile)'),
@@ -3103,8 +3143,8 @@ for module, method, before, after in [
     ("test_verdicts", "verify_evidence", 'set(planned) - denied', 'set(planned) - excluded'),
     ("test_verdicts", "verify_evidence", 'len(omitted & excluded)', 'len(omitted)'),
     ("test_verdicts", "verify_evidence", 'len(labels & omitted)', 'len(labels & excluded)'),
-    ("build_test", "report_model", 'scope.excluded', 'scope.denied'),
-    ("build_test", "report_model", 'computed = verify_evidence(run, wire, scope)', 'raise ValueError()'),
+    ("dev_engine", "report_model", 'scope.excluded', 'scope.denied'),
+    ("dev_engine", "report_model", 'computed = verify_evidence(run, wire, scope)', 'raise ValueError()'),
     ("test_runner", "describe", 'item["reason"] or ""', '""'),
 ]:
     reject(function(module, method), predicates[module, method],
@@ -3112,3 +3152,71 @@ for module, method, before, after in [
     follow_up.append((method, before))
 print("PR #28 R06-R09: Python, tool roles, warning streams and focused denials,",
       len(follow_up) - review_start, "additional mutations")
+
+# Issue #29. Follow the live dispatch, descriptor split and completion boundary.
+for path in [*Path("lib").glob("*.py"), Path("bin/kervlo")]:
+    source = path.read_text().replace("build-test.json", "")
+    for retired in ("build-test", "build_test", "KERVLO_BUILD_TEST_"):
+        check(retired not in source, f"{path}: retired developer interface")
+check(not Path("lib/build_test.py").exists(), "retired module")
+check(assignment("test_install", "CHANNEL").value == "KERVLO_DEV_SOCKET"
+      and assignment("build_diagnostics", "FD_KEY").value == "KERVLO_DEV_DIAGNOSTICS_FD", "private channels")
+sequence("dev_engine", "install_child", "FD_KEY: str(diagnostics_fd)", "CHANNEL: str(channel.fileno())", "pass_fds=pass_fds")
+sequence("test_install", "child_channel", "os.environ.pop(CHANNEL, None)", "channel.family == socket.AF_UNIX")
+diagnostics = next(node for node in modules["build_diagnostics"].body
+                   if isinstance(node, ast.ClassDef) and node.name == "FailureDiagnostics")
+initializer = nested(diagnostics, "__init__")
+check(contains(initializer, "os.environ.pop(FD_KEY, None)") and contains(initializer, "self.validate(fd)")
+      and contains(initializer, "run.parent.parent / 'kervlo-test-logs' / run.name / 'diagnostics'"), "diagnostic handoff")
+sequence("kervlo", "arguments", "build.add_argument('names'", "build.add_argument('--all'",
+         "verify.set_defaults(level='acceptance', names=[])", "verify.add_argument('--progress'",
+         "for execution in (build, verify):", "'--jobs'", "'--link-jobs'", "'--diagnostics'",
+         "('list', 'show', 'logs', 'clean', 'purge')", "type=run_id", "'--dry-run'", "'--yes'",
+         "parser.parse_args()", "parser.exit()", "args.all and args.names", "name in seen")
+sequence("kervlo", "main", "args.action == 'runs'", "return history(", "Policy.load()", "host_platform()",
+         "retain_home(home)", "store_snapshot(", "args.action == 'verify'", "doctor(host, [], overrides)",
+         "prepare(", "return run_engine(", "dependency_order(", "return run_engine(")
+sequence("dev_engine", "run_engine", "with new_run(home, args.action)", "with command_state:",
+         "run_fingerprint = identity_hash(initial)", "standard_plan(initial, plan)", "test_environment(home, environment / 'home')",
+         "evidence.append('run.json'", "attempt(", "extended(", "command_state.engine = finalize_run(", "return command_state.code")
+sequence("test_verdicts", "standard_plan", "plan['policy'] == LOCAL_ID", "plan['targets'] == list(packages)",
+         "verify_plan(run, projection)", "list(scope.planned) == ordered", "plan['denials'][label] == dict(")
+sequence("test_runner", "run_tests", "child_directory(run_fd, 'tests'", "child_directory(environment_fd, 'tests'",
+         "journal.work_fd = os.dup(work)", "exclusive_file(fd, 'events.jsonl')")
+sequence("dev_engine", "extended", "workspace = pair.environment / path.name", "local = TestStorePaths(workspace / 'home')",
+         "test_environment(home, local.home)", "return audited(local.home", "pair.environment, pair.env_fd")
+sequence("kervlo_policy", "main", "args.profile == 'report-local'", "report_local(args.run_directory)")
+sequence("local_report", "report_local", 'invocation is None', "fd=directory, expected=originals['run.json']",
+         "fd=directory, expected=originals['summary.json']", "run['kind'] == 'verify'", "run['tests']['schema'] == 2",
+         "run['tests']['policy'] == LOCAL_ID", "verify_plan(", "verify_evidence(", "return 0")
+contract("dev_records", "review", """
+self.phase = "reader"
+self.stop.check()
+self.compare()
+self.validate()
+self.reading = True
+self.reader = report_local(self.fd, invocation=(self.pair.logs.name, self.pair.generation, self.originals),
+                           emit=self.notes.append)
+require(self.reader == 0, "saved evidence rejected")
+""", [("self.compare()", "pass"), ("self.originals", "{}"), ("self.reader == 0", "True")])
+sequence("dev_records", "finish", "self.engine != 0", "elif self.verify:", "self.review()", "self.close_log()",
+         "self.commit(code)", "code == 0 and self.verify and self.args.clean_on_success", "self.cleanup()")
+sequence("dev_records", "close_log", "exclusive_file(", "stream.write(data)", "stream.flush()", "file_info(",
+         "inode(os.fstat(", "digest(data)", "check_log(")
+sequence("dev_records", "check_log", "inode(info) == prefix['inode']", "digest(stream.read(length))")
+sequence("dev_records", "validate_result", "completion['verification']", "check_log(", "record(fd, name, stamp)",
+         "engine == stage(0, True)", "reader == stage(0, True)")
+sequence("dev_records", "cleanup", "self.compare()", "self.completion", "validate_result(", "self.stop.check()",
+         "automatic_clean(", "self.removed = True", "self.append_warning(")
+sequence("dev_runs", "new_run", "outside(home)", "pair.make(pair.logs", "lock(pair.fd, True)", "pair.make(pair.environment",
+         "lock(pair.env_fd, False)", "write_record(pair.fd", "write_record(pair.env_fd", "pair.validate()", "yield pair")
+sequence("dev_runs", "manual", "pair.inspect()", "pair.cleaned()", "lock(pair.fd, True)", "lock(pair.env_fd, True)",
+         "removal_plan(", "if args.dry_run:", "return 0", "if not args.yes:", "sys.stdin.isatty()", "apply(")
+sequence("dev_runs", "apply", "recheck(", "persist(", "recheck(", "(pair.environment, pair.env_fd)", "(pair.logs, pair.fd)",
+         "not lookup(pair.environment)", "plan['operation'] == 'clean'", "write_record(", "break", "remove_tree(")
+sequence("dev_runs", "remove_tree", "signature(before)", "child_directory(", "os.path.samestat(", "os.fchmod(",
+         "os.rmdir(", "os.unlink(")
+sequence("dev_runs", "retain_home", "os.O_NOFOLLOW", "lock(fd, False)", "same_directory(root, fd)", "'.removal'")
+sequence("kervlo", "spawn", "pass_fds=worker_leases(store.home)", "drain_worker(")
+sequence("dev_records", "display", "output.isatty()", "'RUN_ID='", "file=output, flush=True")
+print("Issue #29: developer dispatch, dual roots, reader, commit, output and removal guards")
