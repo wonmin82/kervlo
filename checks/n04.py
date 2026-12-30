@@ -246,7 +246,8 @@ sequence("test_runtime", "authorize", "self.recheck(self.remaining())", "self.bo
 sequence("build_test", "attempt", "InstallLog(stream)", "install_child(", "log.flush()", "evidence.seal(")
 sequence("test_probes", "repo_help", "run_launcher(", "run_launcher(")
 sequence("test_probes_transfer", "repo_init", "run_launcher(")
-sequence("test_runtime", "start", "before_spawn()", "self.remaining()", "self.check_expiry()", "subprocess.Popen(")
+sequence("test_runtime", "start", "subprocess.Popen(", "before_spawn()", "self.checkpoint(force=True)",
+         "self.remaining()", "self.check_expiry()", "parent.send(")
 sequence("test_install", "child_channel", "yield child", "child.incomplete(progress)")
 sequence("build_test", "attempt", "new_builds=None", "receipt(", "failed_counts(")
 sequence("test_runner", "emit", "self.inspect_files()", "self.events.write(", "self.stamp = current")
@@ -366,7 +367,8 @@ sequence("kervlo", "build", "detect_resources(", "parallelism(", "stage_settings
 sequence("build_test", "measured", "AUDIT_METER.set(", "yield", "audit_checkpoint('completion')",
          "totals['completed'] += 1", "AUDIT_METER.reset(")
 sequence("build_test", "extended", "with measured(audits, stop, phase)", "read_installation(", "report['integrity_audits']")
-sequence("test_runtime", "start", "os.pipe()", "pass_fds=(writer,)", "os.close(writer)", "for expected in (b'R', b'')", "os.read(reader, 1)")
+sequence("test_runtime", "start", "socket.socketpair()", "pass_fds=(peer.fileno(),)", "peer.close()",
+         "for expected in (b'R', b'')", "parent.recv(2)")
 child_source = ast.literal_eval(assignment("test_runtime", "_CHILD"))
 for expression in ("resource.getrlimit(resource.RLIMIT_FSIZE)",
                    "limit if hard == resource.RLIM_INFINITY else min(hard, limit)",
@@ -1111,7 +1113,7 @@ def contract(module, method, pattern, changes, *, extra=None):
     owners = {"Permissions": {"observe", "check_host", "lose_host", "authorize"},
               "Journal": {"reconcile", "fail"}, "Child": {"confirm", "incomplete"}}
     if module == "test_runtime":
-        owners["Runtime"] = {"attempt"}
+        owners["Runtime"] = {"attempt", "start", "abandon"}
     if module == "test_probes_terminal":
         owners["Server"] = {"close"}
     owner = next((name for name, methods in owners.items() if method in methods), None)
@@ -2089,15 +2091,6 @@ self.remaining()
 self.check_expiry()
 self.attempted = True
 """, [("self.check_expiry()", "pass"), ("self.attempted = True", "pass")])
-start = function("test_runtime", "start")
-launch, = (n for n in ast.walk(start) if isinstance(n, ast.Try)
-           and any(isinstance(s, ast.Assign) and contains(s, "subprocess.Popen") for s in n.body))
-check(suite(launch, """
-if not cleanup and not setup:
-    self.attempt()
-...
-""") and isinstance(launch.body[1], ast.Assign) and contains(launch.body[1], "subprocess.Popen"),
-      "#25 R04: mark a test command immediately before launch")
 check(suite(function("test_runner", "execute"), """
 registry()[runtime.fixture](runtime)
 ...
@@ -2108,9 +2101,12 @@ check(any(suite(n, """
 self.authorize()
 progress.check_time()
 check(len(reply) <= 1024, "oversized PTY input")
-if step[1] is attempt_step:
-    self.attempt()
-check(os.write(master, reply) == len(reply), "PTY input incomplete")
+self.remaining()
+self.check_expiry()
+written = os.write(master, reply)
+if written and step[1] is attempt_step:
+    self.attempted = True
+check(written == len(reply), "PTY input incomplete")
 ...
 """) for n in ast.walk(function("test_runtime", "_pty")) if isinstance(n, ast.If)),
       "#25 R04: defer debugger attempt until the authorized PTY write")
@@ -2157,3 +2153,143 @@ if mirror:
 return allowed
 """) and contains(function("test_runner", "run_case"), "runtime is not None and runtime.attempted"),
       "R12: preserve the selected policy partition and real case attempts")
+
+# PR #26 R09. Inspect the isolated launcher as data. No exec path may
+# bypass the ready/permission exchange, even on a timeout or EOF.
+def gated_child(tree):
+    return len(matches_in(tree, ast.parse("os.execv", mode="eval").body)) == 1 and suite(tree, """
+...
+ready = int(sys.argv[3])
+os.set_inheritable(ready, False)
+cwd = os.stat(".")
+if (cwd.st_dev, cwd.st_ino) != (int(sys.argv[4]), int(sys.argv[5])):
+    sys.exit(125)
+with selectors.DefaultSelector() as selector:
+    selector.register(ready, selectors.EVENT_READ)
+    os.write(ready, b"R")
+    if not selector.select(10) or os.read(ready, 1) != b"G":
+        sys.exit(125)
+try:
+    os.execv(sys.argv[6], sys.argv[6:])
+except BaseException:
+    os.write(ready, b"E")
+    raise
+""")
+
+
+launcher = ast.parse(child_source)
+check(gated_child(launcher), "R09: child must await an explicit grant")
+for before, after in (
+    ('os.read(ready, 1) != b"G"', "False"),
+    ("not selector.select(10)", "False"),
+    ('if not selector.select(10) or os.read(ready, 1) != b"G": sys.exit(125)', "pass"),
+    ('os.write(ready, b"R")', 'os.execv(sys.argv[6], sys.argv[6:])'),
+):
+    altered = deepcopy(launcher)
+    substitute(altered, before, after)
+    check(not gated_child(ast.parse(ast.unparse(altered))), "R09: accepted unsafe launcher")
+
+
+def single_handoff(tree):
+    writes = [n for n in ast.walk(tree) if isinstance(n, ast.Attribute)
+              and n.attr == "attempted" and isinstance(n.ctx, ast.Store)]
+    calls = Counter(ast.unparse(n.func) for n in ast.walk(tree) if isinstance(n, ast.Call))
+    return (len(writes) == 1 and not calls["self.attempt"] and calls["parent.send"] == 1
+            and calls["subprocess.Popen"] == calls["before_spawn"] == 1)
+
+
+def early_attempt(tree):
+    tree.body.insert(0, ast.parse("self.attempted = True").body[0])
+
+
+def bypass_final(tree):
+    permission, = (node for node in ast.walk(tree) if isinstance(node, ast.If)
+                   and ast.unparse(node.test) == "expected == b'R'")
+    substitute(permission, "self.checkpoint(force=True)", "pass")
+
+
+contract("test_runtime", "start", """
+guard(cleanup == self.cleaning, "command outside its execution or cleanup phase")
+...
+child = None
+try:
+    parent, peer = socket.socketpair()
+    with parent, peer, selectors.DefaultSelector() as selector:
+        parent.setblocking(False)
+        selector.register(parent, selectors.EVENT_READ)
+        child = subprocess.Popen([sys.executable, "-I", "-S", "-B", "-c", _CHILD,
+                                  "tty" if tty else "pipe", str(LIMITS["disk"]), str(peer.fileno()),
+                                  str(stamp.st_dev), str(stamp.st_ino), *argv],
+                                 cwd=directory, env=values, start_new_session=True, umask=0o077,
+                                 pass_fds=(peer.fileno(),), **streams)
+        self.children.append(child)
+        peer.close()
+        end = time.monotonic() + 5
+        for expected in (b"R", b""):
+            while not selector.select(.05):
+                guard(time.monotonic() < end, "launcher setup timeout")
+                if not cleanup:
+                    self.checkpoint()
+                    self.check_expiry()
+            response = parent.recv(2)
+            if expected == b"" and response == b"E":
+                raise Mismatch("test program exec failed")
+            guard(response == expected, "launcher setup or protocol failed")
+            if expected == b"R":
+                if before_spawn:
+                    before_spawn()
+                if cleanup:
+                    self.boundary()
+                else:
+                    self.checkpoint(force=True)
+                guard(requested.resolve(strict=True) == directory and os.path.samestat(stamp, directory.lstat()),
+                      "command directory replaced")
+                guard(time.monotonic() < end, "launcher permission timeout")
+                if not cleanup:
+                    self.remaining()
+                    self.check_expiry()
+                    self.stop.check()
+                try:
+                    sent = parent.send(b"G")
+                except OSError as error:
+                    raise Unsafe("launcher permission send failed") from error
+                guard(sent == 1, "launcher permission not delivered")
+                if not cleanup and not setup:
+                    self.attempted = True
+                if not cleanup:
+                    self.stop.check()
+    self.record(pid=child.pid, program=Path(argv[0]).name, pty=tty, cleanup=cleanup)
+    return child
+except BaseException:
+    if child is not None:
+        self.abandon(child)
+    raise
+""", [
+    early_attempt,
+    ('expected == b"R"', "True"),
+    ("response == expected", "True"),
+    bypass_final,
+    ("os.path.samestat(stamp, directory.lstat())", "True"),
+    ("sent == 1", "True"),
+    ("not cleanup and not setup", "True"),
+    ("self.abandon(child)", "pass"),
+], extra=single_handoff)
+contract("test_runtime", "abandon", """
+try:
+    release(child)
+    self.children.remove(child)
+except (Exception, KeyboardInterrupt) as error:
+    self.launch_failures.append(cleanup_failure("launcher", error))
+for stream in (child.stdout, child.stderr):
+    ...
+""", [("release(child)", "pass"), ("self.children.remove(child)", "pass")])
+check(suite(function("test_runtime", "close"), """
+self.cleaning = True
+failures = self.launch_failures
+...
+guard(not failures, "resource cleanup failed: " + ", ".join(failures))
+self.boundary()
+""") and contains(function("test_probes_transfer", "wget"), 'rt.run([*args, f"ftp://{host}:{port}/fixture"])')
+      and "wget-ftp" not in ast.literal_eval(assignment("test_runner", "INPUT_FILES")),
+      "R09: retain cleanup failures and start FTP without prior equipment access")
+print("PR #26: checked launcher, execution handoff, failed startup cleanup and terminal attempt flags")
