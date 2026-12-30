@@ -530,3 +530,13 @@ check(block.index("check_keys(value, allowed, location)") < next(
 
 print(f"N03: editor schema, {len(catalog)} recipes, {len(contracts)} contracts, {len(examples)} examples, "
       f"{len(controls)} LLVM controls, public system and diagnostic checks passed")
+
+# Only inherited execution flags may register abbreviated spellings.
+includes("kervlo", "arguments", '("--jobs", "--link-jobs", "--diagnostics")',
+         'execution.add_argument("-j", "--jobs", metavar="N", type=job_count)',
+         'execution.add_argument("--link-jobs", metavar="N", type=job_count)',
+         'sub.add_argument("-y", "--yes", action="store_true")')
+for node in ast.walk(entry):
+    if isinstance(node, ast.Call) and ast.unparse(node.func) in ("actions.add_parser", "operations.add_parser"):
+        check(any(k.arg == "allow_abbrev" and isinstance(k.value, ast.Constant) and k.value.value is False
+                  for k in node.keywords), "developer options require exact spelling by default")

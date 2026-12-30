@@ -1131,3 +1131,19 @@ requires("host_tools.live_configuration", "stdlib in resolved.parents", "disk_ab
 requires("host_tools.read_configuration", "host_file(path) == resolved", "os.path.samestat(info, current)",
          "info.st_ctime_ns == current.st_ctime_ns")
 print("R10: request-scoped CPython configuration sources and final comparison")
+
+# PR #30. Trace the compiled bytes into the engine snapshot and both digest checks.
+loader = function("kervlo.get_code")
+check(statements(loader, "data = self.get_data(self.path)",
+                 'LOADED["lib/" + Path(self.path).name] = hashlib.sha256(data).hexdigest()',
+                 "return self.source_to_code(data, self.path)")
+      and statements(function("kervlo.find_spec"), "spec.loader = EngineLoader(fullname, spec.origin)")
+      and calls(modules["kervlo"], "sys.meta_path.insert")[0].lineno <
+      next(n.lineno for n in modules["kervlo"].body if isinstance(n, ast.ImportFrom) and n.module == "source"),
+      "load developer modules from measured bytes before importing the reader")
+requires("dev_engine.run_engine", 'inputs["engine"] == args.engine', 'args.engine.get(name) == stamp')
+sequence("kervlo.main", "engine_digests", "doctor", "Policy.load", "prepare", "run_engine")
+sequence("dev_engine.run_engine", "request.selection", "standard_plan", "new_run", "verify_plan", "attempt")
+sequence("dev_records.review", "self.compare", "self.validate", "report_local")
+sequence("dev_records.commit", "self.compare", "validate_result", "self.stop.check", "publish_once")
+print("PR #30 measured imports and preflight continuity")
