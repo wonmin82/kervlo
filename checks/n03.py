@@ -406,8 +406,43 @@ for key in value:
         suffix = "..." if len(key) > 32 else ""
         raise ValueError(f"{location}.{field}{suffix}: unknown field")
 ''').body[0]
-validator, = (node for node in tree("recipe").body if isinstance(node, ast.FunctionDef) and node.name == "structure")
-loops = [node for node in ast.walk(validator) if isinstance(node, ast.For)]
-check(any(ast.dump(node) == ast.dump(unknown) and node.lineno < required.lineno
-          for node in loops for required in loops if ast.unparse(required.iter) == "allowed"),
-      "#25 R06: report a bounded escaped key before checking missing fields")
+functions = {node.name: node for node in tree("recipe").body if isinstance(node, ast.FunctionDef)}
+check(ast.dump(functions["check_keys"].body[0]) == ast.dump(unknown),
+      "#25 R06: report a bounded escaped key without its value")
+includes("recipe", "structure", "check_keys(value, allowed, location)")
+
+
+# PR #26 R11. Require both closed key checks on the straight path to selection.
+def early_keys(node):
+    path = [ast.dump(stmt) for stmt in node.body]
+    expected = ast.parse('''
+build = data.get("build")
+require(type(build) is dict, "build: table required")
+common = {key for name in ADAPTER_FIELDS for key in fields(name, registry)[0]["build"]}
+check_keys(build, common, "recipe.build")
+adapter = "llvm" if build.get("profile") == "llvm-bootstrap" else build.get("system")
+require(type(adapter) is str and adapter in ADAPTER_FIELDS, "build.system: unsupported adapter")
+structure(data, "recipe", "recipe", *fields(adapter, registry))
+''').body
+    top = ast.dump(ast.parse('check_keys(data, TABLES["recipe"], "recipe")').body[0])
+    return any(top in path[:i] and path[i:i + len(expected)] == list(map(ast.dump, expected))
+               for i in range(len(path)))
+
+
+decode = functions["decode"]
+check(early_keys(decode), "R11: root and union before adapter selection, exact schema afterwards")
+for offset, statement in enumerate(decode.body):
+    if not (isinstance(statement, ast.Expr) and isinstance(statement.value, ast.Call)
+            and ast.unparse(statement.value.func) == "check_keys"):
+        continue
+    late = deepcopy(decode)
+    late.body.append(late.body.pop(offset))
+    check(not early_keys(late), "R11: accepted a late typo check")
+includes("recipe", "fields", "ADAPTER_FIELDS[adapter]", 'generator == "ninja"')
+includes("recipe", "structure", 'key[:-1] in value')
+table, = (node for node in ast.walk(functions["structure"]) if isinstance(node, ast.If)
+          and ast.unparse(node.test) == "kind in tables")
+block = [ast.unparse(node) for node in table.body]
+check(block.index("check_keys(value, allowed, location)") < next(
+    i for i, node in enumerate(table.body) if isinstance(node, ast.For) and ast.unparse(node.iter) == "allowed"),
+    "R11: unknown nested keys must precede missing required fields")
