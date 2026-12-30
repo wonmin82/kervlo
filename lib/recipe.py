@@ -17,6 +17,10 @@ ARCHES = ("arm64", "x86_64")
 TARGETS = tuple((system, arch) for system in SYSTEMS for arch in ARCHES)
 
 
+def public_system(adapter):
+    return "cmake" if adapter == "llvm" else adapter
+
+
 def fields(adapter, registry):
     """Allow only adapter-specific common and child fields."""
     generator, profiles, settings = ADAPTER_FIELDS[adapter]
@@ -37,8 +41,15 @@ def fields(adapter, registry):
         tables["macos"]["build"] = "mac_build"
         tables["mac_build"] = {**child_settings, "options": "mac_options"}
         tables["mac_options"] = {**tables["child_llvm"], "use_system_debugserver!": "true"}
-    return tables, {**ENUMS, "profile": profiles, "system": ["cmake" if adapter == "llvm" else adapter],
-                    "fixture": registry}
+    return tables, {**ENUMS, "profile": profiles, "system": [public_system(adapter)], "fixture": registry}
+
+
+def check_keys(value, allowed, location):
+    for key in value:
+        if key.endswith("!") or (key not in allowed and key + "!" not in allowed):
+            field = key if re.fullmatch(r"[A-Za-z0-9_-]{1,32}", key) else ascii(key[:32])
+            suffix = "..." if len(key) > 32 else ""
+            raise ValueError(f"{location}.{field}{suffix}: unknown field")
 
 
 def structure(value, kind, location, tables, enums, origins=None):
@@ -61,12 +72,12 @@ def structure(value, kind, location, tables, enums, origins=None):
         if kind == "expect":
             check(value, "empty expectation")
         allowed = tables[kind]
+        check_keys(value, allowed, location)
         for key in allowed:
             if key.endswith("!"):
                 check(key[:-1] in value, f"missing {key[:-1]}")
         for key, item in value.items():
             sub = allowed.get(key) or allowed.get(key + "!")
-            check(sub is not None and not key.endswith("!"), "unknown field")
             if key.startswith("append_"):
                 check(key[7:] not in value, f"{key} conflicts with replacement")
             structure(item, sub, f"{location}.{key}", tables, enums, origins)
@@ -90,6 +101,7 @@ def decode(raw, registry=FIXTURES):
     except (ValueError, RecursionError) as error:
         where = re.search(r"at (?:line [0-9]+, column [0-9]+|end of document)", str(error))
         raise ValueError("invalid UTF-8 TOML " + (where[0] if where else "")) from None
+    check_keys(data, TABLES["recipe"], "recipe")
     package = data.get("package")
     if isinstance(package, dict) and "disabled" in package:
         reason = package["disabled"]
@@ -98,8 +110,17 @@ def decode(raw, registry=FIXTURES):
                 "package.disabled: expected a single nonblank line other than available")
     build = data.get("build")
     require(type(build) is dict, "build: table required")
-    adapter = "llvm" if build.get("profile") == "llvm-bootstrap" else build.get("system")
-    require(type(adapter) is str and adapter in ADAPTER_FIELDS, "build.system: unsupported adapter")
+    # Before selection, only reject fields unknown to every adapter.
+    common = {key for name in ADAPTER_FIELDS for key in fields(name, registry)[0]["build"]}
+    check_keys(build, common, "recipe.build")
+    if build.get("profile") == "llvm-bootstrap":
+        adapter = "llvm"
+    else:
+        require("system" in build, "recipe.build.system: required field missing")
+        adapter = build["system"]
+        require(type(adapter) is str, "recipe.build.system: string required")
+        require(adapter in ADAPTER_FIELDS and public_system(adapter) == adapter,
+                "recipe.build.system: unsupported adapter")
     structure(data, "recipe", "recipe", *fields(adapter, registry))
     if adapter == "llvm":
         require("use_system_debugserver" in data.get("platform", {}).get("macos", {}).get(

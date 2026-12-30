@@ -214,6 +214,7 @@ def terminal_env(rt, *, wide=True, consumer=False):
     if not isinstance(term, str) or not re.fullmatch(pattern, term):
         raise Unavailable("invalid terminal name")
     rt.authorize()
+    rt.attempt()
     try:
         expected = terminal_entry(rt, term, wide)
     except PermissionError as error:

@@ -179,13 +179,15 @@ check(any(isinstance(n, ast.For) and contains(n.iter, 'installation["inputs"].it
 requires("gcc_tools.check_gcc_inputs", "current == item")
 print("R03 development pins and preflight")
 
-requires("host_tools.verify_external", 'embedding_abi(spec) == spec["abi"]')
+requires("host_tools.verify_external", 'abi == spec["abi"]')
 sequence("host_tools.verify_external", "check_fingerprint", "check_fingerprint", "check_fingerprint",
          "check_fingerprint", "embedding_abi")
 abi = function("host_tools.embedding_abi")
 check(contains(abi, 'os.path.samefile(sys.executable, spec["file"]["resolved"])') and
-      contains(abi, "literal_abi(data, version)") and contains(function("host_tools.literal_abi"), "ast.parse(data)")
-      and not any(calls(node, fn) for node in (abi, function("host_tools.literal_abi"))
+      contains(function("host_tools.read_configuration"), "literal_abi(data, version)")
+      and contains(function("host_tools.literal_abi"), "ast.parse(data)")
+      and not any(calls(node, fn) for node in (abi, function("host_tools.literal_abi"),
+                   function("host_tools.live_configuration"), function("host_tools.read_configuration"))
                   for fn in ("exec", "eval", "probe")),
       "pinned Python aliases and static metadata")
 print("R04 pinned ABI and verified aliases")
@@ -320,8 +322,8 @@ check(statements(function("kervlo.install"), "self.store.guard_write()", "direct
       "reject writes and evidence collection after boundary loss")
 print("R12 guarded publication, recovery and exception handling")
 
-requires("host_tools.embedding_abi", "stdlib in resolved.parents", "len(candidates) == 1",
-         "expected == (info.st_dev, info.st_ino)", "len(data) <= 1024 * 1024")
+requires("host_tools.embedding_abi", "stdlib in resolved.parents", "len(candidates) == 1")
+requires("host_tools.read_configuration", "expected == (info.st_dev, info.st_ino)", "len(data) <= 1024 * 1024")
 requires("host_tools.literal_abi", "len(statements) == 1", "isinstance(node, ast.Assign)",
          "len(node.targets) == 1", 'node.targets[0].id == "build_time_vars"', "isinstance(node.value, ast.Dict)",
          "isinstance(key, ast.Constant)", "isinstance(key.value, str)", "key.value not in fields",
@@ -1042,3 +1044,74 @@ for original, substitute in (
                 value[value.index(old)] = ast.parse(substitute, mode="eval").body
     expect_rejection(check_display_rewrite, changed, "unsafe Vim display rewrite")
 print("Vim: reject four ambiguous, unscoped or destructive display mutations")
+
+# Issue #25 R02. Only install/upgrade carries the earlier verification cache.
+selection = function("kervlo.apply_selection")
+refresh = branch(selection, "requested is not None")
+check(statements(selection,
+                 "scope = changes.values() if result == selected else result.values()",
+                 "verify_builds(store, scope, host, verified, diagnostics=diagnostics, failure=failure)",
+                 """if requested is not None:
+    failure.common("runtime_revalidation")
+    roots = requested if result == selected else result.values()
+    for build, record in store.dependencies(roots).items():
+        identity = record["identity"]
+        failure.step("runtime_revalidation", build, identity)
+        external = identity["external"]
+        if "python-embed" in external:
+            require(build in configurations, "missing planned CPython configuration")
+        verify_external(external, host, expected_config=configurations.get(build))""")
+      and refresh.end_lineno < calls(selection, "store.activate")[0].lineno
+      and contains(function("kervlo.update_packages"),
+                   "apply_selection(store, host, active, selected, changes, verified=builder.verified, "
+                   "requested=root_builds, configurations=configurations, diagnostics=args.diagnostics, failure=progress)"),
+      "#25 R02: recheck exact runtime pins after cached audits and before profile decisions")
+
+# PR #26 R10. Pin the selected source before the first build, even for
+# previously active packages retained in the resulting profile.
+def configuration_contract(update, verify):
+    check(statements(update, 'result = {**selected, **changes}',
+                     'scope = root_builds if result == selected else result.values()',
+                     'configurations = builder.plan_configurations(scope)',
+                     'prepared = builder.preflight(pending, declarations)', 'builder.execute(pending, prepared)')
+          and statements(verify, '''if kind == "python-embed":
+    abi, source = embedding_abi(spec, inspect_source=expected_config is not None)
+    require(abi == spec["abi"], "pinned CPython embedding SOABI mismatch")
+    if expected_config is not None:
+        require(source == expected_config, "CPython configuration source changed since planning")'''),
+          "R10: missing request configuration comparison")
+
+
+update, verify = function("kervlo.update_packages"), function("host_tools.verify_external")
+configuration_contract(update, verify)
+for tree, old in ((update, "builder.plan_configurations(scope)"), (verify, "source == expected_config")):
+    changed = deepcopy(tree)
+    node, = (n for n in ast.walk(changed) if ast.dump(n) == expression(old))
+    for parent in ast.walk(changed):
+        for field, value in ast.iter_fields(parent):
+            if value is node:
+                setattr(parent, field, ast.Constant(True))
+            elif isinstance(value, list) and node in value:
+                value[value.index(node)] = ast.Constant(True)
+    expect_rejection(lambda copy: configuration_contract(copy, verify) if tree is update
+                     else configuration_contract(update, copy), changed, "R10: missing request configuration comparison")
+
+capture = function("kervlo.plan_configurations")
+live = function("host_tools.live_configuration")
+reader = function("host_tools.read_configuration")
+check(contains(capture, "self.store.dependencies(roots, known=known)")
+      and statements(capture, "abi, source = embedding_abi(spec, inspect_source=True)",
+                     'require(abi == spec["abi"] and source is not None, "unverified planned CPython configuration")',
+                     "configurations[build] = source")
+      and statements(abi, 'abi = sysconfig.get_config_var("SOABI")',
+                     "source = live_configuration(spec, marker, abi) if inspect_source else None", "return abi, source")
+      and contains(live, "sys.modules.get(name)") and not calls(live, "stdlib.iterdir")
+      and contains(live, "read_configuration(path, resolved, (info.st_dev, info.st_ino), version)")
+      and contains(live, "_imp.extension_suffixes()")
+      and contains(abi, "read_configuration(resolved, resolved, expected, version)")
+      and contains(reader, "sha256(data).digest()") and contains(reader, "os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK"),
+      "R10: distinguish live, embedded and single physical foreign configuration sources")
+requires("host_tools.live_configuration", "stdlib in resolved.parents", "disk_abi == abi", 'f".{abi}.so" in suffixes')
+requires("host_tools.read_configuration", "host_file(path) == resolved", "os.path.samestat(info, current)",
+         "info.st_ctime_ns == current.st_ctime_ns")
+print("R10: request-scoped CPython configuration sources and final comparison")

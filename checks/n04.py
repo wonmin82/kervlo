@@ -235,7 +235,7 @@ def contains(tree, expression):
     return any(ast.dump(n) == expected for n in ast.walk(tree) if isinstance(n, ast.expr))
 
 
-sequence("test_native", "debugger", "attempting = True", "process_audit_required=True", "abort=abort",
+sequence("test_native", "debugger", "process_audit_required=True", "if not rt.attempted:", "abort=abort", "attempt_step=begin",
          "while child.poll() is None:", "rt.checkpoint()", "child.returncode == 0")
 sequence("test_runner", "run_case", "def before_use", "validate()", "return permissions.authorize", "before_use, stop")
 sequence("test_runner", "bind_equipment", "runtime.authorize()", "equipment_file(path, name)", "runtime.authorize()",
@@ -246,7 +246,8 @@ sequence("test_runtime", "authorize", "self.recheck(self.remaining())", "self.bo
 sequence("build_test", "attempt", "InstallLog(stream)", "install_child(", "log.flush()", "evidence.seal(")
 sequence("test_probes", "repo_help", "run_launcher(", "run_launcher(")
 sequence("test_probes_transfer", "repo_init", "run_launcher(")
-sequence("test_runtime", "start", "before_spawn()", "self.remaining()", "self.check_expiry()", "subprocess.Popen(")
+sequence("test_runtime", "start", "subprocess.Popen(", "before_spawn()", "self.checkpoint(force=True)",
+         "self.remaining()", "self.check_expiry()", "parent.send(")
 sequence("test_install", "child_channel", "yield child", "child.incomplete(progress)")
 sequence("build_test", "attempt", "new_builds=None", "receipt(", "failed_counts(")
 sequence("test_runner", "emit", "self.inspect_files()", "self.events.write(", "self.stamp = current")
@@ -366,7 +367,8 @@ sequence("kervlo", "build", "detect_resources(", "parallelism(", "stage_settings
 sequence("build_test", "measured", "AUDIT_METER.set(", "yield", "audit_checkpoint('completion')",
          "totals['completed'] += 1", "AUDIT_METER.reset(")
 sequence("build_test", "extended", "with measured(audits, stop, phase)", "read_installation(", "report['integrity_audits']")
-sequence("test_runtime", "start", "os.pipe()", "pass_fds=(writer,)", "os.close(writer)", "for expected in (b'R', b'')", "os.read(reader, 1)")
+sequence("test_runtime", "start", "socket.socketpair()", "pass_fds=(peer.fileno(),)", "peer.close()",
+         "for expected in (b'R', b'')", "parent.recv(2)")
 child_source = ast.literal_eval(assignment("test_runtime", "_CHILD"))
 for expression in ("resource.getrlimit(resource.RLIMIT_FSIZE)",
                    "limit if hard == resource.RLIM_INFINITY else min(hard, limit)",
@@ -419,7 +421,7 @@ sequence("test_probes", "cmake", "answer=42", "lookup(report) is None", "'--no-t
          "'ZIP'", "archive.testzip() is None")
 sequence("test_probes", "check_ctest_report", "evidence_bytes(", "not in data", "ET.fromstring(",
          "suite.tag", "case = suite[0]", "case.tag", "case.findtext(")
-sequence("test_native", "debugger", "process_image(rt.system, pid)", "server_candidate(rt) != candidate",
+sequence("test_native", "debugger", "process_image(rt.system, pid)", "server_candidate(rt, selection[1]) != selection",
          "if rt.system == 'Linux':", "child = attach_target(rt, target, pid)", "process_image(rt.system, pid)",
          "process_image(rt.system, child.pid) == target", "process attach --pid", "process_audit_required=True",
          "scope_error", "path == candidate", "stages=stages", "detach not confirmed", "child.returncode == 0")
@@ -734,11 +736,13 @@ try:
                 execute(runtime, declaration)
                 status = "PASS"
             except Denied as error:
-                ...
+                status = "FAIL" if runtime.attempted else "NOT_RUN"
+                reason = failure(error)
             except Unavailable as error:
                 ...
             except Unsafe as error:
-                ...
+                status, reason = "FAIL", failure(error)
+                journal.fail(reason)
             except Exception as error:
                 ...
             finally:
@@ -791,10 +795,13 @@ def validate_all(*, final_report=None):
         stage = "source inputs"
         compare()
         stage = "auxiliary store"
+        validated = set()
         for path, fd, auxiliary in auxiliary_stores:
             directory(path, private=True)
             require(same_directory(path, fd), "auxiliary workspace changed")
-            auxiliary.validate()
+            if auxiliary not in validated:
+                auxiliary.validate()
+                validated.add(auxiliary)
     except RUN_ERRORS as error:
         if final_report is None:
             raise
@@ -888,6 +895,7 @@ boundaries = [
         lambda t: substitute(nested(t, "recheck"), "verify(installation, boundary)", "pass"),
         lambda t: substitute(nested(t, "recheck"), "verify(tools[name], boundary)", "pass"),
         lambda t: substitute(nested(t, "before_use"), "validate()", "pass"),
+        lambda t: substitute(t, 'status = "FAIL" if runtime.attempted else "NOT_RUN"', 'status = "NOT_RUN"'),
         lambda t: case_call(t, False),
         lambda t: case_call(t, True),
         lambda t: substitute(t, "not installation", "False"),
@@ -897,6 +905,10 @@ boundaries = [
         lambda t: substitute(nested(t, "verify"), "validate_all()", "pass"),
         lambda t: substitute(nested(t, "verify"), "audited(item.home, item.build, phase)", "item"),
         lambda t: substitute(nested(t, "validate_all"), "compare()", "pass"),
+        # Issue #25 R07. Check every anchor even on a shared store.
+        lambda t: substitute(nested(t, "validate_all"), "same_directory(path, fd)", "True"),
+        lambda t: substitute(nested(t, "validate_all"), "auxiliary not in validated", "True"),
+        lambda t: substitute(nested(t, "validate_all"), "validated.add(auxiliary)", "pass"),
         miswire_validation,
     )),
     ("test_runner", "run_tests", forwarded, (
@@ -1100,6 +1112,8 @@ predicates = {}
 def contract(module, method, pattern, changes, *, extra=None):
     owners = {"Permissions": {"observe", "check_host", "lose_host", "authorize"},
               "Journal": {"reconcile", "fail"}, "Child": {"confirm", "incomplete"}}
+    if module == "test_runtime":
+        owners["Runtime"] = {"attempt", "start", "abandon"}
     if module == "test_probes_terminal":
         owners["Server"] = {"close"}
     owner = next((name for name, methods in owners.items() if method in methods), None)
@@ -1141,6 +1155,8 @@ def contract(module, method, pattern, changes, *, extra=None):
 # cannot replace the observed count, even if both are individually plausible.
 contract("kervlo_policy", "installations", """
 ...
+roots = set()
+completed = 0
 counts = dict.fromkeys(("NOT_RUN", "RUNNING", "PASS", "FAIL", "SKIPPED", "INTERRUPTED"), 0)
 attempted = 0
 for row in report["results"]:
@@ -1149,9 +1165,24 @@ for row in report["results"]:
                        ("receipt_status", "PASS")):
         require(row[key] == value, f"results.{name}.{key}: inconsistent installation")
     ...
+    require(type(row["new_builds"]) is int and row["new_builds"] >= 0
+            and integer(row["completed_builds"], row["new_builds"]), f"results.{name}: invalid build counts")
+    completed += row["completed_builds"]
+    prefix = row["prefix"]
+    require(isinstance(prefix, str) and re.fullmatch(r"/[A-Za-z0-9_./+-]+", prefix),
+            f"results.{name}.prefix: invalid path")
+    path = Path(prefix)
+    require(path.anchor == "/" and str(path) == prefix and ".." not in path.parts
+            and len(path.parts) >= 10
+            and path.parts[-8:] == ("kervlo-test-runs", run["run_id"], "home", ".local", "kervlo",
+                                    "packages", name, versions[name] + "-" + build[2]),
+            f"results.{name}.prefix: wrong run or build")
+    roots.add(path.parent.parent)
+    builds[name] = dict(build_id=build[2], version=versions[name], prefix=prefix)
     counts[row["status"]] += 1
     attempted += row["child_started"]
 require(builds.keys() == packages, "results.package: missing installation")
+require(len(roots) == 1 and completed >= len(builds), "Inconsistent fresh store or build total")
 check_counts(report["counts"], counts, "summary.counts")
 require(integer(report["planned"], len(builds) - counts["SKIPPED"]) and integer(report["attempted"], attempted)
         and report["failed_logs"] == [], "summary.planned, attempted or failed_logs")
@@ -1162,6 +1193,14 @@ return builds
     ('counts[row["status"]] += 1', 'counts["PASS"] += 1'),
     ('row[key] == value', 'True'),
     ('builds.keys() == packages', 'True'),
+    # Issue #25 R03. Reject foreign roots, ambiguous paths and false build counts.
+    ('run["run_id"]', 'path.parts[-7]'),
+    ('len(roots) == 1', 'True'),
+    ('str(path) == prefix', 'True'),
+    ('".." not in path.parts', 'True'),
+    ('completed >= len(builds)', 'completed == len(builds)'),
+    ('completed += row["completed_builds"]', 'completed += 1'),
+    ('row["new_builds"] >= 0', 'row["new_builds"] == 1'),
 ])
 contract("kervlo_policy", "check_counts", """
 require(isinstance(actual, dict) and actual.keys() == expected.keys(), location + ": unexpected fields")
@@ -1198,7 +1237,7 @@ finally:
     ("WARNING_SINK.reset(token)", "pass"),
 ])
 revision_mutations = len(follow_up)
-check(revision_mutations == 12, "missing report or warning mutations")
+check(revision_mutations == 19, "missing report or warning mutations")
 
 contract("kervlo", "spawn", """
 ...
@@ -1498,7 +1537,7 @@ def check_expiry():
     except ValueError:
         deny()
     if checked >= expires:
-        self.block(key, "authorization expired before use", phase, checked, current)
+        self.block(key, "authorization expired", phase, checked, current)
         deny()
 check_expiry()
 if phase == "use":
@@ -1576,9 +1615,11 @@ report["runner_error"] = remember_failure(report["runner_errors"], reason)
 contract("test_runner", "failure", """
 if type(error) is TimeoutError and error.args == ("case deadline exceeded",):
     return "case deadline exceeded"
-...
+if type(error) in (Mismatch, Unavailable, Unsafe, Denied):
+    return redact(str(error))[:256] or type(error).__name__
 return type(error).__name__
-""", [("error.args == ('case deadline exceeded',)", "True")])
+""", [("error.args == ('case deadline exceeded',)", "True"),
+      ("redact(str(error))[:256]", "type(error).__name__")])
 
 contract("kervlo", "process_snapshot", """
 selection = ["-ax"] if target is None else ["-p", str(target)]
@@ -1677,7 +1718,8 @@ while remaining:
             target = Path(os.readlink(entry))
         except OSError as error:
             if observe is not None:
-                raise ValueError("observed host alias changed") from error
+                reason = "observed host alias changed"
+                raise HostPathError(reason, reason) from error
             raise
         ...
     elif remaining:
@@ -1685,7 +1727,24 @@ while remaining:
     else:
         return entry
 ...
-""", [("raise ValueError('observed host alias changed') from error", "pass")])
+""", [("raise HostPathError(reason, reason) from error", "raise error"),
+      ('reason = "observed host alias changed"', "reason = str(error)")])
+contract("host_tools", "host_file", """
+try:
+    resolved = resolve_host_path(path, observe=observe, check_link=check_link)
+    try:
+        info = resolved.lstat()
+    except FileNotFoundError as error:
+        if observe is not None:
+            reason = "host file disappeared after resolution"
+            raise HostPathError(reason, reason) from error
+        raise
+except FileNotFoundError as error:
+    ...
+check_host_permissions(resolved, info, selected=path)
+...
+""", [("raise HostPathError(reason, reason) from error", "raise error"),
+      ('reason = "host file disappeared after resolution"', 'reason = "observed host alias changed"')])
 
 contract("test_runtime", "cleanup_failure", """
 if type(error) in (Unsafe, Mismatch):
@@ -1750,6 +1809,7 @@ self.rt.record(server_stopped=self.process.pid, socket_removed=True, socket_unli
 contract("test_probes_terminal", "terminal_env", """
 ...
 rt.authorize()
+rt.attempt()
 try:
     expected = terminal_entry(rt, term, wide)
 except PermissionError as error:
@@ -1963,7 +2023,387 @@ for module, method, change in ordering:
     reject(function(module, method), predicates[module, method], change, method)
 
 check(len(revision_controls) == 72 and len(controls) == 194 + len(revision_controls)
-      and len(follow_up) == 120 + revision_mutations, "missing regression controls")
+      and len(follow_up) == 124 + revision_mutations, "missing regression controls")
 print(f"N04: {len(keys)} registrations, 6 probes, 3 invalid registries, 1 wrong binding, "
       f"{len(controls)} guards ({guard_count} mutations), {len(follow_up)} PR follow-up mutations, "
       f"{len(ordering)} ordering and scope mutations, {len(predicates)} positive controls")
+
+# Issue #25 R01. Only exhausted trusted searches signal absence.
+check(suite(function("apple_server", "candidate"), """
+...
+second = candidate_path(developer, "Library/PrivateFrameworks" / suffix)
+if second:
+    ...
+    return f"{provider} PrivateFrameworks", *second
+raise MissingServer(f"missing Apple debugserver for {developer} (SDK {sdk})")
+"""), "#25 R01: missing server classification")
+
+
+path_error, = (n for n in modules["host_tools"].body if isinstance(n, ast.ClassDef) and n.name == "HostPathError")
+check(suite(nested(path_error, "__init__"), """
+super().__init__(message)
+self.reason = reason
+"""), "R14: keep the safe reason independent of the full error message")
+
+
+def swallow_integrity_error(tree):
+    outer, = (stmt for stmt in tree.body if isinstance(stmt, ast.Try))
+    outer.handlers[0].type = ast.Name(id="ValueError", ctx=ast.Load())
+
+
+contract("test_native", "server_candidate", """
+if rt.system == "Linux":
+    return rt.command("lldb-server").resolve(strict=True), None
+...
+selected = False
+...
+try:
+    ...
+    requested = developer, sdk
+    expected = previous.anchors if previous is not None else None
+    developer, sdk, anchors = server_roots(*requested, expected=expected)
+    stage = "candidate path or link"
+    try:
+        provider, chosen, path, walk = candidate(developer, sdk)
+    except MissingServer:
+        if server_roots(*requested, expected=anchors) != (developer, sdk, anchors):
+            raise Unsafe("Apple developer or SDK changed during search")
+        if previous is not None:
+            confirm_absence(previous)
+        raise
+    selected = True
+    paths = developer, sdk, chosen, path
+    before = tuple(map(file_identity, paths))
+    ...
+    digest = checked_tool_digest(path, {})
+    if (server_roots(*requested, expected=anchors) != (developer, sdk, anchors)
+                or tuple(map(file_identity, paths)) != before
+                or candidate(developer, sdk) != (provider, chosen, path, walk)):
+        raise Unsafe("Apple debugserver changed during verification")
+except MissingServer as error:
+    if selected:
+        raise Unsafe("Apple debugserver disappeared during verification") from error
+    raise Unavailable("Apple debugserver absent") from error
+except Mismatch as error:
+    raise Unsafe(f"Apple debugserver {stage} check failed") from error
+except HostPathError as error:
+    raise Unsafe(f"Apple debugserver {stage}: {error.reason}") from error
+except (OSError, ValueError, RuntimeError, Unavailable) as error:
+    raise Unsafe(f"Apple debugserver {stage} failed: {type(error).__name__}") from error
+...
+return path, AppleServer(developer, sdk, provider, chosen, path, rt.arch, before, digest, walk, anchors)
+""", [swallow_integrity_error, ("previous.anchors", "None"), ("confirm_absence(previous)", "pass"),
+      ("selected", "False"),
+      ('raise Unavailable("Apple debugserver absent") from error', 'raise Unsafe("changed") from error'),
+      ("(provider, chosen, path, walk)", "(provider, chosen, path, ())"),
+      ("AppleServer(developer, sdk, provider, chosen, path, rt.arch, before, digest, walk, anchors)", "path"),
+      ("error.reason", "str(error)"), ("error.reason", "type(error).__name__"),
+      ('raise Unsafe(f"Apple debugserver {stage}: {error.reason}") from error',
+       'raise Unavailable("Apple debugserver absent") from error')])
+contract("apple_server", "server_roots", """
+seen = {}
+if expected is not None:
+    prior_developer, prior_sdk, entries, _, _ = expected
+    boundary((developer, sdk) == (prior_developer, prior_sdk), "developer or SDK selection changed")
+    pinned = dict(entries)
+def observe(entry, info):
+    stamp = trust(info) if stat.S_ISDIR(info.st_mode) else identity(info)
+    if expected is not None:
+        boundary(pinned.get(entry) == stamp, "developer or SDK path changed")
+    boundary(seen.setdefault(entry, stamp) == stamp, "developer or SDK component replaced")
+tools = host_directory(developer, observe=observe)
+platform = host_directory(sdk, observe=observe)
+anchors = developer, sdk, tuple(seen.items()), file_identity(tools), file_identity(platform)
+boundary(expected is None or anchors == expected, "developer or SDK identity changed")
+return tools, platform, anchors
+""", [("identity(info)", "trust(info)"), ("tuple(seen.items())", "()"), ("anchors == expected", "True")])
+server, = (n for n in modules["apple_server"].body if isinstance(n, ast.ClassDef) and n.name == "AppleServer")
+check(structure(server.decorator_list, ast.parse("@dataclass(frozen=True)\nclass Server: pass").body[0].decorator_list)
+      and [n.target.id for n in server.body if isinstance(n, ast.AnnAssign)] ==
+      ["developer", "sdk", "provider", "candidate", "path", "arch", "identity", "sha256", "walk", "anchors"]
+      and all(n.value is None or isinstance(n.value, ast.Tuple) for n in server.body if isinstance(n, ast.AnnAssign))
+      and not any(isinstance(n, ast.FunctionDef) and n.name == "__eq__" for n in server.body),
+      "R13: preserve value comparison of the complete immutable selection")
+debugger = function("test_native", "debugger")
+
+
+def repeats_selection(tree):
+    return len(calls_to(tree, "server_candidate")) == 2 and suite(tree, """
+...
+selection = server_candidate(rt)
+candidate = selection[0]
+...
+if attach:
+    actions = [begin, stopped, b"process detach\\n", b"quit\\n"]
+    ...
+else:
+    actions = [b"target create ./debug\\n", b"breakpoint set --name caller\\n", begin, stopped,
+               b"thread step-in\\n", b"frame variable value\\n", b"thread backtrace\\n", b"thread step-over\\n",
+               b"frame variable value\\n", b"continue\\n", b"quit\\n"]
+    ...
+output = rt.pty([lldb, "-x", "--no-use-colors"], env={"TERM": "dumb"},
+                steps=[(prompt, action) for action in actions], stages=stages, abort=abort, attempt_step=begin)
+...
+""") and suite(nested(tree, "begin"), """
+...
+if not os.path.samestat(original, target.lstat()):
+    raise Unsafe("debug input changed")
+if server_candidate(rt, selection[1]) != selection:
+    raise Unsafe("debug server selection changed")
+...
+""")
+
+
+check(repeats_selection(debugger), "#25 R01: repeat and compare the entire selection before launch or attach")
+reject(debugger, repeats_selection, lambda t: substitute(t, "server_candidate(rt, selection[1]) != selection", "False"),
+       "R08: missing second selection")
+reject(debugger, repeats_selection, lambda t: substitute(t, "server_candidate(rt, selection[1])", "server_candidate(rt)"),
+       "R13: previous selection not passed to the second lookup")
+reject(debugger, repeats_selection, lambda t: substitute(t, "server_candidate(rt, selection[1]) != selection",
+                                                         "server_candidate(rt, selection[1])[0] != candidate"),
+       "R13: second lookup compared only paths")
+abort_handler, = (node for node in ast.walk(function("test_runtime", "_pty"))
+                  if isinstance(node, ast.FunctionDef) and node.name == "on_abort")
+check(suite(abort_handler, """
+if error is not None:
+    try:
+        abort_terminal(child, master, data, abort)
+    except (Exception, KeyboardInterrupt) as failure:
+        if isinstance(error, Unsafe):
+            self.launch_failures.append("terminal abort failed")
+        else:
+            raise Unsafe("terminal abort failed") from failure
+"""), "R13: preserve the first integrity error if PTY cleanup also fails")
+contract("apple_server", "candidate_path", """
+...
+for part in relative.parts:
+    path /= part
+    entry = resolved / part
+    try:
+        info = entry.lstat()
+    except FileNotFoundError:
+        recheck()
+        return None
+    observe(entry, info)
+    if path == chosen:
+        resolved = host_file(path, executable=True, observe=observe, check_link=check_link)
+    else:
+        resolved = host_directory(path, observe=observe, check_link=check_link)
+    boundary(inside(resolved, root), "search root escape")
+recheck()
+return path, resolved, tuple(seen.items())
+""", [("observe(entry, info)", "pass"), ("inside(resolved, root)", "True")])
+check(suite(function("apple_server", "boundary"), """
+if not valid:
+    raise HostPathError(f"Apple debugserver: {reason}", reason)
+"""), "R08: pass a fixed boundary reason without private paths")
+
+
+# Issue #25 R04. A launcher or workspace alone cannot establish use.
+contract("test_runtime", "attempt", """
+self.remaining()
+self.check_expiry()
+self.attempted = True
+""", [("self.check_expiry()", "pass"), ("self.attempted = True", "pass")])
+check(suite(function("test_runner", "execute"), """
+registry()[runtime.fixture](runtime)
+...
+runtime.checkpoint(force=True)
+"""), "#25 R04: final required checkpoint")
+check(any(suite(n, """
+...
+self.authorize()
+progress.check_time()
+check(len(reply) <= 1024, "oversized PTY input")
+self.remaining()
+self.check_expiry()
+written = os.write(master, reply)
+if written and step[1] is attempt_step:
+    self.attempted = True
+check(written == len(reply), "PTY input incomplete")
+...
+""") for n in ast.walk(function("test_runtime", "_pty")) if isinstance(n, ast.If)),
+      "#25 R04: defer debugger attempt until the authorized PTY write")
+for method in ("server_candidate", "debugger"):
+    commands = [call for call in ast.walk(function("test_native", method))
+                if isinstance(call, ast.Call) and ast.unparse(call.func) == "rt.run"]
+    check(commands and all(any(kw.arg == "setup" and ast.literal_eval(kw.value) is True for kw in call.keywords)
+                           for call in commands), "#25 R04: distinguish debugger preparation")
+sequence("test_runner", "bind_equipment", "runtime.authorize()", "runtime.attempt()", "equipment_file(path, name)")
+sequence("test_probes_transfer", "loopback", "rt.authorize()", "rt.attempt()", "socket.socket()")
+sequence("test_probes_transfer", "repo_init", "rt.authorize()", "rt.attempt()", "mirror_directories(mirror)")
+print("Issue #25: Apple server trust, fresh receipts, authorization attempts and auxiliary validation")
+
+# PR #26 R12. Identity with a bool excludes absent keys, null, numbers and strings.
+contract("kervlo_policy", "terminal_results", """
+...
+has_attempts = any("attempted" in row for row in tests["cases"])
+passed, omitted = set(), set()
+for row in tests["cases"]:
+    label = row["package"] + "/" + row["id"]
+    ...
+    if has_attempts:
+        require(row.get("attempted") is (label in local), f"summary.tests.{label}: inconsistent attempt")
+    if label in local:
+        ...
+        passed.add(label)
+    else:
+        ...
+        omitted.add(label)
+require(passed == local and omitted == excluded, "Incomplete terminal results")
+return passed, omitted
+""", [
+    ('any("attempted" in row for row in tests["cases"])', 'all("attempted" in row for row in tests["cases"])'),
+    ('has_attempts = any("attempted" in row for row in tests["cases"])', 'has_attempts = False'),
+    ('row.get("attempted") is (label in local)', 'row.get("attempted") == (label in local)'),
+    ('row.get("attempted")', 'row.get("attempted", False)'),
+    ('row.get("attempted") is (label in local)', 'True'),
+])
+check(contains(function("kervlo_policy", "report_local"), 'local_cases(plan["policy"] == LOCAL_MIRROR_ID)')
+      and suite(function("kervlo_policy", "local_cases"), """
+...
+if mirror:
+    allowed.add("repo/client")
+return allowed
+""") and contains(function("test_runner", "run_case"), "runtime is not None and runtime.attempted"),
+      "R12: preserve the selected policy partition and real case attempts")
+
+# PR #26 R09. Inspect the isolated launcher as data. No exec path may
+# bypass the ready/permission exchange, even on a timeout or EOF.
+def gated_child(tree):
+    return len(matches_in(tree, ast.parse("os.execv", mode="eval").body)) == 1 and suite(tree, """
+...
+ready = int(sys.argv[3])
+os.set_inheritable(ready, False)
+cwd = os.stat(".")
+if (cwd.st_dev, cwd.st_ino) != (int(sys.argv[4]), int(sys.argv[5])):
+    sys.exit(125)
+with selectors.DefaultSelector() as selector:
+    selector.register(ready, selectors.EVENT_READ)
+    os.write(ready, b"R")
+    if not selector.select(10) or os.read(ready, 1) != b"G":
+        sys.exit(125)
+try:
+    os.execv(sys.argv[6], sys.argv[6:])
+except BaseException:
+    os.write(ready, b"E")
+    raise
+""")
+
+
+launcher = ast.parse(child_source)
+check(gated_child(launcher), "R09: child must await an explicit grant")
+for before, after in (
+    ('os.read(ready, 1) != b"G"', "False"),
+    ("not selector.select(10)", "False"),
+    ('if not selector.select(10) or os.read(ready, 1) != b"G": sys.exit(125)', "pass"),
+    ('os.write(ready, b"R")', 'os.execv(sys.argv[6], sys.argv[6:])'),
+):
+    altered = deepcopy(launcher)
+    substitute(altered, before, after)
+    check(not gated_child(ast.parse(ast.unparse(altered))), "R09: accepted unsafe launcher")
+
+
+def single_handoff(tree):
+    writes = [n for n in ast.walk(tree) if isinstance(n, ast.Attribute)
+              and n.attr == "attempted" and isinstance(n.ctx, ast.Store)]
+    calls = Counter(ast.unparse(n.func) for n in ast.walk(tree) if isinstance(n, ast.Call))
+    return (len(writes) == 1 and not calls["self.attempt"] and calls["parent.send"] == 1
+            and calls["subprocess.Popen"] == calls["before_spawn"] == 1)
+
+
+def early_attempt(tree):
+    tree.body.insert(0, ast.parse("self.attempted = True").body[0])
+
+
+def bypass_final(tree):
+    permission, = (node for node in ast.walk(tree) if isinstance(node, ast.If)
+                   and ast.unparse(node.test) == "expected == b'R'")
+    substitute(permission, "self.checkpoint(force=True)", "pass")
+
+
+contract("test_runtime", "start", """
+guard(cleanup == self.cleaning, "command outside its execution or cleanup phase")
+...
+child = None
+try:
+    parent, peer = socket.socketpair()
+    with parent, peer, selectors.DefaultSelector() as selector:
+        parent.setblocking(False)
+        selector.register(parent, selectors.EVENT_READ)
+        child = subprocess.Popen([sys.executable, "-I", "-S", "-B", "-c", _CHILD,
+                                  "tty" if tty else "pipe", str(LIMITS["disk"]), str(peer.fileno()),
+                                  str(stamp.st_dev), str(stamp.st_ino), *argv],
+                                 cwd=directory, env=values, start_new_session=True, umask=0o077,
+                                 pass_fds=(peer.fileno(),), **streams)
+        self.children.append(child)
+        peer.close()
+        end = time.monotonic() + 5
+        for expected in (b"R", b""):
+            while not selector.select(.05):
+                guard(time.monotonic() < end, "launcher setup timeout")
+                if not cleanup:
+                    self.checkpoint()
+                    self.check_expiry()
+            response = parent.recv(2)
+            if expected == b"" and response == b"E":
+                raise Mismatch("test program exec failed")
+            guard(response == expected, "launcher setup or protocol failed")
+            if expected == b"R":
+                if before_spawn:
+                    before_spawn()
+                if cleanup:
+                    self.boundary()
+                else:
+                    self.checkpoint(force=True)
+                guard(requested.resolve(strict=True) == directory and os.path.samestat(stamp, directory.lstat()),
+                      "command directory replaced")
+                guard(time.monotonic() < end, "launcher permission timeout")
+                if not cleanup:
+                    self.remaining()
+                    self.check_expiry()
+                    self.stop.check()
+                try:
+                    sent = parent.send(b"G")
+                except OSError as error:
+                    raise Unsafe("launcher permission send failed") from error
+                guard(sent == 1, "launcher permission not delivered")
+                if not cleanup and not setup:
+                    self.attempted = True
+                if not cleanup:
+                    self.stop.check()
+    self.record(pid=child.pid, program=Path(argv[0]).name, pty=tty, cleanup=cleanup)
+    return child
+except BaseException:
+    if child is not None:
+        self.abandon(child)
+    raise
+""", [
+    early_attempt,
+    ('expected == b"R"', "True"),
+    ("response == expected", "True"),
+    bypass_final,
+    ("os.path.samestat(stamp, directory.lstat())", "True"),
+    ("sent == 1", "True"),
+    ("not cleanup and not setup", "True"),
+    ("self.abandon(child)", "pass"),
+], extra=single_handoff)
+contract("test_runtime", "abandon", """
+try:
+    release(child)
+    self.children.remove(child)
+except (Exception, KeyboardInterrupt) as error:
+    self.launch_failures.append(cleanup_failure("launcher", error))
+for stream in (child.stdout, child.stderr):
+    ...
+""", [("release(child)", "pass"), ("self.children.remove(child)", "pass")])
+check(suite(function("test_runtime", "close"), """
+self.cleaning = True
+failures = self.launch_failures
+...
+guard(not failures, "resource cleanup failed: " + ", ".join(failures))
+self.boundary()
+""") and contains(function("test_probes_transfer", "wget"), 'rt.run([*args, f"ftp://{host}:{port}/fixture"])')
+      and "wget-ftp" not in ast.literal_eval(assignment("test_runner", "INPUT_FILES")),
+      "R09: retain cleanup failures and start FTP without prior equipment access")
+print("PR #26: checked launcher, execution handoff, failed startup cleanup and terminal attempt flags")

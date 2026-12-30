@@ -286,6 +286,8 @@ def installations(run, report, packages):
     require(versions.keys() == packages and run["policy_exclusions"] == [], "Incomplete installation plan")
 
     builds = {}
+    roots = set()
+    completed = 0
     counts = dict.fromkeys(("NOT_RUN", "RUNNING", "PASS", "FAIL", "SKIPPED", "INTERRUPTED"), 0)
     attempted = 0
     for row in report["results"]:
@@ -304,13 +306,22 @@ def installations(run, report, packages):
                 f"results.{name}.build: inconsistent receipt")
         require(type(row["new_builds"]) is int and row["new_builds"] >= 0
                 and integer(row["completed_builds"], row["new_builds"]), f"results.{name}: invalid build counts")
+        completed += row["completed_builds"]
         prefix = row["prefix"]
-        require(isinstance(prefix, str) and Path(prefix).is_absolute()
-                and Path(prefix).parts[-2:] == (name, versions[name] + "-" + build[2]), f"results.{name}.prefix")
+        require(isinstance(prefix, str) and re.fullmatch(r"/[A-Za-z0-9_./+-]+", prefix),
+                f"results.{name}.prefix: invalid path")
+        path = Path(prefix)
+        require(path.anchor == "/" and str(path) == prefix and ".." not in path.parts
+                and len(path.parts) >= 10
+                and path.parts[-8:] == ("kervlo-test-runs", run["run_id"], "home", ".local", "kervlo",
+                                        "packages", name, versions[name] + "-" + build[2]),
+                f"results.{name}.prefix: wrong run or build")
+        roots.add(path.parent.parent)
         builds[name] = dict(build_id=build[2], version=versions[name], prefix=prefix)
         counts[row["status"]] += 1
         attempted += row["child_started"]
     require(builds.keys() == packages, "results.package: missing installation")
+    require(len(roots) == 1 and completed >= len(builds), "Inconsistent fresh store or build total")
     check_counts(report["counts"], counts, "summary.counts")
     require(integer(report["planned"], len(builds) - counts["SKIPPED"]) and integer(report["attempted"], attempted)
             and report["failed_logs"] == [], "summary.planned, attempted or failed_logs")
@@ -352,6 +363,9 @@ def terminal_results(run_id, policy, tests, planned, helpers, builds, local, exc
                 and item["installation"] == builds[name] and item.get("failure") is None, "summary.tests.tools")
         available.add(name)
     require(available == helpers, "Incomplete tool records")
+    # Older runs omit the boolean everywhere. A single new row commits the
+    # entire report to explicit evidence, independent of installation counts.
+    has_attempts = any("attempted" in row for row in tests["cases"])
     passed, omitted = set(), set()
     for row in tests["cases"]:
         label = row["package"] + "/" + row["id"]
@@ -362,6 +376,8 @@ def terminal_results(run_id, policy, tests, planned, helpers, builds, local, exc
                 and row["cleanup"] is True and row["installation"] == builds[row["package"]]
                 and row["tools"] == {name: builds[name] for name in FIXTURES[fixture].tools},
                 f"summary.tests.{label}: terminal identity, installation, tools or cleanup")
+        if has_attempts:
+            require(row.get("attempted") is (label in local), f"summary.tests.{label}: inconsistent attempt")
         if label in local:
             require(row["status"] == "PASS" and row["phase"] == "execution" and row["post_audit"] == "PASS"
                     and row["reason"] is None and row["first_denial"] is None, f"summary.tests.{label}: incomplete pass")

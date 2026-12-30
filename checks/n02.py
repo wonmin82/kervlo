@@ -124,13 +124,83 @@ def review(sources):
             "selection", "candidate")
     check(contains(apple, '''probe("/usr/bin/codesign", "--verify", "--strict", "--all-architectures",
           '-R=anchor apple and identifier "com.apple.debugserver"', str(path))''')
-          and contains(apple, "arch in slices") and contains(apple, 'host_file(path, executable=True)')
+          and contains(apple, "arch in slices")
           and contains(apple, "inside(resolved, root)") and contains(apple, "inside(sdk, developer)"),
           "Apple provenance")
     check(contains(apple, 'candidate_path(developer.parent, "SharedFrameworks" / suffix)')
           and contains(apple, 'candidate_path(developer, "Library/PrivateFrameworks" / suffix)')
           and sources["apple_server"].index('"SharedFrameworks"') < sources["apple_server"].index('"Library/PrivateFrameworks"'),
           "Apple precedence")
+    # PR #26 R08. Every dequeued symlink passes the raw target to the
+    # candidate policy before expanding it, including links inside links.
+    host = trees["host_tools"]
+    walker = function(host, "resolve_host_path")
+    links = section(host, "resolve_host_path", "stat.S_ISLNK(info.st_mode)")
+    hook = section(host, "resolve_host_path", "check_link is not None")
+    path = function(apple, "candidate_path")
+    policy = function(path, "check_link")
+    check(any(isinstance(loop, ast.While) and links in loop.body for loop in walker.body)
+          and hook in links.body and not hook.orelse
+          and structure(hook.body[0]) == structure(syntax("check_link(entry, target)").body[0])
+          and calls(links, "os.readlink")[0] < calls(links, "check_link")[0] < calls(links, "remaining.extendleft")[0]
+          and contains(links, "Path(os.readlink(entry))")
+          and contains(policy, 'boundary(inside(entry.parent, root), "search root replaced")')
+          and contains(policy, 'boundary(not target.is_absolute() and ".." not in target.parts, "unsafe link target")')
+          and contains(path, "host_file(path, executable=True, observe=observe, check_link=check_link)")
+          and contains(path, "host_directory(path, observe=observe, check_link=check_link)")
+          and all(contains(function(host, f), "resolve_host_path(path, observe=observe, check_link=check_link)")
+                  for f in ("host_file", "host_directory")), "Apple link hops")
+    # R14. Only observed operations promote these errors to fixed trust failures.
+    outer, = (n for n in function(host, "host_file").body if isinstance(n, ast.Try))
+    for owner, operation, kind, reason in (
+            (links, "target = Path(os.readlink(entry))", "OSError", "observed host alias changed"),
+            (outer, "info = resolved.lstat()", "FileNotFoundError", "host file disappeared after resolution")):
+        expected = syntax(f"""
+try:
+    {operation}
+except {kind} as error:
+    if observe is not None:
+        reason = "{reason}"
+        raise HostPathError(reason, reason) from error
+    raise
+""").body[0]
+        check(any(structure(item) == structure(expected) for item in owner.body), "observed host path failure")
+    check(contains(path, 'boundary(current == stamp, "search component replaced")')
+          and contains(path, "seen.setdefault(entry, stamp) == stamp")
+          and contains(function(apple, "select_server"), "candidate(developer, sdk) == (provider, chosen, path, walk)")
+          and not any(isinstance(n, ast.Try) for n in ast.walk(function(apple, "candidate"))),
+          "Apple search integrity")
+    # R13. Directory entries can change the parent times and size. Only
+    # the immediate parent of a missing regular leaf gets that exception.
+    absent = function(apple, "confirm_absence")
+    expected = syntax("""
+for entry, stamp in previous.walk:
+    try:
+        info = entry.lstat()
+    except FileNotFoundError as error:
+        _, _, mode, _, _ = stamp[0]
+        if entry == previous.path and stat.S_ISREG(mode):
+            return
+        raise HostPathError("Apple search component missing", "search component disappeared") from error
+    if entry == previous.path.parent and stat.S_ISDIR(info.st_mode):
+        boundary(trust(info) == stamp[0], "server parent replaced")
+    else:
+        boundary(identity(info) == stamp, "previous search component changed")
+boundary(False, "previous server still present after search miss")
+""")
+    statements = absent.body[1:] if ast.get_docstring(absent) is not None else absent.body
+    check(list(map(structure, statements)) == list(map(structure, expected.body))
+          and structure(function(apple, "trust").body[0]) == structure(syntax(
+              "return info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_gid").body[0])
+          and structure(function(apple, "identity").body[0]) == structure(syntax(
+              "return trust(info), info.st_ctime_ns, info.st_mtime_ns, info.st_size").body[0]),
+          "prior server walk")
+    roots = function(apple, "server_roots")
+    check(contains(roots, "pinned.get(entry) == stamp")
+          and contains(roots, "host_directory(developer, observe=observe)")
+          and contains(roots, "host_directory(sdk, observe=observe)")
+          and contains(roots, "expected is None or anchors == expected")
+          and calls(walker, "observe")[0] < calls(walker, "os.readlink")[0], "pinned developer and SDK")
     ordered(cli, "preflight", "requirements", "select_server", "self.store.prepare_cache")
     check(calls(function(cli, "doctor"), "select_server") and not any(
           calls(function(cli, f), "select_server") or calls(function(cli, f), "self.check_server")
@@ -208,9 +278,20 @@ def review(sources):
 
 
 sources = {key: Path("lib", key + ".py").read_text() for key in
-           ("llvm_contract", "llvm_profile", "apple_server", "engine", "adapters", "audit", "gcc_tools", "kervlo")}
+           ("llvm_contract", "llvm_profile", "apple_server", "engine", "adapters", "audit", "gcc_tools", "kervlo", "host_tools")}
 review(sources)
 controls = (
+    ("apple_server", "entry == previous.path and stat.S_ISREG(mode)", "True", "prior server walk"),
+    ("apple_server", "trust(info) == stamp[0]", "identity(info) == stamp", "prior server walk"),
+    ("apple_server", "identity(info) == stamp,", "True,", "prior server walk"),
+    ("apple_server", "pinned.get(entry) == stamp", "True", "pinned developer and SDK"),
+    ("host_tools", 'reason = "observed host alias changed"', 'reason = str(error)', "observed host path failure"),
+    ("host_tools", 'reason = "host file disappeared after resolution"',
+     'reason = "observed host alias changed"', "observed host path failure"),
+    ("host_tools", "check_link(entry, target)", "pass", "Apple link hops"),
+    ("apple_server", "not target.is_absolute()", "True", "Apple link hops"),
+    ("apple_server", '".." not in target.parts', "True", "Apple link hops"),
+    ("apple_server", "current == stamp", "True", "Apple search integrity"),
     ("audit", 'source.count("LLVM_DEFAULT_EXTERNAL_LIT") == 1', "True", "alternate lit assignments"),
     ("audit", 'artifact(f"lib/kervlo-cxx/{linker.name}", "linker")', 'confined(linker, image)', "linker subject"),
     ("audit", "re.finditer(LIT_SETTING, source)", "re.finditer(LIT_SETTING, source.splitlines()[0])", "multiline override"),

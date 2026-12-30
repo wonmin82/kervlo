@@ -1,6 +1,8 @@
 """Pin the selected host runtime files and recheck them without executing launchers."""
 
+import _imp
 import ast
+from hashlib import sha256
 import os
 import platform
 import re
@@ -23,15 +25,23 @@ PROBE_ENV = {"PATH": SYSTEM_PATH, "LC_ALL": "C"}
 GIT_PERL_MODULES = ("Digest::MD5", "File::Spec", "File::Temp", "Net::Domain", "Net::SMTP", "Time::HiRes")
 
 
+class HostPathError(ValueError):
+    """Keep the reviewed reason separate from paths and account details."""
+
+    def __init__(self, message, reason):
+        super().__init__(message)
+        self.reason = reason
+
+
 def host_path_error(path, info, kind, reason, selected):
     types = {stat.S_IFREG: "regular file", stat.S_IFDIR: "directory", stat.S_IFLNK: "symbolic link",
              stat.S_IFIFO: "FIFO", stat.S_IFSOCK: "socket", stat.S_IFCHR: "character device",
              stat.S_IFBLK: "block device"}
     origin = f" (selected path {selected})" if selected is not None and selected != path else ""
-    return ValueError(f"unsafe host {kind} {path}{origin}: {reason} "
-                      f"[type {types.get(stat.S_IFMT(info.st_mode), 'unknown')}, "
-                      f"mode {stat.S_IMODE(info.st_mode):04o}, owner UID {info.st_uid}, group GID {info.st_gid}, "
-                      f"current UID {os.getuid()}, primary GID {os.getgid()}]")
+    return HostPathError(f"unsafe host {kind} {path}{origin}: {reason} "
+                         f"[type {types.get(stat.S_IFMT(info.st_mode), 'unknown')}, "
+                         f"mode {stat.S_IMODE(info.st_mode):04o}, owner UID {info.st_uid}, group GID {info.st_gid}, "
+                         f"current UID {os.getuid()}, primary GID {os.getgid()}]", reason)
 
 
 def check_host_permissions(path, info, *, directory=False, selected=None):
@@ -70,7 +80,7 @@ def optional_host_absent(path):
     return resolve_host_path(path, optional_leaf=True) is None
 
 
-def resolve_host_path(path, *, optional_leaf=False, allow_parent=False, observe=None):
+def resolve_host_path(path, *, optional_leaf=False, allow_parent=False, observe=None, check_link=None):
     """Resolve host path components with ownership and directory checks at each hop."""
     require(path.is_absolute() and (allow_parent or ".." not in path.parts),
             f"expected stable absolute host path: {path}")
@@ -106,8 +116,11 @@ def resolve_host_path(path, *, optional_leaf=False, allow_parent=False, observe=
                 target = Path(os.readlink(entry))
             except OSError as error:
                 if observe is not None:
-                    raise ValueError("observed host alias changed") from error
+                    reason = "observed host alias changed"
+                    raise HostPathError(reason, reason) from error
                 raise
+            if check_link is not None:
+                check_link(entry, target)
             if target.is_absolute():
                 parent = Path("/")
             remaining.extendleft(reversed(target.parts[1:] if target.is_absolute() else target.parts))
@@ -119,14 +132,15 @@ def resolve_host_path(path, *, optional_leaf=False, allow_parent=False, observe=
     return parent
 
 
-def host_file(path, *, executable=False, observe=None):
+def host_file(path, *, executable=False, observe=None, check_link=None):
     try:
-        resolved = resolve_host_path(path, observe=observe)
+        resolved = resolve_host_path(path, observe=observe, check_link=check_link)
         try:
             info = resolved.lstat()
         except FileNotFoundError as error:
             if observe is not None:
-                raise ValueError("host file disappeared after resolution") from error
+                reason = "host file disappeared after resolution"
+                raise HostPathError(reason, reason) from error
             raise
     except FileNotFoundError as error:
         raise FileNotFoundError(error.errno, f"missing host tool or runtime path while resolving {path}",
@@ -161,8 +175,8 @@ def checked_tool_digest(path, cache):
         return actual
 
 
-def host_directory(path):
-    resolved = resolve_host_path(path)
+def host_directory(path, *, observe=None, check_link=None):
+    resolved = resolve_host_path(path, observe=observe, check_link=check_link)
     check_host_directory(resolved, resolved.lstat(), selected=path)
     return resolved
 
@@ -290,7 +304,7 @@ def capture_runtime(name, package, host, embed=None):
     return external
 
 
-def embedding_abi(spec):
+def embedding_abi(spec, *, inspect_source=False):
     """Use the pinned standard library without importing its code or launching a recorded executable."""
     prefix = host_directory(Path(spec["prefix"]))
     marker = Path(spec["stdlib"]["path"])
@@ -299,7 +313,9 @@ def embedding_abi(spec):
             and os.path.samefile(sys.prefix, prefix)
             and os.path.samefile(sysconfig.get_path("stdlib"), marker.parent.parent)):
         require(platform.python_version() == spec["version"], "pinned CPython version changed")
-        return sysconfig.get_config_var("SOABI")
+        abi = sysconfig.get_config_var("SOABI")
+        source = live_configuration(spec, marker, abi) if inspect_source else None
+        return abi, source
 
     # Only aliases of one configuration file within this pinned standard library are admissible.
     stdlib = host_directory(marker.parent.parent)
@@ -315,16 +331,54 @@ def embedding_abi(spec):
         candidates[(info.st_dev, info.st_ino)] = resolved
     require(len(candidates) == 1, f"missing or ambiguous pinned CPython configuration under {stdlib}")
     expected, resolved = candidates.popitem()
+    return read_configuration(resolved, resolved, expected, version)
+
+
+def live_configuration(spec, marker, abi):
+    """Inspect only the source already selected by the running CPython."""
+    selector = getattr(sysconfig, "_get_sysconfigdata_name", None)
+    if selector is None:
+        require(not any(key.startswith("_sysconfigdata_") for key in sys.modules),
+                "cannot determine the loaded CPython configuration selector")
+    name = selector() if selector else None
+    module = sys.modules.get(name)
+    origin = getattr(getattr(module, "__spec__", None), "origin", None)
+    version = ".".join(spec["version"].split(".")[:2])
+    if origin in ("built-in", "frozen") or selector is None:
+        # An embedded configuration has no source file to reopen. Check
+        # the interpreter's compiled extension suffix independently of sysconfig.
+        require(selector is None or _imp.is_builtin(name) or _imp.is_frozen(name),
+                "unverified embedded CPython configuration")
+        suffixes = tuple(_imp.extension_suffixes())
+        require(f".{abi}.so" in suffixes, "compiled CPython extension suffix disagrees with SOABI")
+        return name, origin, suffixes
+
+    require(isinstance(origin, str) and origin.endswith(".py") and getattr(module, "__file__", None) == origin,
+            "cannot identify selected CPython configuration source")
+    path = Path(origin)
+    stdlib = host_directory(marker.parent.parent)
+    require(stdlib == Path(spec["stdlib"]["resolved"]).parent.parent, "ambiguous pinned standard library")
+    resolved = host_file(path)
+    require(stdlib in resolved.parents, "selected CPython configuration escapes the pinned library")
+    info = resolved.lstat()
+    disk_abi, stamp = read_configuration(path, resolved, (info.st_dev, info.st_ino), version)
+    require(disk_abi == abi, "selected CPython configuration SOABI differs from running Python")
+    return name, path, resolved, stamp
+
+
+def read_configuration(path, resolved, expected, version):
     with os.fdopen(os.open(resolved, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
         info = os.fstat(stream.fileno())
         check_host_permissions(resolved, info)
         require(expected == (info.st_dev, info.st_ino), "Python configuration replaced")
         data = stream.read(1024 * 1024 + 1)
         require(len(data) <= 1024 * 1024, "oversized Python configuration")
-        current = host_file(resolved).lstat()
-        require(os.path.samestat(info, current) and info.st_ctime_ns == current.st_ctime_ns
-                and info.st_mtime_ns == current.st_mtime_ns, "Python configuration changed")
-    return literal_abi(data, version)
+        require(host_file(path) == resolved, "Python configuration alias changed")
+        for current in (os.fstat(stream.fileno()), resolved.lstat()):
+            require(os.path.samestat(info, current) and info.st_ctime_ns == current.st_ctime_ns
+                    and info.st_mtime_ns == current.st_mtime_ns and info.st_size == current.st_size == len(data),
+                    "Python configuration changed while reading")
+    return literal_abi(data, version), (expected, info.st_ctime_ns, info.st_mtime_ns, sha256(data).digest())
 
 
 def literal_abi(data, version):
@@ -351,7 +405,7 @@ def literal_abi(data, version):
     return abi
 
 
-def verify_external(requirements, host):
+def verify_external(requirements, host, *, expected_config=None):
     def version(text):
         return tuple(map(int, text.split(".")))
 
@@ -370,7 +424,10 @@ def verify_external(requirements, host):
                 if spec["library"] is not None:
                     check_fingerprint(spec["library"])
                 if kind == "python-embed":
-                    require(embedding_abi(spec) == spec["abi"], "pinned CPython embedding ABI changed")
+                    abi, source = embedding_abi(spec, inspect_source=expected_config is not None)
+                    require(abi == spec["abi"], "pinned CPython embedding SOABI mismatch")
+                    if expected_config is not None:
+                        require(source == expected_config, "CPython configuration source changed since planning")
 
 
 def openssl_directory():

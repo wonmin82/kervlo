@@ -11,6 +11,7 @@ import re
 import selectors
 import shutil
 import signal
+import socket
 import stat
 import struct
 import subprocess
@@ -192,7 +193,7 @@ def check_workspace(path, fd, anchors, inputs):
 # Avoid preexec_fn in a process that may have a local HTTP fixture thread.
 # The new session leader acquires only its own slave terminal before exec.
 _CHILD = """
-import fcntl, os, resource, signal, sys, termios
+import fcntl, os, resource, selectors, signal, sys, termios
 if sys.argv[1] == 'tty':
     fcntl.ioctl(0, termios.TIOCSCTTY, 0)
 resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
@@ -205,9 +206,16 @@ signal.signal(signal.SIGPIPE, signal.SIG_DFL)
 signal.signal(signal.SIGXFSZ, signal.SIG_DFL)
 ready = int(sys.argv[3])
 os.set_inheritable(ready, False)
-os.write(ready, b"R")
+cwd = os.stat(".")
+if (cwd.st_dev, cwd.st_ino) != (int(sys.argv[4]), int(sys.argv[5])):
+    sys.exit(125)
+with selectors.DefaultSelector() as selector:
+    selector.register(ready, selectors.EVENT_READ)
+    os.write(ready, b"R")
+    if not selector.select(10) or os.read(ready, 1) != b"G":
+        sys.exit(125)
 try:
-    os.execv(sys.argv[4], sys.argv[4:])
+    os.execv(sys.argv[6], sys.argv[6:])
 except BaseException:
     os.write(ready, b"E")
     raise
@@ -420,9 +428,12 @@ class Runtime:
         self.fd, self.deadline, self.stop = fd, deadline, stop
         self.recheck = authorize
         self.children, self.callbacks = [], []
+        self.launch_failures = []
+        self.cleaning = False
         self.observations = []
         self.log_size = self.output = 0
         self.last = None
+        self.attempted = False
         self.next_scan = self.next_check = 0
         self.anchors, self.inputs = anchors, inputs
         self.pinned = {}
@@ -548,6 +559,12 @@ class Runtime:
         self.check_expiry = check_expiry
         self.next_check = now + min(1, budget)
 
+    def attempt(self):
+        """Mark actual resource use after the last authorization check."""
+        self.remaining()
+        self.check_expiry()
+        self.attempted = True
+
     def checkpoint(self, *, force=False):
         now = time.monotonic()
         self.remaining()
@@ -561,7 +578,8 @@ class Runtime:
         self.callbacks.append((label, callback))
 
     def close(self):
-        failures = []
+        self.cleaning = True
+        failures = self.launch_failures
         for label, cleanup in reversed(self.callbacks):
             try:
                 cleanup()
@@ -580,8 +598,13 @@ class Runtime:
         guard(not failures, "resource cleanup failed: " + ", ".join(failures))
         self.boundary()
 
-    def start(self, argv, env, cwd, *, tty=False, cleanup=False, before_spawn=None, work_tmp=False, **streams):
-        directory = Path(cwd or self.work).resolve(strict=True)
+    def start(self, argv, env, cwd, *, tty=False, cleanup=False, before_spawn=None, work_tmp=False,
+              setup=False, **streams):
+        guard(cleanup == self.cleaning, "command outside its execution or cleanup phase")
+        requested = Path(cwd or self.work)
+        directory = requested.resolve(strict=True)
+        stamp = directory.lstat()
+        guard(stat.S_ISDIR(stamp.st_mode) and stamp.st_uid == UID, "unsafe command directory")
         guard(directory.is_relative_to(self.home.parent) and Path(argv[0]).is_absolute(),
               "unconfined cwd or relative executable")
         # Descendants (including a launcher invoking Git) must never discover
@@ -601,24 +624,21 @@ class Runtime:
             self.boundary()
         else:
             self.checkpoint(force=True)
-        if before_spawn:
-            before_spawn()
-            self.remaining()
-            self.check_expiry()
         child = None
-        reader, writer = os.pipe()
         try:
-            try:
+            # Only the launcher inherits the peer. Its close-on-exec EOF is
+            # distinct from the ready byte and from explicit exec failure.
+            parent, peer = socket.socketpair()
+            with parent, peer, selectors.DefaultSelector() as selector:
+                parent.setblocking(False)
+                selector.register(parent, selectors.EVENT_READ)
                 child = subprocess.Popen([sys.executable, "-I", "-S", "-B", "-c", _CHILD,
-                                          "tty" if tty else "pipe", str(LIMITS["disk"]), str(writer), *argv],
+                                          "tty" if tty else "pipe", str(LIMITS["disk"]), str(peer.fileno()),
+                                          str(stamp.st_dev), str(stamp.st_ino), *argv],
                                          cwd=directory, env=values, start_new_session=True, umask=0o077,
-                                         pass_fds=(writer,), **streams)
+                                         pass_fds=(peer.fileno(),), **streams)
                 self.children.append(child)
-            finally:
-                os.close(writer)
-            # EOF before readiness is a setup failure. An exec error adds E.
-            with selectors.DefaultSelector() as selector:
-                selector.register(reader, selectors.EVENT_READ)
+                peer.close()
                 end = time.monotonic() + 5
                 for expected in (b"R", b""):
                     while not selector.select(.05):
@@ -626,29 +646,58 @@ class Runtime:
                         if not cleanup:
                             self.checkpoint()
                             self.check_expiry()
-                    response = os.read(reader, 1)
+                    response = parent.recv(2)
                     if expected == b"" and response == b"E":
                         raise Mismatch("test program exec failed")
                     guard(response == expected, "launcher setup or protocol failed")
+                    if expected == b"R":
+                        if before_spawn:
+                            before_spawn()
+                        if cleanup:
+                            self.boundary()
+                        else:
+                            self.checkpoint(force=True)
+                        guard(requested.resolve(strict=True) == directory and os.path.samestat(stamp, directory.lstat()),
+                              "command directory replaced")
+                        guard(time.monotonic() < end, "launcher permission timeout")
+                        if not cleanup:
+                            self.remaining()
+                            self.check_expiry()
+                            self.stop.check()
+                        # The runner's signal handler latches interruption outside
+                        # console writes. Preserve a successful handoff before polling.
+                        try:
+                            sent = parent.send(b"G")
+                        except OSError as error:
+                            raise Unsafe("launcher permission send failed") from error
+                        guard(sent == 1, "launcher permission not delivered")
+                        if not cleanup and not setup:
+                            self.attempted = True
+                        if not cleanup:
+                            self.stop.check()
+            self.record(pid=child.pid, program=Path(argv[0]).name, pty=tty, cleanup=cleanup)
+            return child
         except BaseException:
             if child is not None:
-                for stream in (child.stdout, child.stderr):
-                    if stream:
-                        stream.close()
+                self.abandon(child)
             raise
-        finally:
-            os.close(reader)
+
+    def abandon(self, child):
+        """Reap a failed launch before callbacks and retain the original error."""
         try:
-            self.record(pid=child.pid, program=Path(argv[0]).name, pty=tty, cleanup=cleanup)
-        except Exception:
-            for stream in (child.stdout, child.stderr):
-                if stream:
+            release(child)
+            self.children.remove(child)
+        except (Exception, KeyboardInterrupt) as error:
+            self.launch_failures.append(cleanup_failure("launcher", error))
+        for stream in (child.stdout, child.stderr):
+            if stream:
+                try:
                     stream.close()
-            raise
-        return child
+                except (Exception, KeyboardInterrupt) as error:
+                    self.launch_failures.append(cleanup_failure("launcher stream", error))
 
     def spawn(self, argv, *, env=None, cwd=None):
-        return self.start(argv, env, cwd, stdin=subprocess.DEVNULL,
+        return self.start(argv, env, cwd, setup=True, stdin=subprocess.DEVNULL,
                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
     @contextlib.contextmanager
@@ -656,7 +705,10 @@ class Runtime:
         child = self.start(*args, **kwargs)
         try:
             yield child
-        finally:
+        except BaseException:
+            self.abandon(child)
+            raise
+        else:
             try:
                 release(child)
                 self.children.remove(child)
@@ -671,13 +723,13 @@ class Runtime:
         data.extend(chunk)
 
     def run(self, argv, *, env=None, cwd=None, stdin=b"", codes=(0,), before_spawn=None,
-            stage="command", work_tmp=False):
-        return self._run(argv, env, cwd, stdin, codes, False, before_spawn, stage=stage, work_tmp=work_tmp)
+            stage="command", work_tmp=False, setup=False):
+        return self._run(argv, env, cwd, stdin, codes, False, before_spawn, stage=stage, work_tmp=work_tmp, setup=setup)
 
     def cleanup_run(self, argv, *, env=None, cwd=None, stdin=b"", codes=(0,)):
         return self._run(argv, env, cwd, stdin, codes, True, stage="cleanup")
 
-    def _run(self, argv, env, cwd, stdin, codes, cleanup, before_spawn=None, *, stage, work_tmp=False):
+    def _run(self, argv, env, cwd, stdin, codes, cleanup, before_spawn=None, *, stage, work_tmp=False, setup=False):
         stage_label(stage)
         if stage != "command":
             self.record(command_stage=stage)
@@ -691,6 +743,7 @@ class Runtime:
                 source.write(stdin)
                 source.seek(0)
             with self.foreground(argv, env, cwd, cleanup=cleanup, before_spawn=before_spawn, work_tmp=work_tmp,
+                                 setup=setup,
                                  stdin=source, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
                 for stream, data in ((child.stdout, out), (child.stderr, err)):
                     stack.enter_context(stream)
@@ -715,10 +768,11 @@ class Runtime:
             self.last = result
         return result
 
-    def pty(self, argv, *, env=None, cwd=None, steps=(), codes=(0,), abort=None, stages=None, step_timeout=None):
+    def pty(self, argv, *, env=None, cwd=None, steps=(), codes=(0,), abort=None, stages=None, step_timeout=None,
+            attempt_step=None):
         progress = TerminalProgress(self, steps, stages, step_timeout)
         try:
-            output = self._pty(argv, env, cwd, steps, codes, abort, progress)
+            output = self._pty(argv, env, cwd, steps, codes, abort, progress, attempt_step)
             progress.check_time()
             progress.record_step(True)
             return output
@@ -728,7 +782,7 @@ class Runtime:
                 progress.record_step(False)
             raise
 
-    def _pty(self, argv, env, cwd, steps, codes, abort, progress):
+    def _pty(self, argv, env, cwd, steps, codes, abort, progress, attempt_step):
         data = bytearray()
         pending = iter(steps)
         step = next(pending, None)
@@ -743,7 +797,7 @@ class Runtime:
                 info = os.fstat(slave)
                 self.record(terminal=os.ttyname(slave), device=info.st_dev, inode=info.st_ino)
                 fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 32, 100, 0, 0))
-                child = stack.enter_context(self.foreground(argv, env, cwd, tty=True,
+                child = stack.enter_context(self.foreground(argv, env, cwd, tty=True, setup=True,
                                                             stdin=device, stdout=device, stderr=device))
             os.set_blocking(master, False)
             if abort is not None:
@@ -752,7 +806,11 @@ class Runtime:
                         try:
                             abort_terminal(child, master, data, abort)
                         except (Exception, KeyboardInterrupt) as failure:
-                            raise Unsafe("terminal abort failed") from failure
+                            if isinstance(error, Unsafe):
+                                # Keep the integrity error primary and report cleanup separately.
+                                self.launch_failures.append("terminal abort failed")
+                            else:
+                                raise Unsafe("terminal abort failed") from failure
                 stack.push(on_abort)
             selector.register(master, selectors.EVENT_READ)
             while selector.get_map() or waiting(child):
@@ -768,7 +826,13 @@ class Runtime:
                         stage_start = search_from = checked_end
                         self.authorize()
                         progress.check_time()
-                        check(len(reply) <= 1024 and os.write(master, reply) == len(reply), "PTY input incomplete")
+                        check(len(reply) <= 1024, "oversized PTY input")
+                        self.remaining()
+                        self.check_expiry()
+                        written = os.write(master, reply)
+                        if written and step[1] is attempt_step:
+                            self.attempted = True
+                        check(written == len(reply), "PTY input incomplete")
                         progress.record_step(True)
                         step = next(pending, None)
                     else:
