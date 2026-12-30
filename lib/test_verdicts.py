@@ -223,7 +223,7 @@ def check_exclusion(run, label, row):
             f"summary.tests.{label}: unexpected exclusion")
 
 
-def confirmed_exclusions(run, rows, excluded):
+def confirmed_labels(run, rows, excluded):
     """Count unique, confirmed exclusions even if other evidence fails."""
     candidates = {}
     for row in rows:
@@ -232,7 +232,7 @@ def confirmed_exclusions(run, rows, excluded):
         label = f"{row.get('package')}/{row.get('id')}"
         if label in excluded:
             candidates[label] = None if label in candidates else row
-    count = 0
+    confirmed = set()
     for label, row in candidates.items():
         if row is None:
             continue
@@ -240,8 +240,8 @@ def confirmed_exclusions(run, rows, excluded):
             check_exclusion(run, label, row)
         except (KeyError, TypeError, ValueError):
             continue
-        count += 1
-    return count
+        confirmed.add(label)
+    return confirmed
 
 
 def terminal_results(run, plan, tests, planned, helpers, builds, receipts, local, denied):
@@ -439,6 +439,8 @@ def verify_evidence(run, report, scope):
             and report["interruption"] is None, "Runner error or interruption")
     passed, omitted = terminal_results(run, plan, tests, planned, helpers, builds, receipts, local, denied)
     if plan["schema"] == 2:
+        if "confirmed_labels" in tests:
+            require(tests["confirmed_labels"] == sorted(omitted & excluded), "Incorrect confirmed labels")
         require(integer(tests["confirmed_exclusions"], len(omitted & excluded)), "Inconsistent confirmed exclusions")
     check_audits(tests, len(packages), len((targets | helpers) & packages), planned, passed)
     require(tests["success"] is (not omitted) and integer(tests["passed"], len(passed))

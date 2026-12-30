@@ -10,7 +10,7 @@ import subprocess
 import sys
 import time
 
-from build_diagnostics import child_directory, exclusive_file, file_info, regular_file, save_file
+from build_diagnostics import redact, child_directory, exclusive_file, file_info, regular_file, save_file
 from local_report import UNBOUND, check_digest, digest, read_json, report_local
 from store import identity_hash, lookup, require
 from test_verdicts import LOCAL_ID
@@ -229,6 +229,62 @@ def publish_once(fd, private, name):
         raise OSError(ctypes.get_errno(), "exclusive publication failed")
 
 
+def present(fd, relative):
+    parts = relative.split("/")
+    if any(not re.fullmatch(r"[a-z0-9][a-z0-9_.-]*", part) for part in parts):
+        return False
+    try:
+        with contextlib.ExitStack() as handles:
+            for part in parts[:-1]:
+                fd = handles.enter_context(child_directory(fd, part, private=True))
+            with regular_file(fd, parts[-1]):
+                return True
+    except (ValueError, OSError):
+        return False
+
+
+def failures(report):
+    tests = report.get("tests", {})
+    confirmed = set(tests.get("confirmed_labels", ()))
+    for rows, role in ((report["results"], "install"), (tests.get("auxiliary_installs", {}).values(), "auxiliary"),
+                       (tests.get("cases", []), "test")):
+        for row in rows:
+            package = row["package"]
+            if row["status"] in ("PASS", "SKIPPED") and not row.get("runner_error"):
+                continue
+            target = package
+            path = "logs/" + package + ".log"
+            if role == "test":
+                target += "/" + row["id"]
+                if target in confirmed:
+                    continue
+                path = "tests/" + target + ".log"
+            elif role == "auxiliary":
+                path = "auxiliary-" + package + "/" + path
+            reason = row.get("reason") or row.get("runner_error") or row["status"] or "unresolved"
+            yield safe(redact(f"{role} {target} {reason}"))[:240], path
+
+
+def failure_lines(fd, report, phase, reason):
+    findings = list(failures(report)) if report else []
+    if phase == "reader":
+        findings.insert(0, ("reader " + safe(reason), "verify.log"))
+    if not findings:
+        findings.append((safe(f"{phase} {reason}"), "summary.txt"))
+    yield f"Affected {len(findings)}"
+    for detail, path in findings[:3]:
+        yield detail
+    for name in dict.fromkeys((findings[0][1], "summary.txt")):
+        yield ("See " if present(fd, name) else "Missing ") + safe(name)
+
+
+def columns(stream):
+    try:
+        return max(1, os.get_terminal_size(stream.fileno()).columns - 1)
+    except (OSError, ValueError, AttributeError):
+        return 79
+
+
 class Command:
     """Latch the outcome only at the successful no-replace rename."""
 
@@ -249,6 +305,7 @@ class Command:
         self.code = 1
         self.reason = None
         self.removed = False
+        self.last_stage = None
         self.terminal = all(s and s.isatty() for s in (sys.stdout, sys.stderr))
 
     def __enter__(self):
@@ -257,11 +314,19 @@ class Command:
     def track(self, path, stream):
         self.created[path] = inode(os.fstat(stream.fileno()))
 
-    def progress(self, text):
-        if self.stop.full:
-            self.warning(safe(text) + "\n")
-        elif self.terminal:
-            self.warning("\r" + safe(text)[:76].ljust(76))
+    def progress(self, text, number=None, total=None):
+        stage_name = text.split()[0]
+        if number is None and stage_name != "Policy":
+            if not self.stop.full:
+                return
+        prefix = f"{number}/{total} " if number else ""
+        line = safe(f"{prefix}{time.monotonic()-self.started:.0f}s {text}")
+        if self.terminal and not self.stop.full:
+            width = columns(sys.stderr)
+            self.warning("\r" + line[:width].ljust(width))
+        elif self.stop.full or stage_name != self.last_stage:
+            self.warning(line + "\n")
+        self.last_stage = stage_name
 
     def warn(self, message):
         self.notes.append("Warning: " + message)
@@ -288,6 +353,7 @@ class Command:
 
     def review(self):
         self.phase = "reader"
+        self.progress("Reading saved evidence", 1, 1)
         self.stop.check()
         self.compare()
         self.validate()
@@ -368,7 +434,7 @@ class Command:
             self.cleanup()
 
     def cleanup(self):
-        from dev_runs import automatic_clean
+        from dev_runs import automatic_clean, remainder
         def verify():
             self.validate()
             self.compare()
@@ -381,7 +447,7 @@ class Command:
             automatic_clean(self.pair, self.stop.check, verify)
             self.removed = True
         except (Exception, KeyboardInterrupt):
-            message = "Optional cleanup incomplete. Inspect the environment path."
+            message = "Optional cleanup incomplete. " + remainder(self.pair, "clean")
             self.warn(message)
             with contextlib.suppress(Exception, KeyboardInterrupt):
                 self.append_warning(message)
@@ -390,17 +456,20 @@ class Command:
         output = sys.stdout
         try:
             if self.terminal and not self.stop.full:
-                self.warning("\r" + " " * 76 + "\r")
+                self.warning("\r" + " " * columns(sys.stderr) + "\r")
             if output is None:
                 raise OSError("standard output unavailable")
             identifier = self.pair.logs.name
-            lines = [("Run " if output.isatty() else "RUN_ID=") + identifier]
+            interactive = output.isatty()
+            lines = ["Run " + identifier] if interactive else []
+            if not interactive:
+                print("RUN_ID=" + identifier, file=output, flush=True)
             lines.append(f"dev {self.args.action}  {stage(self.code, True)['status']}  {time.monotonic()-self.started:.1f}s")
             report = self.report or {}
             if self.code:
-                lines.append(safe(f"{self.phase}: {self.reason}"))
-                if not report:
-                    lines.append("Affected 1 run")
+                self.warning(safe(f"{self.phase}: {self.reason}") + "\n")
+                for line in failure_lines(self.fd, report, self.phase, self.reason):
+                    self.warning(line + "\n")
             if report:
                 host = report["host"]
                 lines.append(safe(f"{host['os']} {host['arch']}  Install {report['counts']['PASS']}/{report['planned']}"))
@@ -416,15 +485,6 @@ class Command:
                         lines.append(f"Initial exclusions {tests['confirmed_exclusions']}/{policy['excluded']}")
                         lines.append(f"Policy {policy['status']} {policy['passed']}/{policy['required']}")
                         lines.append(f"Full {full['status']} {full.get('passed','-')}/{full.get('required','-')}")
-                if self.code:
-                    exemptions = tests.get("policy_result", {}).get("excluded")
-                    bad = [row for row in report["results"] + tests.get("cases", [])
-                           if row["status"] not in ("PASS", "SKIPPED")
-                           and not (exemptions and row.get("first_denial", {}) and row["phase"] == "selection"
-                                    and row["first_denial"]["phase"] == "planning" and row.get("attempted") is False)]
-                    lines.append(f"Affected {len(bad) or 1}")
-                    lines.extend(safe(row["package"] + " " + row.get("id", "") + " " + str(row["status"]))
-                                 for row in bad[:3])
             if self.verify:
                 lines.append("Saved report " + stage(self.reader, self.reading)["status"])
             if visible(self.pair.logs, self.fd):
@@ -433,6 +493,10 @@ class Command:
                 lines.append("Environment REMOVED")
             elif visible(self.pair.environment, self.pair.env_fd):
                 lines.append("Environment ~/kervlo-test-runs/" + identifier)
+            if interactive:
+                width = columns(output)
+                lines = [line if i == 0 or "/" in line and not line.startswith(("Logs ", "Environment "))
+                         else line[:width] for i, line in enumerate(lines)]
             print("\n".join(lines), file=output, flush=True)
         except (Exception, KeyboardInterrupt):
             self.discard(output)

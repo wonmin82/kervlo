@@ -11,12 +11,13 @@ import stat
 import sys
 
 from build_diagnostics import CONFIG_FILES, MAX_DEPTH, child_directory, exclusive_file, regular_file
-from dev_records import inode, publish_once, record, safe, validate_result, wire, write_record
+from dev_records import (failure_lines, inode, present, publish_once, record, required_logs, safe,
+                         validate_result, wire, write_record)
 from local_report import read_json
 from removal import cleanup_plan, retained
 from store import (GENERATION, MARKER, UID, Store, directory, identity_hash, lookup, opened_directory,
                    require, same_directory)
-from test_verdicts import CASES
+from test_verdicts import CASES, LOCAL_ID, LOCAL_MIRROR_ID, full_request, registry_identity
 
 
 LOGS = "kervlo-test-logs"
@@ -151,11 +152,59 @@ def new_run(home, kind):
         yield pair
 
 
+def compatibility(run, kind):
+    if "tests" not in run:
+        return "not applicable (installation only)"
+    plan = run["tests"]
+    if not isinstance(plan, dict):
+        return "unknown test format"
+    level, version = plan.get("level"), plan.get("schema")
+    if level == "functional" and version == 1 and kind != "verify":
+        return "functional v1, local acceptance reread not applicable"
+    if level != "acceptance" or type(version) is not int or version not in (1, 2):
+        return "current reread unavailable (test format)"
+    if plan.get("policy") not in (LOCAL_ID, LOCAL_MIRROR_ID) or not full_request(run["requested_names"]):
+        return "current reread unavailable (policy or selection)"
+    stored = run.get("registry")
+    if stored is None or stored == identity_hash(CASES):
+        return "unknown (historical fixture details unavailable)"
+    if wire(stored) != wire(registry_identity()):
+        return "current reread unavailable (fixture contract changed)"
+    return "matching local acceptance contracts"
+
+
+def remainder(pair, operation):
+    try:
+        plan = read_plan(pair) if lookup(pair.recovery) else None
+        phase = plan["phase"] if plan else "before removal"
+        paths = [pair.environment]
+        if operation == "purge" and not pair.legacy:
+            paths.append(pair.logs)
+        details = []
+        for path in paths:
+            info = lookup(path)
+            scope = plan["scopes"].get(path.parent.name) if plan else None
+            if info and scope:
+                require(inode(info) == scope["root"], "replaced root")
+            details.append(f"{path} {'remaining' if info else 'absent'}")
+        return safe(f"{phase} | " + " | ".join(details) + f" | inspect before dev runs {operation} {pair.logs.name}")
+    except (KeyError, TypeError, OSError, ValueError, AttributeError):
+        return "Unverified removal state. Preserve both paths and inspect dev runs show " + pair.logs.name
+
+
+def damage(error):
+    if isinstance(error, KeyError):
+        return safe("missing " + str(error))[:100]
+    if isinstance(error, ValueError):
+        return safe(error)[:140]
+    return type(error).__name__ + " while checking required evidence"
+
+
 def show(pair, operation):
     root = pair.environment if pair.legacy else pair.logs
     fd = pair.env_fd if pair.legacy else pair.fd
     state = "INDETERMINATE"
-    retention = "present" if pair.env_fd is not None else "absent"
+    retention = "present" if pair.env_fd is not None else "unexplained absence"
     if pair.cleaned():
         retention = "REMOVED"
     kind = "legacy" if pair.legacy else pair.marker["kind"]
@@ -164,6 +213,17 @@ def show(pair, operation):
     except BlockingIOError:
         state = "RUNNING or removal in progress"
     run, summary = {}, {}
+    detail = recovery = None
+    complete = {}
+    if lookup(pair.recovery):
+        try:
+            plan = read_plan(pair)
+            recover(pair, plan, acquire=False)
+            recovery = remainder(pair, plan["operation"])
+            if not pair.cleaned():
+                retention = "partial removal" if pair.env_fd is not None else "absent during recovery"
+        except (OSError, ValueError, TypeError, KeyError, AttributeError) as error:
+            recovery = "unverified recovery record " + damage(error)
     try:
         if not pair.legacy and state == "INDETERMINATE":
             complete = record(fd, "complete.json")
@@ -175,21 +235,26 @@ def show(pair, operation):
             run = record(fd, "run.json")
             summary = record(fd, "summary.json")
             require(run["run_id"] == summary["run_id"] == root.name, "wrong run")
-            if pair.legacy:
+            if pair.legacy and state == "INDETERMINATE":
                 require(summary["status"] in ("PASS", "FAIL", "INTERRUPTED")
                         and summary["execution_fingerprint"] == run["execution_fingerprint"], "legacy mismatch")
                 state = summary["status"]
-    except (ValueError, OSError, TypeError, KeyError, AttributeError):
+    except (ValueError, OSError, TypeError, KeyError, AttributeError) as error:
+        detail = ("legacy originals" if pair.legacy else "complete.json") + " / " + damage(error)
         for value, name in ((run, "run.json"), (summary, "summary.json")):
             with contextlib.suppress(OSError, ValueError):
                 value.update(record(fd, name))
     plan = run.get("tests") or {}
     level = plan.get("level", "install") if isinstance(plan, dict) else "unknown"
     print(safe(f"{root.name} {run.get('started_at', '-')} {kind} {level} {state} environment={retention}"))
+    if recovery:
+        print("Recovery", recovery)
+    if detail:
+        print("Evidence issue", detail)
     if operation != "list":
-        print(f"Evidence {root}")
+        print(safe(f"Evidence {root}"))
         if pair.env_fd is not None:
-            print(f"Environment {pair.environment}")
+            print(safe(f"Environment {pair.environment}"))
         tests = summary.get("tests")
         print(safe(f"Raw outcome {summary.get('status', 'unavailable')}"))
         if not pair.legacy and state in ("PASS", "FAIL", "INTERRUPTED"):
@@ -198,9 +263,17 @@ def show(pair, operation):
                 print(safe(f"{complete['failed_phase']} {complete['reason']}"))
         if isinstance(tests, dict):
             print(safe(f"Policy {tests.get('policy_result')} Full {tests.get('full_acceptance')}"))
-            registry = run.get("registry")
-            print("Registry", ("unknown" if not registry else "matching" if registry == identity_hash(CASES)
-                               else "different, current reread unavailable"))
+        try:
+            print("Registry", compatibility(run, kind))
+            if summary and (summary.get("status") != "PASS" or complete.get("code")):
+                for line in failure_lines(fd, summary, complete.get("failed_phase"), complete.get("reason")):
+                    print(line)
+            if operation == "logs":
+                paths = required_logs(summary) | set(complete.get("created", {}))
+                for name in sorted(paths):
+                    print(safe(name), "present" if present(fd, name) else "missing or unsafe")
+        except (ValueError, KeyError, TypeError, AttributeError) as error:
+            print("Incomplete details", damage(error))
         files = ["run.json", "summary.json", "summary.txt", "results.jsonl", "logs"]
         if not pair.legacy:
             files.append("complete.json")
@@ -663,6 +736,7 @@ def manual(pair, args):
         require(not resume or read_plan(pair) == plan, "recovery record changed")
         apply(pair, plan, lambda: None, resume)
     except (Exception, KeyboardInterrupt):
-        print(f"Inspect remaining paths {pair.environment} and {pair.logs} before retry", file=sys.stderr)
+        if sys.stderr is not None:
+            print(remainder(pair, args.operation), file=sys.stderr)
         raise
     return 0

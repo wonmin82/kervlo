@@ -717,9 +717,9 @@ def dispatch(journal, plan, policy, installed, primary, verify, install_aux, val
         except Exception as error:
             if not journal.error:
                 journal.fail("tool preparation error: " + failure(error))
-    for case in plan.cases:
+    for ordinal, case in enumerate(plan.cases, 1):
         try:
-            stop.progress("Testing " + case[0] + "/" + case[1])
+            stop.progress(case[2]["level"] + " " + case[0] + "/" + case[1], ordinal, len(plan.cases))
             run_case(case, installed, tools, permissions, verify, validate, stop)
             permissions.pending.pop(case[:2])
         except (Exception, KeyboardInterrupt):

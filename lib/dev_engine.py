@@ -23,7 +23,7 @@ from test_verdicts import registry_identity, standard_plan
 from host_tools import SYSTEM_PATH
 from source import AUDIT_METER, audit_checkpoint
 from test_install import CHANNEL, compare_inputs, delivery, failed_counts, read_installation, receipt, snapshot
-from test_verdicts import confirmed_exclusions, install_flags, verdicts, verify_evidence, verify_plan
+from test_verdicts import confirmed_labels, install_flags, verdicts, verify_evidence, verify_plan
 from test_runner import describe, remember_failure, run_tests
 from store import (GENERATION, MARKER, cache_snapshot, directory, identity_hash, lookup, observed_entry,
                    opened_directory, require, same_directory, store_snapshot)
@@ -435,7 +435,7 @@ def attempt(command, env, cwd, run, run_fd, logs_fd, validate, storage, events, 
             stop.command.track(relative, stream)
             log = InstallLog(stream)
             result.update(command=command, log=log_path)
-            stop.progress("Installing " + result["package"])
+            stop.progress("Installing " + result["package"], *stop.ordinal)
             log.write(json_line({"package": result["package"], "version": result["version"], "command": command}))
             log.flush()
 
@@ -557,7 +557,9 @@ def report_model(initial, results, started, runner_error, signum, tests):
         try:
             scope = verify_plan(run, wire)
             excluded = scope.excluded
-            confirmed = confirmed_exclusions(run, wire["tests"]["cases"], excluded)
+            labels = confirmed_labels(run, wire["tests"]["cases"], excluded)
+            report["tests"]["confirmed_labels"] = wire["tests"]["confirmed_labels"] = sorted(labels)
+            confirmed = len(labels)
             report["tests"]["confirmed_exclusions"] = confirmed
             wire["tests"]["confirmed_exclusions"] = confirmed
             computed = verify_evidence(run, wire, scope)
@@ -805,6 +807,7 @@ def run_engine(root, home, host, args, overrides, recipes, plan, excluded, host_
                         evidence.append("results.jsonl", events, b"")
                         for result in results[:len(plan)]:
                             stop.check()
+                            stop.ordinal = (results.index(result) + 1, len(plan))
                             name = result["package"]
                             command = [sys.executable, "-E", "-s", "-S", "-B", str(root / "lib/kervlo.py"),
                                        "install", name, *flags]
@@ -921,6 +924,7 @@ def extended(root, home, host, run, run_fd, validate, storage, compare, request,
 
         command = [sys.executable, "-E", "-s", "-S", "-B", str(root / "lib/kervlo.py"), "install", name, *flags]
         env = test_environment(home, local.home)
+        stop.ordinal = (len(prepared), len(request.tests.tools))
         with exclusive_file(fd, "results.jsonl") as events:
             stop.command.track("auxiliary-" + name + "/results.jsonl", events)
             pins.append("results.jsonl", events, b"")
