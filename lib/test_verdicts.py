@@ -72,6 +72,11 @@ def check_installation(run, row, name):
             and isinstance(entry, str) and Path(entry).anchor == "/" and str(Path(entry)) == entry
             and "\0" not in entry and ".." not in Path(entry).parts and Path(entry).parts[-2:] == ("lib", "kervlo.py"),
             "Invalid recorded command paths")
+    interpreter = provenance["tools"]["python"]
+    # Compare recorded aliases lexically. The original host may be unavailable.
+    require(Path(interpreter["path"]) == Path(python), "Inconsistent installation Python path")
+    version = re.fullmatch(r"3\.([1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:(?:a|b|rc)[0-9]+)?\+?", interpreter["version"])
+    require(version is not None and int(version[1]) >= 11, "Unsupported installation Python version")
     flags = install_flags(run["options"])
     require(row["command"] == [python, "-E", "-s", "-S", "-B", entry, "install", name, *flags]
             and row["log"] == f"logs/{name}.log", "Inconsistent installation command or log")
