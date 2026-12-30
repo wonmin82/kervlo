@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 import math
 from pathlib import Path
 import re
+from typing import NamedTuple
 
 from source import https, valid_input_path
 from store import ID, VERSION, build_provenance, identity_hash, matches, require
@@ -237,7 +238,7 @@ def confirmed_exclusions(run, rows, excluded):
     return count
 
 
-def terminal_results(run, plan, tests, planned, helpers, builds, receipts, local, excluded):
+def terminal_results(run, plan, tests, planned, helpers, builds, receipts, local, denied):
     run_id = run["run_id"]
     require(isinstance(tests["cases"], list) and isinstance(tests["tools"], list)
             and isinstance(tests["auxiliary_installs"], dict)
@@ -283,7 +284,7 @@ def terminal_results(run, plan, tests, planned, helpers, builds, receipts, local
             omitted.add(label)
     require([row["package"] + "/" + row["id"] for row in tests["cases"]] == list(planned),
             "Terminal case order changed")
-    require(passed == local and omitted == excluded, "Incomplete terminal results")
+    require(passed == local and omitted == denied, "Incomplete terminal results")
     return passed, omitted
 
 
@@ -321,6 +322,13 @@ def check_planning(run, report):
         for loss in plan["denials"].values()), "Invalid planning denial fields")
 
 
+class VerifiedPlan(NamedTuple):
+    planned: dict
+    helpers: set
+    denied: set
+    excluded: set
+
+
 def verify_plan(run, report):
     plan, tests = run["tests"], report["tests"]
     version = plan["schema"]
@@ -354,7 +362,7 @@ def verify_plan(run, report):
         require(run["host"]["os"] == "Linux" and run["host"]["arch"] in ("x86_64", "arm64"),
                 "Invalid Linux profile host")
     allowed = set(CASES) - exclusions(profile)
-    excluded = exclusions(profile) if full_request(names) else set()
+    denied = labels & exclusions(profile)
     if version == 1:
         require({"planning", "entrypoint"}.isdisjoint(run) and {"planning", "entrypoint"}.isdisjoint(report),
                 "Mixed planning evidence")
@@ -369,16 +377,18 @@ def verify_plan(run, report):
             expected = {label: {scope: (target, True, plan["expires"])
                                 for scope, target in case_scopes(label).items()} for label in allowed}
             require(plan["authority_digest"] == identity_hash(expected), "Unexpected policy authority")
-        require(plan["denials"].keys() == excluded, "Unexpected planning denials")
+        require(plan["denials"].keys() == denied, "Unexpected planning denials")
     planned, helpers = planned_cases(plan, allowed if known else None, labels)
-    return planned, helpers, excluded
+    # A focused denial is valid evidence, but the case remains required.
+    excluded = denied if full_request(names) else set()
+    return VerifiedPlan(planned, helpers, denied, excluded)
 
 
 def verify_evidence(run, report, scope):
-    """Validate successful coverage without consulting the saved verdict."""
+    """Validate observed coverage without consulting the saved verdict."""
     plan, tests = run["tests"], report["tests"]
-    planned, helpers, excluded = scope
-    local = set(planned) - excluded
+    planned, helpers, denied, excluded = scope
+    local = set(planned) - denied
     packages = {row["package"] for row in run["planned_builds"]}
     targets = set(plan["targets"])
     require(targets <= packages and plan["auxiliary"] == [name for name in plan["tools"] if name not in packages],
@@ -410,9 +420,9 @@ def verify_evidence(run, report, scope):
         builds[name] = dict(build_id=build[2], version=row["version"], prefix=row["prefix"])
     require(report["runner_error"] is None and tests["runner_error"] is None and tests["runner_errors"] == []
             and report["interruption"] is None, "Runner error or interruption")
-    passed, omitted = terminal_results(run, plan, tests, planned, helpers, builds, receipts, local, excluded)
+    passed, omitted = terminal_results(run, plan, tests, planned, helpers, builds, receipts, local, denied)
     if plan["schema"] == 2:
-        require(integer(tests["confirmed_exclusions"], len(omitted)), "Inconsistent confirmed exclusions")
+        require(integer(tests["confirmed_exclusions"], len(omitted & excluded)), "Inconsistent confirmed exclusions")
     check_audits(tests, len(packages), len((targets | helpers) & packages), planned, passed)
     require(tests["success"] is (not omitted) and integer(tests["passed"], len(passed))
             and integer(tests["planned"], len(planned)), "Unexpected aggregate result")

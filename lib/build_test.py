@@ -581,21 +581,21 @@ def report_model(initial, results, started, runner_error, signum, tests):
         excluded = set()
         try:
             scope = verify_plan(run, wire)
-            excluded = scope[2]
+            excluded = scope.excluded
             confirmed = confirmed_exclusions(run, wire["tests"]["cases"], excluded)
             report["tests"]["confirmed_exclusions"] = confirmed
             wire["tests"]["confirmed_exclusions"] = confirmed
             computed = verify_evidence(run, wire, scope)
         except (ValueError, TypeError, KeyError, IndexError, AttributeError) as error:
-            if isinstance(error, ValueError):
-                report["tests"]["evidence_error"] = str(error)
+            report["tests"]["evidence_error"] = str(error) if isinstance(error, ValueError) else "Malformed test evidence"
             computed = verdicts(run, tests["passed"], excluded, False)
         report["tests"].update(computed)
         success = computed["policy_result"]["status"] == "PASS"
     else:
         success = tests.get("success")
     if not success and status == "PASS":
-        report.update(status="FAIL", reason="required test evidence incomplete")
+        unmet = "policy_result" in report["tests"] and "evidence_error" not in report["tests"]
+        report.update(status="FAIL", reason="required tests did not pass" if unmet else "required test evidence incomplete")
     return report
 
 
