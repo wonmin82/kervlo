@@ -295,10 +295,13 @@ class FailureDiagnostics:
         try:
             require(raw.isascii() and raw.isdecimal() and 3 <= int(raw) <= 1_048_576, "invalid diagnostics descriptor")
             fd = int(raw)
-            run = home.parent
+            self.run_root = home.parent
+            run = self.run_root
+            if run.name == "auxiliary-" + requested:
+                run = run.parent
+            self.environment_root = run
             require(home.name == "home" and run.parent.name == "kervlo-test-runs"
                     and re.fullmatch(r"\d{8}T\d{6}Z-[0-9a-f]{12}", run.name), "invalid diagnostics run location")
-            self.run_root = run
             self.path = run.parent.parent / "kervlo-test-logs" / run.name / "diagnostics"
             self.validate(fd)
             os.set_inheritable(fd, False)
@@ -311,7 +314,8 @@ class FailureDiagnostics:
         return self.fd is not None
 
     def validate(self, fd):
-        for path in (self.path.parent.parent, self.path.parent, self.run_root.parent, self.run_root, self.run_root / "home", self.path):
+        for path in (self.path.parent.parent, self.path.parent, self.environment_root.parent, self.environment_root,
+                     self.run_root, self.run_root / "home", self.path):
             directory(path, private=True)
         require(same_directory(self.path, fd), "inherited diagnostic directory was replaced")
 

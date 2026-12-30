@@ -1,6 +1,7 @@
 """Command completion, stored evidence checks and bounded developer output."""
 
 import contextlib
+import hashlib
 import json
 import os
 import re
@@ -9,7 +10,7 @@ import subprocess
 import sys
 import time
 
-from build_diagnostics import exclusive_file, file_info, regular_file, save_file
+from build_diagnostics import child_directory, exclusive_file, file_info, regular_file, save_file
 from local_report import digest, read_json, report_local
 from store import identity_hash, lookup, require
 from test_verdicts import LOCAL_ID
@@ -66,6 +67,14 @@ def check_log(fd, prefix, *, exact=False):
         return info
 
 
+def visible(path, fd):
+    if fd is not None:
+        with contextlib.suppress(OSError):
+            info = lookup(path)
+            return info is not None and os.path.samestat(info, os.fstat(fd))
+    return False
+
+
 def stage(code, started):
     status = ("NOT_RUN" if not started else "NO_RETURN" if code is None else
               "PASS" if code == 0 else "INTERRUPTED" if code == 130 else "FAIL")
@@ -77,6 +86,36 @@ def scope(run):
     return dict(profile=tests.get("policy"), level=tests.get("level", "install"), test_schema=tests.get("schema"),
                 scope=run.get("requested_names") or "all", plan=identity_hash(tests),
                 execution=run.get("execution_fingerprint"))
+
+
+def log_index(fd, report):
+    """Bind mandatory event and output files without rereading large raw streams."""
+    stamps = {}
+
+    def pin(parent, *parts):
+        with contextlib.ExitStack() as stack:
+            for part in parts:
+                require(part not in ("", ".", "..") and "/" not in part, "invalid log path")
+            for part in parts[:-1]:
+                parent = stack.enter_context(child_directory(parent, part, private=True))
+            with regular_file(parent, parts[-1]) as stream:
+                file_info(parent, parts[-1], stream)
+                info = os.fstat(stream.fileno())
+                stamps["/".join(parts)] = inode(info) + [info.st_ctime_ns, info.st_size]
+
+    pin(fd, "results.jsonl")
+    for result in report["results"]:
+        if result["child_started"]:
+            pin(fd, "logs", result["package"] + ".log")
+    if "tests" in report:
+        tests = report["tests"]
+        pin(fd, "tests", "events.jsonl")
+        for case in tests["cases"]:
+            pin(fd, "tests", case["package"], case["id"] + ".log")
+        for name in tests["auxiliary_installs"]:
+            pin(fd, "auxiliary-" + name, "results.jsonl")
+            pin(fd, "auxiliary-" + name, "logs", name + ".log")
+    return identity_hash(stamps)
 
 
 def validate_result(fd, marker, completion, *, exact=False):
@@ -111,10 +150,16 @@ def validate_result(fd, marker, completion, *, exact=False):
                 and step == stage(step["code"], step["status"] != "NOT_RUN"), "inconsistent stage")
     if engine["code"] is not None:
         require(len(raw) == 2 and raw["summary.json"]["status"] == engine["status"], "engine mismatch")
+        with regular_file(fd, "summary.txt") as text:
+            file_info(fd, "summary.txt", text)
+            require(dict(length=os.fstat(text.fileno()).st_size,
+                         sha256=hashlib.file_digest(text, "sha256").hexdigest()) == completion["summary_text"],
+                    "text summary changed")
     if kind == "build" or engine["code"] != 0:
         require(reader == stage(None, False), "unexpected reader")
     if code == 0:
-        require(completion["reason"] is None and "summary.txt" in os.listdir(fd), "missing command evidence")
+        require(completion["reason"] is None and log_index(fd, raw["summary.json"]) == completion["log_index"],
+                "mandatory log evidence changed")
         if kind == "verify":
             selected = completion["selection"]
             require(selected["profile"] == LOCAL_ID and selected["test_schema"] == 2
@@ -139,6 +184,7 @@ class Command:
         self.engine = self.reader = self.report = self.initial = self.prefix = None
         self.reading = False
         self.originals = {}
+        self.text_identity = None
         self.notes = ["Host and policy checked"]
         self.code = 1
         self.reason = None
@@ -194,7 +240,9 @@ class Command:
                      failed_phase=self.phase if code else None, originals=self.originals,
                      absent={name: self.reason for name in ("run.json", "summary.json") if name not in self.originals},
                      selection=scope(self.initial or {}), engine=stage(self.engine, self.engine_started),
-                     reader=stage(self.reader, self.reading), log=self.prefix)
+                     reader=stage(self.reader, self.reading), log=self.prefix, summary_text=self.text_identity)
+        if code == 0:
+            value["log_index"] = log_index(self.fd, self.report)
         if self.verify:
             value["verification"] = write_record(self.fd, "verify.json", value)
         private = ".completion-" + secrets.token_hex(12)
@@ -303,18 +351,21 @@ class Command:
                         lines.append(f"Policy {policy['status']} {policy['passed']}/{policy['required']}")
                         lines.append(f"Full {full['status']} {full.get('passed','-')}/{full.get('required','-')}")
                 if self.code:
+                    exemptions = tests.get("policy_result", {}).get("excluded")
                     bad = [row for row in report["results"] + tests.get("cases", [])
-                           if row["status"] not in ("PASS", "SKIPPED") and not (row.get("first_denial") and tests.get("policy_result", {}).get("excluded"))]
+                           if row["status"] not in ("PASS", "SKIPPED")
+                           and not (exemptions and row.get("first_denial", {}) and row["phase"] == "selection"
+                                    and row["first_denial"]["phase"] == "planning" and row.get("attempted") is False)]
                     lines.append(f"Affected {len(bad) or 1}")
                     lines.extend(safe(row["package"] + " " + row.get("id", "") + " " + str(row["status"]))
                                  for row in bad[:3])
             if self.verify:
                 lines.append("Saved report " + stage(self.reader, self.reading)["status"])
-            if lookup(self.pair.logs):
+            if visible(self.pair.logs, self.fd):
                 lines.append("Logs ~/kervlo-test-logs/" + identifier)
             if self.removed:
                 lines.append("Environment REMOVED")
-            elif lookup(self.pair.environment):
+            elif visible(self.pair.environment, self.pair.env_fd):
                 lines.append("Environment ~/kervlo-test-runs/" + identifier)
             print("\n".join(lines), file=output, flush=True)
         except (Exception, KeyboardInterrupt):

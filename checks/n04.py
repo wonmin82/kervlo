@@ -1369,6 +1369,8 @@ try:
         ...
 except ATTEMPT_ERRORS as error:
     add_runner_error(result, error)
+if result["diagnostics"]["status"] in ("failed", "unavailable", "partial"):
+    stop.command.warn("Incomplete failure diagnostics for " + result["package"])
 return result.get("runner_error")
 """, [
     ("not result['cleanup_confirmed']", "False"),
@@ -1480,8 +1482,8 @@ def install_aux(name, authorize, outcome):
     ...
     with exclusive_file(fd, "results.jsonl") as events:
         ...
-        error = attempt(command, env, Path.cwd(), path, fd, child_fd, check_auxiliary, local, events,
-                        result, item, stop, compare, None, None, pins, request, authorize,
+        error = attempt(command, env, Path.cwd(), run, fd, child_fd, check_auxiliary, local, events,
+                        result, item, stop, compare, pair.diagnostics_fd, None, pins, request, authorize,
                         audits=audits, receipt_phase="auxiliary_receipt",
                         nodes=request.nodes, fingerprint=identity_hash(request.inputs))
     if result.get("receipt_status") == "INTERRUPTED":
@@ -1506,6 +1508,7 @@ def install_aux(name, authorize, outcome):
 """, [
     ("require(not error, error)", "pass"),
     ("'auxiliary_receipt'", "'attachment'"),
+    ("pair.diagnostics_fd", "None"),
     ("validation_failure(final_report, stage, error)", "pass"),
     ("validate_all(final_report=report)", "validate_all()"),
     ("outcome['receipt'] = dict(build_id=result['build'][2], version=result['version'], prefix=result['prefix'])", "pass"),
@@ -2625,6 +2628,7 @@ for retry in (False, True):
         continue
     break
 stop.command.originals["summary.json"] = digest(files["summary.json"])
+stop.command.text_identity = digest(files["summary.txt"])
 stop.command.report = report
 if report["interruption"]:
     return 130
@@ -3205,7 +3209,7 @@ sequence("dev_records", "close_log", "exclusive_file(", "stream.write(data)", "s
          "inode(os.fstat(", "digest(data)", "check_log(")
 sequence("dev_records", "check_log", "inode(info) == prefix['inode']", "digest(stream.read(length))")
 sequence("dev_records", "validate_result", "completion['verification']", "check_log(", "record(fd, name, stamp)",
-         "engine == stage(0, True)", "reader == stage(0, True)")
+         "log_index(fd, raw['summary.json']) == completion['log_index']", "engine == stage(0, True)", "reader == stage(0, True)")
 sequence("dev_records", "cleanup", "self.compare()", "self.completion", "validate_result(", "self.stop.check()",
          "automatic_clean(", "self.removed = True", "self.append_warning(")
 sequence("dev_runs", "new_run", "outside(home)", "pair.make(pair.logs", "lock(pair.fd, True)", "pair.make(pair.environment",

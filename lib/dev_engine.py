@@ -524,6 +524,8 @@ def attempt(command, env, cwd, run, run_fd, logs_fd, validate, storage, events, 
             stop.progress(result["package"] + " " + result["status"])
     except ATTEMPT_ERRORS as error:
         add_runner_error(result, error)
+    if result["diagnostics"]["status"] in ("failed", "unavailable", "partial"):
+        stop.command.warn("Incomplete failure diagnostics for " + result["package"])
     return result.get("runner_error")
 
 
@@ -640,6 +642,7 @@ def finalize_run(run, run_fd, initial, results, started, runner_error, stop, val
             continue
         break
     stop.command.originals["summary.json"] = digest(files["summary.json"])
+    stop.command.text_identity = digest(files["summary.txt"])
     stop.command.report = report
     if report["interruption"]:
         return 130
@@ -697,6 +700,7 @@ def run_engine(root, home, host, args, overrides, recipes, plan, excluded, host_
         with new_run(home, args.action) as pair, contextlib.ExitStack() as diagnostic_dirs:
             run, run_fd, logs_fd, validate = pair.logs, pair.fd, pair.logs_fd, pair.validate
             environment = pair.environment
+            pair.diagnostics_fd = None
             command_state = Command(pair, args, stop, compare, started, discard_failed_output, report_warning)
             stop.command = command_state
             stop.progress = command_state.progress
@@ -774,6 +778,7 @@ def run_engine(root, home, host, args, overrides, recipes, plan, excluded, host_
                     except RUN_ERRORS as error:
                         diagnostic_warning = redact(str(error))[:1024]
                         host_diagnostics.update(status="failed", warnings=[diagnostic_warning])
+                    pair.diagnostics_fd = diagnostics_fd
                     if host_diagnostics["warnings"]:
                         command_state.warn("Host diagnostics incomplete")
                     with exclusive_file(run_fd, "results.jsonl") as events:
@@ -898,8 +903,8 @@ def extended(root, home, host, run, run_fd, validate, storage, compare, request,
         env = test_environment(home, local.home)
         with exclusive_file(fd, "results.jsonl") as events:
             pins.append("results.jsonl", events, b"")
-            error = attempt(command, env, Path.cwd(), path, fd, child_fd, check_auxiliary, local, events,
-                            result, item, stop, compare, None, None, pins, request, authorize,
+            error = attempt(command, env, Path.cwd(), run, fd, child_fd, check_auxiliary, local, events,
+                            result, item, stop, compare, pair.diagnostics_fd, None, pins, request, authorize,
                             audits=audits, receipt_phase="auxiliary_receipt",
                             nodes=request.nodes, fingerprint=identity_hash(request.inputs))
         if result.get("receipt_status") == "INTERRUPTED":

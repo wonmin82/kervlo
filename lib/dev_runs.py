@@ -43,6 +43,7 @@ def worker_leases(home):
 def retain_home(home):
     """Hold a shared run lock through ordinary commands, even before a store exists."""
     for root in home.parents:
+        require(root.parent.name != LOGS or not ID.fullmatch(root.name), "evidence cannot serve as an install home")
         if root.parent.name == RUNS and ID.fullmatch(root.name):
             fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
             lock(fd, False)
@@ -191,6 +192,10 @@ def show(pair, operation):
             print(f"Environment {pair.environment}")
         tests = summary.get("tests")
         print(safe(f"Raw outcome {summary.get('status', 'unavailable')}"))
+        if not pair.legacy and state in ("PASS", "FAIL", "INTERRUPTED"):
+            print(safe(f"Engine {complete['engine']} Reader {complete['reader']} Exit {complete['code']}"))
+            if complete["reason"]:
+                print(safe(f"{complete['failed_phase']} {complete['reason']}"))
         if isinstance(tests, dict):
             print(safe(f"Policy {tests.get('policy_result')} Full {tests.get('full_acceptance')}"))
             registry = run.get("registry")
@@ -309,7 +314,8 @@ def check_scope(pair, fd, entries, logs):
     tests = summary.get("tests", {})
     auxiliary = tests.get("auxiliary_installs", {})
     for row in [*summary["results"], *auxiliary.values()]:
-        require(not row["child_started"] or row.get("cleanup_confirmed") is True, "worker cleanup unconfirmed")
+        require(type(row["child_started"]) is bool and (not row["child_started"] or row.get("cleanup_confirmed") is True),
+                "worker cleanup unconfirmed")
     require(all(row.get("cleanup") is True for row in tests.get("cases", [])), "case cleanup unconfirmed")
     for name in auxiliary:
         require(re.fullmatch("[a-z][a-z0-9-]*", name), "invalid auxiliary name")
@@ -319,6 +325,14 @@ def check_scope(pair, fd, entries, logs):
         if name in entries:
             require(entries[name][2] == stat.S_IFDIR, "unexpected run entry type")
     if not logs:
+        for row in summary["results"]:
+            if row.get("prefix"):
+                package, version, build_id = row["build"]
+                require(package == row["package"] and version == row["version"]
+                        and re.fullmatch("[a-z][a-z0-9-]*", package) and "/" not in version
+                        and re.fullmatch("[a-f0-9]{64}", build_id)
+                        and row["prefix"] == str(root / "home/.local/kervlo/packages" / package / (version + "-" + build_id)),
+                        "wrong installation location")
         if pair.legacy:
             require(any(row.get("prefix") and Path(row["prefix"]).is_relative_to(root / "home/.local/kervlo/packages")
                         for row in summary["results"]), "insufficient legacy provenance")
@@ -340,7 +354,7 @@ def check_scope(pair, fd, entries, logs):
         for name in auxiliary:
             paths.update("auxiliary-" + name + "/" + p for p in ("logs", "logs/" + name + ".log", "results.jsonl"))
         paths.add("diagnostics/host.json")
-        for row in summary["results"]:
+        for row in [*summary["results"], *auxiliary.values()]:
             base = "diagnostics/" + row["package"]
             paths.update((base, base + "/metadata.json"))
             for relative in row.get("diagnostics", {}).get("collected_files", []):
@@ -405,8 +419,7 @@ def removal_plan(pair, operation):
             continue
         entries = inventory(fd, logs=logs)
         check_scope(pair, fd, entries, logs)
-        if not logs or operation == "purge":
-            scopes[path.parent.name] = dict(root=inode(os.fstat(fd)), entries=entries)
+        scopes[path.parent.name] = dict(root=inode(os.fstat(fd)), entries=entries)
     return dict(schema=1, operation=operation, run_id=pair.logs.name, marker=pair.marker,
                 legacy=pair.legacy, scopes=scopes, phase="environment")
 
@@ -434,7 +447,7 @@ def persist(pair, plan):
     require(read_plan(pair) == plan, "recovery record changed")
 
 
-def recheck(pair, plan):
+def recheck(pair, plan, *, partial=True):
     require(plan["schema"] == 1 and plan["phase"] in ("environment", "logs")
             and plan["operation"] in ("clean", "purge"), "invalid removal phase")
     require(plan["run_id"] == pair.logs.name and plan["marker"] == pair.marker and plan["legacy"] == pair.legacy,
@@ -449,16 +462,17 @@ def recheck(pair, plan):
         elif path.parent.name in plan["scopes"]:
             scope = plan["scopes"][path.parent.name]
             current = inventory(fd, logs=path == pair.logs)
+            require(partial or current == scope["entries"], "removal scope changed")
             require(inode(os.fstat(fd)) == scope["root"] and all(scope["entries"].get(k) == v
                     for k, v in current.items()), "unverified removal remainder")
 
 
 def apply(pair, plan, checkpoint, resume=False, verify=None):
-    recheck(pair, plan)
+    recheck(pair, plan, partial=resume)
     checkpoint()
     if not resume:
         persist(pair, plan)
-    recheck(pair, plan)
+    recheck(pair, plan, partial=resume)
     parent = pair.parents[pair.environment.parent]
     for path, fd in ((pair.environment, pair.env_fd), (pair.logs, pair.fd)):
         if path == pair.logs:
