@@ -1,4 +1,4 @@
-"""Retain bounded, private build-test failure evidence before scratch cleanup."""
+"""Retain bounded, private dev build failure evidence before scratch cleanup."""
 
 import contextlib
 import json
@@ -19,7 +19,7 @@ from host_tools import SYSTEM_PATH, host_file
 from store import UID, CommonError, StoreBoundary, directory, opened_directory, opened_scratch, require, same_directory
 
 
-FD_KEY = "KERVLO_BUILD_TEST_DIAGNOSTICS_FD"
+FD_KEY = "KERVLO_DEV_DIAGNOSTICS_FD"
 ERRORS = (OSError, ValueError, RuntimeError, subprocess.SubprocessError, tarfile.TarError)
 MAX_FILES = 64
 MAX_FILE = 2 * 1024 * 1024
@@ -289,7 +289,7 @@ class FailureDiagnostics:
         self.captured = False
         self.fd = None
         self.warnings = []
-        raw = os.environ.get(FD_KEY) if install else None
+        raw = os.environ.pop(FD_KEY, None) if install else None
         if raw is None:
             return
         try:
@@ -298,7 +298,8 @@ class FailureDiagnostics:
             run = home.parent
             require(home.name == "home" and run.parent.name == "kervlo-test-runs"
                     and re.fullmatch(r"\d{8}T\d{6}Z-[0-9a-f]{12}", run.name), "invalid diagnostics run location")
-            self.path = run / "diagnostics"
+            self.run_root = run
+            self.path = run.parent.parent / "kervlo-test-logs" / run.name / "diagnostics"
             self.validate(fd)
             os.set_inheritable(fd, False)
             self.fd = fd
@@ -310,7 +311,7 @@ class FailureDiagnostics:
         return self.fd is not None
 
     def validate(self, fd):
-        for path in (self.path.parent.parent, self.path.parent, self.path.parent / "home", self.path):
+        for path in (self.path.parent.parent, self.path.parent, self.run_root.parent, self.run_root, self.run_root / "home", self.path):
             directory(path, private=True)
         require(same_directory(self.path, fd), "inherited diagnostic directory was replaced")
 
@@ -369,10 +370,10 @@ class FailureDiagnostics:
             return
         try:
             # Walk from the private run, including the staging or installed prefix, without following links.
-            parts = (image / relative).relative_to(self.path.parent).parts
+            parts = (image / relative).relative_to(self.run_root).parts
             require(len(parts) <= 64, "audit diagnostic file path exceeds depth limit")
-            with opened_directory(self.path.parent) as run_fd:
-                require(os.path.samestat(os.stat("diagnostics", follow_symlinks=False, dir_fd=run_fd),
+            with opened_directory(self.run_root) as run_fd, opened_directory(self.path.parent) as evidence_fd:
+                require(os.path.samestat(os.stat("diagnostics", follow_symlinks=False, dir_fd=evidence_fd),
                                          os.fstat(self.fd)), "audit diagnostics run changed")
                 with descended(run_fd, parts[:-1]) as parent_fd, regular_file(parent_fd, parts[-1]) as stream:
                     binary_fd = stream.fileno()

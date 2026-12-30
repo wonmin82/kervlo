@@ -1,6 +1,6 @@
 """Kervlo command dispatch and build planning."""
 
-# Both the shell launcher and build-test children arrive here with -E -s -S -B.
+# Both the shell launcher and dev build children arrive here with -E -s -S -B.
 import sys
 
 if sys.version_info[0] != 3 or sys.version_info[:2] < (3, 11):
@@ -31,9 +31,11 @@ from engine import LLVM_STAGES, BuildContext, BuildIdentity, Paths, freeze, prov
 from audit import (LLVM_TARGET_READELF, READELF_REQUIRED, Audit, VerifiedBuild, audit_policy, check_readelf, output,
                    interpreter_warnings, readelf_common, readelf_missing, readelf_tool)
 from build_diagnostics import ERRORS as DIAGNOSTIC_ERRORS, UNCHANGED, FailureDiagnostics, redact
-from build_test import Interruption, discard_failed_output, run_build_test
+from dev_runs import history, retain_home, run_id, worker_leases
+from dev_engine import Interruption, discard_failed_output, run_engine
 from test_install import child_channel, prepare
 from test_runner import Policy
+from test_verdicts import LOCAL_ID
 from gcc_tools import check_gcc_inputs, gcc_development
 from host_tools import (SYSTEM_PATH, capture_runtime, check_fingerprint, checked_tool_digest, embedding_abi, fingerprint,
                         host_directory, host_file,
@@ -150,7 +152,7 @@ def toolchain(host, *, fingerprint=True, timeout=None, env=None):
             "python": [sys.executable, platform.python_version()]}
 
 
-def build_test_host(host, overrides, plan, environment, checkpoint, resources_by_name):
+def developer_host(host, overrides, plan, environment, checkpoint, resources_by_name):
     details = {**host, "kernel_version": platform.release(), "python": [sys.executable, platform.python_version()],
                "os_version": None, "toolchain": None, "linker_version": None, "native_job_settings": None,
                "warnings": []}
@@ -548,7 +550,8 @@ def spawn(command, environment, work, store, progress):
         if deferred:
             raise KeyboardInterrupt
         require(signal.getsignal(signal.SIGCHLD) == signal.SIG_DFL, "cannot pin worker leader")
-        child = subprocess.Popen(command, env=environment, cwd=work, start_new_session=True)
+        child = subprocess.Popen(command, env=environment, cwd=work, start_new_session=True,
+                                 pass_fds=worker_leases(store.home))
         exited = False
         try:
             if hasattr(os, "waitid") and hasattr(os, "WNOWAIT"):
@@ -1724,7 +1727,6 @@ def arguments():
     metavars = {"activate": "NAME:BUILD-ID", "remove": "TARGET", "verify": "SELECTOR"}
     for command, help_text in {
         "list": "list recipe, installed and active versions",
-        "build-test": "run sequential installs in a fresh test HOME and retain results",
         "doctor": "inspect build and runtime prerequisites for the catalog or the named packages",
         "check": "read upstream release metadata without changing Kervlo state",
         "install": "build or reuse reviewed pins in one plan, then activate the requested public packages once",
@@ -1756,12 +1758,6 @@ def arguments():
             child.add_argument("targets", metavar=metavars.get(command, "NAME"), nargs="*")
             child.epilog = ("NAME selects a package. NAME:BUILD-ID selects an exact installed build by its full "
                             "lowercase 64-character ID from list. NAME@VERSION is reserved and unsupported.")
-        if command == "build-test":
-            child.add_argument("names", metavar="NAME", nargs="*")
-            child.add_argument("--all", action="store_true", help="include all enabled packages, including private ones")
-            levels = child.add_mutually_exclusive_group()
-            levels.add_argument("--functional", dest="level", action="store_const", const="functional")
-            levels.add_argument("--acceptance", dest="level", action="store_const", const="acceptance")
         if command in ALL_COMMANDS:
             child.add_argument("--all", action="store_true", help={
                 "install": "select every enabled recipe with public exports and the dependencies it requires",
@@ -1770,10 +1766,10 @@ def arguments():
                 "remove": "with NAME, remove every build of each package; alone, reset all installations",
                 "verify": "verify every installed build",
             }[command])
-        if command in ("install", "upgrade", "verify", "activate", "rollback", "deactivate", "build-test"):
+        if command in ("install", "upgrade", "verify", "activate", "rollback", "deactivate"):
             child.add_argument("--diagnostics", action="store_true",
                                help="scan native binaries for advisory path references")
-        if command in ("install", "upgrade", "doctor", "build-test"):
+        if command in ("install", "upgrade", "doctor"):
             child.add_argument("-j", "--jobs", metavar="N", type=job_count,
                                help="override general compile jobs or LLVM's total stage job limit")
             child.add_argument("--link-jobs", metavar="N", type=job_count,
@@ -1786,23 +1782,50 @@ def arguments():
             child.add_argument("--dry-run", action="store_true", help="print the read-only removal plan and stop")
             child.add_argument("-y", "--yes", action="store_true",
                                help="skip the confirmation of a removal of several builds or a reset")
-    # Preserve argparse abbreviations for the pre-existing resource and diagnostic options.
-    if sys.argv[1:2] == ["build-test"]:
-        for argument in sys.argv[2:]:
-            if argument == "--":
-                break
-            option = argument.partition("=")[0]
-            if option.startswith("--") and any(new.startswith(option) and new != option
-                                                for new in ("--all", "--functional", "--acceptance")):
-                children["build-test"].error("spell out --all, --functional and --acceptance")
+    parser.epilog += "\n\nDeveloper tools\n  dev  isolated builds, verification and history"
+    parser.formatter_class = argparse.RawDescriptionHelpFormatter
+    dev = commands.add_parser("dev", allow_abbrev=False, description="Developer tools")
+    actions = dev.add_subparsers(dest="action")
+    build = actions.add_parser("build", allow_abbrev=False, help="install all enabled public and private packages by default",
+                               usage="%(prog)s [NAME ... | --all] (default: all enabled public and private)\n"
+                                     "       %(prog)s [NAME ... | --all] [--functional | --acceptance] [options]")
+    build.add_argument("names", metavar="NAME", nargs="*")
+    build.add_argument("--all", action="store_true")
+    levels = build.add_mutually_exclusive_group()
+    for level in ("functional", "acceptance"):
+        levels.add_argument("--" + level, dest="level", action="store_const", const=level)
+    verify = actions.add_parser("verify", allow_abbrev=False, help="verify the full standard local Linux plan")
+    verify.set_defaults(level="acceptance", names=[])
+    verify.add_argument("--progress", choices=["full"])
+    verify.add_argument("--clean-on-success", action="store_true")
+    for execution in (build, verify):
+        execution.add_argument("-j", "--jobs", metavar="N", type=job_count)
+        execution.add_argument("--link-jobs", metavar="N", type=job_count)
+        execution.add_argument("--diagnostics", action="store_true", help="add advisory binary path scans")
+    runs = actions.add_parser("runs", allow_abbrev=False, help="inspect or remove a retained run")
+    operations = runs.add_subparsers(dest="operation")
+    for operation in ("list", "show", "logs", "clean", "purge"):
+        sub = operations.add_parser(operation, allow_abbrev=False)
+        if operation != "list":
+            sub.add_argument("id", type=run_id)
+        if operation in ("clean", "purge"):
+            sub.add_argument("--dry-run", action="store_true")
+            sub.add_argument("-y", "--yes", action="store_true")
     args = parser.parse_args()
-    if args.command == "build-test" and args.all and args.names:
-        children["build-test"].error("--all cannot be combined with names")
+    if args.command == "dev":
+        if not args.action or (args.action == "runs" and not args.operation):
+            (runs if args.action else dev).print_help()
+            parser.exit()
+        if args.action == "runs":
+            return args
+        children["dev"] = build
+        if args.action == "build" and args.all and args.names:
+            build.error("--all cannot be combined with names")
     if args.command in TARGET_COMMANDS:
         validate_targets(children[args.command], args)
     if args.command == "recipe" and bool(args.names) == args.all:
         validate.error("specify names or --all")
-    if args.command in ("recipe", "plan", "build-test"):
+    if args.command in ("recipe", "plan", "dev"):
         seen = set()
         for name in args.names:
             if not matches(NAME, name):
@@ -1814,10 +1837,12 @@ def arguments():
 
 
 def main(stop):
-    require(os.geteuid() != 0 and os.geteuid() == os.getuid(), "run as an ordinary user")
     args = arguments()
+    require(os.geteuid() != 0 and os.geteuid() == os.getuid(), "run as an ordinary user")
     command = args.command
-    policy = Policy.load() if command == "build-test" and args.level else None
+    if command == "dev" and args.action == "runs":
+        return history(mode_safe_home(), args)
+    policy = Policy.load() if command == "dev" and args.level else None
     if command in ("recipe", "plan"):
         write_stdout(offline(ROOT, args).encode("utf-8"))
         return 0
@@ -1826,27 +1851,35 @@ def main(stop):
         write_stdout(shellenv(mode_safe_home()).encode("ascii"))
         return 0
     host = host_platform()
-    overrides = job_overrides(args) if command in ("install", "upgrade", "doctor", "build-test") else None
+    overrides = job_overrides(args) if command in ("install", "upgrade", "doctor", "dev") else None
     if command == "doctor":
         return doctor(host, [name for name, _ in args.targets], overrides)
     if command == "check":
         return check_updates(catalog(host))
     home = mode_safe_home()
-    if command not in ("build-test", "install-cli"):
+    if command != "dev":
+        retain_home(home)
+    if command not in ("dev", "install-cli"):
         args.store_snapshot = store_snapshot(home / ".local", allow_empty=command == "install")
-    if command == "build-test":
+    if command == "dev":
+        if args.action == "verify":
+            require(host["os"] == "Linux" and policy.identifier == LOCAL_ID,
+                    "verify requires Linux and the standard local policy")
+            with open(os.devnull, "w") as sink, contextlib.redirect_stdout(sink), contextlib.redirect_stderr(sink):
+                require(doctor(host, [], overrides) == 0, "host preflight failed, inspect kervlo doctor")
+
         if policy is not None:
             plan, excluded, request = prepare(ROOT, host, args, policy, llvm_extra_target(host), verify_builds)
-            return run_build_test(ROOT, home, host, args, overrides, None, plan, excluded,
-                                  lambda env, checkpoint: build_test_host(host, overrides, plan, env, checkpoint,
+            return run_engine(ROOT, home, host, args, overrides, None, plan, excluded,
+                                  lambda env, checkpoint: developer_host(host, overrides, plan, env, checkpoint,
                                                                           request.resources), stop=stop, request=request)
         recipes = catalog(host, args.names, llvm_extra_target(host))
         excluded = {name: item for name, item in recipes.items() if "disabled" in item} if not args.names else {}
         targets = args.names or [name for name in recipes if name not in excluded]
         plan = dependency_order(targets, recipes.get)
-        require(plan, "build-test has no executable targets")
-        return run_build_test(ROOT, home, host, args, overrides, recipes, plan, excluded,
-                              lambda env, checkpoint: build_test_host(host, overrides, plan, env, checkpoint,
+        require(plan, "dev build has no executable targets")
+        return run_engine(ROOT, home, host, args, overrides, recipes, plan, excluded,
+                              lambda env, checkpoint: developer_host(host, overrides, plan, env, checkpoint,
                                   {name: recipes.plans[name].policy for name in plan}), stop=stop)
     if command == "install-cli":
         install_cli(home)
@@ -1894,7 +1927,7 @@ def install_packages(args, home, host, overrides):
             roots = public_roots(recipes)
         else:
             available(recipes, roots)
-    # Build-test evidence belongs to one explicitly named install. Other requests keep console reports only.
+    # Developer build evidence belongs to one explicitly named install. Other requests keep console reports only.
     single = not args.all and len(roots) == 1
     failure = FailureDiagnostics(home, roots[0] if single else None, recipes[roots[0]]["version"] if single else None,
                                  install=command == "install" and single)

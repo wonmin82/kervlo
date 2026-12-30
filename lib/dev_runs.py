@@ -1,0 +1,528 @@
+"""Private developer run directories, history and scoped removal."""
+
+import contextlib
+import datetime
+import fcntl
+import os
+from pathlib import Path
+import re
+import secrets
+import stat
+import sys
+
+from build_diagnostics import child_directory, exclusive_file, regular_file
+from dev_records import inode, record, safe, validate_result, wire, write_record
+from local_report import read_json
+from removal import cleanup_plan, retained
+from store import (GENERATION, MARKER, UID, Store, directory, identity_hash, lookup, opened_directory,
+                   require, same_directory)
+from test_verdicts import CASES
+
+
+LOGS = "kervlo-test-logs"
+RUNS = "kervlo-test-runs"
+ROLE = ".kervlo-run.json"
+ID = re.compile(r"[0-9]{8}T[0-9]{6}Z-[0-9a-f]{12}")
+
+
+def run_id(value):
+    require(ID.fullmatch(value), "expected a complete run ID")
+    datetime.datetime.strptime(value[:16], "%Y%m%dT%H%M%SZ")
+    return value
+
+
+def lock(fd, exclusive):
+    fcntl.flock(fd, (fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH) | fcntl.LOCK_NB)
+
+
+def worker_leases(home):
+    """Let a surviving build worker keep the ordinary CLI's run lease."""
+    return (retain_home.fd,) if getattr(retain_home, "home", None) == home else ()
+
+
+def retain_home(home):
+    """Hold a shared run lock through ordinary commands, even before a store exists."""
+    for root in home.parents:
+        if root.parent.name == RUNS and ID.fullmatch(root.name):
+            fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            lock(fd, False)
+            require(same_directory(root, fd) and home.resolve(strict=True) == home
+                    and not lookup(root.parent / ("." + root.name + ".removal")), "run under removal")
+            directory(root, private=True)
+            retain_home.home, retain_home.fd = home, fd  # One command per process.
+            return
+
+
+def outside(home):
+    require(not {LOGS, RUNS}.intersection(home.parts), "HOME inside managed test data")
+
+
+class Pair:
+    def __init__(self, home, identifier, stack, create=False):
+        self.home = home
+        self.logs = home / LOGS / identifier
+        self.environment = home / RUNS / identifier
+        self.stack = stack
+        self.anchors = {}
+        self.home_fd = self.hold(home, None)
+        self.parents = {}
+        for path in (self.logs.parent, self.environment.parent):
+            if create:
+                try:
+                    os.mkdir(path.name, 0o700, dir_fd=self.home_fd)
+                except FileExistsError:
+                    pass
+            if lookup(path):
+                self.parents[path] = self.hold(path, self.home_fd)
+        self.recovery = self.environment.parent / ("." + identifier + ".removal")
+        self.fd = self.env_fd = None
+        self.marker = None
+        self.seals = {}
+        self.legacy = False
+
+    def hold(self, path, parent):
+        info = directory(path, private=parent is not None)
+        fd = self.stack.enter_context(opened_directory(path, parent_fd=parent, expected=info))
+        self.anchors[path] = fd
+        return fd
+
+    def make(self, path, parent):
+        os.mkdir(path.name, 0o700, dir_fd=parent)
+        return self.hold(path, parent)
+
+    def validate(self):
+        for path, fd in self.anchors.items():
+            directory(path, private=path != self.home)
+            require(same_directory(path, fd), "run path replaced")
+        if self.marker:
+            for fd, role in ((self.fd, "logs"), (self.env_fd, "environment")):
+                if fd is not None:
+                    stamp = os.stat(ROLE, dir_fd=fd, follow_symlinks=False)
+                    seal = inode(stamp) + [stamp.st_ctime_ns]
+                    require(self.seals.setdefault(role, seal) == seal, "role marker replaced")
+                    require(record(fd, ROLE) == dict(self.marker, role=role)
+                            and inode(os.fstat(fd)) == self.marker[role], "run identity changed")
+
+    def inspect(self):
+        if lookup(self.logs):
+            self.fd = self.hold(self.logs, self.parents[self.logs.parent])
+            self.marker = record(self.fd, ROLE)
+            require(self.marker["role"] == "logs" and self.marker["schema"] == 1
+                    and self.marker["run_id"] == self.logs.name and self.marker["kind"] in ("build", "verify")
+                    and re.fullmatch("[0-9a-f]{32}", self.marker["generation"]), "invalid log marker")
+        if lookup(self.environment):
+            self.env_fd = self.hold(self.environment, self.parents[self.environment.parent])
+        if self.fd is None:
+            require(self.env_fd is not None and not lookup(self.environment / ROLE), "no verified run")
+            run = record(self.env_fd, "run.json")
+            require(run["run_id"] == self.logs.name and "generation" not in run and "kind" not in run
+                    and run["schema"] == 1 and run["planned_builds"], "ambiguous legacy run")
+            self.legacy = True
+        self.validate()
+
+    def cleaned(self):
+        if self.legacy or not lookup(self.logs / "clean.json"):
+            return False
+        require(self.env_fd is None and record(self.fd, "clean.json") == dict(self.marker, removed=True),
+                "contradictory removal record")
+        return True
+
+
+@contextlib.contextmanager
+def new_run(home, kind):
+    outside(home)
+    identifier = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ-") + secrets.token_hex(6)
+    with contextlib.ExitStack() as stack:
+        pair = Pair(home, identifier, stack, True)
+        require(not any(lookup(p) for p in (pair.recovery, pair.environment, pair.logs)), "run collision")
+        pair.fd = pair.make(pair.logs, pair.parents[pair.logs.parent])
+        lock(pair.fd, True)
+        pair.env_fd = pair.make(pair.environment, pair.parents[pair.environment.parent])
+        lock(pair.env_fd, False)
+        pair.generation = secrets.token_hex(16)
+        pair.marker = dict(schema=1, kind=kind, generation=pair.generation, run_id=identifier, role="logs",
+                           environment=inode(os.fstat(pair.env_fd)), logs=inode(os.fstat(pair.fd)))
+        write_record(pair.fd, ROLE, pair.marker)
+        write_record(pair.env_fd, ROLE, dict(pair.marker, role="environment"))
+        pair.make(pair.environment / "home", pair.env_fd)
+        pair.logs_fd = pair.make(pair.logs / "logs", pair.fd)
+        pair.validate()
+        yield pair
+
+
+def show(pair, operation):
+    root = pair.environment if pair.legacy else pair.logs
+    fd = pair.env_fd if pair.legacy else pair.fd
+    state = "INDETERMINATE"
+    retention = "present" if pair.env_fd is not None else "absent"
+    if pair.cleaned():
+        retention = "REMOVED"
+    kind = "legacy" if pair.legacy else pair.marker["kind"]
+    try:
+        lock(fd, False)
+    except BlockingIOError:
+        state = "RUNNING or removal in progress"
+    run, summary = {}, {}
+    try:
+        if not pair.legacy and state == "INDETERMINATE":
+            complete = record(fd, "complete.json")
+            originals = validate_result(fd, pair.marker, complete)
+            run = originals.get("run.json", {})
+            summary = originals.get("summary.json", {})
+            state = complete["status"]
+        else:
+            run = record(fd, "run.json")
+            summary = record(fd, "summary.json")
+            require(run["run_id"] == summary["run_id"] == root.name, "wrong run")
+            if pair.legacy:
+                require(summary["status"] in ("PASS", "FAIL", "INTERRUPTED")
+                        and summary["execution_fingerprint"] == run["execution_fingerprint"], "legacy mismatch")
+                state = summary["status"]
+    except (ValueError, OSError, TypeError, KeyError, AttributeError):
+        for value, name in ((run, "run.json"), (summary, "summary.json")):
+            with contextlib.suppress(OSError, ValueError):
+                value.update(record(fd, name))
+    plan = run.get("tests") or {}
+    level = plan.get("level", "install") if isinstance(plan, dict) else "unknown"
+    print(safe(f"{root.name} {run.get('started_at', '-')} {kind} {level} {state} environment={retention}"))
+    if operation != "list":
+        print(f"Evidence {root}")
+        if pair.env_fd is not None:
+            print(f"Environment {pair.environment}")
+        tests = summary.get("tests")
+        print(safe(f"Raw outcome {summary.get('status', 'unavailable')}"))
+        if isinstance(tests, dict):
+            print(safe(f"Policy {tests.get('policy_result')} Full {tests.get('full_acceptance')}"))
+            registry = run.get("registry")
+            print("Registry", ("unknown" if not registry else "matching" if registry == identity_hash(CASES)
+                               else "different, current reread unavailable"))
+        files = ["run.json", "summary.json", "summary.txt", "results.jsonl", "logs"]
+        if not pair.legacy:
+            files.append("complete.json")
+        if kind == "verify":
+            files.extend(("verify.log", "verify.json"))
+        for name in files:
+            print(name, "present" if lookup(root / name) else "missing")
+
+
+def history(home, args):
+    if args.operation == "list":
+        ids = set()
+        for root in (home / LOGS, home / RUNS):
+            if lookup(root):
+                with opened_directory(root, expected=directory(root, private=True)) as fd:
+                    ids.update(run_id(name) for name in os.listdir(fd) if ID.fullmatch(name))
+    else:
+        ids = {args.id}
+    for identifier in sorted(ids, reverse=True):
+        with contextlib.ExitStack() as stack:
+            pair = Pair(home, identifier, stack)
+            if args.operation in ("clean", "purge"):
+                outside(home)
+                try:
+                    return manual(pair, args)
+                except (KeyError, TypeError, AttributeError, EOFError) as error:
+                    raise ValueError("invalid removal evidence or missing approval") from error
+            try:
+                pair.inspect()
+                show(pair, args.operation)
+            except (KeyError, TypeError, AttributeError) as error:
+                raise ValueError("invalid history identity") from error
+    return 0
+
+
+def check_store(home, stack):
+    """Reject unrecognized store data before preparing any removal journal."""
+    directory(home, private=True)
+    require(set(os.listdir(home)) <= {".local", ".cache"}, "unmanaged home data")
+    for name in os.listdir(home):
+        directory(home / name)
+        require(set(os.listdir(home / name)) <= {"kervlo"}, "unmanaged home entry")
+    store = Store(home, cache=True)
+    if not stack.enter_context(store.locked(True)):
+        require(not lookup(store.cache), "unlocked cache")
+        return
+    require(set(os.listdir(store.root)) <= {MARKER, GENERATION, "active", "packages", "profiles", "state"}
+            and set(os.listdir(store.state)) == {"lock", "staging"}, "unknown store content")
+    store.active()
+    retained(store)
+    for build, _ in store.builds():
+        store.record(build, verify=True)
+    _, preserved = cleanup_plan(store)
+    require(not preserved, "unmanaged cache data")
+
+
+def signature(info):
+    fields = inode(info) + [stat.S_IFMT(info.st_mode)]
+    if not stat.S_ISDIR(info.st_mode):
+        fields.extend([info.st_ctime_ns, info.st_size])
+    return fields
+
+
+def inventory(fd, *, logs=False):
+    """Pin every removable entry. Never descend through a link or across a device."""
+    device = os.fstat(fd).st_dev
+    entries = {}
+
+    def visit(parent, prefix):
+        for name in sorted(os.listdir(parent)):
+            path = prefix + name
+            info = os.stat(name, dir_fd=parent, follow_symlinks=False)
+            mode = info.st_mode
+            require(info.st_uid == UID and info.st_dev == device, "foreign removal entry")
+            if stat.S_ISDIR(mode):
+                require(not mode & 0o7022, "unsafe directory")
+                with child_directory(parent, name) as child:
+                    require(os.path.samestat(info, os.fstat(child)), "replaced directory")
+                    visit(child, path + "/")
+            elif stat.S_ISLNK(mode):
+                require(not logs and "/.local/kervlo/" in path, "unexpected link")
+            else:
+                require(stat.S_ISREG(mode) and info.st_nlink == 1 and not mode & 0o7022, "unsafe file")
+            entries[path] = signature(info)
+    visit(fd, "")
+    return entries
+
+
+def check_scope(pair, fd, entries, logs):
+    files = {ROLE, "run.json", "summary.json", "summary.txt", "results.jsonl", "logs", "tests", "diagnostics",
+             "verify.log", "verify.json", "complete.json", "clean.json"}
+    if pair.legacy:
+        files -= {ROLE, "verify.log", "verify.json", "complete.json", "clean.json"}
+    root = pair.logs if logs else pair.environment
+    allowed = files if logs or pair.legacy else {ROLE, "tests", "home"}
+    if pair.legacy:
+        allowed.add("home")
+    run = record(fd if pair.legacy else pair.fd, "run.json")
+    summary = record(fd if pair.legacy else pair.fd, "summary.json")
+    require(run["run_id"] == summary["run_id"] == root.name and summary["status"] in ("PASS", "FAIL", "INTERRUPTED")
+            and run["execution_fingerprint"] == summary["execution_fingerprint"], "unproven run ownership")
+    if pair.legacy:
+        require("generation" not in summary and "kind" not in summary and run["started_at"] == summary["started_at"]
+                and run["planned_builds"] == summary["planned_builds"] and run["source_fingerprint"] == summary["source_fingerprint"]
+                and [item["package"] for item in run["planned_builds"]] ==
+                [item["package"] for item in summary["results"] if item["status"] != "SKIPPED"],
+                "inconsistent legacy evidence")
+    else:
+        require(all(item[key] == pair.marker[key] for item in (run, summary) for key in ("generation", "kind")),
+                "inconsistent command evidence")
+    tests = summary.get("tests", {})
+    auxiliary = tests.get("auxiliary_installs", {})
+    for row in [*summary["results"], *auxiliary.values()]:
+        require(not row["child_started"] or row.get("cleanup_confirmed") is True, "worker cleanup unconfirmed")
+    require(all(row.get("cleanup") is True for row in tests.get("cases", [])), "case cleanup unconfirmed")
+    for name in auxiliary:
+        require(re.fullmatch("[a-z][a-z0-9-]*", name), "invalid auxiliary name")
+        allowed.add("auxiliary-" + name)
+    require(set(os.listdir(fd)) <= allowed, "unmanaged run content")
+    for name in ("home", "tests", "logs", "diagnostics", *("auxiliary-" + n for n in auxiliary)):
+        if name in entries:
+            require(entries[name][2] == stat.S_IFDIR, "unexpected run entry type")
+    if not logs:
+        if pair.legacy:
+            require(any(row.get("prefix") and Path(row["prefix"]).is_relative_to(root / "home/.local/kervlo/packages")
+                        for row in summary["results"]), "insufficient legacy provenance")
+        for name in ["home", *("auxiliary-" + n + "/home" for n in auxiliary)]:
+            if name in entries:
+                check_store(root / name, pair.stack)
+        if not pair.legacy:
+            require(not any(p.startswith("tests/") for p in entries), "case workspace remains")
+    for name in auxiliary:
+        prefix = "auxiliary-" + name + "/"
+        children = {p[len(prefix):].split("/")[0] for p in entries if p.startswith(prefix)}
+        require(children <= ({"home", "logs", "results.jsonl"} if pair.legacy else
+                             {"logs", "results.jsonl"} if logs else {"home"}), "unmanaged auxiliary data")
+    if logs or pair.legacy:
+        paths = {"logs/" + row["package"] + ".log" for row in summary["results"]}
+        paths.update("tests/" + name for name in run.get("tests", {}).get("targets", []))
+        paths.update("tests/{package}/{id}.log".format(**row) for row in tests.get("cases", []))
+        paths.add("tests/events.jsonl")
+        for name in auxiliary:
+            paths.update("auxiliary-" + name + "/" + p for p in ("logs", "logs/" + name + ".log", "results.jsonl"))
+        paths.add("diagnostics/host.json")
+        for row in summary["results"]:
+            base = "diagnostics/" + row["package"]
+            paths.update((base, base + "/metadata.json"))
+            for relative in row.get("diagnostics", {}).get("collected_files", []):
+                path = Path(base) / relative
+                paths.update(str(p) for p in (path, *path.parents))
+        for path in entries:
+            home_data = path.startswith("home/") or any(path == "auxiliary-" + name + "/home" or
+                        path.startswith("auxiliary-" + name + "/home/") for name in auxiliary)
+            if "/" in path and not (pair.legacy and home_data):
+                require(path in paths, "unmanaged evidence")
+
+
+def remove_tree(parent, name, expected, entries, checkpoint, legacy=False):
+    """Use only enumerated names and re-open every directory relative to a pinned parent."""
+    def descend(fd, prefix, only=None):
+        def priority(item):
+            if item == "home" or item.startswith("auxiliary-"):
+                return 0
+            return {"summary.json": 2, "run.json": 3, ROLE: 4}.get(item, 1)
+        for child in sorted(os.listdir(fd), key=priority):
+            if only and only != child:
+                continue
+            checkpoint()
+            key = prefix + child
+            before = os.stat(child, dir_fd=fd, follow_symlinks=False)
+            require(signature(before) == entries.get(key)
+                    and before.st_uid == UID, "entry replaced during removal")
+            if stat.S_ISDIR(before.st_mode):
+                with child_directory(fd, child) as held:
+                    require(os.path.samestat(before, os.fstat(held)), "directory changed")
+                    if not before.st_mode & stat.S_IWUSR and os.listdir(held):
+                        os.fchmod(held, stat.S_IMODE(before.st_mode) | stat.S_IWUSR)
+                    descend(held, key + "/")
+                require(os.path.samestat(before, os.stat(child, dir_fd=fd, follow_symlinks=False)), "path changed")
+                os.rmdir(child, dir_fd=fd)
+            else:
+                os.unlink(child, dir_fd=fd)
+
+    with child_directory(parent, name, private=True) as fd:
+        require(inode(os.fstat(fd)) == expected, "run replaced")
+        if legacy:
+            descend(fd, "", only="home")
+            for auxiliary in os.listdir(fd):
+                if auxiliary.startswith("auxiliary-"):
+                    with child_directory(fd, auxiliary, private=True) as aux:
+                        require(signature(os.fstat(aux)) == entries[auxiliary], "auxiliary replaced")
+                        descend(aux, auxiliary + "/", only="home")
+        descend(fd, "")
+    require(inode(os.stat(name, dir_fd=parent, follow_symlinks=False)) == expected, "run changed")
+    os.rmdir(name, dir_fd=parent)
+    require(name not in os.listdir(parent), "removal incomplete")
+
+
+def removal_plan(pair, operation):
+    scopes = {}
+    for path, fd in ((pair.environment, pair.env_fd), (pair.logs, pair.fd)):
+        if fd is None:
+            continue
+        logs = path == pair.logs
+        if logs and operation == "clean":
+            # Cleaning never traverses or changes package logs.
+            continue
+        entries = inventory(fd, logs=logs)
+        check_scope(pair, fd, entries, logs)
+        if not logs or operation == "purge":
+            scopes[path.parent.name] = dict(root=inode(os.fstat(fd)), entries=entries)
+    return dict(schema=1, operation=operation, run_id=pair.logs.name, marker=pair.marker,
+                legacy=pair.legacy, scopes=scopes, phase="environment")
+
+
+def read_plan(pair):
+    parent = pair.parents[pair.environment.parent]
+    with regular_file(parent, pair.recovery.name):
+        return read_json(pair.recovery.name, 512 << 20, "removal plan", fd=parent)
+
+
+def persist(pair, plan):
+    parent = pair.parents[pair.environment.parent]
+    temp = pair.recovery.name + "-" + secrets.token_hex(8)
+    payload = wire(plan)
+    with exclusive_file(parent, temp) as stream:
+        stream.write(payload)
+        stream.flush()
+        os.fsync(stream.fileno())
+    require(read_json(temp, 512 << 20, "removal plan", fd=parent) == plan, "invalid removal plan")
+    if plan["phase"] == "environment":
+        os.link(temp, pair.recovery.name, src_dir_fd=parent, dst_dir_fd=parent, follow_symlinks=False)
+        os.unlink(temp, dir_fd=parent)
+    else:
+        os.replace(temp, pair.recovery.name, src_dir_fd=parent, dst_dir_fd=parent)
+    require(read_plan(pair) == plan, "recovery record changed")
+
+
+def recheck(pair, plan):
+    require(plan["schema"] == 1 and plan["phase"] in ("environment", "logs")
+            and plan["operation"] in ("clean", "purge"), "invalid removal phase")
+    require(plan["run_id"] == pair.logs.name and plan["marker"] == pair.marker and plan["legacy"] == pair.legacy,
+            "wrong removal identity")
+    pair.validate()
+    require((LOGS in plan["scopes"]) == (not pair.legacy and plan["operation"] == "purge")
+            and (pair.env_fd is None or RUNS in plan["scopes"]),
+            "incomplete removal scope")
+    for path, fd in ((pair.environment, pair.env_fd), (pair.logs, pair.fd)):
+        if fd is None:
+            require(not lookup(path), "unexpected run entry")
+        elif path.parent.name in plan["scopes"]:
+            scope = plan["scopes"][path.parent.name]
+            current = inventory(fd, logs=path == pair.logs)
+            require(inode(os.fstat(fd)) == scope["root"] and all(scope["entries"].get(k) == v
+                    for k, v in current.items()), "unverified removal remainder")
+
+
+def apply(pair, plan, checkpoint, resume=False, verify=None):
+    recheck(pair, plan)
+    checkpoint()
+    if not resume:
+        persist(pair, plan)
+    recheck(pair, plan)
+    parent = pair.parents[pair.environment.parent]
+    for path, fd in ((pair.environment, pair.env_fd), (pair.logs, pair.fd)):
+        if path == pair.logs:
+            if pair.legacy:
+                break
+            if fd is not None:
+                require(same_directory(path, fd) and record(fd, ROLE) == pair.marker, "log identity changed")
+            require(not lookup(pair.environment), "environment remains")
+            if plan["operation"] == "clean":
+                if not lookup(pair.logs / "clean.json"):
+                    write_record(pair.fd, "clean.json", dict(pair.marker, removed=True))
+                require(pair.cleaned(), "cannot prove removal")
+                break
+            plan["phase"] = "logs"
+            persist(pair, plan)
+        if fd is None:
+            continue
+        checkpoint()
+        scope = plan["scopes"][path.parent.name]
+        require(read_plan(pair) == plan and same_directory(path.parent, pair.parents[path.parent]), "scope changed")
+        if verify:
+            verify()
+        remove_tree(pair.parents[path.parent], path.name, scope["root"], scope["entries"], checkpoint, pair.legacy)
+        if path == pair.environment:
+            pair.env_fd = None
+    require(read_plan(pair) == plan, "removal record replaced")
+    os.unlink(pair.recovery.name, dir_fd=parent)
+
+
+def automatic_clean(pair, checkpoint, verify):
+    lock(pair.env_fd, True)
+    plan = removal_plan(pair, "clean")
+    verify()
+    apply(pair, plan, checkpoint, verify=verify)
+
+
+def manual(pair, args):
+    resume = lookup(pair.recovery) is not None
+    pair.inspect()
+    require(not pair.legacy or args.operation == "purge", "legacy clean cannot preserve evidence")
+    if not resume and pair.cleaned() and args.operation == "clean":
+        return 0
+    if not resume:
+        require(pair.env_fd is not None or pair.cleaned(), "unexplained environment absence")
+    if pair.fd is not None:
+        lock(pair.fd, True)
+    if pair.env_fd is not None:
+        lock(pair.env_fd, True)
+    if resume:
+        plan = read_plan(pair)
+        require(plan["operation"] == args.operation, "resume the original removal operation")
+        recheck(pair, plan)
+    else:
+        plan = removal_plan(pair, args.operation)
+    print(args.operation, pair.environment, pair.logs if args.operation == "purge" and not pair.legacy else "",
+          flush=True)
+    if args.dry_run:
+        return 0
+    if not args.yes:
+        require(sys.stdin.isatty() and input("Proceed [y/N]? ").lower() in ("y", "yes"), "removal not approved")
+    try:
+        require(not resume or read_plan(pair) == plan, "recovery record changed")
+        apply(pair, plan, lambda: None, resume)
+    except (Exception, KeyboardInterrupt):
+        print(f"Inspect remaining paths {pair.environment} and {pair.logs} before retry", file=sys.stderr)
+        raise
+    return 0

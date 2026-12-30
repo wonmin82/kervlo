@@ -295,6 +295,7 @@ class Journal:
         self.directories = {}
 
     def validate_directories(self):
+        require(same_directory(self.environment / "tests", self.work_fd), "case parent changed")
         root = os.fstat(self.fd)
         require(same_directory(self.run / "tests", self.fd) and root.st_uid == UID
                 and not root.st_mode & 0o7077, "test directory changed")
@@ -528,7 +529,7 @@ def run_case(case, installed, tools, permissions, verify, validate, stop):
     observations = []
     runtime = None
     tool_refs = {name: reference(tools.get(name)) for name in fixture.tools}
-    path = journal.run / "tests" / (".case-" + secrets.token_hex(8))
+    path = journal.environment / "tests" / (".case-" + secrets.token_hex(8))
 
     def recheck():
         boundary = "after" if active else "before"
@@ -572,7 +573,7 @@ def run_case(case, installed, tools, permissions, verify, validate, stop):
             phase = "setup"
             journal.emit("start", case, installation=identity, tools=tool_refs, fixture=declaration["fixture"])
             active, cleaned = True, False
-            with workspace(journal.fd, path) as (fd, anchors, inputs):
+            with workspace(journal.work_fd, path) as (fd, anchors, inputs):
                 runtime = Runtime(context, installation, declaration["fixture"], equipment, fd,
                                   anchors, inputs, deadline, before_use, stop)
                 observations = runtime.observations
@@ -644,7 +645,7 @@ def run_case(case, installed, tools, permissions, verify, validate, stop):
 
 
 def run_tests(run, run_fd, plan, policy, installed, primary, verify, install_aux, validate, stop, runner_error,
-              results, handles, journals):
+              results, handles, journals, environment, environment_fd):
     journal = Journal(run, None, None)
     journal.refs = {name: reference(installed.get(name)) for name in plan.targets}
     # Receipts were validated at child exit. On a global stop, retain them
@@ -667,6 +668,10 @@ def run_tests(run, run_fd, plan, policy, installed, primary, verify, install_aux
             fd = os.dup(original)
             handles.callback(os.close, fd)
         journal.fd = fd
+        journal.environment = environment
+        with child_directory(environment_fd, "tests", create=True, private=True) as work:
+            journal.work_fd = os.dup(work)
+            handles.callback(os.close, journal.work_fd)
         try:
             with exclusive_file(fd, "events.jsonl") as events:
                 journal.events = events
@@ -711,6 +716,7 @@ def dispatch(journal, plan, policy, installed, primary, verify, install_aux, val
                 journal.fail("tool preparation error: " + failure(error))
     for case in plan.cases:
         try:
+            stop.progress("Testing " + case[0] + "/" + case[1])
             run_case(case, installed, tools, permissions, verify, validate, stop)
             permissions.pending.pop(case[:2])
         except (Exception, KeyboardInterrupt):

@@ -16,6 +16,10 @@ import time
 from pathlib import Path
 
 from build_diagnostics import FD_KEY, diagnostic_result, exclusive_file, file_info, json_payload, redact, regular_file, save_file
+from dev_records import Command, revision, safe
+from dev_runs import new_run
+from local_report import digest
+from test_verdicts import CASES, standard_plan
 from host_tools import SYSTEM_PATH
 from source import AUDIT_METER, audit_checkpoint
 from test_install import CHANNEL, compare_inputs, delivery, failed_counts, read_installation, receipt, snapshot
@@ -45,39 +49,6 @@ def elapsed(start):
 
 def json_line(value):
     return (json.dumps(value, sort_keys=True, ensure_ascii=True) + "\n").encode("ascii")
-
-
-@contextlib.contextmanager
-def new_run(home):
-    with contextlib.ExitStack() as stack:
-        home_fd = stack.enter_context(opened_directory(home))
-        root = home / "kervlo-test-runs"
-        try:
-            os.mkdir(root.name, 0o700, dir_fd=home_fd)
-        except FileExistsError:
-            pass
-        root_fd = stack.enter_context(opened_directory(root, parent_fd=home_fd,
-                                                        expected=directory(root, private=True)))
-        run = root / (datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ-")
-                      + secrets.token_hex(6))
-        os.mkdir(run.name, 0o700, dir_fd=root_fd)
-        run_fd = stack.enter_context(opened_directory(run, parent_fd=root_fd,
-                                                       expected=directory(run, private=True)))
-        anchors = [(home, home_fd), (root, root_fd), (run, run_fd)]
-        for name in ("home", "logs"):
-            path = run / name
-            os.mkdir(name, 0o700, dir_fd=run_fd)
-            fd = stack.enter_context(opened_directory(path, parent_fd=run_fd,
-                                                       expected=directory(path, private=True)))
-            anchors.append((path, fd))
-
-        def validate():
-            for path, fd in anchors:
-                directory(path, private=path != home)
-                require(same_directory(path, fd), f"test directory changed: {path}")
-
-        validate()
-        yield run, run_fd, anchors[-1][1], validate
 
 
 def remove_own_file(fd, name, stream):
@@ -117,7 +88,7 @@ def publish_reports(fd, files, validate, checkpoint):
                     file_info(fd, name, reader)
                     expected = files[name]
                     require(reader.read(len(expected) + 1) == expected, f"published report changed: {name}")
-            # This last interruption check is the report completion boundary.
+            # Raw publication is separate from command completion.
             checkpoint()
         except ATTEMPT_ERRORS as error:
             failures = []
@@ -158,8 +129,8 @@ class Interruption:
         self.mirroring = True
         try:
             self.check()
-            encoding = sys.stdout.encoding or "utf-8"
-            print(value.encode(encoding, "backslashreplace").decode(encoding), end="", flush=True)
+            if self.full and value:
+                report_warning("  " + safe(value) + "\n")
         finally:
             self.mirroring = False
 
@@ -462,7 +433,7 @@ def attempt(command, env, cwd, run, run_fd, logs_fd, validate, storage, events, 
         with exclusive_file(logs_fd, name) as stream, delivery(nodes, fingerprint) as (parent, child):
             log = InstallLog(stream)
             result.update(command=command, log=log_path)
-            print(f"\n==> {result['package']} {result['version']} | {run / log_path}", flush=True)
+            stop.progress("Installing " + result["package"])
             log.write(json_line({"package": result["package"], "version": result["version"], "command": command}))
             log.flush()
 
@@ -503,7 +474,7 @@ def attempt(command, env, cwd, run, run_fd, logs_fd, validate, storage, events, 
                 if result["status"] == "PASS" and not result.get("runner_error"):
                     try:
                         with measured(audits, stop, receipt_phase):
-                            fields, observed = receipt(parent, run / "home", result, package, request)
+                            fields, observed = receipt(parent, storage.home, result, package, request)
                         result.update(fields, receipt_status="PASS")
                         if request is None:
                             rust = {k: v for k, v in observed["tools"].items() if k in ("cargo", "rustc")}
@@ -550,7 +521,7 @@ def attempt(command, env, cwd, run, run_fd, logs_fd, validate, storage, events, 
             if start_recorded:
                 details = {key: value for key, value in result.items() if key not in ("package", "version")}
                 record_event(events, run_fd, result, "finish", evidence, **details)
-            print(f"<== {result['package']} {result['status']} | {run / log_path}", flush=True)
+            stop.progress(result["package"] + " " + result["status"])
     except ATTEMPT_ERRORS as error:
         add_runner_error(result, error)
     return result.get("runner_error")
@@ -629,7 +600,7 @@ def describe_report(report):
                 rows.append(f"Evidence: {report['tests']['evidence_error']}")
             rows.append(f"Installation {report['counts']['PASS']}/{report['planned']}")
             code = 130 if report["interruption"] else 0 if report["status"] == "PASS" else 1
-            rows.append(f"Result {report['status']} | Exit code {code}")
+            rows.append(f"Engine {report['status']} | Exit code {code}")
     return "\n".join(rows) + "\n"
 
 
@@ -656,39 +627,20 @@ def report_warning(message):
 
 
 def finalize_run(run, run_fd, initial, results, started, runner_error, stop, validate, tests):
-    while True:
+    for retry in (False, True):
         signum = stop.signal
         report = report_model(initial, results, started, runner_error, signum, tests)
         description = describe_report(report)
+        files = {"summary.json": json_line(report), "summary.txt": description.encode("utf-8", "backslashreplace")}
         try:
-            files = {"summary.json": json_line(report), "summary.txt": description.encode("utf-8", "backslashreplace")}
             publish_reports(run_fd, files, validate, stop.check if signum is None else lambda: None)
         except KeyboardInterrupt:
-            # The attempted publication was rolled back. Publish once with the latched signal.
+            if retry or stop.signal is None:
+                raise
             continue
-        except RUN_ERRORS as error:
-            report_error = f"report publication failed or incomplete in {run}: {error}"
-            if runner_error:
-                report_error = f"{runner_error}; {report_error}"
-            failed = report_model(initial, results, started, report_error, stop.signal, tests)
-            report_warning(describe_report(failed))
-            return 130 if stop.signal is not None else 1
         break
-    stop.published = True
-    output = sys.stdout
-    try:
-        stop.mirroring = True
-        try:
-            if output is None:
-                raise OSError("standard output unavailable")
-            print(description, end="", file=output, flush=True)
-        finally:
-            stop.mirroring = False
-    except (OSError, ValueError, KeyboardInterrupt) as error:
-        stop.mirroring = False
-        discard_failed_output(output)
-        detail = str(error) or "late interruption"
-        report_warning(f"kervlo: console summary unavailable: {detail}; see {run / 'summary.txt'}\n")
+    stop.command.originals["summary.json"] = digest(files["summary.json"])
+    stop.command.report = report
     if report["interruption"]:
         return 130
     return 0 if report["status"] == "PASS" else 1
@@ -701,8 +653,8 @@ def execution_digest(source, names, planned, exclusions, options, tests=None):
     return identity_hash(inputs)
 
 
-def run_build_test(root, home, host, args, overrides, recipes, plan, excluded, host_details, *, stop, request=None):
-    require(Path(sys.executable).is_absolute(), "build-test requires the selected absolute Python path")
+def run_engine(root, home, host, args, overrides, recipes, plan, excluded, host_details, *, stop, request=None):
+    require(Path(sys.executable).is_absolute(), "dev build requires the selected absolute Python path")
     options = {"jobs": args.jobs, "link_jobs": args.link_jobs, "diagnostics": args.diagnostics,
                "requested_limits": dict(zip(("jobs", "link_jobs"), overrides)),
                "llvm_extra_target": os.environ.get("KERVLO_LLVM_EXTRA_TARGET", "")}
@@ -742,108 +694,128 @@ def run_build_test(root, home, host, args, overrides, recipes, plan, excluded, h
             stack.callback(stop.restore, signum, signal.signal(signum, stop.receive))
         stop.check()
         compare()
-        with new_run(home) as (run, run_fd, logs_fd, validate), contextlib.ExitStack() as diagnostic_dirs:
-            available = None
-            try:
-                available = shutil.disk_usage(run).free
-            except OSError:
-                pass
-            initial = {"schema": 1, "run_id": run.name, "started_at": timestamp(), "host": host,
-                       "python": sys.executable, "source_fingerprint": source_fingerprint, "source_revision": None,
-                       "execution_fingerprint": execution_fingerprint, "options": options,
-                       "requested_names": args.names, "planned_builds": planned_builds, "policy_exclusions": exclusions,
-                       "available_bytes": available}
-            if request is not None:
-                initial["tests"] = selection
-                if request.tests.level == "acceptance":
-                    # Both readings use the policy clock, including its monotonic floor.
-                    initial["entrypoint"] = str(root / "lib/kervlo.py")
-                    start = request.policy.now()
-                    initial["planning"] = dict(checked=request.policy.permissions.planned_at, start=start)
-                    initial["started_at"] = datetime.datetime.fromtimestamp(
-                        start, datetime.timezone.utc).isoformat(timespec="milliseconds")
-                run_fingerprint = identity_hash(initial)
-            tests = None
-            env = test_environment(home, run / "home")
-            storage = TestStorePaths(run / "home")
-            evidence = Evidence(run_fd)
-            auxiliary_evidence = []
-            journals = []
-
-            def validate_run():
-                validate()
-                evidence.check_files()
-                for journal in journals:
-                    journal.inspect_files()
-                for path, fd, logs, pins in auxiliary_evidence:
-                    require(same_directory(path, fd) and same_directory(path / "logs", logs),
-                            "auxiliary log directory changed")
-                    pins.check_files()
-
-            try:
-                print(f"Build test directory: {run} | available bytes: "
-                      f"{available if available is not None else 'unknown'}", flush=True)
-                with exclusive_file(run_fd, "run.json") as stream:
-                    evidence.append("run.json", stream, json_line(initial))
-                diagnostics_fd = None
-                diagnostic_warning = None
-                host_diagnostics = {"status": "unavailable", "path": None, "warnings": []}
-                initial["host_diagnostics"] = host_diagnostics
+        with new_run(home, args.action) as pair, contextlib.ExitStack() as diagnostic_dirs:
+            run, run_fd, logs_fd, validate = pair.logs, pair.fd, pair.logs_fd, pair.validate
+            environment = pair.environment
+            command_state = Command(pair, args, stop, compare, started, discard_failed_output, report_warning)
+            stop.command = command_state
+            stop.progress = command_state.progress
+            stop.full = getattr(args, "progress", None) == "full"
+            with command_state:
+                available = None
                 try:
-                    validate()
-                    path = run / "diagnostics"
-                    os.mkdir(path.name, 0o700, dir_fd=run_fd)
-                    diagnostics_fd = diagnostic_dirs.enter_context(opened_directory(
-                        path, parent_fd=run_fd, expected=directory(path, private=True)))
-                    validate_diagnostics(run, diagnostics_fd)
-                    observed = host_details(env, stop.check)
-                    stop.check()
-                    validate()
-                    validate_diagnostics(run, diagnostics_fd)
-                    save_file(diagnostics_fd, "host.json", json_payload(observed))
-                    host_diagnostics.update(status="partial" if observed["warnings"] else "complete",
-                                            path="diagnostics/host.json", warnings=observed["warnings"])
-                except RUN_ERRORS as error:
-                    diagnostic_warning = redact(str(error))[:1024]
-                    host_diagnostics.update(status="failed", warnings=[diagnostic_warning])
-                with exclusive_file(run_fd, "results.jsonl") as events:
-                    evidence.append("results.jsonl", events, b"")
-                    for result in results[:len(plan)]:
-                        stop.check()
-                        name = result["package"]
-                        command = [sys.executable, "-E", "-s", "-S", "-B", str(root / "lib/kervlo.py"),
-                                   "install", name, *flags]
-                        runner_error = attempt(command, env, cwd, run, run_fd, logs_fd, validate_run, storage, events,
-                                               result, plan[name], stop, compare, diagnostics_fd, diagnostic_warning,
-                                               evidence, request, request.policy.check if request else None,
-                                               audits=audits, receipt_phase="primary_receipt",
-                                               nodes=request.nodes if request else tuple(plan), fingerprint=source_fingerprint)
-                        if runner_error or stop.signal is not None:
-                            break
-                if not runner_error:
-                    validate_run()
-                    storage.validate()
-                    compare()
-            except KeyboardInterrupt:
-                pass
-            except RUN_ERRORS as error:
-                runner_error = str(error)
-            if request is not None:
-                tests = extended(root, home, host, run, run_fd, validate_run, storage, compare, request, results,
-                                 plan, flags, stop, runner_error, diagnostic_dirs, auxiliary_evidence, journals, audits)
-                if request.tests.level == "acceptance":
-                    tests["run_fingerprint"] = run_fingerprint
-                runner_error = runner_error or tests.get("runner_error")
-            try:
-                validate_run()
-            except RUN_ERRORS as error:
+                    available = shutil.disk_usage(run).free
+                except OSError:
+                    pass
+                initial = {"schema": 1, "run_id": run.name, "started_at": timestamp(), "host": host,
+                           "python": sys.executable, "source_fingerprint": source_fingerprint, "source_revision": revision(root),
+                           "entrypoint": str(root / "lib/kervlo.py"), "kind": args.action,
+                           "generation": pair.generation, "registry": identity_hash(CASES),
+                           "execution_fingerprint": execution_fingerprint, "options": options,
+                           "requested_names": args.names, "planned_builds": planned_builds, "policy_exclusions": exclusions,
+                           "available_bytes": available}
                 if request is not None:
-                    validation_failure(tests, "run evidence", error)
-                    runner_error = runner_error or tests["runner_error"]
-                else:
-                    runner_error = runner_error or str(error)
-            return finalize_run(run, run_fd, initial, results, started, runner_error, stop,
-                                validate if runner_error else validate_run, tests)
+                    initial["tests"] = selection
+                    if request.tests.level == "acceptance":
+                        # Both readings use the policy clock, including its monotonic floor.
+                        start = request.policy.now()
+                        initial["planning"] = dict(checked=request.policy.permissions.planned_at, start=start)
+                        initial["started_at"] = datetime.datetime.fromtimestamp(
+                            start, datetime.timezone.utc).isoformat(timespec="milliseconds")
+                    run_fingerprint = identity_hash(initial)
+                command_state.initial = initial
+                if args.action == "verify":
+                    standard_plan(initial, plan)
+                    command_state.notes.append("Validated the complete ordered local plan")
+                    command_state.progress(f"Policy expires {selection['expires']} UTC epoch")
+                tests = None
+                env = test_environment(home, environment / "home")
+                storage = TestStorePaths(environment / "home")
+                evidence = Evidence(run_fd)
+                auxiliary_evidence = []
+                journals = []
+
+                def validate_run():
+                    validate()
+                    evidence.check_files()
+                    for journal in journals:
+                        journal.inspect_files()
+                    for path, fd, logs, pins in auxiliary_evidence:
+                        require(same_directory(path, fd) and same_directory(path / "logs", logs),
+                                "auxiliary log directory changed")
+                        pins.check_files()
+
+                try:
+                    command_state.validate = validate_run
+                    command_state.phase = "publication"
+                    with exclusive_file(run_fd, "run.json") as stream:
+                        evidence.append("run.json", stream, json_line(initial))
+                    command_state.originals["run.json"] = digest(json_line(initial))
+                    command_state.phase = "engine"
+                    command_state.engine_started = True
+                    diagnostics_fd = None
+                    diagnostic_warning = None
+                    host_diagnostics = {"status": "unavailable", "path": None, "warnings": []}
+                    initial["host_diagnostics"] = host_diagnostics
+                    try:
+                        validate()
+                        path = run / "diagnostics"
+                        os.mkdir(path.name, 0o700, dir_fd=run_fd)
+                        diagnostics_fd = diagnostic_dirs.enter_context(opened_directory(
+                            path, parent_fd=run_fd, expected=directory(path, private=True)))
+                        validate_diagnostics(run, diagnostics_fd)
+                        observed = host_details(env, stop.check)
+                        stop.check()
+                        validate()
+                        validate_diagnostics(run, diagnostics_fd)
+                        save_file(diagnostics_fd, "host.json", json_payload(observed))
+                        host_diagnostics.update(status="partial" if observed["warnings"] else "complete",
+                                                path="diagnostics/host.json", warnings=observed["warnings"])
+                    except RUN_ERRORS as error:
+                        diagnostic_warning = redact(str(error))[:1024]
+                        host_diagnostics.update(status="failed", warnings=[diagnostic_warning])
+                    if host_diagnostics["warnings"]:
+                        command_state.warn("Host diagnostics incomplete")
+                    with exclusive_file(run_fd, "results.jsonl") as events:
+                        evidence.append("results.jsonl", events, b"")
+                        for result in results[:len(plan)]:
+                            stop.check()
+                            name = result["package"]
+                            command = [sys.executable, "-E", "-s", "-S", "-B", str(root / "lib/kervlo.py"),
+                                       "install", name, *flags]
+                            runner_error = attempt(command, env, cwd, run, run_fd, logs_fd, validate_run, storage, events,
+                                                   result, plan[name], stop, compare, diagnostics_fd, diagnostic_warning,
+                                                   evidence, request, request.policy.check if request else None,
+                                                   audits=audits, receipt_phase="primary_receipt",
+                                                   nodes=request.nodes if request else tuple(plan), fingerprint=source_fingerprint)
+                            if runner_error or stop.signal is not None:
+                                break
+                    if not runner_error:
+                        validate_run()
+                        storage.validate()
+                        compare()
+                except KeyboardInterrupt:
+                    pass
+                except RUN_ERRORS as error:
+                    runner_error = str(error)
+                if request is not None:
+                    tests = extended(root, home, host, run, run_fd, validate_run, storage, compare, request, results,
+                                     plan, flags, stop, runner_error, diagnostic_dirs, auxiliary_evidence, journals, audits, pair)
+                    if request.tests.level == "acceptance":
+                        tests["run_fingerprint"] = run_fingerprint
+                    runner_error = runner_error or tests.get("runner_error")
+                try:
+                    validate_run()
+                except RUN_ERRORS as error:
+                    if request is not None:
+                        validation_failure(tests, "run evidence", error)
+                        runner_error = runner_error or tests["runner_error"]
+                    else:
+                        runner_error = runner_error or str(error)
+                command_state.phase = "publication"
+                command_state.engine = finalize_run(run, run_fd, initial, results, started, runner_error, stop,
+                                                   validate if runner_error else validate_run, tests)
+            return command_state.code
 
 
 def validation_failure(report, stage, error):
@@ -853,7 +825,7 @@ def validation_failure(report, stage, error):
 
 
 def extended(root, home, host, run, run_fd, validate, storage, compare, request, results,
-             plan, flags, stop, runner_error, handles, auxiliary_evidence, journals, audits):
+             plan, flags, stop, runner_error, handles, auxiliary_evidence, journals, audits, pair):
     installed = {}
     prepared = {}
     auxiliary_stores = []
@@ -901,13 +873,17 @@ def extended(root, home, host, run, run_fd, validate, storage, compare, request,
         path = run / ("auxiliary-" + name)
         os.mkdir(path.name, 0o700, dir_fd=run_fd)
         fd = handles.enter_context(opened_directory(path, parent_fd=run_fd, expected=directory(path, private=True)))
-        local = TestStorePaths(path / "home")
-        for child in ("home", "logs"):
-            os.mkdir(child, 0o700, dir_fd=fd)
-            child_fd = handles.enter_context(opened_directory(path / child, parent_fd=fd,
-                                                            expected=directory(path / child, private=True)))
-            auxiliary_stores.append((path / child, child_fd, local))
-        auxiliary_stores.append((path, fd, local))
+        workspace = pair.environment / path.name
+        os.mkdir(path.name, 0o700, dir_fd=pair.env_fd)
+        work_fd = handles.enter_context(opened_directory(workspace, parent_fd=pair.env_fd,
+                                                        expected=directory(workspace, private=True)))
+        local = TestStorePaths(workspace / "home")
+        for parent, handle, child in ((workspace, work_fd, "home"), (path, fd, "logs")):
+            os.mkdir(child, 0o700, dir_fd=handle)
+            child_fd = handles.enter_context(opened_directory(parent / child, parent_fd=handle,
+                                                               expected=directory(parent / child, private=True)))
+            auxiliary_stores.append((parent / child, child_fd, local))
+        auxiliary_stores.extend(((workspace, work_fd, local), (path, fd, local)))
 
         pins = Evidence(fd)
         auxiliary_evidence.append((path, fd, child_fd, pins))
@@ -919,7 +895,7 @@ def extended(root, home, host, run, run_fd, validate, storage, compare, request,
                 require(same_directory(current, handle), "auxiliary directory replaced")
 
         command = [sys.executable, "-E", "-s", "-S", "-B", str(root / "lib/kervlo.py"), "install", name, *flags]
-        env = test_environment(home, path / "home")
+        env = test_environment(home, local.home)
         with exclusive_file(fd, "results.jsonl") as events:
             pins.append("results.jsonl", events, b"")
             error = attempt(command, env, Path.cwd(), path, fd, child_fd, check_auxiliary, local, events,
@@ -939,7 +915,7 @@ def extended(root, home, host, run, run_fd, validate, storage, compare, request,
         if result["status"] != "PASS":
             return None
         try:
-            return audited(path / "home", result["build"], "auxiliary")
+            return audited(local.home, result["build"], "auxiliary")
         except KeyboardInterrupt:
             outcome["interrupted_at"] = "audit"
             raise
@@ -953,14 +929,14 @@ def extended(root, home, host, run, run_fd, validate, storage, compare, request,
                 stop.check()
                 if row["status"] == "PASS" and row["package"] in (*request.tests.targets, *request.tests.tools):
                     validate_all()
-                    installed[row["package"]] = audited(run / "home", row["build"], "attachment")
+                    installed[row["package"]] = audited(storage.home, row["build"], "attachment")
     except KeyboardInterrupt:
         if stop.signal is None:
             runner_error = "unexpected installation audit interruption"
     except RUN_ERRORS as error:
         runner_error = f"installation recheck failed: {error}"
     report = run_tests(run, run_fd, request.tests, request.policy, installed, tuple(plan), verify,
-                       install_aux, validate_all, stop, runner_error, results, handles, journals)
+                       install_aux, validate_all, stop, runner_error, results, handles, journals, pair.environment, pair.env_fd)
     report["integrity_audits"] = audits
     report["auxiliary_installs"] = prepared
     validate_all(final_report=report)

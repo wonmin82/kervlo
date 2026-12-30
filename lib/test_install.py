@@ -15,7 +15,7 @@ from store import NAME, optional_interpreters, Store, identity_hash, public, ref
 from test_contracts import test_plan
 
 
-CHANNEL = "KERVLO_BUILD_TEST_SOCKET"
+CHANNEL = "KERVLO_DEV_SOCKET"
 
 
 def snapshot(root, index, nodes):
@@ -48,9 +48,9 @@ def compare_inputs(root, inputs):
     index = Catalog(root)
     recipes, _ = index.source_inputs(())
     require(recipes == inputs["recipes"] and engine_digests(root) == inputs["engine"],
-            "build-test inputs changed")
+            "dev build inputs changed")
     for path, digest in inputs["patches"].items():
-        require(sha256(index.read(Path(path))).hexdigest() == digest, "build-test patch changed")
+        require(sha256(index.read(Path(path))).hexdigest() == digest, "dev build patch changed")
 
 
 def prepare(root, host, args, policy, extra_target, audit):
@@ -60,7 +60,7 @@ def prepare(root, host, args, policy, extra_target, audit):
     graph = resolve(index, target, roots, validate=not args.names, extra_target=extra_target)
     primary = {name: node.recipe.declaration for name, node in graph.primary.items()}
     selected = [name for name in primary if name in roots]
-    require(selected, "build-test has no executable targets")
+    require(selected, "dev build has no executable targets")
     tests = test_plan(selected, args.level, {name: primary[name]["tests"] for name in selected}, policy.grants)
     policy.watch(tests)
     auxiliary = {}
@@ -123,7 +123,7 @@ class ChildReply:
             log.write((warning_text(build, script, interpreter) + "\n").encode("utf-8"))
             log.flush()
             warn_interpreter(build, script, interpreter)
-        require(len(self.pending) <= 8192, "oversized build-test reply")
+        require(len(self.pending) <= 8192, "oversized dev build reply")
 
     def message(self):
         require(self.closed and len(self.pending) <= 4096, "missing or oversized installation receipt")
@@ -140,11 +140,11 @@ def receive(stream, limit=4096):
         if not chunk:
             break
         data.extend(chunk)
-        require(len(data) <= limit, "oversized build-test message")
+        require(len(data) <= limit, "oversized dev build message")
     try:
         return json.loads(data, object_pairs_hook=unique_pairs)
     except (ValueError, RecursionError):
-        raise ValueError("missing or invalid build-test message") from None
+        raise ValueError("missing or invalid dev build message") from None
 
 
 class Child:

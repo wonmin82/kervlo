@@ -55,7 +55,7 @@ READELF_REQUIRED = ("-W", "-h", "-l", "-d", "-V")
 LLVM_TARGET_READELF = ("-t", "-S", "-L", "--dyn-syms")
 # Capabilities of each verified readelf file identity seen by this process.
 READELF_TOOLS = {}
-# Keep a whole audit error inside the 4,096-character excerpt that build-test diagnostics retain.
+# Keep a whole audit error inside the 4,096-character excerpt that dev build diagnostics retain.
 MESSAGE_LIMIT = 3584
 # In the C locale, each of these displays prints its heading or an explicit absence notice.
 READELF_DISPLAYS = {
