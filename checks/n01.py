@@ -362,6 +362,19 @@ check(not calls(plan, "sorted") and contains(plan, 'exclusions.append((package, 
       and contains(function("build_test.run_build_test"), "json.loads(json_line(request.selection()))")
       and ast.unparse(calls(function("build_test.run_build_test"), "execution_digest")[1].args[-1]) == "selection",
       "ordered case permissions must reach the extended digest")
+runner = function("build_test.run_build_test")
+check(statements(runner, "selection = json.loads(json_line(request.selection()))",
+                 "execution_fingerprint = execution_digest(source_fingerprint, args.names, planned_builds,"
+                 " exclusions, options, selection)")
+      and statements(runner, 'initial["tests"] = selection')
+      and statements(function("test_runner.selection"),
+                     'denials[f"{pkg}/{key}"] = dict(reason=loss["reason"], phase=loss["phase"], '
+                     'policy=loss["policy"], initial=dict(loss["initial"]), current=dict(loss["current"]))')
+      and contains(function("test_verdicts.verify_plan"),
+                   'identity_hash(dict(source=run["source_fingerprint"], names=run["requested_names"], '
+                   'plan=run["planned_builds"], exclusions=run["policy_exclusions"], '
+                   'options=run["options"], selection=plan))'),
+      "PR #28 R01: use one stable selection for hashing, persistence and review")
 print("R15 functional phase, acceptance phase and first-use tool order")
 
 for name in ("guard_write", "structure", "check_root", "generation", "marker"):
