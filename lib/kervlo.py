@@ -2244,7 +2244,7 @@ def cli():
     try:
         with interpreter_warnings():
             result = main(stop)
-        if stop.published:
+        if stop.published and sys.stderr is not None:
             sys.stderr.flush()
     except (OSError, ValueError, KeyboardInterrupt):
         # Only the warning context's final output can fail after main returns.

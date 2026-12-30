@@ -635,6 +635,8 @@ def describe_report(report):
 
 def discard_failed_output(stream):
     """Prevent a buffered retry from changing the process exit at shutdown."""
+    if stream is None:
+        return
     try:
         with open(os.devnull, "wb") as sink:
             os.dup2(sink.fileno(), stream.fileno())

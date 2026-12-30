@@ -2842,6 +2842,8 @@ except (OSError, ValueError, KeyboardInterrupt):
     discard_failed_output(sys.stderr)
 """, [("discard_failed_output(sys.stderr)", "raise")])
 contract("build_test", "discard_failed_output", """
+if stream is None:
+    return
 try:
     with open(os.devnull, "wb") as sink:
         os.dup2(sink.fileno(), stream.fileno())
@@ -2855,7 +2857,7 @@ result = None
 try:
     with interpreter_warnings():
         result = main(stop)
-    if stop.published:
+    if stop.published and sys.stderr is not None:
         sys.stderr.flush()
 except (OSError, ValueError, KeyboardInterrupt):
     if result is None or not stop.published:
