@@ -59,8 +59,12 @@ def install_flags(options):
     return flags
 
 
-def check_installation(run, row, name):
+def check_installation(run, row, name, helpers):
     """Check recorded paths lexically, even when the original checkout is gone."""
+    if name in helpers:
+        require(matches(ID, row.get("tool_inputs_digest")), "Missing or invalid managed tool digest")
+    else:
+        require("tool_inputs_digest" not in row, "Unexpected non-tool digest")
     provenance = row["installed_provenance"]
     build = row["build"]
     require(isinstance(build, list) and len(build) == 3 and build[:2] == [name, row["version"]]
@@ -93,7 +97,7 @@ def check_tool_inputs(item, receipt):
     require(receipt["tool_inputs_digest"] == identity_hash([sources, patches]), "Tool inputs differ from receipt")
 
 
-def installations(run, report, packages):
+def installations(run, report, packages, helpers):
     require(isinstance(run["planned_builds"], list) and isinstance(report["results"], list),
             "Expected planned_builds and results arrays")
     versions = {}
@@ -113,7 +117,9 @@ def installations(run, report, packages):
         name = row["package"]
         require(name in versions and name not in builds, "results.package: unexpected or duplicate installation")
         if run["tests"]["schema"] == 2:
-            check_installation(run, row, name)
+            check_installation(run, row, name, helpers)
+        else:
+            require("tool_inputs_digest" not in row, "Unexpected legacy tool digest")
         for key, value in (("version", versions[name]), ("completion", "normal_exit"), ("status", "PASS"),
                            ("receipt_status", "PASS")):
             require(row[key] == value, f"results.{name}.{key}: inconsistent installation")
@@ -379,14 +385,14 @@ def verify_evidence(run, report, scope):
             "Invalid primary or auxiliary installations")
     if full_request(run["requested_names"]):
         require(packages == PACKAGES and plan["auxiliary"] == [], "Incomplete full installation")
-    builds = installations(run, report, packages)
+    builds = installations(run, report, packages, helpers)
     require(list(builds) == [row["package"] for row in run["planned_builds"]]
             and plan["targets"] == [name for name in builds if name in targets],
             "Installation or target order changed")
     receipts = {row["package"]: row for row in report["results"]}
     for name in plan["auxiliary"]:
         row = tests["auxiliary_installs"][name]
-        check_installation(run, row, name)
+        check_installation(run, row, name, helpers)
         receipts[name] = row
         # The auxiliary store has its own HOME beneath the same run.
         build = row["build"]
