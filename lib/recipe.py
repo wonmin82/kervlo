@@ -110,8 +110,13 @@ def decode(raw, registry=FIXTURES):
     # Before selection, only reject fields unknown to every adapter.
     common = {key for name in ADAPTER_FIELDS for key in fields(name, registry)[0]["build"]}
     check_keys(build, common, "recipe.build")
-    adapter = "llvm" if build.get("profile") == "llvm-bootstrap" else build.get("system")
-    require(type(adapter) is str and adapter in ADAPTER_FIELDS, "build.system: unsupported adapter")
+    if build.get("profile") == "llvm-bootstrap":
+        adapter = "llvm"
+    else:
+        require("system" in build, "recipe.build.system: required field missing")
+        adapter = build["system"]
+        require(type(adapter) is str, "recipe.build.system: string required")
+        require(adapter in ADAPTER_FIELDS, "recipe.build.system: unsupported adapter")
     structure(data, "recipe", "recipe", *fields(adapter, registry))
     if adapter == "llvm":
         require("use_system_debugserver" in data.get("platform", {}).get("macos", {}).get(

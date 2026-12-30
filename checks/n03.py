@@ -420,13 +420,18 @@ build = data.get("build")
 require(type(build) is dict, "build: table required")
 common = {key for name in ADAPTER_FIELDS for key in fields(name, registry)[0]["build"]}
 check_keys(build, common, "recipe.build")
-adapter = "llvm" if build.get("profile") == "llvm-bootstrap" else build.get("system")
-require(type(adapter) is str and adapter in ADAPTER_FIELDS, "build.system: unsupported adapter")
+if build.get("profile") == "llvm-bootstrap":
+    adapter = "llvm"
+else:
+    require("system" in build, "recipe.build.system: required field missing")
+    adapter = build["system"]
+    require(type(adapter) is str, "recipe.build.system: string required")
+    require(adapter in ADAPTER_FIELDS, "recipe.build.system: unsupported adapter")
 structure(data, "recipe", "recipe", *fields(adapter, registry))
 ''').body
     top = ast.dump(ast.parse('check_keys(data, TABLES["recipe"], "recipe")').body[0])
-    return any(top in path[:i] and path[i:i + len(expected)] == list(map(ast.dump, expected))
-               for i in range(len(path)))
+    return (isinstance(node.body[0], ast.Try) and path[1:2] == [top]
+            and path[4:4 + len(expected)] == list(map(ast.dump, expected)))
 
 
 decode = functions["decode"]
@@ -438,6 +443,27 @@ for offset, statement in enumerate(decode.body):
     late = deepcopy(decode)
     late.body.append(late.body.pop(offset))
     check(not early_keys(late), "R11: accepted a late typo check")
+# R15. Mutate the actual selector and the schema call without running the decoder.
+selector = next(i for i, stmt in enumerate(decode.body) if isinstance(stmt, ast.If)
+                and ast.unparse(stmt.test) == "build.get('profile') == 'llvm-bootstrap'")
+for change in ("merged", "early lookup", "disclosure", "lost profile", "open schema"):
+    modified = deepcopy(decode)
+    branch = modified.body[selector]
+    ordinary = branch.orelse
+    if change == "merged":
+        for index in (0, 2):
+            ordinary[index].value.args[1] = ordinary[3].value.args[1]
+    elif change == "early lookup":
+        ordinary[2], ordinary[3] = ordinary[3], ordinary[2]
+    elif change == "disclosure":
+        ordinary[3].value.args[1] = ast.parse('f"unsupported {adapter}"', mode="eval").body
+    elif change == "lost profile":
+        branch.test = ast.Constant(False)
+    else:
+        del modified.body[selector + 1]
+    check(not early_keys(modified), f"R15: accepted {change}")
+includes("recipe", "fields", '{"system!": "system", "profile" + ("!" if "default" not in profiles else ""): "profile", **settings}',
+         '["cmake" if adapter == "llvm" else adapter]')
 includes("recipe", "fields", "ADAPTER_FIELDS[adapter]", 'generator == "ninja"')
 includes("recipe", "structure", 'key[:-1] in value')
 table, = (node for node in ast.walk(functions["structure"]) if isinstance(node, ast.If)
