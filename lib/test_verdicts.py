@@ -378,6 +378,10 @@ def verify_plan(run, report):
                                 for scope, target in case_scopes(label).items()} for label in allowed}
             require(plan["authority_digest"] == identity_hash(expected), "Unexpected policy authority")
         require(plan["denials"].keys() == denied, "Unexpected planning denials")
+    if "generation" in run:
+        require(all(run[key] == report[key] for key in ("kind", "generation", "registry")),
+                "Inconsistent developer run")
+        require(run["registry"] == identity_hash(CASES), "Different case registry")
     planned, helpers = planned_cases(plan, allowed if known else None, labels)
     # A focused denial is valid evidence, but the case remains required.
     excluded = denied if full_request(names) else set()
@@ -451,3 +455,19 @@ def verdicts(run, passed, excluded, valid):
             status = "PASS"
         acceptance = dict(status=status, required=len(CASES), passed=passed)
     return dict(policy_result=policy, full_acceptance=acceptance)
+
+def standard_plan(run, packages):
+    """Check the live selection before any install using the saved-plan validator."""
+    plan = run["tests"]
+    require(run["requested_names"] == [] and plan["policy"] == LOCAL_ID and plan["schema"] == 2
+            and plan["targets"] == list(packages) and set(packages) == PACKAGES
+            and not run["policy_exclusions"] and not plan["auxiliary"], "Expected the full local plan")
+    projection = dict(run, tests=dict(schema=2, level="acceptance", run_fingerprint=identity_hash(run)))
+    scope = verify_plan(run, projection)
+    ordered = [name + "/" + case["id"] for level in ("functional", "acceptance")
+               for name, package in packages.items() for case in package["tests"] if case["level"] == level]
+    require(list(scope.planned) == ordered, "Unexpected case order")
+    for label in scope.denied:
+        require(plan["denials"][label] == dict(reason="missing or changed authorization: case",
+                phase="planning", policy=LOCAL_ID, initial=dict.fromkeys(case_scopes(label), ""),
+                current=dict.fromkeys(case_scopes(label))), "Unexpected initial denial")

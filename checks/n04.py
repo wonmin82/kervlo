@@ -40,7 +40,7 @@ check(ast.literal_eval(assignment("test_contracts", "TOOLS")) == {"meson-ninja":
 
 # The operator worksheet is deliberately incomplete. Only Wget's two
 # loopback fixtures can run without equipment among the transfer probes.
-loopback = ast.literal_eval(assignment("kervlo_policy", "LOOPBACK"))
+loopback = ast.literal_eval(assignment("local_report", "LOOPBACK"))
 needed = ast.literal_eval(assignment("kervlo_policy", "NEEDED"))
 worksheet = json.loads(Path("tools/kervlo_equipment.example.json").read_bytes())
 transfers = {f"{p}/{i}" for p, i, _, probe, _ in rows if probe == "transfer"}
@@ -606,7 +606,7 @@ controls = [
     ("test_policy", "read_policy", "latest.st_ctime_ns == info.st_ctime_ns"),
     ("kervlo_policy", "publish_policy", "os.link(temp, path.name, src_dir_fd=fd, dst_dir_fd=fd, follow_symlinks=False)"),
     ("test_verdicts", "case_scopes", "FIXTURES[CASES[label]].scopes"),
-    ("kervlo_policy", "local_cases", 'FIXTURES[fixture].probe != "transfer"'),
+    ("local_report", "local_cases", 'FIXTURES[fixture].probe != "transfer"'),
     ("test_runner", "check", "history.observe(current, phase, now)"),
     ("test_runner", "observe", "self.pending.items()"),
     ("test_runner", "authorize", "policy.check(phase)"),
@@ -1005,19 +1005,19 @@ revision_controls = [
     ("kervlo_policy", "load_equipment", "equipment_file(p, k)"),
     ("kervlo_policy", "load_equipment", "mirror_directories(p)"),
     ("kervlo_policy", "load_equipment", "equipment_gpg_digest(p)"),
-    ("kervlo_policy", "read_json", "before.st_size <= limit"),
-    ("kervlo_policy", "read_json", "stat.S_ISREG(before.st_mode)"),
-    ("kervlo_policy", "read_json", "os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK"),
-    ("kervlo_policy", "read_json", "stamp(opened) == stamp(before)"),
-    ("kervlo_policy", "read_json", "stream.read(limit + 1)"),
-    ("kervlo_policy", "read_json", "len(raw) == opened.st_size <= limit"),
-    ("kervlo_policy", "read_json", "stamp(path.lstat()) == stamp(opened)"),
-    ("kervlo_policy", "read_json", 'raw.decode("utf-8")'),
-    ("kervlo_policy", "read_json", "depth <= 64"),
+    ("local_report", "read_json", "before.st_size <= limit"),
+    ("local_report", "read_json", "stat.S_ISREG(before.st_mode)"),
+    ("local_report", "read_json", "os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK"),
+    ("local_report", "read_json", "stamp(opened) == stamp(before)"),
+    ("local_report", "read_json", "stream.read(limit + 1)"),
+    ("local_report", "read_json", "len(raw) == opened.st_size <= limit"),
+    ("local_report", "read_json", "stamp(os.stat(path, dir_fd=fd, follow_symlinks=False)) == stamp(opened)"),
+    ("local_report", "read_json", 'raw.decode("utf-8")'),
+    ("local_report", "read_json", "depth <= 64"),
     ("kervlo_policy", "load_equipment", 'read_json(path, 1 << 20, "equipment")'),
-    ("kervlo_policy", "report_local", 'read_json(directory / "run.json", 16 << 20, "run.json")'),
-    ("kervlo_policy", "report_local", 'read_json(directory / "summary.json", 16 << 20, "summary.json")'),
-    ("kervlo_policy", "report_local", 'tests["success"] is False'),
+    ("local_report", "report_local", 'read_json(directory / "run.json", 16 << 20, "run.json")'),
+    ("local_report", "report_local", 'read_json(directory / "summary.json", 16 << 20, "summary.json")'),
+    ("local_report", "report_local", 'tests["success"] is False'),
     ("test_verdicts", "verify_evidence", 'report["interruption"] is None'),
     ("test_verdicts", "verify_evidence", 'tests["runner_error"] is None'),
     ("test_verdicts", "verify_evidence", 'report["runner_error"] is None'),
@@ -1037,12 +1037,12 @@ revision_controls = [
 ]
 controls.extend(revision_controls)
 repeated["host_tools", "equipment_file", "host_file(path) == path"] = 2
-sequence("kervlo_policy", "report_local", "verify_plan(", "verify_evidence(", "LOCAL CHECK COMPLETE")
+sequence("local_report", "report_local", "verify_plan(", "verify_evidence(", "LOCAL CHECK COMPLETE")
 sequence("test_verdicts", "verify_plan", "planned_cases(")
 sequence("test_verdicts", "verify_evidence", "installations(", "terminal_results(", "check_audits(",
          "check_counts(", "verdicts(")
-sequence("kervlo_policy", "read_json", "path.lstat()", "stat.S_ISREG(", "os.open(", "os.fstat(", "stream.read(",
-         "stamp(path.lstat())", "json.loads(", "object_pairs_hook=unique_pairs", "except (ValueError, RecursionError)")
+sequence("local_report", "read_json", "os.stat(path, dir_fd=fd, follow_symlinks=False)", "stat.S_ISREG(", "os.open(", "os.fstat(", "stream.read(",
+         "stamp(os.stat(path, dir_fd=fd, follow_symlinks=False))", "digest(raw) == expected", "json.loads(", "object_pairs_hook=unique_pairs", "except (ValueError, RecursionError)")
 sequence("test_install", "feed", "build = ref(build)", "optional_interpreters(", "log.write(", "warn_interpreter(")
 sequence("audit", "check_host_interpreter", "optional_host_absent(", "self.script_tools.discard(",
          "warn_interpreter(", "return", "host_file(", "self.script_tools.add(")
@@ -2332,8 +2332,8 @@ return passed, omitted
     ('row.get("attempted")', 'row.get("attempted", False)'),
     ('row.get("attempted") is (label in local)', 'True'),
 ])
-check(contains(function("kervlo_policy", "report_local"), 'local_cases(plan["policy"] == LOCAL_MIRROR_ID)')
-      and suite(function("kervlo_policy", "local_cases"), """
+check(contains(function("local_report", "report_local"), 'local_cases(plan["policy"] == LOCAL_MIRROR_ID)')
+      and suite(function("local_report", "local_cases"), """
 ...
 if mirror:
     allowed.add("repo/client")
@@ -2579,7 +2579,7 @@ return report
     ('computed["policy_result"]["status"] == "PASS"', 'tests["success"]'),
     ('tests.get("success")', "True"), ('not success and status == "PASS"', "not success"),
 ])
-contract("kervlo_policy", "report_local", """
+contract("local_report", "report_local", """
 ...
 require(plan["policy"] in (LOCAL_ID, LOCAL_MIRROR_ID) and full_request(run["requested_names"]),
         "Expected a full local Linux acceptance run")
@@ -3078,7 +3078,7 @@ reject(function("test_verdicts", "verify_evidence"), predicates["test_verdicts",
        skip_denied_audits, "PR #28: denial must not bypass evidence checks")
 follow_up.append(("verify_evidence", "denial bypass"))
 for module, method, before, after in [
-    ("kervlo_policy", "report_local", 'full_request(run["requested_names"])', 'True'),
+    ("local_report", "report_local", 'full_request(run["requested_names"])', 'True'),
     ("test_verdicts", "verify_plan", 'plan["denials"].keys() == denied', 'not denied'),
     ("test_verdicts", "verify_evidence", 'tests["success"] is (not omitted)', 'tests["success"] is (not excluded)'),
     ("build_test", "attempt", 'result["installed_provenance"] = observed', "pass"),

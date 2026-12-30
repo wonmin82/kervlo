@@ -31,10 +31,19 @@ class Policy:
         try:
             path, content = policy_bytes()
             return cls(path, json.loads(content.decode("utf-8"), object_pairs_hook=unique_pairs))
-        except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
-            raise ValueError("dedicated test environment not authorized by trusted host policy") from None
+        except FileNotFoundError:
+            raise ValueError("test policy absent, ask the operator for authorization") from None
+        except OSError:
+            raise ValueError("cannot access test policy, check ownership and permissions") from None
+        except (ValueError, KeyError, TypeError, AttributeError, RecursionError) as error:
+            reason = str(error) if str(error) in ("wrong policy UID", "policy expired", "dedicated account required",
+                                                  "invalid grant", "invalid test case policy") else "invalid policy format or trust"
+            raise ValueError(reason + ", contact the policy operator") from None
 
     def __init__(self, path, data):
+        require(data["uid"] == UID, "wrong policy UID")
+        require(data["dedicated"] is True, "dedicated account required")
+        require(data["expires"] > time.time(), "policy expired")
         require(set(data) == {"schema", "uid", "id", "dedicated", "expires", "cases"}
                 and type(data["schema"]) is int and data["schema"] == 1
                 and type(data["uid"]) is int and data["uid"] == UID == os.geteuid() != 0
