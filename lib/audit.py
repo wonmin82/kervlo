@@ -626,6 +626,12 @@ def warning_text(build, script, interpreter):
             f"{build[0]}:{script}; this helper requires it to run")
 
 
+def interpreter_warning(message):
+    stream = sys.stderr
+    if stream is not None:
+        print(message, file=stream, flush=True)
+
+
 @contextmanager
 def interpreter_warnings(forward=None):
     counts = Counter()
@@ -634,7 +640,7 @@ def interpreter_warnings(forward=None):
         key = (tuple(build), script, interpreter)
         counts[key] += 1
         if counts[key] == 1:
-            print(warning_text(*key), file=sys.stderr)
+            interpreter_warning(warning_text(*key))
 
     token = WARNING_SINK.set(forward or observe)
     try:
@@ -643,14 +649,14 @@ def interpreter_warnings(forward=None):
         WARNING_SINK.reset(token)
         for (build, script, interpreter), count in counts.items():
             if count > 1:
-                print(f"kervlo: {build[0]}:{build[2]} {script}: {interpreter} unavailable "
-                      f"({count - 1} additional observations)", file=sys.stderr)
+                interpreter_warning(f"kervlo: {build[0]}:{build[2]} {script}: {interpreter} unavailable "
+                                    f"({count - 1} additional observations)")
 
 
 def warn_interpreter(build, script, interpreter):
     sink = WARNING_SINK.get()
     if sink is None:
-        print(warning_text(build, script, interpreter), file=sys.stderr)
+        interpreter_warning(warning_text(build, script, interpreter))
     else:
         sink(build, script, interpreter)
 

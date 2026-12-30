@@ -646,10 +646,13 @@ def discard_failed_output(stream):
 
 
 def report_warning(message):
+    stream = sys.stderr
+    if stream is None:
+        return
     try:
-        print(message, end="", file=sys.stderr, flush=True)
+        print(message, end="", file=stream, flush=True)
     except (OSError, ValueError, KeyboardInterrupt):
-        discard_failed_output(sys.stderr)
+        discard_failed_output(stream)
 
 
 def finalize_run(run, run_fd, initial, results, started, runner_error, stop, validate, tests):
@@ -672,15 +675,18 @@ def finalize_run(run, run_fd, initial, results, started, runner_error, stop, val
             return 130 if stop.signal is not None else 1
         break
     stop.published = True
+    output = sys.stdout
     try:
         stop.mirroring = True
         try:
-            print(description, end="", flush=True)
+            if output is None:
+                raise OSError("standard output unavailable")
+            print(description, end="", file=output, flush=True)
         finally:
             stop.mirroring = False
     except (OSError, ValueError, KeyboardInterrupt) as error:
         stop.mirroring = False
-        discard_failed_output(sys.stdout)
+        discard_failed_output(output)
         detail = str(error) or "late interruption"
         report_warning(f"kervlo: console summary unavailable: {detail}; see {run / 'summary.txt'}\n")
     if report["interruption"]:

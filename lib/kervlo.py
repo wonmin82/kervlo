@@ -2244,13 +2244,15 @@ def cli():
     try:
         with interpreter_warnings():
             result = main(stop)
-        if stop.published and sys.stderr is not None:
-            sys.stderr.flush()
+            # Keep the stream used while leaving the warning context.
+            stream = sys.stderr
+        if stop.published and stream is not None:
+            stream.flush()
     except (OSError, ValueError, KeyboardInterrupt):
         # Only the warning context's final output can fail after main returns.
         if result is None or not stop.published:
             raise
-        discard_failed_output(sys.stderr)
+        discard_failed_output(stream)
     return result
 
 
