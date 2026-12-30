@@ -1615,9 +1615,11 @@ report["runner_error"] = remember_failure(report["runner_errors"], reason)
 contract("test_runner", "failure", """
 if type(error) is TimeoutError and error.args == ("case deadline exceeded",):
     return "case deadline exceeded"
-...
+if type(error) in (Mismatch, Unavailable, Unsafe, Denied):
+    return redact(str(error))[:256] or type(error).__name__
 return type(error).__name__
-""", [("error.args == ('case deadline exceeded',)", "True")])
+""", [("error.args == ('case deadline exceeded',)", "True"),
+      ("redact(str(error))[:256]", "type(error).__name__")])
 
 contract("kervlo", "process_snapshot", """
 selection = ["-ax"] if target is None else ["-p", str(target)]
@@ -1716,7 +1718,8 @@ while remaining:
             target = Path(os.readlink(entry))
         except OSError as error:
             if observe is not None:
-                raise ValueError("observed host alias changed") from error
+                reason = "observed host alias changed"
+                raise HostPathError(reason, reason) from error
             raise
         ...
     elif remaining:
@@ -1724,7 +1727,24 @@ while remaining:
     else:
         return entry
 ...
-""", [("raise ValueError('observed host alias changed') from error", "pass")])
+""", [("raise HostPathError(reason, reason) from error", "raise error"),
+      ('reason = "observed host alias changed"', "reason = str(error)")])
+contract("host_tools", "host_file", """
+try:
+    resolved = resolve_host_path(path, observe=observe, check_link=check_link)
+    try:
+        info = resolved.lstat()
+    except FileNotFoundError as error:
+        if observe is not None:
+            reason = "host file disappeared after resolution"
+            raise HostPathError(reason, reason) from error
+        raise
+except FileNotFoundError as error:
+    ...
+check_host_permissions(resolved, info, selected=path)
+...
+""", [("raise HostPathError(reason, reason) from error", "raise error"),
+      ('reason = "host file disappeared after resolution"', 'reason = "observed host alias changed"')])
 
 contract("test_runtime", "cleanup_failure", """
 if type(error) in (Unsafe, Mismatch):
@@ -2003,7 +2023,7 @@ for module, method, change in ordering:
     reject(function(module, method), predicates[module, method], change, method)
 
 check(len(revision_controls) == 72 and len(controls) == 194 + len(revision_controls)
-      and len(follow_up) == 120 + revision_mutations, "missing regression controls")
+      and len(follow_up) == 124 + revision_mutations, "missing regression controls")
 print(f"N04: {len(keys)} registrations, 6 probes, 3 invalid registries, 1 wrong binding, "
       f"{len(controls)} guards ({guard_count} mutations), {len(follow_up)} PR follow-up mutations, "
       f"{len(ordering)} ordering and scope mutations, {len(predicates)} positive controls")
@@ -2046,7 +2066,10 @@ except (OSError, ValueError, RuntimeError, Unavailable) as error:
     raise Unsafe(f"Apple debugserver {stage} failed: {type(error).__name__}") from error
 ...
 return path, (provider, paths, before, digest, walk)
-""", [("MissingServer", "ValueError"), ("(provider, paths, before, digest, walk)", "path")])
+""", [("MissingServer", "ValueError"), ("(provider, paths, before, digest, walk)", "path"),
+      ("error.reason", "str(error)"), ("error.reason", "type(error).__name__"),
+      ('raise Unsafe(f"Apple debugserver {stage}: {error.reason}") from error',
+       'raise Unavailable("Apple debugserver absent") from error')])
 debugger = function("test_native", "debugger")
 def repeats_selection(tree):
     return len(calls_to(tree, "server_candidate")) == 2 and suite(nested(tree, "begin"), """

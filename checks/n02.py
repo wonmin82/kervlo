@@ -150,6 +150,21 @@ def review(sources):
           and contains(path, "host_directory(path, observe=observe, check_link=check_link)")
           and all(contains(function(host, f), "resolve_host_path(path, observe=observe, check_link=check_link)")
                   for f in ("host_file", "host_directory")), "Apple link hops")
+    # R14. Only observed operations promote these errors to fixed trust failures.
+    outer, = (n for n in function(host, "host_file").body if isinstance(n, ast.Try))
+    for owner, operation, kind, reason in (
+            (links, "target = Path(os.readlink(entry))", "OSError", "observed host alias changed"),
+            (outer, "info = resolved.lstat()", "FileNotFoundError", "host file disappeared after resolution")):
+        expected = syntax(f"""
+try:
+    {operation}
+except {kind} as error:
+    if observe is not None:
+        reason = "{reason}"
+        raise HostPathError(reason, reason) from error
+    raise
+""").body[0]
+        check(any(structure(item) == structure(expected) for item in owner.body), "observed host path failure")
     check(contains(path, 'boundary(current == stamp, "search component replaced")')
           and contains(path, "seen.setdefault(entry, stamp) == stamp")
           and contains(function(apple, "select_server"), "candidate(developer, sdk) == (provider, chosen, path, walk)")
@@ -235,6 +250,9 @@ sources = {key: Path("lib", key + ".py").read_text() for key in
            ("llvm_contract", "llvm_profile", "apple_server", "engine", "adapters", "audit", "gcc_tools", "kervlo", "host_tools")}
 review(sources)
 controls = (
+    ("host_tools", 'reason = "observed host alias changed"', 'reason = str(error)', "observed host path failure"),
+    ("host_tools", 'reason = "host file disappeared after resolution"',
+     'reason = "observed host alias changed"', "observed host path failure"),
     ("host_tools", "check_link(entry, target)", "pass", "Apple link hops"),
     ("apple_server", "not target.is_absolute()", "True", "Apple link hops"),
     ("apple_server", '".." not in target.parts', "True", "Apple link hops"),

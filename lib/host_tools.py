@@ -116,7 +116,8 @@ def resolve_host_path(path, *, optional_leaf=False, allow_parent=False, observe=
                 target = Path(os.readlink(entry))
             except OSError as error:
                 if observe is not None:
-                    raise ValueError("observed host alias changed") from error
+                    reason = "observed host alias changed"
+                    raise HostPathError(reason, reason) from error
                 raise
             if check_link is not None:
                 check_link(entry, target)
@@ -138,7 +139,8 @@ def host_file(path, *, executable=False, observe=None, check_link=None):
             info = resolved.lstat()
         except FileNotFoundError as error:
             if observe is not None:
-                raise ValueError("host file disappeared after resolution") from error
+                reason = "host file disappeared after resolution"
+                raise HostPathError(reason, reason) from error
             raise
     except FileNotFoundError as error:
         raise FileNotFoundError(error.errno, f"missing host tool or runtime path while resolving {path}",
