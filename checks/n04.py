@@ -235,7 +235,7 @@ def contains(tree, expression):
     return any(ast.dump(n) == expected for n in ast.walk(tree) if isinstance(n, ast.expr))
 
 
-sequence("test_native", "debugger", "attempting = True", "process_audit_required=True", "abort=abort",
+sequence("test_native", "debugger", "process_audit_required=True", "if not rt.attempted:", "abort=abort", "attempt_step=begin",
          "while child.poll() is None:", "rt.checkpoint()", "child.returncode == 0")
 sequence("test_runner", "run_case", "def before_use", "validate()", "return permissions.authorize", "before_use, stop")
 sequence("test_runner", "bind_equipment", "runtime.authorize()", "equipment_file(path, name)", "runtime.authorize()",
@@ -734,7 +734,8 @@ try:
                 execute(runtime, declaration)
                 status = "PASS"
             except Denied as error:
-                ...
+                status = "FAIL" if runtime.attempted else "NOT_RUN"
+                reason = failure(error)
             except Unavailable as error:
                 ...
             except Unsafe as error:
@@ -892,6 +893,7 @@ boundaries = [
         lambda t: substitute(nested(t, "recheck"), "verify(installation, boundary)", "pass"),
         lambda t: substitute(nested(t, "recheck"), "verify(tools[name], boundary)", "pass"),
         lambda t: substitute(nested(t, "before_use"), "validate()", "pass"),
+        lambda t: substitute(t, 'status = "FAIL" if runtime.attempted else "NOT_RUN"', 'status = "NOT_RUN"'),
         lambda t: case_call(t, False),
         lambda t: case_call(t, True),
         lambda t: substitute(t, "not installation", "False"),
@@ -1108,6 +1110,8 @@ predicates = {}
 def contract(module, method, pattern, changes, *, extra=None):
     owners = {"Permissions": {"observe", "check_host", "lose_host", "authorize"},
               "Journal": {"reconcile", "fail"}, "Child": {"confirm", "incomplete"}}
+    if module == "test_runtime":
+        owners["Runtime"] = {"attempt"}
     if module == "test_probes_terminal":
         owners["Server"] = {"close"}
     owner = next((name for name, methods in owners.items() if method in methods), None)
@@ -1531,7 +1535,7 @@ def check_expiry():
     except ValueError:
         deny()
     if checked >= expires:
-        self.block(key, "authorization expired before use", phase, checked, current)
+        self.block(key, "authorization expired", phase, checked, current)
         deny()
 check_expiry()
 if phase == "use":
@@ -1783,6 +1787,7 @@ self.rt.record(server_stopped=self.process.pid, socket_removed=True, socket_unli
 contract("test_probes_terminal", "terminal_env", """
 ...
 rt.authorize()
+rt.attempt()
 try:
     expected = terminal_entry(rt, term, wide)
 except PermissionError as error:
@@ -2041,3 +2046,44 @@ if not os.path.samestat(original, target.lstat()) or server_candidate(rt) != sel
     raise Unsafe("debug input changed")
 ...
 """), "#25 R01: repeat and compare the entire selection before launch or attach")
+
+# Issue #25 R04. A launcher or workspace alone cannot establish use.
+contract("test_runtime", "attempt", """
+self.remaining()
+self.check_expiry()
+self.attempted = True
+""", [("self.check_expiry()", "pass"), ("self.attempted = True", "pass")])
+start = function("test_runtime", "start")
+launch, = (n for n in ast.walk(start) if isinstance(n, ast.Try)
+           and any(isinstance(s, ast.Assign) and contains(s, "subprocess.Popen") for s in n.body))
+check(suite(launch, """
+if not cleanup and not setup:
+    self.attempt()
+...
+""") and isinstance(launch.body[1], ast.Assign) and contains(launch.body[1], "subprocess.Popen"),
+      "#25 R04: mark a test command immediately before launch")
+check(suite(function("test_runner", "execute"), """
+registry()[runtime.fixture](runtime)
+...
+runtime.checkpoint(force=True)
+"""), "#25 R04: final required checkpoint")
+check(any(suite(n, """
+...
+self.authorize()
+progress.check_time()
+check(len(reply) <= 1024, "oversized PTY input")
+if step[1] is attempt_step:
+    self.attempt()
+check(os.write(master, reply) == len(reply), "PTY input incomplete")
+...
+""") for n in ast.walk(function("test_runtime", "_pty")) if isinstance(n, ast.If)),
+      "#25 R04: defer debugger attempt until the authorized PTY write")
+for method in ("server_candidate", "debugger"):
+    commands = [call for call in ast.walk(function("test_native", method))
+                if isinstance(call, ast.Call) and ast.unparse(call.func) == "rt.run"]
+    check(commands and all(any(kw.arg == "setup" and ast.literal_eval(kw.value) is True for kw in call.keywords)
+                           for call in commands), "#25 R04: distinguish debugger preparation")
+sequence("test_runner", "bind_equipment", "runtime.authorize()", "runtime.attempt()", "equipment_file(path, name)")
+sequence("test_probes_transfer", "loopback", "rt.authorize()", "rt.attempt()", "socket.socket()")
+sequence("test_probes_transfer", "repo_init", "rt.authorize()", "rt.attempt()", "mirror_directories(mirror)")
+print("Issue #25: Apple server trust, fresh receipts, authorization attempts and auxiliary validation")

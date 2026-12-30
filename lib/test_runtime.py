@@ -423,6 +423,7 @@ class Runtime:
         self.observations = []
         self.log_size = self.output = 0
         self.last = None
+        self.attempted = False
         self.next_scan = self.next_check = 0
         self.anchors, self.inputs = anchors, inputs
         self.pinned = {}
@@ -548,6 +549,12 @@ class Runtime:
         self.check_expiry = check_expiry
         self.next_check = now + min(1, budget)
 
+    def attempt(self):
+        """Mark actual resource use after the last authorization check."""
+        self.remaining()
+        self.check_expiry()
+        self.attempted = True
+
     def checkpoint(self, *, force=False):
         now = time.monotonic()
         self.remaining()
@@ -580,7 +587,8 @@ class Runtime:
         guard(not failures, "resource cleanup failed: " + ", ".join(failures))
         self.boundary()
 
-    def start(self, argv, env, cwd, *, tty=False, cleanup=False, before_spawn=None, work_tmp=False, **streams):
+    def start(self, argv, env, cwd, *, tty=False, cleanup=False, before_spawn=None, work_tmp=False,
+              setup=False, **streams):
         directory = Path(cwd or self.work).resolve(strict=True)
         guard(directory.is_relative_to(self.home.parent) and Path(argv[0]).is_absolute(),
               "unconfined cwd or relative executable")
@@ -609,6 +617,8 @@ class Runtime:
         reader, writer = os.pipe()
         try:
             try:
+                if not cleanup and not setup:
+                    self.attempt()
                 child = subprocess.Popen([sys.executable, "-I", "-S", "-B", "-c", _CHILD,
                                           "tty" if tty else "pipe", str(LIMITS["disk"]), str(writer), *argv],
                                          cwd=directory, env=values, start_new_session=True, umask=0o077,
@@ -648,7 +658,7 @@ class Runtime:
         return child
 
     def spawn(self, argv, *, env=None, cwd=None):
-        return self.start(argv, env, cwd, stdin=subprocess.DEVNULL,
+        return self.start(argv, env, cwd, setup=True, stdin=subprocess.DEVNULL,
                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
     @contextlib.contextmanager
@@ -671,13 +681,13 @@ class Runtime:
         data.extend(chunk)
 
     def run(self, argv, *, env=None, cwd=None, stdin=b"", codes=(0,), before_spawn=None,
-            stage="command", work_tmp=False):
-        return self._run(argv, env, cwd, stdin, codes, False, before_spawn, stage=stage, work_tmp=work_tmp)
+            stage="command", work_tmp=False, setup=False):
+        return self._run(argv, env, cwd, stdin, codes, False, before_spawn, stage=stage, work_tmp=work_tmp, setup=setup)
 
     def cleanup_run(self, argv, *, env=None, cwd=None, stdin=b"", codes=(0,)):
         return self._run(argv, env, cwd, stdin, codes, True, stage="cleanup")
 
-    def _run(self, argv, env, cwd, stdin, codes, cleanup, before_spawn=None, *, stage, work_tmp=False):
+    def _run(self, argv, env, cwd, stdin, codes, cleanup, before_spawn=None, *, stage, work_tmp=False, setup=False):
         stage_label(stage)
         if stage != "command":
             self.record(command_stage=stage)
@@ -691,6 +701,7 @@ class Runtime:
                 source.write(stdin)
                 source.seek(0)
             with self.foreground(argv, env, cwd, cleanup=cleanup, before_spawn=before_spawn, work_tmp=work_tmp,
+                                 setup=setup,
                                  stdin=source, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
                 for stream, data in ((child.stdout, out), (child.stderr, err)):
                     stack.enter_context(stream)
@@ -715,10 +726,11 @@ class Runtime:
             self.last = result
         return result
 
-    def pty(self, argv, *, env=None, cwd=None, steps=(), codes=(0,), abort=None, stages=None, step_timeout=None):
+    def pty(self, argv, *, env=None, cwd=None, steps=(), codes=(0,), abort=None, stages=None, step_timeout=None,
+            attempt_step=None):
         progress = TerminalProgress(self, steps, stages, step_timeout)
         try:
-            output = self._pty(argv, env, cwd, steps, codes, abort, progress)
+            output = self._pty(argv, env, cwd, steps, codes, abort, progress, attempt_step)
             progress.check_time()
             progress.record_step(True)
             return output
@@ -728,7 +740,7 @@ class Runtime:
                 progress.record_step(False)
             raise
 
-    def _pty(self, argv, env, cwd, steps, codes, abort, progress):
+    def _pty(self, argv, env, cwd, steps, codes, abort, progress, attempt_step):
         data = bytearray()
         pending = iter(steps)
         step = next(pending, None)
@@ -743,7 +755,7 @@ class Runtime:
                 info = os.fstat(slave)
                 self.record(terminal=os.ttyname(slave), device=info.st_dev, inode=info.st_ino)
                 fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 32, 100, 0, 0))
-                child = stack.enter_context(self.foreground(argv, env, cwd, tty=True,
+                child = stack.enter_context(self.foreground(argv, env, cwd, tty=True, setup=True,
                                                             stdin=device, stdout=device, stderr=device))
             os.set_blocking(master, False)
             if abort is not None:
@@ -768,7 +780,10 @@ class Runtime:
                         stage_start = search_from = checked_end
                         self.authorize()
                         progress.check_time()
-                        check(len(reply) <= 1024 and os.write(master, reply) == len(reply), "PTY input incomplete")
+                        check(len(reply) <= 1024, "oversized PTY input")
+                        if step[1] is attempt_step:
+                            self.attempt()
+                        check(os.write(master, reply) == len(reply), "PTY input incomplete")
                         progress.record_step(True)
                         step = next(pending, None)
                     else:

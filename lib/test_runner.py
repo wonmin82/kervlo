@@ -122,6 +122,7 @@ def bind_equipment(runtime, equipment):
         try:
             runtime.authorize()
             path = Path(equipment[name])
+            runtime.attempt()
             content = equipment_file(path, name)
             runtime.authorize()
             dest = runtime.home.parent / ("input-" + name)
@@ -245,7 +246,7 @@ class Permissions:
             except ValueError:
                 deny()
             if checked >= expires:
-                self.block(key, "authorization expired before use", phase, checked, current)
+                self.block(key, "authorization expired", phase, checked, current)
                 deny()
 
         check_expiry()
@@ -502,6 +503,7 @@ def run_case(case, installed, tools, permissions, verify, validate, stop):
     active, cleaned = False, True
     post_audit = "NOT_RUN"
     observations = []
+    runtime = None
     tool_refs = {name: reference(tools.get(name)) for name in fixture.tools}
     path = journal.run / "tests" / (".case-" + secrets.token_hex(8))
 
@@ -562,7 +564,8 @@ def run_case(case, installed, tools, permissions, verify, validate, stop):
                     execute(runtime, declaration)
                     status = "PASS"
                 except Denied as error:
-                    status, reason = "NOT_RUN", failure(error)
+                    status = "FAIL" if runtime.attempted else "NOT_RUN"
+                    reason = failure(error)
                 except Unavailable as error:
                     status, reason = "UNAVAILABLE", failure(error)
                 except Unsafe as error:
@@ -605,7 +608,8 @@ def run_case(case, installed, tools, permissions, verify, validate, stop):
                 status = "FAIL"
             reason = reason or "unconfirmed cleanup"
 
-    evidence = {"installation": identity, "tools": tool_refs, "reason": reason, "phase": phase,
+    evidence = {"attempted": runtime is not None and runtime.attempted,
+                "installation": identity, "tools": tool_refs, "reason": reason, "phase": phase,
                 "cleanup": cleaned, "post_audit": post_audit,
                 "elapsed": round(time.monotonic() - started, 3), "status": status,
                 "fixture": declaration["fixture"], "expected": fixture.checks}

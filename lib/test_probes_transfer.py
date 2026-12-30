@@ -55,6 +55,7 @@ def loopback(rt, args, *, archive=None):
     rt.authorize()
     complete = threading.Event()
     stop = threading.Event()
+    rt.attempt()
     with socket.socket() as listener:
         try:
             listener.bind(("127.0.0.1", 0))
@@ -454,6 +455,8 @@ def repo_init(rt):
     signer = required(rt, "signer", r"[A-F0-9]{40}")
     keys = required(rt, "release_keys")
     try:
+        rt.authorize()
+        rt.attempt()
         rt.pinned.update(mirror_directories(mirror))
     except (FileNotFoundError, PermissionError):
         raise Unavailable("dedicated local Repo mirror missing or inaccessible") from None
