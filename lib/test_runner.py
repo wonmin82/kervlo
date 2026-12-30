@@ -4,21 +4,19 @@ import json
 import os
 import re
 import secrets
-import stat
-import sys
 import time
 from pathlib import Path
 
 from build_diagnostics import child_directory, exclusive_file, file_info, redact, regular_file, save_file
 from engine import freeze
-from host_tools import host_file
+from host_tools import equipment_file
 from store import NAME, UID, identity_hash, require, same_directory, unique_pairs
 from test_contracts import (FIXTURES, Authorization, TestContext, intersect_permissions,
                             valid_grant, validate_case)
+from test_policy import SYSTEM_POLICY, policy_bytes
 from test_runtime import LIMITS, Mismatch, Runtime, Unavailable, Unsafe, check, command, guard, workspace
 
 
-POLICY = Path("/private/etc" if sys.platform == "darwin" else "/etc") / "kervlo/build-test.json"
 PUBLIC_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.+-]{0,127}")
 STATES = ("PASS", "FAIL", "NOT_RUN", "UNAVAILABLE", "INTERRUPTED")
 
@@ -27,37 +25,23 @@ class Denied(Exception):
     """Propagate through the installation callback without simulating a tool failure."""
 
 
-def policy_bytes():
-    for directory in reversed(POLICY.parents):
-        info = directory.lstat()
-        require(stat.S_ISDIR(info.st_mode) and info.st_uid == 0 and not info.st_mode & 0o022,
-                "untrusted test policy directory")
-    with os.fdopen(os.open(POLICY, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
-        info = os.fstat(stream.fileno())
-        require(stat.S_ISREG(info.st_mode) and info.st_uid == 0 and not info.st_mode & 0o7022
-                and info.st_nlink == 1 and info.st_size <= 1 << 20, "untrusted test policy")
-        content = stream.read(info.st_size + 1)
-        latest = POLICY.lstat()
-        require(os.path.samestat(info, latest) and latest.st_ctime_ns == info.st_ctime_ns
-                and len(content) == info.st_size, "test policy changed while reading")
-        return content
-
-
 class Policy:
     @classmethod
     def load(cls):
         try:
-            return cls(json.loads(policy_bytes().decode("utf-8"), object_pairs_hook=unique_pairs))
+            path, content = policy_bytes()
+            return cls(path, json.loads(content.decode("utf-8"), object_pairs_hook=unique_pairs))
         except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
             raise ValueError("dedicated test environment not authorized by trusted host policy") from None
 
-    def __init__(self, data):
+    def __init__(self, path, data):
         require(set(data) == {"schema", "uid", "id", "dedicated", "expires", "cases"}
                 and type(data["schema"]) is int and data["schema"] == 1
                 and type(data["uid"]) is int and data["uid"] == UID == os.geteuid() != 0
                 and data["dedicated"] is True and PUBLIC_ID.fullmatch(data["id"])
                 and type(data["expires"]) is int and time.time() < data["expires"] < 2**63,
                 "invalid test policy")
+        self.path = path
         self.identifier = data["id"]
         self.expires = data["expires"]
         self.started = time.monotonic()
@@ -102,7 +86,9 @@ class Policy:
                     for name, _, case, fixture, _ in plan.cases), "unsupported test handler")
         # Public labels alone do not distinguish two configurations of the same endpoint.
         equipment = {f"{name}/{key}": self.equipment.get((name, key), {}) for name, key, *_ in plan.cases}
-        return {"schema": 1, **plan.selection(), "policy": self.identifier, "equipment_digest": identity_hash(equipment),
+        return {"schema": 1, **plan.selection(), "policy": self.identifier,
+                "policy_source": "system" if self.path == SYSTEM_POLICY else "user",
+                "equipment_digest": identity_hash(equipment),
                 "uid": UID, "expires": self.expires, "limits": dict(LIMITS)}
 
 
@@ -130,26 +116,13 @@ def bind_equipment(runtime, equipment):
     """Read authorized inputs once. No controller reopens an operator's key or CA."""
     file_fields = {field for fields in INPUT_FILES.values() for field in fields}
     bound = {field: value for field, value in equipment.items() if field not in file_fields}
-    limit = 4 << 20
     for name in INPUT_FILES.get(runtime.fixture, ()):
         if name not in equipment:
             continue
         try:
             runtime.authorize()
             path = Path(equipment[name])
-            info = path.lstat() if path.is_absolute() else None
-            guard(info and stat.S_ISREG(info.st_mode) and info.st_nlink == 1
-                  and not info.st_mode & 0o7022 and host_file(path) == path
-                  and (name != "key" or (info.st_uid == UID and stat.S_IMODE(info.st_mode) == 0o600)),
-                  "unsafe test equipment file")
-            with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
-                opened = os.fstat(stream.fileno())
-                guard(os.path.samestat(info, opened) and info.st_ctime_ns == opened.st_ctime_ns
-                      and opened.st_size <= limit, "changed or oversized test input")
-                content = stream.read(limit + 1)
-                final = path.lstat()
-                guard(os.path.samestat(final, opened) and final.st_ctime_ns == opened.st_ctime_ns
-                      and len(content) == opened.st_size, "equipment changed while reading")
+            content = equipment_file(path, name)
             runtime.authorize()
             dest = runtime.home.parent / ("input-" + name)
             with os.fdopen(os.open(dest.name, os.O_WRONLY | os.O_NOFOLLOW | os.O_CREAT | os.O_EXCL,
@@ -209,7 +182,8 @@ class Permissions:
             self.journal.fail("dedicated host permission lost")
 
     def check_host(self, current, phase, now):
-        if self.lost or current.identifier != self.policy.identifier or now >= self.host_expires or now >= current.expires:
+        if (self.lost or current.path != self.policy.path or current.identifier != self.policy.identifier
+                or now >= self.host_expires or now >= current.expires):
             self.lose_host(phase, now, current)
             raise ValueError("dedicated host permission lost")
 

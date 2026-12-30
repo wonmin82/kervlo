@@ -8,9 +8,11 @@ import shlex
 import struct
 import sys
 import time
+import xml.etree.ElementTree as ET
 import zipfile
 
-from test_runtime import Unavailable, check
+from store import lookup
+from test_runtime import Mismatch, Unavailable, check, evidence_bytes, guard
 from test_probes_terminal import mc, tmux
 from test_probes_transfer import cmake_https, git_local, git_remote, repo_init, run_launcher, wget
 
@@ -235,6 +237,26 @@ default final
         build((["one", "final"],), b"XB")
 
 
+def check_ctest_report(path):
+    """Validate the single CTest result independently of its console summary."""
+    data = evidence_bytes(path, 64 << 10)
+    # The fixture needs no DTD or entity declarations. Reject them before parsing.
+    check(b"<!" not in data and b"\0" not in data, "unsupported CTest XML")
+    try:
+        suite = ET.fromstring(data.decode("utf-8"))
+    except (ET.ParseError, UnicodeError, LookupError) as error:
+        raise Mismatch("malformed CTest XML") from error
+    # CTest writes disabled and skipped counts but can omit the errors count.
+    check(suite.tag == "testsuite" and suite.get("tests") == "1" and len(suite) == 1
+          and all(suite.get(key) == "0" for key in ("failures", "disabled", "skipped"))
+          and suite.get("errors", "0") == "0", "wrong CTest suite result")
+    case = suite[0]
+    check(case.tag == "testcase" and case.get("name") == "value" and case.get("status") == "run"
+          and all(child.tag in ("properties", "system-out") and len(child) == 0 for child in case)
+          and len(case.findall("system-out")) == 1 and case.findtext("system-out").strip() == "42",
+          "wrong CTest case result")
+
+
 def cmake(rt):
     (rt.work / "main.c").write_text(C_PROGRAM)
     (rt.work / "CMakeLists.txt").write_text("""cmake_minimum_required(VERSION 3.15)
@@ -249,19 +271,24 @@ include(CPack)
 """)
     command = rt.command("cmake")
     rt.run([command, "-S", ".", "-B", "build", "-G", "Unix Makefiles",
-            f"-DCMAKE_C_COMPILER={rt.host('cc')}", f"-DCMAKE_MAKE_PROGRAM={rt.host('make')}"])
-    rt.run([command, "--build", "build", "--parallel", "1"])
+            f"-DCMAKE_C_COMPILER={rt.host('cc')}", f"-DCMAKE_MAKE_PROGRAM={rt.host('make')}"],
+           stage="cmake-configure")
+    rt.run([command, "--build", "build", "--parallel", "1"], stage="cmake-build")
     build = rt.work / "build"
-    check(rt.run([build / "answer"]).stdout == b"42\n", "wrong C program result")
+    check(rt.run([build / "answer"], stage="cmake-answer").stdout == b"42\n", "wrong C program result")
     rt.record(answer=42)
     if rt.fixture == "cmake-tools":
-        result = rt.run([rt.command("ctest"), "--no-tests=error"], cwd=build)
-        check(b"100% tests passed, 0 tests failed out of 1" in result.stdout, "wrong CTest result")
-        rt.run([rt.command("cpack"), "-G", "ZIP", "-D", "CPACK_PACKAGE_FILE_NAME=sample"], cwd=build)
+        report = rt.work / "ctest.xml"
+        guard(lookup(report) is None, "CTest report path occupied")
+        rt.run([rt.command("ctest"), "--no-tests=error", "--output-junit", report], cwd=build, stage="ctest")
+        check_ctest_report(report)
+        rt.record(ctest=1, testcase="value")
+        rt.run([rt.command("cpack"), "-G", "ZIP", "-D", "CPACK_PACKAGE_FILE_NAME=sample"],
+               cwd=build, stage="cpack")
         with zipfile.ZipFile(build / "sample.zip") as archive:
             check([p.filename for p in archive.infolist() if not p.is_dir()] == ["bin/answer"]
                   and archive.testzip() is None, "invalid CPack archive")
-        rt.record(ctest=1, archive="bin/answer")
+        rt.record(archive="bin/answer")
 
 
 HANDLERS = {

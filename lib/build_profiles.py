@@ -47,11 +47,47 @@ def vim_options(context):
             "--enable-python3interp=dynamic", "--disable-rubyinterp", "--disable-tclinterp", "--disable-perlinterp",
             f"--with-local-dir={context.paths.prefix}", f"--with-lua-prefix={lua}",
             f"--with-python3-command={env['KERVLO_PYTHON']}", f"--with-python3-config-dir={env['KERVLO_PYTHON_CONFIG']}")
-    if context.plan.platform["os"] == "Darwin":
+    library = env["KERVLO_PYTHON_LIBRARY"]
+    configure_only = (("vi_cv_path_plain_lua", str(executable(lua / "bin/lua", lua))),
+                      ("vi_cv_dll_name_python3", library))
+    if context.plan.platform["os"] == "Linux":
+        # Vim otherwise searches LIBPL for -lpython, even when the shared
+        # object lives in LIBDIR. Supply the input to its link test, keeping
+        # the test itself and the dynamic loader on the same verified file.
+        configure_only += (("vi_cv_path_python3_plibs", library),)
+    elif context.plan.platform["os"] == "Darwin":
         args += ("--with-mac-arch=current",)
-    return args, (("vi_cv_path_plain_lua", str(executable(lua / "bin/lua", lua))),
-                  ("vi_cv_dll_name_python3", env["KERVLO_PYTHON_LIBRARY"]),
-                  ("CPPFLAGS", f"{env['CPPFLAGS']} -I{include}"))
+    return args, (("CPPFLAGS", f"{env['CPPFLAGS']} -I{include}"),), configure_only
+
+
+def vim_version_flags(context):
+    """Change the pathdef.c producer before configure or parallel Make can run."""
+    paths = context.paths
+    makefile = paths.source / "src/Makefile"
+    require(makefile.is_relative_to(paths.work) and makefile.resolve(strict=True) == makefile,
+            "unexpected Vim Makefile location")
+    work = os.fsencode(paths.work)
+    require(re.fullmatch(rb"/[A-Za-z0-9_./+-]+", work), "unsupported Make path for Vim compiler flags")
+    mapping = b"-ffile-prefix-map=" + work + b"=."
+    require(context.environment["CFLAGS"].split().count(os.fsdecode(mapping)) == 1,
+            "missing or ambiguous Vim workspace mapping")
+    target = b"auto/pathdef.c: Makefile auto/config.mk"
+    line = (b"""\t-@echo 'char_u *all_cflags = (char_u *)"$(CC) -c -I$(srcdir) $(ALL_CFLAGS)";' """
+            b"| $(QUOTESED) >>  $@")
+    with artifact(makefile, edit=True) as stream:
+        lines = stream.read().splitlines(keepends=True)
+        rules = [i for i, item in enumerate(lines) if item.startswith(b"auto/pathdef.c:")]
+        matches = [i for i, item in enumerate(lines) if b"char_u *all_cflags =" in item]
+        require(len(rules) == len(matches) == 1, "ambiguous Vim pathdef.c generator")
+        start, index = rules[0], matches[0]
+        require(lines[start].rstrip(b"\n") == target and start < index and lines[index] == line + b"\n"
+                and all(item.startswith(b"\t") for item in lines[start + 1:index])
+                and index + 1 < len(lines) and b"char_u *all_lflags =" in lines[index + 1],
+                "unexpected Vim pathdef.c generator")
+        lines[index] = lines[index].replace(b"$(ALL_CFLAGS)", b"$(filter-out " + mapping + b",$(ALL_CFLAGS))")
+        stream.seek(0)
+        stream.writelines(lines)
+        stream.truncate()
 
 
 def curl_options(context):

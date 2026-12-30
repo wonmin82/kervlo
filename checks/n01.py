@@ -945,3 +945,100 @@ for extra in (ast.Pass(), ast.Expr(value=ast.Constant(value="not a docstring")))
     changed.body.insert(1, extra)
     expect_rejection(check_verification, changed, "Store.verify_download: expected six executable statements")
 print("R27 leading documentation accepted and malformed verification rejected with specific reasons")
+
+
+# LIBPL can be a versioned config directory below LIBDIR (mise) or its
+# sibling (multiarch). Follow the two distinct pins without executing Vim.
+provider = function("host_tools.python_library")
+check(statements(provider, 'libdir = Path(sysconfig.get_config_var("LIBDIR") or "")')
+      and contains(provider, "libdir / name") and contains(provider, '("LDLIBRARY", "INSTSONAME")')
+      and contains(provider, "host_file(candidate)"), "locate and verify the interpreter's shared library")
+requires("kervlo.python_embedding", "library is not None", "config_dir.is_absolute()",
+         '(config_dir / "Makefile").is_file()', "include.is_file()", "platform_include.is_file()",
+         r're.fullmatch(re.escape(abi) + r"(?:\.[0-9]+)*", soname)')
+sequence("kervlo.python_embedding", "python_library", "host_file", "inspector.elf_library", "digest")
+check(statements(function("kervlo.python_embedding"), 'config_dir = Path(sysconfig.get_config_var("LIBPL") or "")'),
+      "locate the Makefile independently of the shared object")
+linux_embed = branch(function("kervlo.python_embedding"), 'host["os"] == "Linux"')
+check(contains(linux_embed, 'sysconfig.get_config_var("INSTSONAME") or library.name')
+      and contains(linux_embed, "inspector.elf_library(library, soname)")
+      and contains(function("audit.elf_library"), "self.elf_arch(file, info)"),
+      "Vim embedding requires a native shared library for the selected ABI")
+check(contains(function("kervlo.environment"),
+               'env.update(KERVLO_PYTHON_LIBRARY=embed["library"], KERVLO_PYTHON_CONFIG=embed["config"])'),
+      "preserve both CPython pins")
+
+
+def check_vim_link(node):
+    linux = branch(node, 'context.plan.platform["os"] == "Linux"')
+    check(statements(node, 'library = env["KERVLO_PYTHON_LIBRARY"]')
+          and contains(node, '("vi_cv_dll_name_python3", library)')
+          and matches_block(linux.body, 'configure_only += (("vi_cv_path_python3_plibs", library),)')
+          and contains(node.body[-1], "configure_only")
+          and contains(node, '"--enable-python3interp=dynamic"') and contains(node, '"--enable-fail-if-missing"')
+          and contains(node, '''f"--with-python3-config-dir={env['KERVLO_PYTHON_CONFIG']}"''')
+          and not any(isinstance(n, ast.Constant) and n.value in ("LDFLAGS", "LD_LIBRARY_PATH", "LIBRARY_PATH")
+                      for n in ast.walk(node)), "Vim must link and load the same pinned library")
+    check(matches_block(linux.orelse, 'if context.plan.platform["os"] == "Darwin":',
+                        '    args += ("--with-mac-arch=current",)'),
+          "retain the native Darwin framework probe")
+
+
+vim = function("build_profiles.vim_options")
+check_vim_link(vim)
+commands = function("adapters.commands")
+check(statements(commands, "args, make_env, configure_only = vim_options(context)")
+      and [call.args[0].value for call in calls(commands, "Command")
+           if contains(call, "configure_only")] == ["configure"]
+      and contains(commands, "make_env + configure_only"), "scope the link input to configure")
+for wrong_input in ('env["KERVLO_PYTHON_CONFIG"]', '"-lpython3.15"',
+                    '"/opt/mise/installs/python/3.15.3/lib/libpython3.15.so"', '""'):
+    changed = deepcopy(vim)
+    binding = only((n for n in changed.body if isinstance(n, ast.Assign) and ast.unparse(n.targets[0]) == "library"),
+                   "single Vim library pin")
+    binding.value = ast.parse(wrong_input, mode="eval").body
+    expect_rejection(check_vim_link, changed, "Vim must link and load the same pinned library")
+print("Vim: distinct config and shared library inputs, Linux configure scope and 4 invalid link inputs")
+
+# The pinned Vim Makefile embeds this command in generated C for :version.
+# Match the producer as bytes, including real recipe tabs and line endings.
+display = function("build_profiles.vim_version_flags")
+expected_line = (b"""\t-@echo 'char_u *all_cflags = (char_u *)"$(CC) -c -I$(srcdir) $(ALL_CFLAGS)";' """
+                 b"| $(QUOTESED) >>  $@")
+check(any(isinstance(n, ast.Constant) and n.value == expected_line for n in ast.walk(display)),
+      "pinned Vim all_cflags recipe drift")
+requires("build_profiles.vim_version_flags", "makefile.is_relative_to(paths.work)",
+         "makefile.resolve(strict=True) == makefile", "len(rules) == len(matches) == 1",
+         "start < index", 'lines[index] == line + b"\\n"', 'item.startswith(b"\\t")',
+         'context.environment["CFLAGS"].split().count(os.fsdecode(mapping)) == 1')
+check(contains(display, 'artifact(makefile, edit=True)')
+      and contains(display, 'lines[index].replace(b"$(ALL_CFLAGS)", b"$(filter-out " + mapping + b",$(ALL_CFLAGS))")')
+      and contains(display, 'b"-ffile-prefix-map=" + work + b"=."')
+      and contains(function("kervlo.environment"), 'f"-ffile-prefix-map={workspace}=."'),
+      "filter only the exact workspace word from the displayed flags")
+hook = branch(function("adapters.before_command"), 'context.plan.recipe.profile == "vim" and command.operation == "configure"')
+check(matches_block(hook.body, "vim_version_flags(context)"), "prepare the generator before any regeneration")
+print("Vim: exact workspace word, pinned producer and configure-only hook")
+
+def check_display_rewrite(tree):
+    check(contains(tree, "len(rules) == len(matches) == 1")
+          and contains(tree, "start < index")
+          and contains(tree, 'lines[index].replace(b"$(ALL_CFLAGS)", b"$(filter-out " + mapping + b",$(ALL_CFLAGS))")')
+          and contains(tree, 'b"-ffile-prefix-map=" + work + b"=."'), "unsafe Vim display rewrite")
+
+
+for original, substitute in (
+        ("len(rules) == len(matches) == 1", "True"),
+        ("start < index", "True"),
+        ('b"-ffile-prefix-map=" + work + b"=."', 'b"-ffile-prefix-map=%"'),
+        ('b"$(filter-out " + mapping + b",$(ALL_CFLAGS))"', 'b""')):
+    changed = deepcopy(display)
+    old = only((n for n in ast.walk(changed) if ast.dump(n) == expression(original)), "single Vim rewrite operand")
+    for parent in ast.walk(changed):
+        for field, value in ast.iter_fields(parent):
+            if value is old:
+                setattr(parent, field, ast.parse(substitute, mode="eval").body)
+            elif isinstance(value, list) and old in value:
+                value[value.index(old)] = ast.parse(substitute, mode="eval").body
+    expect_rejection(check_display_rewrite, changed, "unsafe Vim display rewrite")
+print("Vim: reject four ambiguous, unscoped or destructive display mutations")

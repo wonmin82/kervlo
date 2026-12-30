@@ -29,7 +29,7 @@ from planner import Catalog, artifact_contract, offline, resolve
 from engine import PYTHON_COMMANDS, shared_tools, reserved_commands
 from engine import LLVM_STAGES, BuildContext, BuildIdentity, Paths, freeze, providers
 from audit import (LLVM_TARGET_READELF, READELF_REQUIRED, Audit, VerifiedBuild, audit_policy, check_readelf, output,
-                   readelf_common, readelf_missing, readelf_tool)
+                   interpreter_warnings, readelf_common, readelf_missing, readelf_tool)
 from build_diagnostics import ERRORS as DIAGNOSTIC_ERRORS, UNCHANGED, FailureDiagnostics, redact
 from build_test import run_build_test
 from test_install import child_channel, prepare
@@ -364,10 +364,13 @@ def python_embedding(host):
     config_dir = Path(sysconfig.get_config_var("LIBPL") or "")
     prefix = Path(sys.prefix)
     library = python_library()
-    require(library and include.is_file() and platform_include.is_file() and config_dir.is_absolute()
-            and (config_dir / "Makefile").is_file()
-            and Path(sysconfig.get_path("stdlib")).is_dir(),
-            "Vim requires host Python development files, a shared library and standard library")
+    require(library is not None,
+            f"Vim requires a shared CPython library in LIBDIR ({sysconfig.get_config_var('LIBDIR')})"
+            " or a Python framework on macOS")
+    require(config_dir.is_absolute() and (config_dir / "Makefile").is_file(),
+            f"Vim requires a Python configuration Makefile in LIBPL ({config_dir})")
+    require(include.is_file() and platform_include.is_file() and Path(sysconfig.get_path("stdlib")).is_dir(),
+            "Vim requires host Python development headers and standard library")
     for path in (include, platform_include, config_dir, prefix, library):
         require(re.fullmatch(r"/[A-Za-z0-9_./+-]+", str(path))
                 and not any(part.startswith(("work-", "stage-", "bootstrap-")) for part in path.parts),
@@ -377,7 +380,11 @@ def python_embedding(host):
     headers = freeze({"header": fingerprint(include), "platform_header": fingerprint(platform_include)})
     inspector = Audit(host, prefix, prefix, [], package_root=prefix)
     if host["os"] == "Linux":
-        inspector.elf_arch(library)
+        soname = sysconfig.get_config_var("INSTSONAME") or library.name
+        abi = f"libpython{sys.version_info.major}.{sys.version_info.minor}{sys.abiflags}.so"
+        require(re.fullmatch(re.escape(abi) + r"(?:\.[0-9]+)*", soname),
+                f"Vim requires a shared {abi} for the selected interpreter, got {soname}")
+        inspector.elf_library(library, soname)
     else:
         require(host["arch"] in output("lipo", "-archs", str(library)).split(),
                 f"host Python library lacks the native architecture: {library}")
@@ -1123,7 +1130,7 @@ class Builder:
             driver_configs(context, image, verify=True)
         self.progress.step("staging_audit")
         audit = Audit(self.host, image, prefix, runtime, package_root=self.store.packages, external=identity["external"],
-                      package=build[0], version=build[1], optional=identity["optional_interpreters"], workspace=work)
+                      build=build, package=build[0], version=build[1], optional=identity["optional_interpreters"], workspace=work)
         inspect_build(audit, image, self.store, declared, failure=self.progress)
         self.progress.step("publication")
         self.store.structure()
@@ -1341,7 +1348,7 @@ def verify_builds(store, builds, host, verified=None, *, diagnostics=False, fail
         if failure is not None:
             failure.step("installed_audit")
         audit = Audit(host, prefix, prefix, runtime, package_root=store.packages, external=identity.get("external"),
-                      package=build[0], version=build[1], optional=identity.get("optional_interpreters"))
+                      build=build, package=build[0], version=build[1], optional=identity.get("optional_interpreters"))
         inspect_build(audit, prefix, store, record["exports"], diagnostics=diagnostics, failure=failure)
         verified.add(build)
         references[build] = VerifiedBuild(*build, prefix)
@@ -2205,7 +2212,8 @@ if __name__ == "__main__":
     os.umask(0o077)
     signal.signal(signal.SIGTERM, interrupted)
     try:
-        sys.exit(main())
+        with interpreter_warnings():
+            sys.exit(main())
     except KeyboardInterrupt:
         print("kervlo: interrupted", file=sys.stderr)
         sys.exit(130)

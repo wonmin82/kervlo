@@ -10,13 +10,12 @@ import re
 import secrets
 import shlex
 import socket
-import stat
 import threading
 import uuid
 
-from host_tools import SYSTEM_PATH
+from host_tools import SYSTEM_PATH, mirror_directories
 from source import digest
-from test_runtime import Unsafe, Unavailable, check, guard
+from test_runtime import Unsafe, Unavailable, check, evidence_bytes, guard
 
 
 def required(rt, key, pattern=None):
@@ -51,7 +50,7 @@ def restricted(rt):
 BODY = b"Kervlo\x00fixture\r\n"
 
 
-def loopback(rt, args):
+def loopback(rt, args, *, archive=None):
     """Accept one bounded GET and close the listener on every exit path."""
     rt.authorize()
     complete = threading.Event()
@@ -99,10 +98,13 @@ def loopback(rt, args):
         def confirm_shutdown():
             guard(not worker.is_alive() and listener.fileno() == -1, "unconfirmed HTTP cleanup")
 
-        rt.defer(confirm_shutdown)
+        rt.defer(confirm_shutdown, label="HTTP listener")
         worker.start()
         try:
-            rt.run([*args, f"http://127.0.0.1:{port}/fixture"])
+            # Wget 1.25.0 fits TMPDIR and /wgetXXXXXX into a 100-byte buffer.
+            # Only WARC commands need the short name for this private workspace.
+            rt.run([*args, f"http://127.0.0.1:{port}/fixture"], work_tmp=archive is not None,
+                   stage=f"wget-warc-{archive}" if archive else "wget-download")
         finally:
             stop.set()
             worker.join(3)
@@ -146,7 +148,7 @@ def wget(rt):
         seen = set()
         for stem, switches, suffix in (("plain", ["--no-warc-compression"], ".warc"),
                                        ("packed", [], ".warc.gz")):
-            loopback(rt, [*args, "--warc-file=" + stem, *switches])
+            loopback(rt, [*args, "--warc-file=" + stem, *switches], archive=stem)
             path = rt.work / (stem + suffix)
             with (gzip.open(path, "rb") if not switches else path.open("rb")) as stream:
                 data = stream.read(1 << 20)
@@ -375,17 +377,6 @@ with open(proof, "x") as stream:
 """
 
 
-def evidence_bytes(path, limit):
-    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
-        info = os.fstat(stream.fileno())
-        guard(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_uid == os.getuid()
-              and info.st_size <= limit, "unsafe verification evidence")
-        data = stream.read(limit + 1)
-        guard(len(data) == info.st_size and os.path.samestat(info, path.lstat())
-              and os.fstat(stream.fileno()).st_ctime_ns == info.st_ctime_ns, "changed verification evidence")
-        return data
-
-
 def verified_release(trace, tag, proof, checkout, expected, observer):
     """Match one complete verifier session, including events preceding start."""
     pid, child_pid, device, inode, digest_seen = json.loads(evidence_bytes(proof, 4096))
@@ -462,18 +453,18 @@ def repo_init(rt):
     commit = required(rt, "commit", r"[0-9a-f]{40}")
     signer = required(rt, "signer", r"[A-F0-9]{40}")
     keys = required(rt, "release_keys")
+    try:
+        rt.pinned.update(mirror_directories(mirror))
+    except (FileNotFoundError, PermissionError):
+        raise Unavailable("dedicated local Repo mirror missing or inaccessible") from None
+    except ValueError:
+        raise Unsafe("untrusted Repo mirror") from None
     client, manifest = mirror / "repo.git", mirror / "manifest.git"
-    if not mirror.is_absolute() or not all(p.is_dir() for p in (client, manifest)):
-        raise Unavailable("dedicated local Repo mirror missing")
     for directory in (client, manifest):
-        info = directory.lstat()
-        guard(directory.resolve(strict=True) == directory and info.st_uid in (0, os.getuid())
-              and not info.st_mode & 0o022, "untrusted Repo mirror")
         bare = rt.run([git, "--git-dir", directory, "rev-parse", "--is-bare-repository"],
                       env=git_env(prefix, "file"), codes=range(256))
         if bare.returncode or bare.stdout.strip() != b"true":
             raise Unavailable("expected a dedicated bare Repo mirror")
-        rt.pinned[directory] = info
     gpg = rt.host("gpg")
     ring = rt.home / ".repoconfig/gnupg"
     tools = rt.work / "tools"

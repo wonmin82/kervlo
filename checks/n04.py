@@ -16,6 +16,8 @@ def check(value, message):
 
 modules = {p.stem: ast.parse(p.read_bytes(), filename=str(p), feature_version=(3, 11))
            for p in Path("lib").glob("*.py")}
+tool = Path("tools/kervlo_policy.py")
+modules["kervlo_policy"] = ast.parse(tool.read_bytes(), filename=str(tool), feature_version=(3, 11))
 
 
 def assignment(module, key):
@@ -34,6 +36,23 @@ check(Counter(r[3] for r in rows) == {"consumer": 22, "cli": 13, "project": 12, 
                                      "transfer": 11, "debugger": 2}, "probe totals")
 check(ast.literal_eval(assignment("test_contracts", "TOOLS")) == {"meson-ninja": ("ninja",)},
       "test-only dependency changed")
+
+
+# The operator worksheet is deliberately incomplete. Only Wget's two
+# loopback fixtures can run without equipment among the transfer probes.
+loopback = ast.literal_eval(assignment("kervlo_policy", "LOOPBACK"))
+needed = ast.literal_eval(assignment("kervlo_policy", "NEEDED"))
+worksheet = json.loads(Path("tools/kervlo_equipment.example.json").read_bytes())
+transfers = {f"{p}/{i}" for p, i, _, probe, _ in rows if probe == "transfer"}
+check(loopback == {"wget/download", "wget/archive"} and set(needed) == transfers - loopback,
+      "local transfer authorization drift")
+for label, fields in needed.items():
+    for key in fields.split():
+        placeholder = 0 if key == "redirect_blocked" else None
+        check(key in worksheet[label] and worksheet[label][key] == placeholder,
+              f"missing or populated equipment field: {label}.{key}")
+local = [row for row in rows if "/".join(row[:2]) not in needed]
+check(Counter(row[2] for row in local) == {"functional": 27, "acceptance": 29}, "local policy totals")
 
 
 def registrations(module):
@@ -167,6 +186,13 @@ def sequence(module, name, *tokens):
         text = text[position + len(token):]
 
 
+sequence("test_runner", "selection", "'policy_source': 'system' if self.path == SYSTEM_POLICY else 'user'")
+sequence("kervlo_policy", "main", "add_mutually_exclusive_group()", "'--install'", "'--output'",
+         "if args.install:", "install_policy(raw)", "else:", "os.open(out, flags,")
+sequence("kervlo_policy", "install_policy", "not system_policy_present()", "account_directory(path, create=True)",
+         "publish_policy(", "read_policy(", "not system_policy_present()")
+sequence("kervlo_policy", "publish_policy", "os.O_EXCL", "os.O_NOFOLLOW", "os.fsync(",
+         "not system_policy_present()", "os.link(", "os.unlink(")
 sequence("kervlo", "arguments", "'--all'", "add_mutually_exclusive_group", "'--functional'",
          "'--acceptance'", "new.startswith(option)", "parser.parse_args()", "args.all and args.names")
 sequence("kervlo", "main", "arguments()", "Policy.load()", "host_platform()", "prepare(", "run_build_test(")
@@ -183,7 +209,7 @@ sequence("build_test", "extended", "name not in plan", "name not in prepared", "
 sequence("build_test", "install_child", "channel.fileno()", "check_paths(active=bool(active))",
          "authorize()", "validate()", "stop.check()", "Popen(")
 sequence("kervlo", "update_packages", "store.locked(True)", "builder.execute(", "apply_selection(", "child.confirm(")
-sequence("test_install", "receipt", "receive(", "ref(", "store.locked(False)", "verify=True", "fields = dict(", "return (fields,")
+sequence("test_install", "receipt", "stream.message()", "ref(", "store.locked(False)", "verify=True", "fields = dict(", "return (fields,")
 sequence("test_install", "read_installation", "store.locked(False)", "request.audit(", "store.active()",
          "build in store.profile(", "Installation(")
 sequence("test_runner", "run_tests", "dispatch(", "journal.reconcile(")
@@ -212,7 +238,7 @@ def contains(tree, expression):
 sequence("test_native", "debugger", "attempting = True", "process_audit_required=True", "abort=abort",
          "while child.poll() is None:", "rt.checkpoint()", "child.returncode == 0")
 sequence("test_runner", "run_case", "def before_use", "validate()", "return permissions.authorize", "before_use, stop")
-sequence("test_runner", "bind_equipment", "runtime.authorize()", "os.open(path", "runtime.authorize()",
+sequence("test_runner", "bind_equipment", "runtime.authorize()", "equipment_file(path, name)", "runtime.authorize()",
          "os.O_EXCL", "runtime.inputs[dest]", "return freeze(bound)")
 sequence("build_test", "run_build_test", "evidence.check_files()", "evidence.append('run.json'",
          "evidence.append('results.jsonl'", "validate_run, storage", "validate_run()", "finalize_run(")
@@ -266,25 +292,38 @@ sequence("test_runtime", "pin_file", "self.anchors[parent] = directory(", "self.
 sequence("test_probes_terminal", "confirm_server", "self.verify_socket()", "self.rt.cleanup_run if cleaning",
          "'display-message'", "'#{pid}'", "self.verify_socket()", "self.process.pid", "self.rejected = True")
 sequence("test_probes_terminal", "call", "self.confirm_server(cleaning)", "run([*self.argv")
-sequence("test_probes_terminal", "close", "self.call('kill-server', cleaning=True)")
+sequence("test_probes_terminal", "__init__", "verify_tmux_directory(root, stamp)", "lookup(self.socket) is None",
+         "self.process = rt.spawn(", "rt.defer(self.close, label=", "tmux {label} server", "self.ready()")
+sequence("store", "lookup", "os.stat(path.name, dir_fd=fd, follow_symlinks=False)", "except FileNotFoundError:", "return None")
+sequence("store", "opened_directory", "os.O_DIRECTORY | os.O_NOFOLLOW", "os.path.samestat(info, opened)", "yield fd")
 sequence("test_probes_terminal", "tmux", "target.confirm_server()", "rt.pty(")
 check(ast.unparse(function("test_probes_terminal", "confirm_server")).count("self.rejected =") == 1,
       "do not reject before the read-only ownership verdict")
 sequence("test_install", "child_channel", "child.compare()", "yield child", "child.incomplete(progress)")
 sequence("kervlo", "check_inputs", "self.test_child.compare()", "self.test_child.integrity_failed = True", "raise")
 sequence("build_test", "attempt", "failed_counts(", "if result['integrity_failed']:", "add_runner_error(")
-sequence("test_runtime", "pty", "self.authorize()", "os.write(master, reply)")
+sequence("test_runtime", "_pty", "self.authorize()", "os.write(master, reply)")
 sequence("build_test", "publish_reports", "os.link(", "remove_own_file(", "validate()", "for name, writer in published",
          "regular_file(fd, name, os.fstat(writer.fileno()))", "expected = files[name]", "reader.read(", "checkpoint()")
-sequence("test_probes_terminal", "tmux", "rt.defer(remove)", "rt.record(socket_directory=root", "Server(")
-sequence("test_probes_terminal", "verify_socket", "socket_path=self.socket", "device=info.st_dev",
+sequence("test_probes_terminal", "tmux", "verify_tmux_directory(root, stamp)", "root.rmdir()",
+         "rt.defer(remove, label='tmux socket directory')", "rt.record(socket_directory=root",
+         "control = Server(rt, root, stamp, 'control', env)",
+         "rt.defer(lambda: control.query(cleaning=True), label='tmux control session')",
+         "target = Server(rt, root, stamp, 'target', env)")
+sequence("test_probes_terminal", "verify_socket", "verify_tmux_directory(self.root, self.stamp)",
+         "self.socket.lstat()", "stat.S_ISSOCK(info.st_mode)", "info.st_uid == os.getuid()", "info.st_nlink == 1",
+         "os.path.samestat(info, self.identity)", "self.process.poll() is None", "socket_path=self.socket", "device=info.st_dev",
          "inode=info.st_ino", "expected_server=self.process.pid", "self.identity = info")
 sequence("test_probes_terminal", "confirm_server", "raise Unsafe(", "verified_socket=self.socket",
          "owned_server=self.process.pid")
-sequence("test_runtime", "pty", "pty.openpty()", "terminal=os.ttyname(slave)", "self.foreground(")
+sequence("test_runtime", "_pty", "pty.openpty()", "terminal=os.ttyname(slave)", "self.foreground(")
 sequence("test_native", "consumer", "remote_basename=env['REMOTE']", "def confirm_unlink()",
-         "remote_cleanup_unconfirmed=True", "rt.defer(confirm_unlink)", "rt.run([program]")
-sequence("test_probes_transfer", "loopback", "rt.defer(confirm_shutdown)", "worker.start()")
+         "remote_cleanup_unconfirmed=True", "rt.defer(confirm_unlink, label='SFTP file')", "rt.run([program]")
+sequence("test_probes_transfer", "loopback", "rt.defer(confirm_shutdown, label='HTTP listener')", "worker.start()")
+sequence("test_runtime", "defer", "self.callbacks.append((label, callback))")
+sequence("test_runtime", "close", "for label, cleanup in reversed(self.callbacks):", "cleanup()",
+         "failures.append(cleanup_failure(label, error))", "failures.append(cleanup_failure('child process', error))",
+         "failures.append(cleanup_failure('descendants', error))", "guard(not failures,")
 sequence("test_runner", "run_tests", "for name in plan.targets", "os.dup(package_fd)", "journal.directories[name] = held",
          "journals.append(journal)", "dispatch(")
 sequence("test_runner", "log", "self.validate_directories()", "self.directories[package]", "save_file(")
@@ -372,7 +411,112 @@ for boundary in (b"", b"header\0", b"code\xc3"):
 check(not re.search(needle, b"\0" + search_list + b":/other\0"), "database list end boundary")
 sequence("audit", "llvm_outputs", "commands = list(exports['bin'])", "commands.append('lldb-server')",
          "for command in commands:", "target = artifact(", "'executable'")
+
+# Native acceptance regressions. Inspect the controllers and the literal
+# debug source only. Never import a probe or run a tool under test.
+sequence("test_probes", "cmake", "answer=42", "lookup(report) is None", "'--no-tests=error'",
+         "'--output-junit', report", "check_ctest_report(report)", "ctest=1", "rt.command('cpack')",
+         "'ZIP'", "archive.testzip() is None")
+sequence("test_probes", "check_ctest_report", "evidence_bytes(", "not in data", "ET.fromstring(",
+         "suite.tag", "case = suite[0]", "case.tag", "case.findtext(")
+sequence("test_native", "debugger", "process_image(rt.system, pid)", "server_candidate(rt) != candidate",
+         "if rt.system == 'Linux':", "child = attach_target(rt, target, pid)", "process_image(rt.system, pid)",
+         "process_image(rt.system, child.pid) == target", "process attach --pid", "process_audit_required=True",
+         "scope_error", "path == candidate", "stages=stages", "detach not confirmed", "child.returncode == 0")
+sequence("test_native", "attach_target", "if rt.system == 'Linux':", "'/proc/sys/kernel/yama/ptrace_scope'",
+         "if scope == b'1':", "debugger_pid > 1", "args.append(str(debugger_pid))", "child = rt.spawn(args)",
+         "rt.observe(child.pid)", "'ready'", "rt.checkpoint()")
+debug = ast.literal_eval(assignment("test_native_sources", "DEBUG"))
+check([debug.splitlines()[n-1].strip() for n in (7, 8, 11)] ==
+      ["value=next_value(value);", "return value;", "int result=callee(7);"], "LLDB launch line drift")
+check("PR_SET_PTRACER_ANY" not in debug and debug.count("prctl(") == 2
+      and "errno || pid<=1 || pid>INT_MAX || *end" in debug
+      and "prctl(PR_SET_PTRACER,pid,0L,0L,0L)" in debug
+      and debug.index("if (argc==3) allow_debugger(argv[2]);") < debug.index("if (argc>1) wait_point();")
+      < debug.index("argc==3 && prctl(PR_SET_PTRACER,0L,0L,0L,0L)"),
+      "grant a single debugger PID only during the dedicated Linux attach target's wait")
+debugger = function("test_native", "debugger")
+scripts = [n for n in ast.walk(debugger) if isinstance(n, ast.Assign) and isinstance(n.targets[0], ast.Name)
+           and n.targets[0].id == "actions"]
+labels = [n for n in ast.walk(debugger) if isinstance(n, ast.Assign) and isinstance(n.targets[0], ast.Name)
+          and n.targets[0].id == "stages"]
+check([len(n.value.elts) + 1 for n in scripts] == [len(ast.literal_eval(n.value)) for n in labels] == [5, 12],
+      "label every LLDB prompt and exit")
+
+sequence("test_probes_terminal", "mc", "rt.command('mcedit')", "b'Save file'", "step_timeout=20",
+         "MC editor bytes differ", "editor_bytes=", "rt.command('mc')", "b'contents', quit_key",
+         "b'RenMov', quit_key", "step_timeout=20", "help='contents'")
+sequence("test_probes_transfer", "wget", "'wget-warc'", "'plain'", "'--no-warc-compression'", "'packed'",
+         "'--warc-file=' + stem", "archive=stem", "gzip.open(", "warc(data)", "seen.isdisjoint(ids)")
+sequence("test_runtime", "start", "'TMPDIR': str(self.tmp)", "if work_tmp:", "directory == self.work",
+         "directory in self.anchors", "values['TMPDIR'] = '.'", "self.checkpoint(force=True)", "subprocess.Popen(")
+sequence("test_runtime", "run", "self._run(", "stage=stage", "work_tmp=work_tmp")
+sequence("test_runtime", "_run", "stage_label(stage)", "self.foreground(", "work_tmp=work_tmp",
+         "child.returncode in codes", "command_failure(", "failure_kind=failure", "check(failure is None")
+sequence("test_runtime", "pty", "TerminalProgress(", "self._pty(", "progress.check_time()",
+         "progress.record_step(True)", "except (Exception, KeyboardInterrupt):", "progress.record_step(False)")
+sequence("test_runtime", "_pty", "self.checkpoint()", "progress.check_time()", "data.find(marker, search_from)",
+         "stage_start = search_from = checked_end", "self.authorize()", "progress.check_time()", "os.write(master, reply)",
+         "progress.record_step(True)", "step = next(pending, None)")
+sequence("test_runtime", "record_step", "pty_stage=", "completed=completed", "last_completed=", "stage_seconds=")
+
+# Only the WARC invocation can request the pinned working directory as TMPDIR.
+requests = [(name, node.value) for name, module in modules.items() if name != "test_runtime"
+            for node in ast.walk(module) if isinstance(node, ast.keyword) and node.arg == "work_tmp"]
+check(len(requests) == 1 and requests[0][0] == "test_probes_transfer"
+      and ast.unparse(requests[0][1]) == "archive is not None", "unexpected short TMPDIR selection")
+short_tmp, = (n for n in function("test_runtime", "start").body
+              if isinstance(n, ast.If) and ast.unparse(n.test) == "work_tmp")
+check(suite(short_tmp, """
+guard(directory == self.work and directory in self.anchors, "unverified temporary working directory")
+values["TMPDIR"] = "."
+"""), "keep short temporary files inside the case")
+suffix = b"/wgetXXXXXX\0"
+check(len(ast.literal_eval(short_tmp.body[-1].value).encode()) + len(suffix) <= 100 < 94 + len(suffix),
+      "WARC must fit even with a 94-byte absolute TMPDIR")
+
+# The only nonliteral command diagnostic is selected from a fixed table.
+classifier = function("test_runtime", "command_failure")
+table, = (ast.literal_eval(n.iter) for n in classifier.body if isinstance(n, ast.For))
+check(all(isinstance(marker, bytes) and re.fullmatch("[a-z-]+", kind) for marker, kind in table)
+      and (b"Could not open temporary WARC", "warc-temporary-file") in table
+      and {ast.unparse(n.value) for n in ast.walk(classifier) if isinstance(n, ast.Return)}
+      == {"'signal'", "'unexpected-success'", "category", "'nonzero-exit'"},
+      "command diagnostics must never return arbitrary stderr")
+
 controls = [
+    ("test_probes", "cmake", "lookup(report) is None"),
+    ("test_probes", "cmake", "check_ctest_report(report)"),
+    ("test_probes", "check_ctest_report", "evidence_bytes(path, 64 << 10)"),
+    ("test_probes", "check_ctest_report", r'b"<!" not in data and b"\0" not in data'),
+    ("test_probes", "check_ctest_report", 'suite.get("tests") == "1"'),
+    ("test_probes", "check_ctest_report", 'len(suite) == 1'),
+    ("test_probes", "check_ctest_report", 'all(suite.get(key) == "0" for key in ("failures", "disabled", "skipped"))'),
+    ("test_probes", "check_ctest_report", 'suite.get("errors", "0") == "0"'),
+    ("test_probes", "check_ctest_report", 'case.get("name") == "value"'),
+    ("test_probes", "check_ctest_report", 'case.get("status") == "run"'),
+    ("test_probes", "check_ctest_report", 'child.tag in ("properties", "system-out") and len(child) == 0'),
+    ("test_probes", "check_ctest_report", 'len(case.findall("system-out")) == 1'),
+    ("test_probes", "check_ctest_report", 'case.findtext("system-out").strip() == "42"'),
+    ("test_native", "attach_target", 'scope == b"1"'),
+    ("test_native", "attach_target", 'type(debugger_pid) is int and debugger_pid > 1'),
+    ("test_native", "attach_target", 'args.append(str(debugger_pid))'),
+    ("test_native", "debugger", 'attach_target(rt, target, pid)'),
+    ("test_native", "debugger", 'inferior == child.pid and child.poll() is None'),
+    ("test_native", "debugger", 'check(path == candidate, "unexpected debug server")'),
+    ("test_native", "debugger", 'line.lstrip().startswith(b"error:")'),
+    ("test_probes_terminal", "mc", r'source.read_bytes() == b"XKervloData\n"'),
+    ("test_probes_terminal", "mc", '(b"contents", quit_key)'),
+    ("test_probes_terminal", "mc", '(b"RenMov", quit_key)'),
+    ("test_probes_transfer", "wget", 'seen.isdisjoint(ids)'),
+    ("test_probes_transfer", "loopback", 'archive is not None'),
+    ("test_runtime", "start", "directory == self.work and directory in self.anchors"),
+    ("test_runtime", "_run", 'None if child.returncode in codes else command_failure(child.returncode, err)'),
+    ("test_runtime", "_run", 'failure is None'),
+    ("test_runtime", "check_time", 'time.monotonic() - self.started < self.timeout'),
+    ("test_runtime", "pty", 'progress.record_step(False)'),
+    ("test_runtime", "_pty", 'data.find(marker, search_from)'),
+    ("test_runtime", "_pty", 'step is None and failure is None'),
     ("audit", "llvm_outputs", "self.os == 'Darwin' and lookup(image / 'bin/lldb-server') is not None"),
     ("audit", "llvm_outputs", "commands.append('lldb-server')"),
     ("audit", "artifacts", "self.binary_types.get(target) != 'executable'"),
@@ -407,7 +551,7 @@ controls = [
     ("test_probes_transfer", "verified_release", "event['argv'][0] != str(observer)"),
     ("test_probes_transfer", "verified_release", "event['child_id'] != child or event['pid'] != child_pid"),
     ("test_probes_transfer", "verified_release", "order in (required, required + ['atexit'])"),
-    ("test_probes_transfer", "evidence_bytes", "os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK"),
+    ("test_runtime", "evidence_bytes", "os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK"),
     ("test_probes_terminal", "terminal_entry", "TERMINFO_DIRS.split(':')"),
     ("test_probes_transfer", "repo_init", "verify(checkout, ref) == expected"),
     ("test_native", "consumer", """report == f'-L{lib} -lcurl\\n'.encode()"""),
@@ -446,6 +590,20 @@ controls = [
     ("audit", "artifacts", "info.st_size > 68 and stream.read(8) == b'!<arch>\\n'"),
     ("audit", "artifacts", "relative in contract['optional'] and lookup(path) is None"),
     ("audit", "artifacts", "info.st_mode & 0o100 and os.access(path, os.X_OK)"),
+    ("test_policy", "account_policy_path", "sys.platform == 'linux' and UID == os.geteuid() != 0"),
+    ("test_policy", "account_policy_path", "pwd.getpwuid(UID).pw_dir"),
+    ("test_policy", "system_policy_present", "info.st_uid == 0"),
+    ("test_policy", "system_policy_present", "lookup(SYSTEM_POLICY) is not None"),
+    ("test_policy", "account_directory", "os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW"),
+    ("test_policy", "account_directory", "info.st_uid in owners and not info.st_mode & 0o7022"),
+    ("test_policy", "account_directory", "stat.S_IMODE(info.st_mode) == 0o700"),
+    ("test_policy", "read_policy", "expected.st_uid == owner"),
+    ("test_policy", "read_policy", "expected.st_nlink == 1"),
+    ("test_policy", "read_policy", "stat.S_IMODE(expected.st_mode) == 0o600"),
+    ("test_policy", "read_policy", "latest.st_ctime_ns == info.st_ctime_ns"),
+    ("kervlo_policy", "publish_policy", "os.link(temp, path.name, src_dir_fd=fd, dst_dir_fd=fd, follow_symlinks=False)"),
+    ("kervlo_policy", "case_scopes", "FIXTURES[CASES[label]].scopes"),
+    ("kervlo_policy", "local_cases", 'FIXTURES[fixture].probe != "transfer"'),
     ("test_runner", "check", "history.observe(current, phase, now)"),
     ("test_runner", "observe", "self.pending.items()"),
     ("test_runner", "authorize", "policy.check(phase)"),
@@ -501,8 +659,8 @@ controls = [
     ("test_runtime", "close", "self.descendants.finish()"),
     ("test_runtime", "finish", "account_processes() <= self.baseline"),
     ("test_runtime", "finish", "reap_adopted()"),
-    ("test_runtime", "pty", "abort_terminal(child, master, data, abort)"),
-    ("test_runner", "bind_equipment", "os.path.samestat(final, opened)"),
+    ("test_runtime", "_pty", "abort_terminal(child, master, data, abort)"),
+    ("host_tools", "equipment_file", "os.path.samestat(final, opened)"),
     ("test_runtime", "boundary", "info.st_ctime_ns == pinned.st_ctime_ns"),
     ("test_runner", "selection", "identity_hash(equipment)"),
     ("test_native", "debugger", "child.returncode == 0"),
@@ -788,6 +946,139 @@ repeated = {
 }
 
 
+# Each operand below is removed in turn. Keep examples data-only, without
+# importing the engine or opening live equipment, reports, children or PTYs.
+revision_controls = [
+    ("audit", "check_host_interpreter", "optional and optional_host_absent(interpreter)"),
+    ("audit", "check_host_interpreter", "host_file(interpreter, executable=True)"),
+    ("audit", "interpreter_warnings", "Counter()"),
+    ("audit", "interpreter_warnings", "(tuple(build), script, interpreter)"),
+    ("audit", "interpreter_warnings", "counts[key] == 1"),
+    ("audit", "interpreter_warnings", "count - 1"),
+    ("audit", "interpreter_warnings", "WARNING_SINK.reset(token)"),
+    ("test_install", "feed", "optional_interpreters({script: interpreter}, {'bin': [], 'helpers': []})"),
+    ("test_install", "feed", "warn_interpreter(build, script, interpreter)"),
+    ("build_test", "install_child", "reply.feed(data, log)"),
+    ("kervlo_policy", "installations", 'integer(report["attempted"], attempted)'),
+    ("kervlo_policy", "installations", 'integer(report["planned"], len(builds) - counts["SKIPPED"])'),
+    ("kervlo_policy", "installations", 'check_counts(report["counts"], counts, "summary.counts")'),
+    ("kervlo_policy", "installations", 'row["child_started"] is True'),
+    ("kervlo_policy", "installations", 'integer(row["exit_code"], 0)'),
+    ("kervlo_policy", "installations", '("completion", "normal_exit")'),
+    ("kervlo_policy", "installations", '("receipt_status", "PASS")'),
+    ("kervlo_policy", "installations", 'row["cleanup_confirmed"] is True'),
+    ("kervlo_policy", "installations", 'row.get("integrity_failed", False) is False'),
+    ("kervlo_policy", "installations", 'row.get("runner_error") is None'),
+    ("kervlo_policy", "installations", "name not in builds"),
+    ("kervlo_policy", "installations", "builds.keys() == packages"),
+    ("kervlo_policy", "installations", "build[:2] == [name, versions[name]]"),
+    ("kervlo_policy", "integer", "type(value) is int"),
+    ("kervlo_policy", "check_counts", "integer(actual[key], count)"),
+    ("kervlo_policy", "report_local", 'run["execution_fingerprint"] == digest'),
+    ("kervlo_policy", "report_local", 'tests["runner_errors"] == []'),
+    ("kervlo_policy", "planned_cases", "grants == expected"),
+    ("kervlo_policy", "terminal_results", 'row["installation"] == builds[row["package"]]'),
+    ("kervlo_policy", "terminal_results", 'row["post_audit"] == "PASS"'),
+    ("kervlo_policy", "terminal_results", 'denial["phase"] == "planning"'),
+    ("kervlo_policy", "terminal_results", 'row["first_denial"] is None'),
+    ("kervlo_policy", "terminal_results", "passed == local and omitted == excluded"),
+    ("kervlo_policy", "check_audits", 'integer(meter["completed"], expected_count)'),
+    ("host_tools", "equipment_file", "host_file(path) == path"),
+    ("host_tools", "equipment_file", "info.st_uid == os.getuid()"),
+    ("host_tools", "equipment_file", "stat.S_IMODE(info.st_mode) == 0o600"),
+    ("host_tools", "equipment_gpg_digest", "host_file(path, executable=True) == path"),
+    ("host_tools", "mirror_directories", "host_directory(path) == path"),
+    ("host_tools", "resolve_host_path", "check_host_directory(entry, info, selected=path)"),
+    ("kervlo_policy", "load_equipment", "equipment_file(p, k)"),
+    ("kervlo_policy", "load_equipment", "mirror_directories(p)"),
+    ("kervlo_policy", "load_equipment", "equipment_gpg_digest(p)"),
+    ("kervlo_policy", "read_json", "before.st_size <= limit"),
+    ("kervlo_policy", "read_json", "stat.S_ISREG(before.st_mode)"),
+    ("kervlo_policy", "read_json", "os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK"),
+    ("kervlo_policy", "read_json", "stamp(opened) == stamp(before)"),
+    ("kervlo_policy", "read_json", "stream.read(limit + 1)"),
+    ("kervlo_policy", "read_json", "len(raw) == opened.st_size <= limit"),
+    ("kervlo_policy", "read_json", "stamp(path.lstat()) == stamp(opened)"),
+    ("kervlo_policy", "read_json", 'raw.decode("utf-8")'),
+    ("kervlo_policy", "read_json", "depth <= 64"),
+    ("kervlo_policy", "load_equipment", 'read_json(path, 1 << 20, "equipment")'),
+    ("kervlo_policy", "report_local", 'read_json(directory / "run.json", 16 << 20, "run.json")'),
+    ("kervlo_policy", "report_local", 'read_json(directory / "summary.json", 16 << 20, "summary.json")'),
+    ("kervlo_policy", "report_local", 'tests["success"] is False'),
+    ("kervlo_policy", "report_local", 'report["interruption"] is None'),
+    ("kervlo_policy", "report_local", 'tests["runner_error"] is None'),
+    ("kervlo_policy", "report_local", 'report["runner_error"] is None'),
+    ("kervlo_policy", "terminal_results", 'row["run_id"] == run_id'),
+    ("kervlo_policy", "terminal_results", 'row["cleanup"] is True'),
+    ("kervlo_policy", "terminal_results", 'label not in passed'),
+    ("kervlo_policy", "terminal_results", 'label not in omitted'),
+    ("kervlo_policy", "terminal_results", 'row["fixture"] == fixture'),
+    ("kervlo_policy", "planned_cases", 'type(grant[2]) is bool'),
+    ("kervlo_policy", "planned_cases", 'type(grant[3]) is int'),
+    ("kervlo_policy", "planned_cases", 'planned.keys() == CASES.keys()'),
+    ("test_install", "child_channel", 'interpreter_warnings(forward=child.warning)'),
+    ("test_install", "message", 'self.closed and len(self.pending) <= 4096'),
+    ("test_runtime", "_pty", "len(data) > checked_end"),
+    ("test_runtime", "_pty", "max(stage_start, checked_end - len(marker) + 1)"),
+    ("test_runtime", "_pty", "bytes(memoryview(data)[stage_start:match])"),
+]
+controls.extend(revision_controls)
+repeated["host_tools", "equipment_file", "host_file(path) == path"] = 2
+sequence("kervlo_policy", "report_local", "installations(", "planned_cases(", "terminal_results(", "check_audits(",
+         "check_counts(", "LOCAL CHECK COMPLETE")
+sequence("kervlo_policy", "read_json", "path.lstat()", "stat.S_ISREG(", "os.open(", "os.fstat(", "stream.read(",
+         "stamp(path.lstat())", "json.loads(", "object_pairs_hook=unique_pairs", "except (ValueError, RecursionError)")
+sequence("test_install", "feed", "build = ref(build)", "optional_interpreters(", "log.write(", "warn_interpreter(")
+sequence("audit", "check_host_interpreter", "optional_host_absent(", "self.script_tools.discard(",
+         "warn_interpreter(", "return", "host_file(", "self.script_tools.add(")
+
+# Use only the literal patterns extracted from the stopped callback. An echo
+# or a reference in a filename cannot classify a failure from another command.
+stopped = nested(function("test_native", "debugger"), "stopped")
+patterns = {"fullmatch": [], "search": []}
+for call in ast.walk(stopped):
+    if isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute) and isinstance(call.func.value, ast.Name):
+        if call.func.value.id == "re":
+            patterns[call.func.attr].append(ast.literal_eval(call.args[0]))
+stop_pid, denied = patterns["search"]
+scope, = patterns["fullmatch"]
+check(re.search(stop_pid, b"Process 127 stopped") and re.search(denied, b"error: attach failed: Operation not permitted")
+      and re.search(denied, b"error: Permission denied") and not re.search(denied, b"error: denied/file is missing")
+      and not re.search(denied, b"error: Cannot launch '/tmp/permission denied'")
+      and re.fullmatch(scope, b"error: attach failed: The current value of ptrace_scope is 1, which prevents attaching")
+      and re.fullmatch(scope, b"error: attach failed: ptrace_scope=1 prevents attaching")
+      and not re.fullmatch(scope, b"error: attach failed: The current value of ptrace_scope is 1, which can cause ptrace to fail to attach")
+      and not re.match(scope, b"error: no such file: ptrace_scope"), "LLDB literal diagnostic categories")
+check((len(local), len(contracts) - len(local)) == (56, 9) and "repo/client" in needed
+      and (len(local) + 1, len(needed) - 1) == (57, 8), "standard and mirror partitions")
+# Exhaust the split positions of a multi-byte prompt with an earlier identical
+# screen, idle polls and a long mismatch. The source guards above pin both
+# cursors and the exclusive response boundary used by this arithmetic.
+marker = b"(lldb) "
+old = b"error: Permission denied\n" + marker + marker
+for split in range(len(marker) + 1):
+    screen = bytearray(old)
+    start = resume = end = len(screen)
+    scanned = []
+    for chunk in (b"", b"x" * 65536, marker[:split], b"", marker[split:]):
+        screen.extend(chunk)
+        if len(screen) == end:
+            continue
+        end = len(screen)
+        scanned.append(resume)
+        hit = screen.find(marker, resume)
+        if hit >= 0:
+            break
+        resume = max(start, end - len(marker) + 1)
+    check(hit == len(old) + 65536 and len(scanned) <= 3 and b"permission" not in screen[start:hit].lower()
+          and all(offset >= start for offset in scanned), "split marker, duplicate prompt or stale response")
+sequence("test_runtime", "_pty", "while selector.get_map() or waiting(child)", "self.checkpoint()", "progress.check_time()",
+         "checked_end = len(data)", "if match >= 0", "stage_start = search_from = checked_end", "self.authorize()",
+         "step = next(pending, None)", "search_from = max(", "errno.EIO", "selector.unregister(master)",
+         "self.collect(data, chunk)", "return bytes(data)")
+sequence("audit", "interpreter_warnings", "counts = Counter()", "key = (tuple(build), script, interpreter)",
+         "counts[key] += 1", "if counts[key] == 1", "yield", "finally:", "WARNING_SINK.reset(token)",
+         "if count > 1", "count - 1")
 guard_count = 0
 for module, method, expression in controls:
     tree = function(module, method)
@@ -809,6 +1100,8 @@ predicates = {}
 def contract(module, method, pattern, changes, *, extra=None):
     owners = {"Permissions": {"observe", "check_host", "lose_host", "authorize"},
               "Journal": {"reconcile", "fail"}, "Child": {"confirm", "incomplete"}}
+    if module == "test_probes_terminal":
+        owners["Server"] = {"close"}
     owner = next((name for name, methods in owners.items() if method in methods), None)
     scope = modules[module]
     if owner:
@@ -843,6 +1136,69 @@ def contract(module, method, pattern, changes, *, extra=None):
         reject(original, predicate, mutate, f"{method}: {label}")
         follow_up.append((method, label))
 
+
+# Tie the success path to the actual accumulator operands. A saved total
+# cannot replace the observed count, even if both are individually plausible.
+contract("kervlo_policy", "installations", """
+...
+counts = dict.fromkeys(("NOT_RUN", "RUNNING", "PASS", "FAIL", "SKIPPED", "INTERRUPTED"), 0)
+attempted = 0
+for row in report["results"]:
+    ...
+    for key, value in (("version", versions[name]), ("completion", "normal_exit"), ("status", "PASS"),
+                       ("receipt_status", "PASS")):
+        require(row[key] == value, f"results.{name}.{key}: inconsistent installation")
+    ...
+    counts[row["status"]] += 1
+    attempted += row["child_started"]
+require(builds.keys() == packages, "results.package: missing installation")
+check_counts(report["counts"], counts, "summary.counts")
+require(integer(report["planned"], len(builds) - counts["SKIPPED"]) and integer(report["attempted"], attempted)
+        and report["failed_logs"] == [], "summary.planned, attempted or failed_logs")
+return builds
+""", [
+    ('integer(report["attempted"], attempted)', 'integer(report["attempted"], 25)'),
+    ('check_counts(report["counts"], counts, "summary.counts")', 'pass'),
+    ('counts[row["status"]] += 1', 'counts["PASS"] += 1'),
+    ('row[key] == value', 'True'),
+    ('builds.keys() == packages', 'True'),
+])
+contract("kervlo_policy", "check_counts", """
+require(isinstance(actual, dict) and actual.keys() == expected.keys(), location + ": unexpected fields")
+for key, count in expected.items():
+    require(integer(actual[key], count), f"{location}.{key}: inconsistent count")
+""", [('integer(actual[key], count)', 'key == "FAIL" or integer(actual[key], count)')])
+contract("kervlo_policy", "integer", """
+return type(value) is int and value == expected
+""", [('type(value) is int', 'isinstance(value, int)')])
+
+# Seven observations of a missing interpreter give one warning and six
+# repeats. A different build or another invocation starts a new count.
+contract("audit", "interpreter_warnings", """
+counts = Counter()
+def observe(build, script, interpreter):
+    key = (tuple(build), script, interpreter)
+    counts[key] += 1
+    if counts[key] == 1:
+        print(warning_text(*key), file=sys.stderr)
+token = WARNING_SINK.set(forward or observe)
+try:
+    yield
+finally:
+    WARNING_SINK.reset(token)
+    for (build, script, interpreter), count in counts.items():
+        if count > 1:
+            print(f"kervlo: {build[0]}:{build[2]} {script}: {interpreter} unavailable ({count - 1} additional observations)",
+                  file=sys.stderr)
+""", [
+    ("Counter()", "shared_counts"),
+    ("tuple(build)", "build[0]"),
+    ("count - 1", "count"),
+    ("counts[key] == 1", "True"),
+    ("WARNING_SINK.reset(token)", "pass"),
+])
+revision_mutations = len(follow_up)
+check(revision_mutations == 12, "missing report or warning mutations")
 
 contract("kervlo", "spawn", """
 ...
@@ -887,7 +1243,7 @@ if not self.sent:
      "{'started': progress.new_builds, 'completed': len(progress.completed), 'integrity_failed': self.integrity_failed}"),
 ])
 contract("test_install", "failed_counts", """
-message = receive(stream)
+message = stream.message()
 require(isinstance(message, dict) and set(message) == {"started", "completed", "integrity_failed", "cleanup_confirmed"}
         and type(message["cleanup_confirmed"]) is bool and type(message["integrity_failed"]) is bool
         and type(message["started"]) is int and type(message["completed"]) is int
@@ -901,7 +1257,7 @@ self.compare()
 ...
 """, [("progress.cleanup_confirmed is True", "True")])
 contract("test_install", "receipt", """
-message = receive(stream)
+message = stream.message()
 require(isinstance(message, list) and len(message) == 3 and message[2] is True,
         "invalid child receipt or unconfirmed cleanup")
 ...
@@ -1084,11 +1440,29 @@ for key, case in self.pending.items():
     ("self.check_host(current, phase, now)", "pass"),
     ("now < self.case_expires[key]", "True"),
 ])
+contract("test_policy", "policy_bytes", """
+if system_policy_present():
+    return SYSTEM_POLICY, read_policy(SYSTEM_POLICY, 0)
+path = account_policy_path()
+with account_directory(path) as fd:
+    content = read_policy(path, UID, fd=fd)
+    require(same_directory(path.parent, fd) and not system_policy_present(), "policy source changed")
+    return path, content
+""", [
+    ("return SYSTEM_POLICY, read_policy(SYSTEM_POLICY, 0)", "pass"),
+    ("read_policy(path, UID, fd=fd)", "read_policy(path, 0, fd=fd)"),
+    ("not system_policy_present()", "True"),
+])
 contract("test_runner", "check_host", """
-if self.lost or current.identifier != self.policy.identifier or now >= self.host_expires or now >= current.expires:
+if (self.lost or current.path != self.policy.path or current.identifier != self.policy.identifier
+        or now >= self.host_expires or now >= current.expires):
     self.lose_host(phase, now, current)
     raise ValueError("dedicated host permission lost")
-""", [(f"now >= {deadline}", f"now > {deadline}") for deadline in ("self.host_expires", "current.expires")])
+""", [
+    ("current.path != self.policy.path", "False"),
+    ("now >= self.host_expires", "now > self.host_expires"),
+    ("now >= current.expires", "now > current.expires"),
+])
 contract("test_runner", "lose_host", """
 self.lost = True
 for key in self.pending:
@@ -1313,6 +1687,66 @@ while remaining:
 ...
 """, [("raise ValueError('observed host alias changed') from error", "pass")])
 
+contract("test_runtime", "cleanup_failure", """
+if type(error) in (Unsafe, Mismatch):
+    detail = str(error)
+elif isinstance(error, OSError):
+    detail = errno.errorcode.get(error.errno, "OSError")
+else:
+    detail = type(error).__name__
+return f"{label}: {detail}"
+""", [
+    ("type(error) in (Unsafe, Mismatch)", "isinstance(error, ValueError)"),
+    ("errno.errorcode.get(error.errno, 'OSError')", "str(error)"),
+    ("type(error).__name__", "repr(error)"),
+    ('return f"{label}: {detail}"', "return detail"),
+])
+contract("test_probes_terminal", "verify_tmux_directory", """
+info = root.lstat()
+guard(os.path.samestat(stamp, info) and stat.S_ISDIR(info.st_mode)
+      and info.st_uid == os.getuid() and stat.S_IMODE(info.st_mode) == 0o700,
+      "unsafe tmux directory")
+""", [
+    ("root.lstat()", "root.stat()"),
+    ("os.path.samestat(stamp, info)", "True"),
+    ("stat.S_ISDIR(info.st_mode)", "True"),
+    ("info.st_uid == os.getuid()", "True"),
+    ("stat.S_IMODE(info.st_mode) == 0o700", "True"),
+])
+contract("test_probes_terminal", "close", """
+guard(self.process.poll() is None, "dedicated server exited before shutdown")
+if self.identity is None:
+    self.ready(cleaning=True)
+self.call("kill-server", cleaning=True)
+check(self.process.wait(timeout=5) == 0, "tmux shutdown failed")
+with opened_directory(self.root, expected=self.stamp) as fd:
+    verify_tmux_directory(self.root, self.stamp)
+    info = lookup(self.socket, fd)
+    stale = info is not None
+    if stale:
+        guard(self.identity is not None and stat.S_ISSOCK(info.st_mode)
+              and info.st_uid == os.getuid() and info.st_nlink == 1
+              and os.path.samestat(info, self.identity), "tmux socket changed before removal")
+        os.unlink(self.socket.name, dir_fd=fd)
+    verify_tmux_directory(self.root, self.stamp)
+    guard(lookup(self.socket, fd) is None, "tmux socket not released")
+self.rt.record(server_stopped=self.process.pid, socket_removed=True, socket_unlinked=stale)
+""", [
+    ("self.process.poll() is None", "True"),
+    ("self.call('kill-server', cleaning=True)", "pass"),
+    ("self.process.wait(timeout=5) == 0", "True"),
+    ("opened_directory(self.root, expected=self.stamp)", "opened_directory(self.root)"),
+    ("info = lookup(self.socket, fd)", "info = None"),
+    ("info is not None", "True"),
+    ("self.identity is not None", "True"),
+    ("stat.S_ISSOCK(info.st_mode)", "True"),
+    ("info.st_uid == os.getuid()", "True"),
+    ("info.st_nlink == 1", "True"),
+    ("os.path.samestat(info, self.identity)", "True"),
+    ("os.unlink(self.socket.name, dir_fd=fd)", "pass"),
+    ("os.unlink(self.socket.name, dir_fd=fd)", "os.unlink(self.socket)"),
+    ("lookup(self.socket, fd) is None", "True"),
+])
 contract("test_probes_terminal", "terminal_env", """
 ...
 rt.authorize()
@@ -1528,7 +1962,8 @@ ordering = [
 for module, method, change in ordering:
     reject(function(module, method), predicates[module, method], change, method)
 
-check(len(controls) == 148 and len(follow_up) == 93, "missing regression controls")
+check(len(revision_controls) == 72 and len(controls) == 194 + len(revision_controls)
+      and len(follow_up) == 120 + revision_mutations, "missing regression controls")
 print(f"N04: {len(keys)} registrations, 6 probes, 3 invalid registries, 1 wrong binding, "
       f"{len(controls)} guards ({guard_count} mutations), {len(follow_up)} PR follow-up mutations, "
       f"{len(ordering)} ordering and scope mutations, {len(predicates)} positive controls")

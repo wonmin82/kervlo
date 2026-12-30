@@ -5,7 +5,7 @@ import os
 from pathlib import Path
 import stat
 
-from build_profiles import cppcheck_options, curl_options, executable, git_options, lua_options, runtime, vim_options
+from build_profiles import cppcheck_options, curl_options, executable, git_options, lua_options, runtime, vim_options, vim_version_flags
 from engine import OPENSSL_TARGETS, DependencyPrefix, python_launcher, relative, validate_arguments
 from llvm_profile import cmake_arguments
 from host_tools import openssl_directory
@@ -130,7 +130,7 @@ def commands(context):
     elif recipe.system == "autotools":
         args += tuple(f"{key}={paths.prefix / value if isinstance(value, Path) else value}"
                       for key, value in generated)
-        before = ()
+        before = configure_only = ()
         if recipe.profile in ("ncurses", "zlib"):
             require(settings["env"]["CFLAGS"] == ("-fPIC",), "missing PIC declaration")
             make_env = (("CFLAGS", env["CFLAGS"] + " -fPIC"),)
@@ -143,9 +143,9 @@ def commands(context):
             make_env = (("PERL_FOR_BUILD", env["KERVLO_HOST_PERL"]), ("PERL", "/usr/bin/env perl"),
                         ("PYTHON", "/usr/bin/env python3"))
         elif recipe.profile == "vim":
-            args, make_env = vim_options(context)
+            args, make_env, configure_only = vim_options(context)
         yield Command("configure", src, ("./configure", *before, f"--prefix={prefix}", f"--libdir={prefix}/lib", *args),
-                      make_env)
+                      make_env + configure_only)
         if recipe.profile == "zlib":
             make_env = ()
         if "make_dir" in settings:
@@ -182,6 +182,8 @@ def operation_path(context, command):
 
 
 def before_command(context, command):
+    if context.plan.recipe.profile == "vim" and command.operation == "configure":
+        vim_version_flags(context)
     if command.operation == "Configure":
         check_openssl_directory(context.plan, context.identity.record()["host"])
     if command.argv[1:2] == ("-C",):

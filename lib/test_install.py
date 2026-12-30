@@ -8,9 +8,10 @@ import os
 from pathlib import Path
 import socket
 
+from audit import interpreter_warnings, warn_interpreter, warning_text
 from planner import Catalog, resolve
 from source import engine_digests
-from store import NAME, Store, identity_hash, public, ref, require, token, unique_pairs
+from store import NAME, optional_interpreters, Store, identity_hash, public, ref, require, token, unique_pairs
 from test_contracts import test_plan
 
 
@@ -93,7 +94,43 @@ def delivery(nodes, fingerprint):
         message = [nodes, fingerprint]
         parent.sendall(json.dumps(message).encode("ascii"))
         parent.shutdown(socket.SHUT_WR)
-        yield parent, child
+        yield ChildReply(parent), child
+
+
+class ChildReply:
+    """Newline-delimited audit observations followed by the original bounded receipt at EOF."""
+
+    def __init__(self, channel):
+        self.channel = channel
+        self.pending = bytearray()
+        self.closed = False
+
+    def feed(self, data, log):
+        if not data:
+            self.closed = True
+            return
+        self.pending.extend(data)
+        while b"\n" in self.pending:
+            end = self.pending.index(b"\n")
+            require(end <= 8192, "oversized interpreter observation")
+            try:
+                build, script, interpreter = json.loads(self.pending[:end])
+                build = ref(build)
+                optional_interpreters({script: interpreter}, {"bin": [], "helpers": []})
+            except (ValueError, TypeError, RecursionError):
+                raise ValueError("invalid interpreter observation") from None
+            del self.pending[:end + 1]
+            log.write((warning_text(build, script, interpreter) + "\n").encode("utf-8"))
+            log.flush()
+            warn_interpreter(build, script, interpreter)
+        require(len(self.pending) <= 8192, "oversized build-test reply")
+
+    def message(self):
+        require(self.closed and len(self.pending) <= 4096, "missing or oversized installation receipt")
+        try:
+            return json.loads(self.pending, object_pairs_hook=unique_pairs)
+        except (ValueError, RecursionError):
+            raise ValueError("invalid child receipt") from None
 
 
 def receive(stream, limit=4096):
@@ -140,6 +177,11 @@ class Child:
             self.integrity_failed = True
             raise
 
+    def warning(self, build, script, interpreter):
+        event = json.dumps([build, script, interpreter]).encode("ascii")
+        require(len(event) <= 8192, "oversized interpreter observation")
+        self.channel.sendall(event + b"\n")
+
     def confirm(self, build, progress):
         require(progress.cleanup_confirmed is True, "worker cleanup unconfirmed")
         self.compare()
@@ -158,7 +200,7 @@ class Child:
 
 
 def failed_counts(stream, result):
-    message = receive(stream)
+    message = stream.message()
     require(isinstance(message, dict) and set(message) == {"started", "completed", "integrity_failed", "cleanup_confirmed"}
             and type(message["cleanup_confirmed"]) is bool
             and type(message["integrity_failed"]) is bool
@@ -183,7 +225,8 @@ def child_channel(root, single, progress):
         child = Child(channel, root, single)
         try:
             child.compare()
-            yield child
+            with interpreter_warnings(forward=child.warning):
+                yield child
         finally:
             with contextlib.suppress(OSError):
                 child.incomplete(progress)
@@ -226,7 +269,7 @@ def read_installation(home, build, host, request):
 
 
 def receipt(stream, home, result, package, request):
-    message = receive(stream)
+    message = stream.message()
     require(isinstance(message, list) and len(message) == 3 and message[2] is True,
             "invalid child receipt or unconfirmed cleanup")
     build, count = ref(message[0]), message[1]

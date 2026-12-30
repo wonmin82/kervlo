@@ -167,6 +167,48 @@ def host_directory(path):
     return resolved
 
 
+def equipment_file(path, name):
+    """Read the same canonical, bounded input for policy review and isolated copying."""
+    limit = 4 << 20
+    require(path.is_absolute() and host_file(path) == path, "noncanonical equipment path")
+    info = path.lstat()
+    require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and not info.st_mode & 0o7022
+            and 0 < info.st_size <= limit, "unsafe equipment type, mode, size or link count")
+    if name == "key":
+        require(info.st_uid == os.getuid() and stat.S_IMODE(info.st_mode) == 0o600,
+                "expected an account-owned mode-0600 private key")
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+        opened = os.fstat(stream.fileno())
+        require(os.path.samestat(info, opened) and info.st_ctime_ns == opened.st_ctime_ns,
+                "equipment changed before reading")
+        content = stream.read(limit + 1)
+        final = path.lstat()
+        require(host_file(path) == path and os.path.samestat(final, opened)
+                and final.st_ctime_ns == os.fstat(stream.fileno()).st_ctime_ns == opened.st_ctime_ns
+                and len(content) == opened.st_size, "equipment changed while reading")
+    return content
+
+
+def equipment_gpg_digest(path):
+    require(host_file(path, executable=True) == path and not path.lstat().st_mode & 0o022,
+            "expected a canonical GnuPG executable")
+    return checked_tool_digest(path, {})
+
+
+def mirror_directories(mirror):
+    require(mirror.is_absolute(), "expected absolute Repo mirror path")
+    stamps = {}
+    for path in (mirror, mirror / "repo.git", mirror / "manifest.git"):
+        info = path.lstat()
+        require(host_directory(path) == path and not info.st_mode & 0o022
+                and os.access(path, os.R_OK | os.X_OK), "unsafe or inaccessible Repo mirror directory")
+        final = path.lstat()
+        require(os.path.samestat(info, final) and info.st_ctime_ns == final.st_ctime_ns,
+                "Repo mirror directory changed")
+        stamps[path] = info
+    return stamps
+
+
 def probe(path, *args):
     host_file(Path(path), executable=True)
     return subprocess.check_output([path, *args], cwd="/", env=PROBE_ENV, text=True, timeout=20).strip()

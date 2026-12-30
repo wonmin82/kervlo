@@ -162,9 +162,15 @@ def pump(selector, sink, timeout):
             data = os.read(key.fd, CHUNK_SIZE)
         except BlockingIOError:
             continue
-        if data:
+        if key.data is not None:
+            try:
+                key.data(data)
+            except RUN_ERRORS:
+                selector.unregister(key.fd)
+                raise
+        elif data:
             sink(data)
-        else:
+        if not data:
             selector.unregister(key.fd)
 
 
@@ -194,7 +200,10 @@ def stop_child(child, selector, log):
             if time.monotonic() >= exit_deadline:
                 break
         if selector.get_map():
-            pump(selector, save, 0.2)
+            try:
+                pump(selector, save, 0.2)
+            except RUN_ERRORS as error:
+                log_error = log_error or error
         else:
             time.sleep(0.2)
     # The worker can have its own session. Escalation here cannot guarantee its cleanup.
@@ -213,16 +222,15 @@ def add_runner_error(result, error):
 
 
 def install_child(command, env, cwd, log, stop, check_paths, result, started, diagnostics_fd,
-                  channel=None, authorize=None):
+                  channel, reply, authorize=None):
     with selectors.DefaultSelector() as selector:
         stop.check()
         pass_fds = ()
         if diagnostics_fd is not None:
             env = {**env, FD_KEY: str(diagnostics_fd)}
             pass_fds = (diagnostics_fd,)
-        if channel is not None:
-            env = {**env, CHANNEL: str(channel.fileno())}
-            pass_fds += (channel.fileno(),)
+        env = {**env, CHANNEL: str(channel.fileno())}
+        pass_fds += (channel.fileno(),)
 
         def validate(*, active=None):
             check_paths(active=bool(active))
@@ -246,8 +254,10 @@ def install_child(command, env, cwd, log, stop, check_paths, result, started, di
                 stop.console(decoder.decode(data))
 
             try:
+                channel.close()
                 os.set_blocking(output.fileno(), False)
                 selector.register(output, selectors.EVENT_READ)
+                selector.register(reply.channel, selectors.EVENT_READ, lambda data: reply.feed(data, log))
                 started()
                 exit_at = None
                 next_validation = 0
@@ -471,9 +481,7 @@ def attempt(command, env, cwd, run, run_fd, logs_fd, validate, storage, events, 
                         diagnostic_warning = redact(str(error))[:1024]
                         diagnostics_fd = None
                 install_child(command, env, cwd, log, stop, check_paths, result, started, diagnostics_fd,
-                              child, authorize)
-                if child is not None:
-                    child.close()
+                              child, parent, authorize)
             except ATTEMPT_ERRORS as error:
                 add_runner_error(result, error)
 

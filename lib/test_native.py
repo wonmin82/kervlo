@@ -203,7 +203,7 @@ def consumer(rt):
                 rt.record(remote_cleanup_unconfirmed=True)
                 raise Unsafe("remote SFTP cleanup unconfirmed")
 
-            rt.defer(confirm_unlink)
+            rt.defer(confirm_unlink, label="SFTP file")
         result = rt.run([program], env=env, codes=codes)
         check(result.returncode != 77, "setupterm rejected available system entry")
         if fixture == "curl-https":
@@ -541,6 +541,40 @@ def server_process(system, pid):
     return child, process_image(system, child)
 
 
+def attach_target(rt, target, debugger_pid):
+    """Start a dedicated target and wait for its debugger setup to finish."""
+    import time
+
+    args = [target, "wait"]
+    if rt.system == "Linux":
+        try:
+            scope = Path("/proc/sys/kernel/yama/ptrace_scope").read_bytes().strip()
+        except FileNotFoundError:
+            scope = None  # Yama is optional.
+        except PermissionError:
+            rt.record(debug_stage="ptrace-scope", permission_denied=True)
+            check(False, "cannot read Linux debugger policy")
+        check(scope in (None, b"0", b"1", b"2", b"3"), "unexpected Linux debugger policy")
+        rt.record(ptrace_scope=int(scope) if scope is not None else None)
+        if scope == b"1":
+            # The PTY owns the unreaped LLDB child, so this PID cannot be
+            # recycled while the target designates LLDB and its server.
+            check(type(debugger_pid) is int and debugger_pid > 1, "invalid debugger PID")
+            args.append(str(debugger_pid))
+    child = rt.spawn(args)
+    rt.observe(child.pid)
+    while not (rt.work / "ready").is_file():
+        rt.checkpoint()
+        code = child.poll()
+        if code is not None:
+            rt.record(debug_stage="target-start", target_exit=code, permission_denied=code == 4)
+            check(code != 4, "test target denied permission to designate LLDB")
+            check(code not in (3, 5), "test target could not designate LLDB")
+            check(False, "debug target exited before readiness")
+        time.sleep(.02)
+    return child
+
+
 def debugger(rt):
     import os
     import time
@@ -550,11 +584,11 @@ def debugger(rt):
     source = rt.work / "debug.c"
     target = rt.work / "debug"
     source.write_text(src.DEBUG)
-    rt.run([clang, "-O0", "-g", source, "-o", target])
+    rt.run([clang, "-O0", "-g", source, "-o", target], stage="debug-build")
     original = target.lstat()
     lldb = rt.command("lldb")
     check(lldb.resolve(strict=True) == native_path(rt, rt.prefix / "bin/lldb"), "inactive LLDB")
-    version = rt.run([lldb, "-x", "--version"]).stdout.decode().splitlines()[0]
+    version = rt.run([lldb, "-x", "--version"], stage="debug-version").stdout.decode().splitlines()[0]
     check("23.1.7" in version, "wrong LLDB version")
     candidate = server_candidate(rt)
     rt.record(version=version, candidate=candidate, target=target, compiler=clang,
@@ -562,20 +596,17 @@ def debugger(rt):
     # The runtime's whole-case process boundary is already active. Record
     # the attempt before the PTY write, even if LLDB never prompts again.
     attempting = False
-    if attach:
-        child = rt.spawn([target, "wait"])
-        rt.observe(child.pid)
-        while not (rt.work / "ready").is_file():
-            rt.checkpoint()
-            check(child.poll() is None, "debug target exited before readiness")
-            time.sleep(.02)
+    child = attach_target(rt, target, None) if attach and rt.system == "Darwin" else None
 
     def begin(pid, transcript):
-        nonlocal attempting
+        nonlocal attempting, child
         check(process_image(rt.system, pid) == lldb.resolve(strict=True), "wrong active debugger")
         if not os.path.samestat(original, target.lstat()) or server_candidate(rt) != candidate:
             raise Unsafe("debug input changed")
         if attach:
+            if rt.system == "Linux":
+                child = attach_target(rt, target, pid)
+                check(process_image(rt.system, pid) == lldb.resolve(strict=True), "debugger changed")
             # Do not reap this child during attach. Its PID cannot be reused.
             check(child.poll() is None and process_image(rt.system, child.pid) == target,
                   "debug target changed")
@@ -597,11 +628,23 @@ def debugger(rt):
         action = b"process detach\n" if attach else b"process kill\n"
         return b"\x03" + action + b"quit\ny\n"
 
-    def stopped(pid, transcript):
-        match = re.search(rb"Process (\d+) stopped", transcript)
+    def stopped(pid, response):
+        match = re.search(rb"(?m)^Process (\d+) stopped\b", response)
         if not match:
-            rt.record(debugger_rejected=b"error:" in transcript,
-                      permission_denied=bool(re.search(rb"(?i)permission|not permitted|denied", transcript)))
+            errors = [line.strip() for line in response.splitlines() if line.lstrip().startswith(b"error:")]
+            scope_error = rt.system == "Linux" and any(
+                re.fullmatch(rb"(?i)error:\s+(?:(?:attach|launch) failed:\s+)?"
+                             rb"(?:(?:the (?:current )?value of )?(?:yama[ /])?ptrace_scope(?: is |\s*=\s*| )[1-3]"
+                             rb"[, ]+(?:which )?(?:prevents|blocks|disallows) (?:ptrace )?(?:attach(?:ing)?|tracing)\b.*"
+                             rb"|(?:attach|ptrace|tracing) (?:is )?(?:blocked|denied) by "
+                             rb"(?:the )?(?:yama ptrace policy|ptrace_scope)\.?)", line) for line in errors)
+            denied = any(re.search(rb"(?i)(?:^error: |: )(?:operation not permitted|permission denied|"
+                                   rb"not allowed to attach to process)[.]?\s*$", line) for line in errors)
+            rt.record(debug_stage="attach-stop" if attach else "launch-stop",
+                      debugger_rejected=bool(errors), ptrace_scope_error=scope_error, permission_denied=denied)
+            check(not scope_error, "debugger rejected by Linux ptrace policy")
+            check(not denied, "debugger permission denied")
+            check(not errors, "debugger rejected the command")
             check(False, "debugger failed to stop target")
         inferior = int(match[1])
         if attach:
@@ -618,12 +661,16 @@ def debugger(rt):
     prompt = b"(lldb) "
     if attach:
         actions = [begin, stopped, b"process detach\n", b"quit\n"]
+        stages = ("debugger-ready", "attach-stop", "attach-stack", "detach", "debugger-exit")
     else:
         actions = [b"target create ./debug\n", b"breakpoint set --name caller\n", begin, stopped, b"thread step-in\n",
                    b"frame variable value\n", b"thread backtrace\n", b"thread step-over\n",
                    b"frame variable value\n", b"continue\n", b"quit\n"]
+        stages = ("debugger-ready", "target-create", "breakpoint", "launch-stop", "launch-stack",
+                  "step-in", "variable-before", "callee-stack", "step-over", "variable-after",
+                  "continue", "debugger-exit")
     output = rt.pty([lldb, "-x", "--no-use-colors"], env={"TERM": "dumb"},
-                    steps=[(prompt, action) for action in actions], abort=abort)
+                    steps=[(prompt, action) for action in actions], stages=stages, abort=abort)
     check(b"error:" not in output, "debug operation failed")
     if attach:
         check(re.search(rb"frame #\d+: .*?\x60wait_point.*? at debug.c:", output)
@@ -635,6 +682,7 @@ def debugger(rt):
         while child.poll() is None:
             rt.checkpoint()
             time.sleep(.02)
+        check(child.returncode != 6, "test target could not clear LLDB permission")
         check(child.returncode == 0, "target did not resume normally")
         rt.record(stack=["wait_point", "main"], detached=True, resumed_exit=0)
     else:

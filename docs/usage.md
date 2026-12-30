@@ -18,6 +18,8 @@ Kervlo selects `python3` from the system tool path by default. Use an absolute `
 
 Python from Homebrew, mise, Python.org or another provider is eligible when its actual paths, ownership, permissions, version and ABI meet these conditions. Pick a compatible installation when a diagnostic identifies an unsafe path. Kervlo leaves host Python paths, ownership and permissions under your control. Vim also needs a compatible native shared Python library, development headers, config Makefile and matching standard library. It records the host development installation and uses the exact shared library at runtime.
 
+On Linux, `kervlo doctor vim` checks the selected Python's configuration Makefile in `LIBPL` separately from the shared library in `LIBDIR`. These directories can differ, including with mise and multiarch installations. Kervlo checks the ELF architecture, shared object type and any recorded SONAME. Vim's configure step links its test program with the same absolute library path used for dynamic loading. No global linker flags or extra symlinks are needed.
+
 ### Host tool and runtime permissions
 
 The engine requires regular host tool and runtime files owned by root or the current user, with executable access where needed. It rejects set-ID and sticky bits on these files and other-write permissions on files and directories. It checks the type, ownership and write permissions of path ancestors and the ownership of followed symlinks.
@@ -444,7 +446,69 @@ Each new native build rereads CPU limits just before the worker starts. The cons
 
 Functional selection runs only the first level. Acceptance selection runs the functional phase first and then additional cases, each once. For example, `kervlo build-test repo --acceptance` tests just Repo after installing its dependencies. `kervlo build-test meson --acceptance` may install Ninja once under a separate auxiliary HOME if authorized and absent from the primary plan. A failed primary tool cannot be replaced by a host executable or retried by the test runner.
 
-The operator supplies a root-owned policy at `/etc/kervlo/build-test.json` (physical `/private/etc/kervlo/build-test.json` on macOS). Every parent must be a root-owned real directory without group or other write permission. Use a single-link regular UTF-8 file up to 1 MiB without special or group/other write bits. The CLI has no policy override. The following expired example illustrates the shape only.
+#### Quick start on a dedicated Linux host
+
+From a trusted checkout, use Python 3.11+ as the dedicated test account. Choose a lifetime long enough for installation and testing. The clock starts at generation. The following command installs a private policy without `sudo`. It grants loopback transfers, terminal and locale checks, and LLDB launch and attach to a dedicated child. Use it only where these operations are authorized.
+
+```bash
+python3 -I -S -B tools/kervlo_policy.py local --hours 24 --install
+```
+
+For a draft only, replace `--install` with `--output "$HOME/build-test.local.json"`. Keep drafts and completed equipment files outside the checkout. Use `--locale` or `--term` to select an installed non-C UTF-8 locale or terminal entry. The tool neither provisions services nor changes OS security settings.
+
+Package builds can require network access. Use the following full acceptance procedure for N07 on a dedicated physical glibc Linux host. Record the candidate commit and tree. Check the remaining lifetime of the effective standard local policy before starting. Run full acceptance once, save its exit code, and select the directory printed by that invocation.
+
+```bash
+git rev-parse HEAD 'HEAD^{tree}'
+build_status=0
+./bin/kervlo build-test --all --acceptance --diagnostics || build_status=$?
+printf 'build-test exit %d\n' "$build_status"
+read -r -p "Build test directory printed by this invocation: " RUN
+report_status=0
+python3 -I -S -B tools/kervlo_policy.py report-local "$RUN" || report_status=$?
+printf 'report-local exit %d\n' "$report_status"
+```
+
+The review cross-checks the initial plan and its execution fingerprint, all 26 normal child exits and receipts, the terminal cases and their installation references, the audit counts and both sets of totals. Expect 27 functional passes, 29 additional passes, nine initial exclusions, no runner or cleanup failures, and a successful local review. Expect local review exit 0 for 56/56. The full verdict must report FAIL and exit 1 solely for incomplete required evidence across 65 cases. With a local Repo mirror, the corresponding counts are 57 passes and eight exclusions. Reviewing a saved older run checks reader compatibility only.
+
+On the new Vim installation, inspect the actual executable listed under the Vim result's prefix.
+
+```bash
+VIM=$(python3 -I -S -B -c 'import json, sys; print(next(r["prefix"] for r in json.load(open(sys.argv[1]))["results"] if r["package"] == "vim") + "/bin/vim")' "$RUN/summary.json")
+readelf -d "$VIM" | grep -E 'NEEDED|RPATH|RUNPATH'
+strings "$VIM" | grep -E -- '-ffile-prefix-map=| -c -I'
+```
+
+Check the displayed compilation flags for the run's temporary workspace. Check dynamic entries separately against the installed Vim, ncurses and Lua paths. Inspect the run's console and package logs when the optional csh interpreter is absent. Each build and helper should have one console warning and a final count of additional observations. Seven observations yield one warning and six repeats. The package log retains every child observation. Confirm that receipt, attachment and before/after integrity checks all completed in the same summary.
+
+For a focused retry, use `./bin/kervlo build-test vim tmux --acceptance`. Inspect `logs/vim.log` for configure errors and `tests/tmux/session.log` or `tests/tmux/panes.log` for cleanup errors. After each private server exits successfully, the runner accepts an absent socket or removes its verified leftover socket in the original private directory. A changed socket or directory stops the run. Inspect the named resource before reusing the account. Never delete all `/tmp/kv-*` directories.
+
+To check the local acceptance probes for CMake, LLVM, Midnight Commander and Wget together, run `./bin/kervlo build-test cmake llvm mc wget --acceptance --diagnostics`. A focused run can still contain expected exclusions. Use `report-local` only for a full 26-package run.
+
+| Case log under `tests/` | What to check |
+|---|---|
+| `cmake/package.log` | CTest must report one passing `value` test with output `42` in JUnit XML. CPack must then produce the expected ZIP contents. |
+| `llvm/lldb-attach.log` | On Linux with Yama scope 1 the dedicated target authorizes the verified LLDB process and its descendants for the attach test. It clears this permission on resumption. Inspect `ptrace_scope`, `debug_stage` and `ptrace_scope_error` if available. Keep the system policy in force. |
+| `mc/editor.log` | Each editor, help and panel transition has a 20-second limit within the existing 180-second case budget. A failed transition records the pending `pty_stage`, `last_completed` and `stage_seconds`. |
+| `wget/archive.log` | The plain and compressed WARC commands use `TMPDIR=.` in the verified private working directory to fit Wget's temporary filename limit. This change is local to those two child commands. |
+
+LLDB classifies only error lines between the launch or attach request and its next prompt. A confirmed permission refusal, an explicit Linux ptrace policy rejection, another debugger error, and an unconfirmed stop have separate diagnostics. Earlier output stays available for final stack and resume checks.
+
+The JSON `observations` record command stages, exit codes, output byte counts and a fixed `failure_kind` for unexpected exits. The diagnostics omit raw streams, terminal input and command arguments. An accepted nonzero exit in a negative test is still evaluated against that test's own assertions.
+
+Use `zlib` for just the two zlib cases. To add a signed local Repo mirror to `local`, pass `--repo-equipment FILE` with only the completed `repo/client` entry. For all 65 cases, complete a private copy of the [equipment template](../tools/kervlo_equipment.example.json) and use `all --equipment FILE`. Set `redirect_blocked` to 1 only after enforcing the required filtering.
+
+Equipment JSON has a 1 MiB limit. Each saved report has a 16 MiB limit. Supply regular UTF-8 JSON files with unique keys. Generation checks equipment files and their parent directories, the private key mode, the GnuPG executable and the Repo mirror directories. The runner checks authorization and binds fresh inputs at use.
+
+#### Policy locations and precedence
+
+The root-owned system policy at `/etc/kervlo/build-test.json` (physical `/private/etc/kervlo/build-test.json` on macOS) takes precedence. Every parent must be a root-owned real directory without group or other write permission. An invalid, inaccessible, expired or wrong-UID system policy blocks the run. macOS requires the system policy.
+
+Only when the system policy is absent can a Linux operator authorize the dedicated account through `~/.config/kervlo/build-test.json`. The runner and installer use the account database home, ignoring `HOME` and `XDG_CONFIG_HOME` for policy lookup. The account must own its home, `.config`, the private `kervlo` directory (0700) and the file (0600). Use real directories with trusted owners and no group or other write permissions. Both policies require a single-link regular UTF-8 file up to 1 MiB without special or group/other write bits.
+
+The `--install` option refuses to overwrite any policy. To retire a user policy, stop active runs, verify the account file and move it aside. Run the installer again for a new lifetime. The run records `tests.policy_source` as `user` or `system`. A change of policy path during a run revokes authorization even if the policy IDs match. The CLI has no policy override.
+
+The following expired example illustrates the shape only.
 
 ```json
 {
