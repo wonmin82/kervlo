@@ -347,6 +347,7 @@ class Journal:
         save_file(fd, key + ".log", data)
         info = os.stat(key + ".log", dir_fd=fd, follow_symlinks=False)
         self.logs[package, key] = info, data
+        self.created[f"tests/{package}/{key}.log"] = [info.st_dev, info.st_ino]
 
     def check_log(self, package, key):
         self.validate_directories()
@@ -674,6 +675,8 @@ def run_tests(run, run_fd, plan, policy, installed, primary, verify, install_aux
             handles.callback(os.close, journal.work_fd)
         try:
             with exclusive_file(fd, "events.jsonl") as events:
+                journal.created = stop.command.created
+                stop.command.track("tests/events.jsonl", events)
                 journal.events = events
                 journal.stamp = os.fstat(events.fileno())
                 for name in plan.targets:

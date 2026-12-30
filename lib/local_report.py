@@ -5,6 +5,7 @@ import json
 import math
 import os
 import stat
+from typing import NamedTuple
 
 from store import identity_hash, require, unique_pairs
 from test_contracts import FIXTURES
@@ -29,7 +30,19 @@ def local_cases(mirror=False):
     return allowed
 
 
-def read_json(path, limit, label, *, fd=None, expected=None):
+UNBOUND = object()
+
+
+def check_digest(value, label):
+    require(type(value) is dict and type(value.get("length")) is int and value["length"] > 0
+            and isinstance(value.get("sha256"), str) and len(value["sha256"]) == 64
+            and all(c in "0123456789abcdef" for c in value["sha256"]), f"{label}: invalid digest")
+
+
+def read_json(path, limit, label, *, fd=None, expected=UNBOUND):
+    if expected is not UNBOUND:
+        check_digest(expected, label)
+
     def stamp(info):
         return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
@@ -48,7 +61,7 @@ def read_json(path, limit, label, *, fd=None, expected=None):
     except OSError:
         raise ValueError(f"{label}: cannot read input file") from None
 
-    if expected is not None:
+    if expected is not UNBOUND:
         require(digest(raw) == expected, f"{label}: published bytes changed")
 
     def invalid_constant(_):
@@ -72,7 +85,20 @@ def read_json(path, limit, label, *, fd=None, expected=None):
     return record
 
 
+class Review(NamedTuple):
+    status: str
+    code: int
+    reason: str | None
+
+
 def report_local(directory, *, invocation=None, emit=print):
+    try:
+        return read_report(directory, invocation=invocation, emit=emit)
+    except (ValueError, KeyError, TypeError, IndexError, AttributeError, OverflowError, RecursionError):
+        return Review("FAIL", 1, "saved evidence is invalid, unavailable or inconsistent")
+
+
+def read_report(directory, *, invocation, emit):
     """Review one saved run without access to the original host."""
     if invocation is None:
         run = read_json(directory / "run.json", 16 << 20, "run.json")
@@ -112,4 +138,4 @@ def report_local(directory, *, invocation=None, emit=print):
           f"| {len(local - FUNCTIONAL)}/{len(CASES) - len(FUNCTIONAL)} planned")
     coverage = "INCOMPLETE" if plan["schema"] == 2 else "historically incomplete"
     emit(f"LOCAL CHECK COMPLETE | Full acceptance {coverage} {tests['passed']}/{tests['planned']}")
-    return 0
+    return Review("PASS", 0, None)

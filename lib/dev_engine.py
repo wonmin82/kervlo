@@ -431,6 +431,8 @@ def attempt(command, env, cwd, run, run_fd, logs_fd, validate, storage, events, 
         storage.validate()
         compare()
         with exclusive_file(logs_fd, name) as stream, delivery(nodes, fingerprint) as (parent, child):
+            relative = log_path if receipt_phase == "primary_receipt" else "auxiliary-" + result["package"] + "/" + log_path
+            stop.command.track(relative, stream)
             log = InstallLog(stream)
             result.update(command=command, log=log_path)
             stop.progress("Installing " + result["package"])
@@ -799,6 +801,7 @@ def run_engine(root, home, host, args, overrides, recipes, plan, excluded, host_
                     if host_diagnostics["warnings"]:
                         command_state.warn("Host diagnostics incomplete")
                     with exclusive_file(run_fd, "results.jsonl") as events:
+                        command_state.track("results.jsonl", events)
                         evidence.append("results.jsonl", events, b"")
                         for result in results[:len(plan)]:
                             stop.check()
@@ -919,6 +922,7 @@ def extended(root, home, host, run, run_fd, validate, storage, compare, request,
         command = [sys.executable, "-E", "-s", "-S", "-B", str(root / "lib/kervlo.py"), "install", name, *flags]
         env = test_environment(home, local.home)
         with exclusive_file(fd, "results.jsonl") as events:
+            stop.command.track("auxiliary-" + name + "/results.jsonl", events)
             pins.append("results.jsonl", events, b"")
             error = attempt(command, env, Path.cwd(), run, fd, child_fd, check_auxiliary, local, events,
                             result, item, stop, compare, pair.diagnostics_fd, None, pins, request, authorize,

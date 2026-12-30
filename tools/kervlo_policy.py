@@ -255,8 +255,10 @@ def main():
         if (args.run_directory is None or local_opts or args.hours is not None
                 or args.equipment or args.output or args.install):
             parser.error("usage: report-local RUN_DIRECTORY")
-        report_local(args.run_directory)
-        return
+        review = report_local(args.run_directory)
+        if review.reason and sys.stderr is not None:
+            print(review.reason, file=sys.stderr)
+        return review.code
     if args.run_directory is not None or not args.hours or args.hours <= 0:
         parser.error("use --hours with a positive integer, without a run directory")
     if local_opts and args.profile != "local":
@@ -304,7 +306,7 @@ def main():
 
 if __name__ == "__main__":
     try:
-        main()
+        sys.exit(main())
     except (TypeError, IndexError, AttributeError, RecursionError, OSError, OverflowError):
         sys.exit("Policy tool error: invalid input structure, file access or lifetime")
     except KeyError as exc:

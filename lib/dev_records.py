@@ -11,7 +11,7 @@ import sys
 import time
 
 from build_diagnostics import child_directory, exclusive_file, file_info, regular_file, save_file
-from local_report import digest, read_json, report_local
+from local_report import UNBOUND, check_digest, digest, read_json, report_local
 from store import identity_hash, lookup, require
 from test_verdicts import LOCAL_ID
 
@@ -42,7 +42,7 @@ def inode(info):
     return [info.st_dev, info.st_ino]
 
 
-def record(fd, name, expected=None):
+def record(fd, name, expected=UNBOUND):
     with regular_file(fd, name) as stream:
         file_info(fd, name, stream)
         return read_json(name, 16 << 20, name, fd=fd, expected=expected)
@@ -57,6 +57,8 @@ def write_record(fd, name, value):
 
 
 def check_log(fd, prefix, *, exact=False):
+    check_digest(prefix, "verify.log")
+    require(type(prefix["inode"]) is list and all(type(v) is int for v in prefix["inode"]), "verify.log identity")
     with regular_file(fd, "verify.log") as stream:
         file_info(fd, "verify.log", stream)
         info = os.fstat(stream.fileno())
@@ -88,90 +90,147 @@ def scope(run):
                 execution=run.get("execution_fingerprint"))
 
 
-def log_index(fd, report):
-    """Bind mandatory event and output files without rereading large raw streams."""
+def log_index(fd, created):
+    """Bind the original writer identities, including incomplete stages."""
     stamps = {}
-
-    def pin(parent, *parts):
+    for relative, expected in created.items():
+        parts = relative.split("/")
+        parent = fd
         with contextlib.ExitStack() as stack:
-            for part in parts:
-                require(part not in ("", ".", "..") and "/" not in part, "invalid log path")
+            require(all(part not in ("", ".", "..") for part in parts), "invalid log path")
             for part in parts[:-1]:
                 parent = stack.enter_context(child_directory(parent, part, private=True))
             with regular_file(parent, parts[-1]) as stream:
                 file_info(parent, parts[-1], stream)
                 info = os.fstat(stream.fileno())
-                stamps["/".join(parts)] = inode(info) + [info.st_ctime_ns, info.st_size]
-
-    pin(fd, "results.jsonl")
-    for result in report["results"]:
-        if result["child_started"]:
-            pin(fd, "logs", result["package"] + ".log")
-    if "tests" in report:
-        tests = report["tests"]
-        pin(fd, "tests", "events.jsonl")
-        for case in tests["cases"]:
-            pin(fd, "tests", case["package"], case["id"] + ".log")
-        for name in tests["auxiliary_installs"]:
-            pin(fd, "auxiliary-" + name, "results.jsonl")
-            pin(fd, "auxiliary-" + name, "logs", name + ".log")
+                require(inode(info) == expected, "replaced log " + relative)
+                stamps[relative] = inode(info) + [info.st_ctime_ns, info.st_size]
     return identity_hash(stamps)
+
+
+def required_logs(report):
+    paths = set()
+    if report:
+        if report["status"] == "PASS" or report["attempted"]:
+            paths.add("results.jsonl")
+        for row in report["results"]:
+            if row["child_started"] or "log" in row:
+                paths.add("logs/" + row["package"] + ".log")
+        tests = report.get("tests", {})
+        if tests and (report["status"] == "PASS" or any(case["status"] for case in tests["cases"])):
+            paths.add("tests/events.jsonl")
+        for case in tests.get("cases", []):
+            if case["status"]:
+                paths.add("tests/{package}/{id}.log".format(**case))
+        for name, row in tests.get("auxiliary_installs", {}).items():
+            if row["child_started"] or "log" in row:
+                paths.update("auxiliary-" + name + "/" + suffix for suffix in ("results.jsonl", "logs/" + name + ".log"))
+    return paths
+
+
+def validate_stages(kind, completion, raw):
+    engine, reader = completion["engine"], completion["reader"]
+    for step in (engine, reader):
+        number = step["code"]
+        require((number is None or (type(number) is int and number in (0, 1, 130)))
+                and (step["status"] != "NOT_RUN" or number is None)
+                and step == stage(number, step["status"] != "NOT_RUN"), "inconsistent stage")
+    require((engine["status"] != "NOT_RUN") == ("run.json" in raw)
+            and (engine["code"] is not None) == ("summary.json" in raw), "unobserved engine result")
+    if engine["code"] is not None:
+        require(raw["summary.json"]["status"] == engine["status"], "engine mismatch")
+    code, phase = completion["code"], completion["failed_phase"]
+    if kind == "build" or engine["code"] != 0:
+        require(reader == stage(None, False), "unexpected reader")
+    require(reader["code"] != 130 and (engine["code"] != 130 or code == 130), "invalid interruption")
+    if code == 0:
+        require(completion["reason"] is None and engine == stage(0, True)
+                and (kind == "build" or reader == stage(0, True)), "incomplete success")
+    else:
+        require(isinstance(completion["reason"], str) and completion["reason"], "missing failure reason")
+        if engine["status"] == "NOT_RUN":
+            require(phase in ("preflight", "publication"), "invalid early failure")
+        elif engine["code"] == 0:
+            require((kind == "verify" and phase == "reader" and (reader["code"] != 0 or code == 130))
+                    or (code == 130 and phase == "completion"), "invalid post-engine failure")
+        else:
+            require(phase == "engine" or (phase == "publication" and engine["code"] is None),
+                    "invalid engine failure")
 
 
 def validate_result(fd, marker, completion, *, exact=False):
     """Validate stored bindings without invoking the policy engine or current registry."""
     kind = marker["kind"]
     for key in ("schema", "generation", "kind", "run_id"):
-        require(completion[key] == marker[key], "wrong completion identity")
+        require(wire(completion[key]) == wire(marker[key]), "wrong completion identity")
     code = completion["code"]
     require(type(code) is int and code in (0, 1, 130)
             and completion["status"] == stage(code, True)["status"]
             and (completion["failed_phase"] is None) == (code == 0), "invalid completion")
     if kind == "verify":
         final = record(fd, "verify.json", completion["verification"])
-        require(final == {k: v for k, v in completion.items() if k != "verification"}, "final record mismatch")
+        require(wire(final) == wire({k: v for k, v in completion.items() if k != "verification"}),
+                "verify.json mismatch")
         check_log(fd, final["log"], exact=exact)
     else:
         require("verification" not in completion and completion["log"] is None, "mixed command records")
     originals = completion["originals"]
-    require(set(originals) <= {"run.json", "summary.json"}, "unknown original")
+    require(type(originals) is dict and set(originals) <= {"run.json", "summary.json"}, "unknown original")
     require(completion["absent"] == {name: completion["reason"] for name in ("run.json", "summary.json")
                                      if name not in originals}, "unexplained absence")
     for name in completion["absent"]:
         require(name not in os.listdir(fd), "unexpected original")
     raw = {name: record(fd, name, stamp) for name, stamp in originals.items()}
     for item in raw.values():
-        require(all(item[key] == marker[key] for key in ("kind", "generation", "run_id")), "mixed originals")
+        require(all(wire(item[key]) == wire(marker[key]) for key in ("schema", "kind", "generation", "run_id")),
+                "mixed originals")
+    validate_stages(kind, completion, raw)
     if "run.json" in raw:
-        require(scope(raw["run.json"]) == completion["selection"], "wrong run scope")
-    engine, reader = completion["engine"], completion["reader"]
-    for step in (engine, reader):
-        require((step["code"] is None or (type(step["code"]) is int and step["code"] in (0, 1, 130)))
-                and step == stage(step["code"], step["status"] != "NOT_RUN"), "inconsistent stage")
-    if engine["code"] is not None:
-        require(len(raw) == 2 and raw["summary.json"]["status"] == engine["status"], "engine mismatch")
+        run = raw["run.json"]
+        selected = scope(run)
+        require(wire(selected) == wire(completion["selection"]), "wrong run scope")
+        if kind == "verify":
+            require(selected["profile"] == LOCAL_ID and type(selected["test_schema"]) is int
+                    and selected["test_schema"] == 2 and selected["level"] == "acceptance"
+                    and selected["scope"] == "all", "wrong saved scope")
+    if "summary.json" in raw:
+        summary = raw["summary.json"]
+        require(all(wire(value) == wire(summary[key]) for key, value in run.items() if key != "tests")
+                and ("tests" in run) == ("tests" in summary), "summary.json inputs differ")
+        if "tests" in run:
+            for key in ("schema", "level"):
+                require(wire(run["tests"][key]) == wire(summary["tests"][key]), "summary.json tests mismatch")
+            if selected["test_schema"] == 2:
+                require(summary["tests"]["run_fingerprint"] == identity_hash(run), "summary.json run mismatch")
+        check_digest(completion["summary_text"], "summary.txt")
         with regular_file(fd, "summary.txt") as text:
             file_info(fd, "summary.txt", text)
             require(dict(length=os.fstat(text.fileno()).st_size,
                          sha256=hashlib.file_digest(text, "sha256").hexdigest()) == completion["summary_text"],
-                    "text summary changed")
-    if kind == "build" or engine["code"] != 0:
-        require(reader == stage(None, False), "unexpected reader")
-    if code == 0:
-        require(completion["reason"] is None and log_index(fd, raw["summary.json"]) == completion["log_index"],
-                "mandatory log evidence changed")
-        if kind == "verify":
-            selected = completion["selection"]
-            require(selected["profile"] == LOCAL_ID and selected["test_schema"] == 2
-                    and selected["level"] == "acceptance" and selected["scope"] == "all", "wrong saved scope")
-        require(engine == stage(0, True) and (kind == "build" or reader == stage(0, True)), "incomplete success")
+                    "summary.txt changed")
     else:
-        require(completion["reason"], "missing failure reason")
+        require(completion["summary_text"] is None and "summary.txt" not in os.listdir(fd), "unexpected summary.txt")
+    created = completion["created"]
+    require(type(created) is dict and required_logs(raw.get("summary.json")) <= created.keys()
+            and all(type(v) is list and all(type(n) is int for n in v) for v in created.values())
+            and log_index(fd, created) == completion["log_index"], "mandatory log evidence changed")
     return raw
 
 
+def publish_once(fd, private, name):
+    """Move the closed private file atomically, with no second public link."""
+    import ctypes
+    libc = ctypes.CDLL(None, use_errno=True)
+    if sys.platform == "darwin":
+        rename, flag = libc.renameatx_np, 4  # RENAME_EXCL
+    else:
+        rename, flag = libc.renameat2, 1  # RENAME_NOREPLACE
+    if rename(fd, os.fsencode(private), fd, os.fsencode(name), flag) != 0:
+        raise OSError(ctypes.get_errno(), "exclusive publication failed")
+
+
 class Command:
-    """Latch the outcome only at the successful no-replace link."""
+    """Latch the outcome only at the successful no-replace rename."""
 
     def __init__(self, pair, args, stop, compare, started, discard, warning):
         self.pair, self.args, self.stop = pair, args, stop
@@ -184,6 +243,7 @@ class Command:
         self.engine = self.reader = self.report = self.initial = self.prefix = None
         self.reading = False
         self.originals = {}
+        self.created = {}
         self.text_identity = None
         self.notes = ["Host and policy checked"]
         self.code = 1
@@ -193,6 +253,9 @@ class Command:
 
     def __enter__(self):
         return self
+
+    def track(self, path, stream):
+        self.created[path] = inode(os.fstat(stream.fileno()))
 
     def progress(self, text):
         if self.stop.full:
@@ -229,9 +292,10 @@ class Command:
         self.compare()
         self.validate()
         self.reading = True
-        self.reader = report_local(self.fd, invocation=(self.pair.logs.name, self.pair.generation, self.originals),
+        review = report_local(self.fd, invocation=(self.pair.logs.name, self.pair.generation, self.originals),
                                    emit=self.notes.append)
-        require(self.reader == 0, "saved evidence rejected")
+        self.reader = review.code
+        self.reason = review.reason
 
     def commit(self, code):
         marker = self.pair.marker
@@ -241,8 +305,8 @@ class Command:
                      absent={name: self.reason for name in ("run.json", "summary.json") if name not in self.originals},
                      selection=scope(self.initial or {}), engine=stage(self.engine, self.engine_started),
                      reader=stage(self.reader, self.reading), log=self.prefix, summary_text=self.text_identity)
-        if code == 0:
-            value["log_index"] = log_index(self.fd, self.report)
+        self.validate()
+        value.update(created=self.created, log_index=log_index(self.fd, self.created))
         if self.verify:
             value["verification"] = write_record(self.fd, "verify.json", value)
         private = ".completion-" + secrets.token_hex(12)
@@ -260,11 +324,11 @@ class Command:
                     "completion changed")
             if code != 130:
                 self.stop.check()
-            os.link(private, "complete.json", src_dir_fd=self.fd, dst_dir_fd=self.fd, follow_symlinks=False)
+            publish_once(self.fd, private, "complete.json")
             self.stop.published = True
             self.code = code
         finally:
-            if os.path.samestat(stamp, os.stat(private, dir_fd=self.fd, follow_symlinks=False)):
+            if not self.stop.published and os.path.samestat(stamp, os.stat(private, dir_fd=self.fd, follow_symlinks=False)):
                 os.unlink(private, dir_fd=self.fd)
         self.completion = expected
 
@@ -285,6 +349,8 @@ class Command:
             try:
                 self.review()
             except (Exception, KeyboardInterrupt) as failure:
+                if isinstance(failure, KeyboardInterrupt):
+                    error = failure
                 self.reason = "saved evidence check failed (" + type(failure).__name__ + ")"
         if self.stop.signal is not None or isinstance(error, KeyboardInterrupt):
             if self.phase == "publication" and self.engine == 0:
