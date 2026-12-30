@@ -363,6 +363,9 @@ def terminal_results(run_id, policy, tests, planned, helpers, builds, local, exc
                 and item["installation"] == builds[name] and item.get("failure") is None, "summary.tests.tools")
         available.add(name)
     require(available == helpers, "Incomplete tool records")
+    # Older runs omit the boolean everywhere. A single new row commits the
+    # entire report to explicit evidence, independent of installation counts.
+    has_attempts = any("attempted" in row for row in tests["cases"])
     passed, omitted = set(), set()
     for row in tests["cases"]:
         label = row["package"] + "/" + row["id"]
@@ -373,6 +376,8 @@ def terminal_results(run_id, policy, tests, planned, helpers, builds, local, exc
                 and row["cleanup"] is True and row["installation"] == builds[row["package"]]
                 and row["tools"] == {name: builds[name] for name in FIXTURES[fixture].tools},
                 f"summary.tests.{label}: terminal identity, installation, tools or cleanup")
+        if has_attempts:
+            require(row.get("attempted") is (label in local), f"summary.tests.{label}: inconsistent attempt")
         if label in local:
             require(row["status"] == "PASS" and row["phase"] == "execution" and row["post_audit"] == "PASS"
                     and row["reason"] is None and row["first_denial"] is None, f"summary.tests.{label}: incomplete pass")

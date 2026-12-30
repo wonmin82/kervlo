@@ -2087,3 +2087,37 @@ sequence("test_runner", "bind_equipment", "runtime.authorize()", "runtime.attemp
 sequence("test_probes_transfer", "loopback", "rt.authorize()", "rt.attempt()", "socket.socket()")
 sequence("test_probes_transfer", "repo_init", "rt.authorize()", "rt.attempt()", "mirror_directories(mirror)")
 print("Issue #25: Apple server trust, fresh receipts, authorization attempts and auxiliary validation")
+
+# PR #26 R12. Identity with a bool excludes absent keys, null, numbers and strings.
+contract("kervlo_policy", "terminal_results", """
+...
+has_attempts = any("attempted" in row for row in tests["cases"])
+passed, omitted = set(), set()
+for row in tests["cases"]:
+    label = row["package"] + "/" + row["id"]
+    ...
+    if has_attempts:
+        require(row.get("attempted") is (label in local), f"summary.tests.{label}: inconsistent attempt")
+    if label in local:
+        ...
+        passed.add(label)
+    else:
+        ...
+        omitted.add(label)
+require(passed == local and omitted == excluded, "Incomplete terminal results")
+return passed, omitted
+""", [
+    ('any("attempted" in row for row in tests["cases"])', 'all("attempted" in row for row in tests["cases"])'),
+    ('has_attempts = any("attempted" in row for row in tests["cases"])', 'has_attempts = False'),
+    ('row.get("attempted") is (label in local)', 'row.get("attempted") == (label in local)'),
+    ('row.get("attempted")', 'row.get("attempted", False)'),
+    ('row.get("attempted") is (label in local)', 'True'),
+])
+check(contains(function("kervlo_policy", "report_local"), 'local_cases(plan["policy"] == LOCAL_MIRROR_ID)')
+      and suite(function("kervlo_policy", "local_cases"), """
+...
+if mirror:
+    allowed.add("repo/client")
+return allowed
+""") and contains(function("test_runner", "run_case"), "runtime is not None and runtime.attempted"),
+      "R12: preserve the selected policy partition and real case attempts")
