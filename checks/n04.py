@@ -992,7 +992,7 @@ revision_controls = [
     ("test_verdicts", "planned_cases", "grants == expected"),
     ("test_verdicts", "terminal_results", 'row["installation"] == builds[row["package"]]'),
     ("test_verdicts", "terminal_results", 'row["post_audit"] == "PASS"'),
-    ("test_verdicts", "terminal_results", 'denial["phase"] == "planning"'),
+    ("test_verdicts", "check_exclusion", 'denial["phase"] == "planning"'),
     ("test_verdicts", "terminal_results", 'row["first_denial"] is None'),
     ("test_verdicts", "terminal_results", "passed == local and omitted == excluded"),
     ("test_verdicts", "check_audits", 'integer(meter["completed"], expected_count)'),
@@ -2253,6 +2253,7 @@ for row in tests["cases"]:
         passed.add(label)
     else:
         ...
+        check_exclusion(run, label, row)
         omitted.add(label)
 ...
 require(passed == local and omitted == excluded, "Incomplete terminal results")
@@ -2492,6 +2493,9 @@ if initial["tests"]["level"] == "acceptance":
     try:
         scope = verify_plan(run, wire)
         excluded = scope[2]
+        confirmed = confirmed_exclusions(run, wire["tests"]["cases"], excluded)
+        report["tests"]["confirmed_exclusions"] = confirmed
+        wire["tests"]["confirmed_exclusions"] = confirmed
         computed = verify_evidence(run, wire, scope)
     except (ValueError, TypeError, KeyError, IndexError, AttributeError) as error:
         ...
@@ -2563,10 +2567,14 @@ guards = {
     "planned_cases": ['planned.keys() == labels', 'grants == expected', 'label not in planned'],
     "terminal_results": [
         'item["installation"] == builds[name]', 'row["run_id"] == run_id', 'row["cleanup"] is True',
+        'row["post_audit"] == "PASS"', 'passed == local and omitted == excluded',
+    ],
+    "check_exclusion": [
         'row["phase"] == "selection"', 'denial["phase"] == "planning"',
         'matches_planning(run, label, denial)',
         'denial["current"] == dict.fromkeys(scopes)', 'denial["initial"] == dict.fromkeys(scopes, "")',
-        'row["status"] == "NOT_RUN"', 'row["post_audit"] == "PASS"', 'passed == local and omitted == excluded',
+        'row["status"] == "NOT_RUN"', 'row.get("attempted") is False',
+        'row["reason"] == denial["reason"] == "missing or changed authorization: case"',
     ],
     "check_audits": ['integer(meter["attempts"], expected_count)', 'integer(meter["completed"], expected_count)'],
     "verify_evidence": ['packages == PACKAGES', 'tests["success"] is (not omitted)', 'tests["runner_errors"] == []'],
@@ -2605,6 +2613,8 @@ contract("test_verdicts", "verify_evidence", """
 builds = installations(run, report, packages)
 ...
 passed, omitted = terminal_results(run, plan, tests, planned, helpers, builds, receipts, local, excluded)
+if plan["schema"] == 2:
+    require(integer(tests["confirmed_exclusions"], len(omitted)), "Inconsistent confirmed exclusions")
 check_audits(tests, len(packages), len((targets | helpers) & packages), planned, passed)
 ...
 return verdicts(run, len(passed), excluded, True)

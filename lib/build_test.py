@@ -19,7 +19,7 @@ from build_diagnostics import FD_KEY, diagnostic_result, exclusive_file, file_in
 from host_tools import SYSTEM_PATH
 from source import AUDIT_METER, audit_checkpoint
 from test_install import CHANNEL, compare_inputs, delivery, failed_counts, read_installation, receipt, snapshot
-from test_verdicts import install_flags, verdicts, verify_evidence, verify_plan
+from test_verdicts import confirmed_exclusions, install_flags, verdicts, verify_evidence, verify_plan
 from test_runner import describe, remember_failure, run_tests
 from store import (GENERATION, MARKER, cache_snapshot, directory, identity_hash, lookup, observed_entry,
                    opened_directory, require, same_directory, store_snapshot)
@@ -569,11 +569,15 @@ def report_model(initial, results, started, runner_error, signum, tests):
         # Use the wire representation for tuples in grants, plans and receipts.
         # Host diagnostics were collected only after run.json was sealed.
         run = {key: value for key, value in initial.items() if key != "host_diagnostics"}
+        report["tests"]["confirmed_exclusions"] = 0
         wire = json.loads(json_line(report))
         excluded = set()
         try:
             scope = verify_plan(run, wire)
             excluded = scope[2]
+            confirmed = confirmed_exclusions(run, wire["tests"]["cases"], excluded)
+            report["tests"]["confirmed_exclusions"] = confirmed
+            wire["tests"]["confirmed_exclusions"] = confirmed
             computed = verify_evidence(run, wire, scope)
         except (ValueError, TypeError, KeyError, IndexError, AttributeError) as error:
             if isinstance(error, ValueError):

@@ -267,7 +267,7 @@ def report_local(directory):
     require(set(CASES) - local == exclusions(plan["policy"]), "Unexpected local partition")
     scope = verify_plan(run, report)
     computed = verify_evidence(run, report, scope)
-    fields = {"policy_result", "full_acceptance", "run_fingerprint"}
+    fields = {"policy_result", "full_acceptance", "run_fingerprint", "confirmed_exclusions"}
     require(fields.isdisjoint(run) and fields.isdisjoint(report) and "evidence_error" not in tests
             and fields.isdisjoint(plan) and {"denials", "authority_digest"}.isdisjoint(tests)
             and tests["success"] is False, "Mixed report fields")
@@ -281,7 +281,9 @@ def report_local(directory):
                 and all(identity_hash(tests[key]) == identity_hash(value) for key, value in computed.items()),
                 "Contradictory verdict")
         print("Command PASS (exit 0) | Policy PASS")
-    print(f"Local cases {tests['passed']}/{len(local)} | Expected exclusions {len(CASES) - len(local)}")
+    expected = len(CASES) - len(local)
+    confirmed = tests["confirmed_exclusions"] if plan["schema"] == 2 else expected
+    print(f"Local cases {tests['passed']}/{len(local)} | Initial policy exclusions NOT_RUN {confirmed}/{expected}")
     print(f"Additional acceptance {len(local - FUNCTIONAL)}/{len(local - FUNCTIONAL)} approved "
           f"| {len(local - FUNCTIONAL)}/{len(CASES) - len(FUNCTIONAL)} planned")
     coverage = "INCOMPLETE" if plan["schema"] == 2 else "historically incomplete"

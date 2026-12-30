@@ -723,8 +723,7 @@ def describe(tests):
         required = extra.get("planned", 0) - policy["excluded"]
         lines.append(f"Additional acceptance (policy) {passed}/{required}")
         if policy["excluded"]:
-            omitted = sum(row["status"] == "NOT_RUN" and row.get("attempted") is False
-                          and (row.get("first_denial") or {}).get("phase") == "planning" for row in tests["cases"])
+            omitted = tests["confirmed_exclusions"]
             lines.append(f"Initial policy exclusions NOT_RUN {omitted}/{policy['excluded']} expected")
         lines.append(f"Policy {policy['status']} {policy['passed']}/{policy['required']}")
         total = f" {full['passed']}/{full['required']}" if "required" in full else ""

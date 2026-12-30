@@ -186,6 +186,46 @@ def matches_planning(run, label, denial):
     return identity_hash(denial) == identity_hash(expected)
 
 
+def check_exclusion(run, label, row):
+    plan = run["tests"]
+    fixture = CASES[label]
+    require(row["package"] + "/" + row["id"] == label and row["fixture"] == fixture
+            and row["level"] == FIXTURES[fixture].minimum and integer(row["schema"], 1)
+            and row["event"] == "terminal" and row["run_id"] == run["run_id"] and row["cleanup"] is True
+            and (plan["schema"] == 1 or row.get("attempted") is False), "Invalid exclusion record")
+    denial = row["first_denial"]
+    scopes = case_scopes(label)
+    require(isinstance(denial, dict) and row["status"] == "NOT_RUN" and row["phase"] == "selection"
+            and row["post_audit"] == "NOT_RUN"
+            and row["reason"] == denial["reason"] == "missing or changed authorization: case"
+            and denial["phase"] == "planning" and denial["policy"] == plan["policy"]
+            and type(denial["checked"]) in (float, int) and 0 < denial["checked"] < plan["expires"]
+            and (plan["schema"] == 1 or matches_planning(run, label, denial))
+            and denial["initial"] == dict.fromkeys(scopes, "") and denial["current"] == dict.fromkeys(scopes),
+            f"summary.tests.{label}: unexpected exclusion")
+
+
+def confirmed_exclusions(run, rows, excluded):
+    """Count unique, confirmed exclusions even if other evidence fails."""
+    candidates = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        label = f"{row.get('package')}/{row.get('id')}"
+        if label in excluded:
+            candidates[label] = None if label in candidates else row
+    count = 0
+    for label, row in candidates.items():
+        if row is None:
+            continue
+        try:
+            check_exclusion(run, label, row)
+        except (KeyError, TypeError, ValueError):
+            continue
+        count += 1
+    return count
+
+
 def terminal_results(run, plan, tests, planned, helpers, builds, receipts, local, excluded):
     run_id = run["run_id"]
     require(isinstance(tests["cases"], list) and isinstance(tests["tools"], list)
@@ -228,16 +268,7 @@ def terminal_results(run, plan, tests, planned, helpers, builds, receipts, local
                     and row["reason"] is None and row["first_denial"] is None, f"summary.tests.{label}: incomplete pass")
             passed.add(label)
         else:
-            denial = row["first_denial"]
-            scopes = case_scopes(label)
-            require(isinstance(denial, dict) and row["status"] == "NOT_RUN" and row["phase"] == "selection"
-                    and row["post_audit"] == "NOT_RUN"
-                    and row["reason"] == denial["reason"] == "missing or changed authorization: case"
-                    and denial["phase"] == "planning" and denial["policy"] == plan["policy"]
-                    and type(denial["checked"]) in (float, int) and 0 < denial["checked"] < plan["expires"]
-                    and (tests["schema"] == 1 or matches_planning(run, label, denial))
-                    and denial["initial"] == dict.fromkeys(scopes, "") and denial["current"] == dict.fromkeys(scopes),
-                    f"summary.tests.{label}: unexpected exclusion")
+            check_exclusion(run, label, row)
             omitted.add(label)
     require([row["package"] + "/" + row["id"] for row in tests["cases"]] == list(planned),
             "Terminal case order changed")
@@ -369,6 +400,8 @@ def verify_evidence(run, report, scope):
     require(report["runner_error"] is None and tests["runner_error"] is None and tests["runner_errors"] == []
             and report["interruption"] is None, "Runner error or interruption")
     passed, omitted = terminal_results(run, plan, tests, planned, helpers, builds, receipts, local, excluded)
+    if plan["schema"] == 2:
+        require(integer(tests["confirmed_exclusions"], len(omitted)), "Inconsistent confirmed exclusions")
     check_audits(tests, len(packages), len((targets | helpers) & packages), planned, passed)
     require(tests["success"] is (not omitted) and integer(tests["passed"], len(passed))
             and integer(tests["planned"], len(planned)), "Unexpected aggregate result")
