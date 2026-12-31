@@ -106,6 +106,18 @@ def check_tool_inputs(item, receipt):
     require(receipt["tool_inputs_digest"] == identity_hash([sources, patches]), "Tool inputs differ from receipt")
 
 
+def check_primary_progress(rows):
+    """Later builds cannot justify earlier receipts in a fresh serial store."""
+    completed = receipts = 0
+    for row in rows:
+        # A failed install can still have built reusable dependencies.
+        if row.get("completed_builds") is not None:
+            completed += row["completed_builds"]
+        if "prefix" in row:
+            receipts += 1
+            require(completed >= receipts, "unaccounted primary receipt")
+
+
 def installations(run, report, packages, helpers):
     require(isinstance(run["planned_builds"], list) and isinstance(report["results"], list),
             "Expected planned_builds and results arrays")
@@ -156,6 +168,7 @@ def installations(run, report, packages, helpers):
         builds[name] = dict(build_id=build[2], version=versions[name], prefix=prefix)
         counts[row["status"]] += 1
         attempted += row["child_started"]
+    check_primary_progress(report["results"])
     require(builds.keys() == packages, "results.package: missing installation")
     require(len(roots) == 1 and completed >= len(builds), "Inconsistent fresh store or build total")
     check_counts(report["counts"], counts, "summary.counts")
@@ -804,12 +817,9 @@ def check_install_totals(run, report):
             and integer(report["attempted"], sum(row["child_started"] for row in rows))
             and report["failed_logs"] == [row["log"] for row in rows if row["status"] == "FAIL"],
             "inconsistent installation totals")
-    # Successful primary installs can reuse each other's dependencies.
-    # A complete fresh store must still account for every installed target.
-    accepted = [row for row in rows if "prefix" in row]
-    roots = {Path(row["prefix"]).parents[5] for row in accepted}
-    require(len(roots) <= 1 and (len(accepted) != report["planned"]
-            or sum(row["completed_builds"] for row in accepted) >= len(accepted)), "inconsistent primary store")
+    check_primary_progress(rows)
+    roots = {Path(row["prefix"]).parents[5] for row in rows if "prefix" in row}
+    require(len(roots) <= 1, "inconsistent primary store")
     for item in report.get("tests", {}).get("auxiliary_installs", {}).values():
         if "prefix" in item:
             require(Path(item["prefix"]).parents[6] in roots, "wrong auxiliary store")
@@ -932,6 +942,14 @@ def check_partial_audits(plan, report, auxiliary, available):
 
 def saved_reference(item):
     return dict(build_id=item["build"][2], version=item["version"], prefix=item["prefix"])
+
+
+def check_available_tool(tool, auxiliary, reference):
+    source = "auxiliary" if tool["name"] in auxiliary else "primary"
+    require(tool["reason"] == f"verified {source} installation" and "interrupted_at" not in tool
+            and "failure" not in tool and (tool["receipt"] == reference
+            if source == "auxiliary" else "receipt" not in tool), "invalid available tool evidence")
+    return source
 
 
 def check_tool_receipt(tool, auxiliary):
@@ -1113,12 +1131,10 @@ def check_saved_receipts(run, report):
         item = installed[name]
         reference = saved_reference(item)
         require(tool["installation"] == reference and tool.get("failure") is None, "invalid historical tool")
+        source = check_available_tool(tool, auxiliary, reference)
         if plan["schema"] == 2:
             check_tool_inputs(tool, item)
-            source = "auxiliary" if name in auxiliary else "primary"
-            require(plan["provisioning"][name] == source and tool["reason"] == f"verified {source} installation"
-                    and "interrupted_at" not in tool and (tool["receipt"] == reference
-                    if name in auxiliary else "receipt" not in tool), "invalid tool provenance")
+            require(plan["provisioning"][name] == source, "invalid tool provenance")
         available[name] = reference
     check_case_transitions(report, available, helpers)
     referenced = set()
@@ -1203,12 +1219,10 @@ def terminal_results(run, plan, tests, planned, helpers, builds, receipts, local
         name = item["name"]
         require(name in helpers and name not in available and item["available"] is True
                 and item["installation"] == builds[name] and item.get("failure") is None, "summary.tests.tools")
+        source = check_available_tool(item, tests["auxiliary_installs"], builds[name])
         if tests["schema"] == 2:
             check_tool_inputs(item, receipts[name])
-            require(item["reason"] == f"verified {plan['provisioning'][name]} installation"
-                    and "interrupted_at" not in item and (item["receipt"] == builds[name]
-                    if name in plan["auxiliary"] else "receipt" not in item),
-                    "Invalid tool evidence")
+            require(plan["provisioning"][name] == source, "Invalid tool evidence")
         available.add(name)
     require(available == helpers, "Incomplete tool records")
     # Older runs omit the boolean everywhere. A single new row commits the

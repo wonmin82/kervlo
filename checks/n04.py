@@ -3655,10 +3655,9 @@ require(row["status"] == "PASS" and row["cleanup_confirmed"] is True
 """, "1 if auxiliary else 0", "0")
 review(103, "test_verdicts", "check_install_totals", """
 ...
-accepted = [row for row in rows if "prefix" in row]
-roots = {Path(row["prefix"]).parents[5] for row in accepted}
-require(len(roots) <= 1 and (len(accepted) != report["planned"]
-        or sum(row["completed_builds"] for row in accepted) >= len(accepted)), "inconsistent primary store")
+check_primary_progress(rows)
+roots = {Path(row["prefix"]).parents[5] for row in rows if "prefix" in row}
+require(len(roots) <= 1, "inconsistent primary store")
 for item in report.get("tests", {}).get("auxiliary_installs", {}).values():
     if "prefix" in item:
         require(Path(item["prefix"]).parents[6] in roots, "wrong auxiliary store")
@@ -3705,6 +3704,52 @@ with contextlib.ExitStack() as stack:
     ...
 return 0
 """, "damage(error)", "str(error)")
+
+# A later surplus cannot pay for the first receipt. An earlier surplus
+# (including completed dependencies of a failed install) permits reuse.
+review(94, "test_verdicts", "check_primary_progress", """
+completed = receipts = 0
+for row in rows:
+    if row.get("completed_builds") is not None:
+        completed += row["completed_builds"]
+    if "prefix" in row:
+        receipts += 1
+        require(completed >= receipts, "unaccounted primary receipt")
+""", "completed >= receipts", "completed >= 0")
+review(94, "test_verdicts", "installations", """
+...
+check_primary_progress(report["results"])
+...
+""", 'check_primary_progress(report["results"])', "pass")
+review(103, "test_verdicts", "check_available_tool", """
+source = "auxiliary" if tool["name"] in auxiliary else "primary"
+require(tool["reason"] == f"verified {source} installation" and "interrupted_at" not in tool
+        and "failure" not in tool and (tool["receipt"] == reference
+        if source == "auxiliary" else "receipt" not in tool), "invalid available tool evidence")
+return source
+""", '"interrupted_at" not in tool', "True")
+review(103, "test_verdicts", "terminal_results", """
+...
+for item in tests["tools"]:
+    ...
+    source = check_available_tool(item, tests["auxiliary_installs"], builds[name])
+    if tests["schema"] == 2:
+        check_tool_inputs(item, receipts[name])
+        require(plan["provisioning"][name] == source, "Invalid tool evidence")
+    available.add(name)
+...
+""", 'check_available_tool(item, tests["auxiliary_installs"], builds[name])', '"primary"')
+review(103, "test_verdicts", "check_saved_receipts", """
+...
+for tool in tools:
+    ...
+    source = check_available_tool(tool, auxiliary, reference)
+    if plan["schema"] == 2:
+        check_tool_inputs(tool, item)
+        require(plan["provisioning"][name] == source, "invalid tool provenance")
+    available[name] = reference
+...
+""", 'check_available_tool(tool, auxiliary, reference)', '"primary"')
 
 # These are different from the PR-R controls and from external source copies.
 freeze_controls = []
@@ -5263,6 +5308,7 @@ for row in report["results"]:
     builds[name] = dict(build_id=build[2], version=versions[name], prefix=prefix)
     counts[row["status"]] += 1
     attempted += row["child_started"]
+check_primary_progress(report["results"])
 require(builds.keys() == packages, "results.package: missing installation")
 require(len(roots) == 1 and completed >= len(builds), "Inconsistent fresh store or build total")
 check_counts(report["counts"], counts, "summary.counts")
