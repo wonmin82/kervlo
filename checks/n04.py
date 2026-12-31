@@ -1579,6 +1579,112 @@ else:
 ...
 """, "compare()", "self.check_engine()")
 
+review(51, "dev_smoke", "validate_smoke", """
+...
+require(type(smoke["version"]) is int and smoke["version"] == 1, "unsupported smoke format")
+...
+""", 'smoke["version"] == 1', 'smoke["version"] == 2')
+review(52, "dev_records", "display", """
+...
+try:
+    ...
+    if self.integrated and self.smoke:
+        if self.code:
+            lines.append(f"Mode with_smoke  Phase {self.phase}  Install entered {self.install_entered}  "
+                         f"Children {len(self.children)}")
+        ...
+    ...
+except (Exception, KeyboardInterrupt):
+    ...
+""", 'self.integrated and self.smoke', 'self.integrated')
+review(53, "dev_process", "run", """
+...
+try:
+    ...
+except (Exception, KeyboardInterrupt):
+    self.reason = self.reason or "IO"
+    raise
+finally:
+    try:
+        ...
+    except (Exception, KeyboardInterrupt):
+        self.reason = self.reason or "IO"
+        raise
+    finally:
+        ...
+        recovered = self.recovered
+        self.recovered = False
+        try:
+            require(supervise(previous) == previous, "cannot restore supervision")
+        except (Exception, KeyboardInterrupt):
+            self.reason = self.reason or "IO"
+            raise
+        self.recovered = recovered
+""", 'supervise(previous) == previous', "True")
+review(54, "dev_records", "validate_result", """
+...
+if "run.json" in raw:
+    run = raw["run.json"]
+    require(run["execution_fingerprint"] == saved_digest(run, raw.get("summary.json", run)),
+            "wrong execution identity")
+    ...
+...
+""", 'run["execution_fingerprint"] == saved_digest(run, raw.get("summary.json", run))', "True")
+
+# Independent field inventories catch omissions even if writer and reader change together.
+def segment_fields(tree):
+    expected = {
+        "N06_START": "event started_ns candidate host python_version request effective zip_sha256 zip_verified limits",
+        "N06_GROUP": "event group passed",
+        "N06_CALL": "event launcher call criteria reason",
+        "N06_END": "event finished_ns elapsed_ms checker frame_received frame_verified copy_verified recovered "
+                   "cleaned rechecked status failure checks_passed smoke_sha256",
+    }
+    seen = {}
+    for call in calls_to(tree, "wire"):
+        record, = call.args
+        if not isinstance(record, ast.Call) or ast.unparse(record.func) != "dict" or record.args:
+            return False
+        fields = {arg.arg: arg.value for arg in record.keywords}
+        event = fields.get("event")
+        if not isinstance(event, ast.Constant) or event.value in seen:
+            return False
+        seen[event.value] = set(fields)
+    return seen == {event: set(keys.split()) for event, keys in expected.items()}
+
+
+segment = function("dev_records", "smoke_segment")
+check(segment_fields(segment), "PR-R39 incomplete N06 log sections")
+for position, record in enumerate(calls_to(segment, "wire")):
+    for index, field in enumerate(record.args[0].keywords):
+        altered = deepcopy(segment)
+        calls_to(altered, "wire")[position].args[0].keywords.pop(index)
+        check(not segment_fields(altered), f"PR-R39 missed omission of {field.arg}")
+review(38, "dev_smoke", "validate_smoke", """
+...
+require(recovered or not smoke["cleaned"] and not smoke["recovered"], "unverified cleanup")
+...
+""", 'not smoke["cleaned"] and not smoke["recovered"]', "True")
+review(36, "dev_candidate", "git", """
+...
+try:
+    proc.run(["git", "--no-replace-objects", *args], self.root, env,
+             min(end, self.deadline or end), self.checkpoint)
+finally:
+    self.recovered &= proc.recovered
+...
+""", "self.recovered &= proc.recovered", "self.recovered = proc.recovered")
+review(37, "dev_runs", "legacy_identity", """
+require(type(item["schema"]) is int and item["schema"] == 1 and item["run_id"] == identifier
+        and {"generation", "kind", "verification_mode", "smoke_sha256", "candidate", "smoke",
+             "first_log", "handoff", "workers_recovered", "installs", "summary_attempted",
+             "execution_version", "registry"}.isdisjoint(item)
+        and type(item["planned_builds"]) is list and item["planned_builds"]
+        and all(re.fullmatch("[a-f0-9]{64}", item[key]) for key in
+                ("execution_fingerprint", "source_fingerprint")), "ambiguous legacy original")
+""", '"verification_mode"', '"mode"')
+print("PR #30: PR-R36 through PR-R54 and independent smoke segment field controls")
+
 # These are different from the PR-R controls and from external source copies.
 freeze_controls = []
 

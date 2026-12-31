@@ -130,6 +130,9 @@ class Process:
                 selector.register(stack.enter_context(child.stdout), selectors.EVENT_READ, self.out)
                 selector.register(stack.enter_context(child.stderr), selectors.EVENT_READ, self.err)
                 self.drain(child, selector, checkpoint, deadline)
+        except (Exception, KeyboardInterrupt):
+            self.reason = self.reason or "IO"
+            raise
         finally:
             try:
                 if child is None:
@@ -142,6 +145,9 @@ class Process:
                     else:
                         self.reason = self.reason or "RESIDUAL"
                         self.recovered = recover(child)
+            except (Exception, KeyboardInterrupt):
+                self.reason = self.reason or "IO"
+                raise
             finally:
                 self.returncode = child.returncode if child is not None else None
                 self.elapsed = int((time.monotonic() - start) * 1000)

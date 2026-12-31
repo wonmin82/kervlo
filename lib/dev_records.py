@@ -17,7 +17,7 @@ from dev_process import ERROR, FRAME, OUTPUT
 from dev_smoke import MODE, execute, expectation, fingerprint, probe_detail, rejection, validate_smoke
 from local_report import UNBOUND, check_digest, digest, read_json, report_local
 from store import identity_hash, lookup, require
-from test_verdicts import LOCAL_ID, history_resolved, observed_row, saved_exclusions, stopped_children
+from test_verdicts import LOCAL_ID, history_resolved, observed_row, saved_digest, saved_exclusions, stopped_children
 
 
 def safe(value):
@@ -291,14 +291,15 @@ def check_segment(data, smoke, stamp):
                 "recovered", "cleaned", "rechecked", "status", "failure", "checks_passed"):
         require(wire(rows[-1][key]) == wire(smoke[key]), "missing N06 outcome")
     cursor = 1
+    calls = iter(smoke["calls"])
     for group, count in enumerate((1, 2, 5), 1):
         header = rows[cursor]
         require(header["event"] == "N06_GROUP" and header["group"] == group
                 and header["passed"] is smoke["groups"][group - 1], "missing N06 group")
         cursor += 1
         for row in rows[cursor:cursor + count]:
-            index = cursor - group
-            call = smoke["calls"][index - 1]
+            call = next(calls)
+            index = call["index"]
             require(row["event"] == "N06_CALL" and row["launcher"] == "bin/kervlo"
                     and wire(row["call"]) == wire(call) and row["reason"] == rejection(call)
                     and wire(row["criteria"]) == wire(expectation(index, smoke["host"]["arch"],
@@ -442,10 +443,12 @@ def validate_result(fd, marker, completion, *, exact=False, guide=None, bound=No
         integrated_evidence(fd, marker, completion, raw)
     else:
         require(marker["schema"] == 1 and all({"verification_mode", "smoke_sha256", "smoke", "first_log",
-                "handoff", "candidate"}.isdisjoint(item) for item in (completion, *raw.values())),
+                "handoff", "candidate", "installs", "summary_attempted", "workers_recovered"}.isdisjoint(item) for item in (completion, *raw.values())),
                 "mixed management schema")
     if "run.json" in raw:
         run = raw["run.json"]
+        require(run["execution_fingerprint"] == saved_digest(run, raw.get("summary.json", run)),
+                "wrong execution identity")
         for key in ("execution_fingerprint", "source_fingerprint"):
             require(isinstance(run[key], str) and re.fullmatch("[a-f0-9]{64}", run[key]), "invalid " + key)
         if "tests" in run:
@@ -905,8 +908,9 @@ class Command:
                                           trusted=self.stop.published, guide=self.guide if self.stop.published else {}):
                     self.warning(line + "\n")
             if self.integrated and self.smoke:
-                lines.append(f"Mode with_smoke  Phase {self.phase}  Install entered {self.install_entered}  "
-                             f"Children {len(self.children)}")
+                if self.code:
+                    lines.append(f"Mode with_smoke  Phase {self.phase}  Install entered {self.install_entered}  "
+                                 f"Children {len(self.children)}")
                 if self.phase == "smoke":
                     failed = [item for item in self.smoke["calls"] if item["result"] in ("FAIL", "BLOCKED")]
                     for item in failed[:3]:

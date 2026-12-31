@@ -64,7 +64,8 @@ def outside(home):
 def legacy_identity(item, identifier):
     require(type(item["schema"]) is int and item["schema"] == 1 and item["run_id"] == identifier
             and {"generation", "kind", "verification_mode", "smoke_sha256", "candidate", "smoke",
-                 "first_log", "handoff", "workers_recovered"}.isdisjoint(item)
+                 "first_log", "handoff", "workers_recovered", "installs", "summary_attempted",
+                 "execution_version", "registry"}.isdisjoint(item)
             and type(item["planned_builds"]) is list and item["planned_builds"]
             and all(re.fullmatch("[a-f0-9]{64}", item[key]) for key in
                     ("execution_fingerprint", "source_fingerprint")), "ambiguous legacy original")
@@ -586,9 +587,7 @@ def check_scope(pair, fd, entries, logs, *, retry=False, recovery=None):
             and ("tests" in run) == ("tests" in summary), "unproven run ownership")
     if pair.legacy:
         legacy_pair(run, summary, root.name)
-        require("generation" not in summary and "kind" not in summary and run["started_at"] == summary["started_at"]
-                and run["planned_builds"] == summary["planned_builds"] and run["source_fingerprint"] == summary["source_fingerprint"]
-                and [item["package"] for item in run["planned_builds"]] ==
+        require([item["package"] for item in run["planned_builds"]] ==
                 [item["package"] for item in summary["results"] if item["status"] != "SKIPPED"],
                 "inconsistent legacy evidence")
     else:

@@ -138,7 +138,7 @@ def process_valid(process):
             and type(process["recovered"]) is bool and number(process["elapsed_ms"], 2**63 - 1)
             and process["reason"] in (None, "START", "IO", "RESIDUAL", "LIMIT", "TIMEOUT"), "invalid process")
     code, sig = process["code"], process["signal"]
-    returned = number(code, 255) and sig is None or code is None and number(sig, 127) and sig > 0
+    returned = number(code, 255) and sig is None or code is None and number(sig, 64) and sig > 0
     require((process["status"] == "RETURNED" and returned) or
             (process["status"] in ("NOT_RUN", "NO_RETURN", "UNOBSERVED") and code is None and sig is None),
             "invalid exit observation")
@@ -387,7 +387,7 @@ def execute(candidate):
     started = time.monotonic()
     candidate.deadline = started + candidate.remaining
     proc = Process()
-    smoke = dict(version=2, started_ns=candidate.started_ns, frame_received=False,
+    smoke = dict(version=1, started_ns=candidate.started_ns, frame_received=False,
                  candidate=candidate.revision, host=candidate.host, python=sys.executable,
                  python_version=sys.version.split()[0], request=candidate.request, effective=candidate.effective,
                  zip_sha256=None, zip_verified=False, frame_verified=False, copy_verified=False, cleaned=False,
@@ -425,6 +425,7 @@ def verdict(smoke):
     if smoke["failure"] is None:
         return "PASS"
     if (smoke["failure"] == "ARCHIVE" or
+            smoke["failure"] == "ZIP" and smoke["zip_verified"] or
             smoke["failure"] == "CHECKER" and smoke["checker"]["status"] == "NOT_RUN" or
             smoke["failure"] == "PROBES" and smoke["calls"][0]["result"] == "BLOCKED"):
         return "BLOCKED"
@@ -453,7 +454,8 @@ def validate_smoke(smoke):
             and all(type(smoke[k]) is bool for k in ("zip_verified", "frame_received", "frame_verified", "copy_verified", "cleaned",
                                                       "rechecked", "recovered"))
             and (smoke["zip_sha256"] is None or valid_digest(smoke["zip_sha256"])), "invalid smoke fields")
-    require(type(smoke["version"]) is int and smoke["version"] == 2 and arch in ("x86_64", "arm64")
+    require(type(smoke["version"]) is int and smoke["version"] == 1, "unsupported smoke format")
+    require(arch in ("x86_64", "arm64")
             and smoke["host"]["os"] == "Linux" and Path(smoke["python"]).is_absolute()
             and smoke["request"] in TARGETS and smoke["effective"] ==
             ("" if smoke["request"] == ("X86" if arch == "x86_64" else "AArch64") else smoke["request"])
@@ -471,14 +473,17 @@ def validate_smoke(smoke):
     received = smoke["frame_received"]
     verified = (received and valid and checker["code"] == (0 if all(groups) else 1)
                 and not checker["stdout"]["length"] and not checker["stderr"]["length"])
+    if received and checker["reason"] == "LIMIT":
+        require(checker["stdout"]["length"] > OUTPUT or checker["stderr"]["length"] > ERROR,
+                "complete frame cannot explain overflow")
     recovered = checker["recovered"] and (not received or all(row["process"]["recovered"] for row in smoke["calls"]))
+    require(recovered or not smoke["cleaned"] and not smoke["recovered"], "unverified cleanup")
     require(smoke["status"] == verdict(smoke)
             and smoke["frame_verified"] is verified and (not received or started and checker["group"])
             and (smoke["zip_verified"] or not started and checker["reason"] is None)
-            and (not smoke["zip_verified"] or checker["reason"] is not None or started or not smoke["copy_verified"])
             and (not smoke["zip_verified"] or valid_digest(smoke["zip_sha256"]))
-            and (not smoke["copy_verified"] or smoke["zip_verified"] and recovered)
-            and (recovered or not smoke["cleaned"] and not smoke["recovered"])
+            and (not smoke["copy_verified"] or smoke["zip_verified"] and recovered
+                 and (started or checker["reason"] is not None))
             and (not smoke["rechecked"] or smoke["recovered"])
             and sum(row["process"]["elapsed_ms"] for row in smoke["calls"]) <= checker["elapsed_ms"]
             and checker["elapsed_ms"] <= smoke["elapsed_ms"], "inconsistent supervision")
