@@ -2362,7 +2362,7 @@ except (OSError, RuntimeError):
 
 handoff = Path("docs/dev-verification.md").read_text(encoding="utf-8")
 latest = max(map(int, re.findall(r"^\| PR-R([0-9]+) \|", handoff, re.M)))
-check(latest >= 86 and f"PR-R01–PR-R{latest} below" in handoff.split("###", 1)[0],
+check(latest >= 87 and f"PR-R01–PR-R{latest} below" in handoff.split("###", 1)[0],
       "PR-R85 approval coverage")
 
 review(86, "test_verdicts", "observed_row", """
@@ -2381,6 +2381,24 @@ require(all(writer_path(name) for name in created), "invalid evidence writer pat
 guide.update(dict.fromkeys(created, "identity unverified"))
 ...
 """, "all(writer_path(name) for name in created)", "True")
+
+review(87, "audit", "interpreter_warning", """
+stream = sys.stderr
+if stream is not None:
+    try:
+        print(message, file=stream, flush=True)
+    except (OSError, ValueError):
+        return
+""", "return", "raise")
+review(87, "test_install", "feed", r"""
+...
+while b"\n" in self.pending:
+    ...
+    log.write((warning_text(build, script, interpreter) + "\n").encode("utf-8"))
+    log.flush()
+    warn_interpreter(build, script, interpreter)
+...
+""", "log.flush()", "pass")
 
 # These are different from the PR-R controls and from external source copies.
 freeze_controls = []
@@ -5829,7 +5847,10 @@ return planned, helpers
 contract("audit", "interpreter_warning", """
 stream = sys.stderr
 if stream is not None:
-    print(message, file=stream, flush=True)
+    try:
+        print(message, file=stream, flush=True)
+    except (OSError, ValueError):
+        return
 """, [("stream is not None", "True"), ("sys.stderr", "sys.stdout"), ("True", "False")])
 contract("audit", "warn_interpreter", """
 sink = WARNING_SINK.get()

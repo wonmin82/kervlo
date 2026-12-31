@@ -629,7 +629,10 @@ def warning_text(build, script, interpreter):
 def interpreter_warning(message):
     stream = sys.stderr
     if stream is not None:
-        print(message, file=stream, flush=True)
+        try:
+            print(message, file=stream, flush=True)
+        except (OSError, ValueError):
+            return  # Keep console errors separate from observation and receipt errors.
 
 
 @contextmanager
