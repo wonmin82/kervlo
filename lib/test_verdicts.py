@@ -249,12 +249,49 @@ def confirmed_labels(run, rows, excluded, saved=None):
     return confirmed
 
 
+def history_level(run, report):
+    """Validate the pair before selecting any counting rules."""
+    layout = {"kind", "generation", "registry"}
+    if layout.intersection(run) or layout.intersection(report):
+        require(run["kind"] in ("build", "verify") and re.fullmatch("[0-9a-f]{32}", run["generation"])
+                and all(run[key] == report[key] for key in (*layout, "entrypoint")), "mixed run layout")
+    require(integer(run["schema"], 1) and integer(report["schema"], 1)
+            and ("tests" in run) == ("tests" in report), "inconsistent report layout")
+    level = "install"
+    if "tests" in run:
+        plan, tests = run["tests"], report["tests"]
+        require(type(plan) is dict and type(tests) is dict and plan["level"] == tests["level"]
+                and plan["level"] in ("functional", "acceptance"), "inconsistent test level")
+        level = plan["level"]
+        if level == "acceptance":
+            return level  # verify_identity checks both acceptance versions.
+        require(integer(plan["schema"], 1) and integer(tests["schema"], 1)
+                and [entry[:2] for entry in plan["cases"]] == [[row["package"], row["id"]] for row in tests["cases"]]
+                and integer(tests["planned"], len(plan["cases"])), "inconsistent functional history")
+    require(run.get("kind", "build") == "build" and run["run_id"] == report["run_id"]
+            and matches(ID, run["source_fingerprint"]), "inconsistent build history")
+    check_label_paths(run)
+    check_label_paths(report)
+    inputs = dict(source=run["source_fingerprint"], names=run["requested_names"], plan=run["planned_builds"],
+                  exclusions=run["policy_exclusions"], options=run["options"])
+    if level == "functional":
+        inputs["selection"] = run["tests"]
+    require(run["execution_fingerprint"] == report["execution_fingerprint"] == identity_hash(inputs)
+            and all(identity_hash(run[key]) == identity_hash(report[key]) for key in run if key != "tests"),
+            "inconsistent build inputs")
+    return level
+
+
 def saved_exclusions(run, report):
     """Identify historic omissions for display only, using the recorded selection."""
-    tests = report.get("tests", {})
-    if not tests or tests.get("level") != "acceptance":
+    level = history_level(run, report)
+    require([item["package"] for item in run["planned_builds"]] ==
+            [row["package"] for row in report["results"] if row["status"] != "SKIPPED"],
+            "inconsistent installation history")
+    if level != "acceptance":
         return set()
     verify_identity(run, report)
+    tests = report["tests"]
     plan = run["tests"]
     names, targets = run["requested_names"], plan["targets"]
     require(type(names) is list and len(names) == len(set(names)) and (not names or set(names) == set(targets))

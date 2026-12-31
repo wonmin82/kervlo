@@ -285,13 +285,11 @@ def show(pair, operation):
         print(safe(f"Raw outcome {summary.get('status', 'unavailable')}"))
         if not pair.legacy and state in ("PASS", "FAIL", "INTERRUPTED"):
             print(safe(f"Engine {complete['engine']} Reader {complete['reader']} Exit {complete['code']}"))
-            if complete["reason"]:
-                print(safe(f"{complete['failed_phase']} {complete['reason']}"))
         if isinstance(tests, dict):
             print(safe(f"Policy {tests.get('policy_result')} Full {tests.get('full_acceptance')}"))
         try:
             print("Registry", compatibility(run, kind))
-            if summary and (summary.get("status") != "PASS" or complete.get("code")):
+            if (summary and summary.get("status") != "PASS") or complete.get("code"):
                 for line in failure_lines(fd, run, summary, complete.get("failed_phase"), complete.get("reason"),
                                           trusted=state in ("PASS", "FAIL", "INTERRUPTED"),
                                           created=complete.get("created", {})):

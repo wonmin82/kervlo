@@ -322,15 +322,21 @@ def installation_detail(row, reason):
 
 
 def failures(report, confirmed):
-    tests = report.get("tests", {})
-    for rows, role in ((report["results"], "install"), (tests.get("auxiliary_installs", {}).values(), "auxiliary"),
+    tests = report.get("tests")
+    tests = tests if isinstance(tests, dict) else {}
+    auxiliary = tests.get("auxiliary_installs", {})
+    for rows, role in ((report.get("results", []), "install"),
+                       (list(auxiliary.values()) if isinstance(auxiliary, dict) else [], "auxiliary"),
                        (tests.get("cases", []), "test")):
-        for row in sorted(rows, key=lambda item: item.get("status") == "NOT_RUN" and not item.get("runner_error")):
+        if not isinstance(rows, list):
+            continue
+        usable = [item for item in rows if isinstance(item, dict) and "package" in item and "status" in item]
+        for row in sorted(usable, key=lambda item: item.get("status") == "NOT_RUN" and not item.get("runner_error")):
             package = row["package"]
             if row["status"] in ("PASS", "SKIPPED") and not row.get("runner_error") and row.get("cleanup", True) is True:
                 continue
             if not (isinstance(package, str) and re.fullmatch("[a-z][a-z0-9-]*", package)) or (
-                    role == "test" and not re.fullmatch("[a-z0-9-]+", row["id"])):
+                    role == "test" and not (isinstance(row.get("id"), str) and re.fullmatch("[a-z0-9-]+", row["id"]))):
                 yield "Unverified target, log unavailable", "summary.txt"
                 continue
             target = package
@@ -356,14 +362,17 @@ def failure_lines(fd, run, report, phase, reason, *, trusted, created):
         except (AttributeError, KeyError, IndexError, TypeError, ValueError, OverflowError, OSError):
             pass  # Keep every finding visible when a precise count is unavailable.
     findings = list(failures(report, confirmed or set())) if report else []
-    if phase == "reader":
-        findings.insert(0, ("reader " + safe(redact(str(reason)))[:200], "verify.log"))
-    if not findings:
-        findings.append((safe(redact(f"{phase} {reason}"))[:240], "summary.txt"))
-    yield "Affected unknown" if confirmed is None else f"Affected {len(findings)}"
+    detail = reason or report.get("reason")
+    if isinstance(detail, str) and detail:
+        yield safe(redact(f"{phase or 'engine'}: {detail}"))[:240]
+    if confirmed is None:
+        yield "Affected unknown (incomplete or inconsistent saved evidence)"
+    else:
+        yield f"Affected {len(findings)}"
     for detail, path in findings[:3]:
         yield detail
-    for name in dict.fromkeys((findings[0][1], "summary.txt")):
+    first = "verify.log" if phase == "reader" else findings[0][1] if findings else "summary.txt"
+    for name in dict.fromkeys((first, "summary.txt")):
         expected = created.get(name, UNBOUND) if isinstance(created, dict) else None
         yield ("See " if present(fd, name, expected) else "Missing or unsafe ") + safe(name)
 
@@ -564,7 +573,6 @@ class Command:
             lines.append(f"dev {self.args.action}  {stage(self.code, True)['status']}  {time.monotonic()-self.started:.1f}s")
             report = self.report or {}
             if self.code:
-                self.warning(safe(f"{self.phase}: {self.reason}") + "\n")
                 run = {key: value for key, value in (self.initial or {}).items() if key != "host_diagnostics"}
                 for line in failure_lines(self.fd, run, report, self.phase, self.reason,
                                           trusted=self.stop.published, created=self.created):
