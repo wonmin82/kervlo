@@ -62,10 +62,10 @@ The optional `install-cli` command creates a symlink from `~/.local/bin/kervlo` 
 | `doctor [NAME ...] [-j N] [--link-jobs N]` | Inspect prerequisites and preview CPU-based job limits for the catalog or the named dependency graphs | No |
 | `check` | Read upstream release metadata and report newer candidates or failed lookups | No |
 | `dev smoke` | Check the clean local Linux candidate offline | Private temporary files only |
-| `dev verify [--progress=full] [--clean-on-success]` | Run and reread the routine full standard local plan | Test run only |
-| `dev verify --with-smoke [--progress=full]` | Gate one full standard local run and one read on built-in smoke | Retain both test roots |
+| `dev verify [--progress=MODE] [--clean-on-success]` | Run and reread the routine full standard local plan | Test run only |
+| `dev verify --with-smoke [--progress=MODE]` | Gate one full standard local run and one read on built-in smoke | Retain both test roots |
 | `dev runs list / show ID / logs ID / clean ID / purge ID` | Inspect results or remove an approved run scope | Only clean and purge |
-| `dev build [NAME ... or --all] [--functional or --acceptance] [-j N] [--link-jobs N] [--diagnostics]` | Test ordinary installing in a new private HOME and retain results | Test run only |
+| `dev build [NAME ... or --all] [--functional or --acceptance] [--progress=MODE] [-j N] [--link-jobs N] [--diagnostics]` | Test ordinary installing in a new private HOME and retain results | Test run only |
 | `install NAME [NAME ...] [-j N] [--link-jobs N] [--diagnostics]` | Build or reuse the reviewed pins in one plan, then activate the requested public packages in one profile switch | Yes |
 | `install --all [-j N] [--link-jobs N] [--diagnostics]` | Do the same for every enabled recipe with public exports | Yes |
 | `upgrade NAME [NAME ...] [-j N] [--link-jobs N] [--diagnostics]` | Require active public packages, build or reuse the reviewed pins and switch their exports once after verification | Yes |
@@ -444,9 +444,48 @@ Each new native build rereads CPU limits just before the worker starts. The cons
 
 ## Native build tests
 
-The old `build-test` command has been removed. Keep existing policy filenames and legacy results. Use `dev build` for focused work and other policies. Use `dev verify` for one full standard local acceptance run and its independent check. Both support `-j N`, `--jobs N`, `--link-jobs N` and `--diagnostics`. Only these inherited long resource and diagnostic options accept unique prefixes such as `--jo 2`, `--link-j=1` and `--diag`. Use exact spellings for selection, progress, cleanup and confirmation. Both verification modes accept `--progress=full` for detailed stderr. In integrated mode specify each option once. Short forms, accepted prefixes and full spellings of one option count together in either order. Only routine verification accepts `--clean-on-success` for automatic environment removal after verified success.
+The old `build-test` command has been removed. Keep existing policy filenames and legacy results. Use `dev build` for focused work and other policies. Use `dev verify` for one full standard local acceptance run and its independent check. Both support `-j N`, `--jobs N`, `--link-jobs N` and `--diagnostics`. Only these inherited long resource and diagnostic options accept unique prefixes such as `--jo 2`, `--link-j=1` and `--diag`. Use exact spellings for selection, progress, cleanup and confirmation. Only routine verification accepts `--clean-on-success` for automatic environment removal after verified success.
 
-Developer completion candidates are `build`, `smoke`, `verify` and `runs`. Under `runs`, offer `list`, `show`, `logs`, `clean` and `purge`. Under `verify`, offer either `--with-smoke` or `--clean-on-success` once, never both. Reject shortened switches such as `--with` and `--pr`. The standalone command takes no arguments except help. Use `dev smoke` only for an independent check on approved physical glibc Linux x86_64 or ARM64 as an ordinary user. It needs Python 3.11+ in the 3.x series, local Git, standard tools and private temporary space. It skips doctor, compiler setup, policy, networking, installation and permanent ID allocation. It cannot substitute for integrated smoke. A saved smoke record must also identify Python 3.11 or later in the 3.x series, independently of the interpreter used to read it. Use the same version syntax as installation evidence, including optional alpha, beta or release candidate numbers and a trailing development plus sign.
+For completion under `dev`, offer `build`, `smoke`, `verify` and `runs`. Under `runs`, offer `list`, `show`, `logs`, `clean` and `purge`. Under `build` and `verify`, complete `--progress` with `compact`, `full` or `raw` after either a space or `=`. Under `verify`, offer either `--with-smoke` or `--clean-on-success` once, never both. Standalone `dev smoke` accepts no arguments except `-h` or `--help`.
+
+### Developer build output
+
+**Raw output can expose credentials, paths and command arguments.** Both terminals select raw by default, including recorded terminals, shared tmux or SSH sessions and CI with a PTY. Explicit raw also exposes install text when redirected. Use `--progress=compact` or `--progress=full` when sharing. Keep raw captures and installation logs private. Do not rely on secret redaction.
+
+For `dev build` with any selection or test level and for both forms of `dev verify`, the parent checks both streams once. An unavailable or uncertain check counts as non-TTY. An explicit `--progress=MODE` or `--progress MODE` always overrides the default. Only stdout controls the ID format.
+
+| stdout | stderr | Default progress on stderr | ID in the final stdout summary |
+| --- | --- | --- | --- |
+| TTY | TTY | raw | `Run <id>` |
+| TTY | non-TTY | compact | `Run <id>` |
+| non-TTY | TTY | compact | `RUN_ID=…` |
+| non-TTY | non-TTY | compact | `RUN_ID=…` |
+
+- `compact` shows status and concise warnings. Only compact on two terminals updates one width-limited line, at most four routine refreshes per second. With either stream redirected, changed counters appear at most once every 30 seconds. Target and stage changes appear immediately.
+- `full` prints a filtered line for each recognized update, including plan counts, reuse, stages, configure, compile, link, warnings, validated counters and package results. Scripts using `--progress=full` keep the filtered history.
+- `raw` displays each primary and auxiliary install child's combined output live on stderr after the original bytes have been written and flushed to the private log. Commands, paths, warnings and Ninja lines can appear as emitted. The pipe can change buffering, colors and ordering compared with a direct `install`. Kervlo neutralizes terminal controls and imitation ID lines. It adds no verbosity flags, synthetic counters or duplicate display. Parent messages remain concise. Probe and test streams, policy, log metadata, receipt and diagnostic channels and saved reports stay outside this copy.
+
+Compact and full use the actual build target, including dependencies, and show `Build` or LLVM `Stage 1/3` through `Stage 3/3` with total elapsed time (`HH:MM:SS`). For example, `[16/26] Installing llvm | Stage 2/3 | Ninja 4256/8512 (50.0%) | 00:46:15` distinguishes the installation ordinal from the current Ninja invocation. Uncertain counts disappear. Kervlo shows no ETA. Reaching 100% does not establish success. Filtering uses complete ASCII records up to 4,096 bytes, trusted plan names, validated numbers and fixed labels. Other detail is omitted. Filter failures never enable raw. A closed or stalled display can stop progress while private logging and receipt checks continue. A private log failure still fails the run.
+
+Use exact spelling. Missing, empty, abbreviated, invalid or conflicting choices and shortened switches such as `--pr` and `--with` give usage exit 2 before Git, policy lookup or run allocation. Omit the option for automatic selection. There is no `auto` value. Build and routine verify accept identical progress repeats. With `--with-smoke`, specify every option only once, in either order around the switch. Short forms, accepted prefixes and full spellings count together. `--diagnostics` never selects progress. Ordinary `install`, `upgrade` and standalone smoke have no such progress option.
+
+These examples are alternatives. Follow the [single official invocation](dev-verification.md#approval-gates) for acceptance.
+
+```sh
+./bin/kervlo dev build llvm
+./bin/kervlo dev build llvm --progress compact
+./bin/kervlo dev verify --progress=full
+./bin/kervlo dev verify --with-smoke
+./bin/kervlo dev verify --with-smoke --progress=raw
+```
+
+With `--with-smoke`, install output starts only after N06 passes and the handoff succeeds. Progress, warnings, details and diagnostics go to stderr. If either stream is redirected, all modes use LF without ANSI or CR. The last progress line ends before one stdout summary on success, failure or handled interruption. Only the final success summary has a 16-line limit at 80×24, counting wraps and the ID. The integrated result includes both N06 counts, the candidate, policy expiry, N07 verdicts, the independent reader result and `Post-clean check  PENDING` on success.
+
+After allocation, expect one ID line at summary time on working stdout. Before allocation there is none. Keep stdout separate for automation. On non-TTY stdout match exactly `^RUN_ID=[0-9]{8}T[0-9]{6}Z-[0-9a-f]{12}$`, in the form `RUN_ID=YYYYMMDDTHHMMSSZ-xxxxxxxxxxxx`. Never select a run by modification time or by parsing merged streams. Forced termination or lost output can leave the ID unobserved.
+
+### Smoke and retained evidence
+
+Use `dev smoke` only for an independent check on approved physical glibc Linux x86_64 or ARM64 as an ordinary user. It needs Python 3.11+ in the 3.x series, local Git, standard tools and private temporary space. It skips doctor, compiler setup, policy, networking, installation and permanent ID allocation. It cannot substitute for integrated smoke. A saved smoke record must also identify Python 3.11 or later in the 3.x series, independently of the interpreter used to read it. Use the same version syntax as installation evidence, including optional alpha, beta or release candidate numbers and a trailing development plus sign.
 
 For either smoke entry, start with the complete, clean checkout. Remove no data automatically. Check for ignored files as well as staged or unstaged edits, hidden index flags, missing objects and extra paths. Use only unset, empty, `X86` or `AArch64` for `KERVLO_LLVM_EXTRA_TARGET`. Native and empty requests give an empty effective target. An x86_64 host requesting AArch64 must see AArch64 in the actual plan. Integrated runs retain the original request for N07. Job limits and diagnostics apply only to N07. Git produces a stored ZIP without compression so each member's entire payload must match its declared length. Local names, flags, compression method, CRC and sizes must agree with the central directory and member records must be contiguous. The 16 MiB Git output cap applies to this archive including its headers. The parent checks files in 64 KiB blocks and publishes each verified ZIP entry exclusively from private staging. Unexpected checkout entries stop verification. The parent displays only recognized relative directories and common artifact names such as `notes.txt` and `lib/__pycache__`. An unfamiliar name, even with an ordinary extension, is shown as `[name withheld]` under a recognized directory or the checkout root. An unfamiliar directory hides the whole path. Inspect and preserve the files.
 
@@ -467,7 +506,7 @@ A single validated invoking HOME determines both directories. Keep the same HOME
 | `~/kervlo-test-logs/ID` | Original reports, events, raw installation logs, diagnostic files, case logs, auxiliary evidence and command records |
 | `~/kervlo-test-runs/ID` | Isolated home, installations, cache, transient test workspaces and auxiliary homes |
 
-Both directories remain until explicitly removed. Capture stdout separately from stderr. If stdout is redirected, extract the single anchored `RUN_ID=YYYYMMDDTHHMMSSZ-xxxxxxxxxxxx` line after allocation. The suffix has twelve lowercase hexadecimal digits. Never select by modification time. Detailed progress and warnings go to stderr. Full progress shows recognized plan counters, build steps and fixed activity labels. Other child text is omitted, including unrecognized or oversized lines. Private installation logs retain the original bytes and may contain sensitive data. A policy expiry outside the supported UTC date range appears as epoch seconds. Changing presentation leaves execution identity unchanged with identical inputs and engine. Changing the engine can change Build IDs.
+Both directories remain until explicitly removed unless routine automatic cleanup succeeds. A policy expiry outside the supported UTC date range appears as epoch seconds. Changing presentation leaves execution identity unchanged with identical inputs and engine. Changing the engine can change Build IDs.
 
 Use `dev runs list`, `dev runs show ID` or `dev runs logs ID` without policy or installation checks. A successful lookup can show a failed, interrupted or indeterminate command. Missing completion or damaged mandatory evidence makes a modern result indeterminate. Full acceptance can be incomplete even with a committed local success. Legacy single-directory history keeps its original verdict when both originals match the legacy format. The history display recognizes early v1 journals without explicit tool availability or separate receipt meters. It derives tool availability from the recorded installation and checks earlier implicit builds against provenance and counts. Earlier writers forced failure on a failed post-test check but recorded only aggregate audits. History checks these totals and leaves ambiguous failure or interruption details unobserved. A preparation stop without a returned tool can never imply availability. The first unresolved terminal placeholder lacked an installation reference. A failed receipt could leave both build counts absent. These omissions remain unknown. For the earliest single-root acceptance v2 without either exclusion field, display derives the count from verified individual exclusions. Early v2 installations without provenance could fail verification without an evidence diagnostic. For an unlabeled single-root failure or interruption with a failed policy, history recognizes that incomplete installation independently of the presence of the exclusion count. It still verifies the child results, case outcomes and failed verdict. The same display view retains the original event, case and auxiliary log names. This display conversion is unavailable to independent certification and removal. A v1 all-enabled acceptance plan can skip a disabled package. Its actual ordered phases and skipped results must match. This plan earns no full-catalog exemption or independent local certification. Mixed generations, modes and schema types block removal. Early integrated failures show the failed phase, installation entry and child count. Inspect the verified `verify.log` when no text summary exists. A damaged row need not hide other log paths. An unknown affected count can accompany specific failures. Unbound skipped rows alone supply no failure example. For single-root records only the Meson build fixture used Ninja. For matching versioned registries, each case must reference its own required tools. A changed registry cannot impose new tool requirements on older evidence. Registry compatibility is a separate concern.
 
@@ -496,7 +535,7 @@ Verify checks the current policy after doctor, validates the ordered local plan 
 | Handled interruption before commitment | 130 |
 | Readable history, including INDETERMINATE | lookup 0, missing or ambiguous root 1 |
 
-Both terminals enable a width-limited progress line. With either stream redirected, stderr receives stage transitions, warnings and failure details including up to three examples. With stdout redirected, count the ID line on stdout alone. An illustrative excerpt for successful local verification follows.
+This excerpt illustrates a successful local verification with non-TTY stdout. The [stream rules](#developer-build-output) apply in all three modes.
 
 ```text
 RUN_ID=20261230T120000Z-123456789abc
