@@ -335,13 +335,23 @@ class VerifiedPlan(NamedTuple):
     excluded: set
 
 
-def verify_plan(run, report):
+def verify_identity(run, report):
+    """Check the saved pair without consulting today's fixture registry."""
     plan, tests = run["tests"], report["tests"]
     version = plan["schema"]
     require(integer(run["schema"], 1) and integer(report["schema"], 1)
             and type(version) is int and version in (1, 2) and integer(tests["schema"], version),
             "Unknown or inconsistent report schema")
     require(plan["level"] == tests["level"] == "acceptance", "Expected acceptance evidence")
+    require(all("confirmed_labels" not in owner for owner in (run, report, plan))
+            and (version == 2 or "confirmed_labels" not in tests), "Misplaced confirmed labels")
+    layout = {"kind", "generation", "registry"}
+    if layout.intersection(run) or layout.intersection(report):
+        require(version == 2 and run["kind"] in ("build", "verify")
+                and re.fullmatch("[0-9a-f]{32}", run["generation"])
+                and all(run[key] == report[key] for key in layout), "Inconsistent developer run")
+        if run["kind"] == "verify":
+            require(run["requested_names"] == [] and plan["policy"] == LOCAL_ID, "Wrong verification scope")
     for key in ("python", "started_at", "source_revision", "available_bytes", "run_id", "source_fingerprint",
                 "execution_fingerprint", "host", "planned_builds", "requested_names", "policy_exclusions", "options"):
         require(identity_hash(run[key]) == identity_hash(report[key]), f"summary.{key}: differs from run.json")
@@ -361,9 +371,11 @@ def verify_plan(run, report):
         started = datetime.fromisoformat(run["started_at"])
         require(started.tzinfo is not None and 0 < started.timestamp() < plan["expires"],
                 "Policy expired at start")
+
+
+def verify_plan(run, report):
+    verify_identity(run, report)
     if "generation" in run:
-        require(all(run[key] == report[key] for key in ("kind", "generation", "registry")),
-                "Inconsistent developer run")
         require(run["registry"] in (registry_identity(), identity_hash(CASES)), "Different case registry")
     return selection_scope(run)
 

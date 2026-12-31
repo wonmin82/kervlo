@@ -1199,7 +1199,7 @@ revision_controls = [
     ("test_verdicts", "installations", "build[:2] == [name, versions[name]]"),
     ("test_verdicts", "integer", "type(value) is int"),
     ("test_verdicts", "check_counts", "integer(actual[key], count)"),
-    ("test_verdicts", "verify_plan", 'run["execution_fingerprint"] == digest'),
+    ("test_verdicts", "verify_identity", 'run["execution_fingerprint"] == digest'),
     ("test_verdicts", "verify_evidence", 'tests["runner_errors"] == []'),
     ("test_verdicts", "planned_cases", "grants == expected"),
     ("test_verdicts", "terminal_results", 'row["installation"] == builds[row["package"]]'),
@@ -2894,7 +2894,7 @@ except (Exception, KeyboardInterrupt):
 
 # Each expression must be a condition of an actual require call.
 guards = {
-    "verify_plan": [
+    "verify_identity": [
         'integer(tests["schema"], version)', 'version in (1, 2)', 'tests["run_fingerprint"] == identity_hash(run)',
         '0 < started.timestamp() < plan["expires"]',
     ],
@@ -2930,17 +2930,24 @@ for method, expressions in guards.items():
 
         check(guarded(tree), f"{method}: missing guard {expr}")
         reject(tree, guarded, lambda t: substitute(t, expr, "True"), f"{method}: {expr}")
-contract("test_verdicts", "verify_plan", """
+contract("test_verdicts", "verify_identity", """
+...
+if layout.intersection(run) or layout.intersection(report):
+    require(version == 2 and run["kind"] in ("build", "verify")
+            and re.fullmatch("[0-9a-f]{32}", run["generation"])
+            and all(run[key] == report[key] for key in layout), "Inconsistent developer run")
+    ...
 ...
 if version == 2:
     check_planning(run, report)
     ...
+""", [('all(run[key] == report[key] for key in layout)', "True")])
+contract("test_verdicts", "verify_plan", """
+verify_identity(run, report)
 if "generation" in run:
-    require(all(run[key] == report[key] for key in ("kind", "generation", "registry")),
-            "Inconsistent developer run")
     require(run["registry"] in (registry_identity(), identity_hash(CASES)), "Different case registry")
 return selection_scope(run)
-""", [("selection_scope(run)", "None"), ("version == 2", "False")])
+""", [("selection_scope(run)", "None"), ("verify_identity(run, report)", "pass")])
 contract("test_verdicts", "selection_scope", """
 ...
 known = profile in (LOCAL_ID, LOCAL_MIRROR_ID, ALL_ID)
@@ -3207,7 +3214,7 @@ for module, method, before, after in [
     ("dev_engine", "run_engine", 'initial["tests"] = selection', 'initial["tests"] = request.selection()'),
     ("dev_engine", "run_engine", 'request.policy.permissions.planned_at', "start"),
     ("dev_engine", "run_engine", 'run_fingerprint = identity_hash(initial)', 'run_fingerprint = identity_hash(selection)'),
-    ("test_verdicts", "verify_plan", "check_planning(run, report)", "pass"),
+    ("test_verdicts", "verify_identity", "check_planning(run, report)", "pass"),
     ("test_verdicts", "installations", "check_installation(run, row, name, helpers)", "pass"),
 ]:
     reject(function(module, method), predicates[module, method],

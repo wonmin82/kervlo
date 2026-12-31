@@ -117,7 +117,7 @@ def read_report(directory, *, invocation, emit):
     require(set(CASES) - local == exclusions(plan["policy"]), "Unexpected local partition")
     scope = verify_plan(run, report)
     computed = verify_evidence(run, report, scope)
-    fields = {"policy_result", "full_acceptance", "run_fingerprint", "confirmed_exclusions"}
+    fields = {"policy_result", "full_acceptance", "run_fingerprint", "confirmed_exclusions", "confirmed_labels"}
     require(fields.isdisjoint(run) and fields.isdisjoint(report) and "evidence_error" not in tests
             and fields.isdisjoint(plan) and {"denials", "authority_digest"}.isdisjoint(tests)
             and tests["success"] is False, "Mixed report fields")

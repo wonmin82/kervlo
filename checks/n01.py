@@ -370,7 +370,8 @@ check(statements(runner, "selection = json.loads(json_line(request.selection()))
       and statements(function("test_runner.selection"),
                      'denials[f"{pkg}/{key}"] = dict(reason=loss["reason"], phase=loss["phase"], '
                      'policy=loss["policy"], initial=dict(loss["initial"]), current=dict(loss["current"]))')
-      and contains(function("test_verdicts.verify_plan"),
+      and statements(function("test_verdicts.verify_plan"), "verify_identity(run, report)")
+      and contains(function("test_verdicts.verify_identity"),
                    'identity_hash(dict(source=run["source_fingerprint"], names=run["requested_names"], '
                    'plan=run["planned_builds"], exclusions=run["policy_exclusions"], '
                    'options=run["options"], selection=plan))'),
