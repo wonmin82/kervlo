@@ -224,9 +224,15 @@ class Candidate:
         require(root == self.root and actual == expected, "candidate packages inventory changed, files preserved")
 
     def catalog_bytes(self, relative, stream):
+        def checkpoint():
+            # Outside the smoke budget the caller owns cancellation. In
+            # particular N07 must finish receipts and seals after a signal.
+            if self.deadline is not None:
+                self.check_time()
+
         _, oid, size = self.items[relative.as_posix()]
         with io.BytesIO() as verified:
-            blob(stream, size, oid, self.check_time, verified)
+            blob(stream, size, oid, checkpoint, verified)
             return verified.getvalue()
 
     def engine_snapshot(self):

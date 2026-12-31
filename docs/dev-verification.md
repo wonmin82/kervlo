@@ -5,7 +5,7 @@ Implementation and static review are separate from runtime evidence. All runtime
 ## Approval gates
 
 - [ ] Review the new [#30](https://github.com/wonmin82/kervlo/pull/30) head independently. Verify both repositories and refs, full commit, tree, #26 and #28 ancestry, [#27 Option C and D01–D06](https://github.com/wonmin82/kervlo/issues/27#issuecomment-8224800847), and the complete base diff. Run the static matrix on that exact clean candidate. The product reads local Git only. The operator verifies the PR separately.
-- [ ] Obtain separate approval for disposable regressions 01–30 and PR-R01–PR-R89 below. Use small cases, identify any substitutes for costly operations and record the real boundaries tested. Compare both streams, codes, files, permissions, handles and surviving workers separately. Exercise reverse finish order, interrupted publication and recovery, primary and auxiliary users and all TTY combinations. Keep this work out of ordinary CI.
+- [ ] Obtain separate approval for disposable regressions 01–30 and PR-R01–PR-R91 below. Use small cases, identify any substitutes for costly operations and record the real boundaries tested. Compare both streams, codes, files, permissions, handles and surviving workers separately. Exercise reverse finish order, interrupted publication and recovery, primary and auxiliary users and all TTY combinations. Keep this work out of ordinary CI.
 - [ ] Obtain approval for one physical glibc Linux x86_64 or ARM64 machine, a dedicated non-root account, Python 3.11+ in the 3.x series and a valid existing `n07-linux-local` policy. Use the reviewed checkout. Confirm that any private capture files for stdout and stderr are separate and outside the checkout, both managed roots and temporary storage. Redirection inside the checkout changes the candidate before it can be checked.
 - [ ] Run **`./bin/kervlo dev verify --with-smoke` once**. Save the actual status immediately. The [status-preserving example](usage.md#quick-start-on-a-dedicated-linux-host) is an alternative. Do not run standalone smoke first, repeat the installation with another command or reuse any earlier smoke result. AC05, integrated AC19 and AC20 share this invocation.
 - [ ] Verify one checker with exit 0, three groups, eight checks and parent `LINUX SMOKE PASS`. Compare the commit, tree, archive SHA-256, verified copy and cleanup, host, Python and requested, effective and observed LLVM values. Require a verified first log segment and successful handoff before engine entry. A smoke or handoff failure starts zero installs.
@@ -380,7 +380,7 @@ Use separate approval for the comparisons below. N04 checks changed syntax trees
 </details>
 
 <details>
-<summary>PR #30 findings PR-R66–PR-R89 and follow-up checks</summary>
+<summary>PR #30 findings PR-R66–PR-R91 and follow-up checks</summary>
 
 N01 traces the final authorization, inventory and publication calls. N02 checks LLVM bootstrap stages. N03 checks argument diagnostics. N04 checks positive and mutated syntax trees. N05 compares required plan names with the catalog. Keep the original numbering for follow-ups. Each runtime comparison requires separate approval.
 
@@ -410,6 +410,8 @@ N01 traces the final authorization, inventory and publication calls. N02 checks 
 | PR-R87 | interpreter_warning and ChildReply.feed | Break stderr on the first optional interpreter warning and on the final count. Keep the install, log and receipt valid. A failed private log write, invalid receipt or user interrupt must still propagate. | NOT RUN |
 | PR-R88 | Catalog, doctor, prepare and compare_inputs | Introduce a package, symlink or changed recipe between the first inspection, doctor, planning and comparison. Reject unlisted names before resolution. Bound listed reads by the pinned Git object and verify it before decoding. Preserve ordinary catalog errors outside integrated verification. | NOT RUN |
 | PR-R89 | CommandParser.error and failure_detail | Compare unsupported password and header arguments and short authentication phrases in damaged reports with the fixed N06 diagnostics and ordinary failures. Omit unsafe details while retaining usage, exit codes, counts and log hints. | NOT RUN |
+| PR-R90 | Candidate.catalog_bytes and final validation | Interrupt an integrated installation or test. Keep verifying catalog bytes while sealing installation logs, checking failure receipts and finalizing reports. Check the active smoke deadline and preserve exit 130. | NOT RUN |
+| PR-R91 | show, history_start and history_verdict | Compare standard timestamps, levels and acceptance counts with malformed strings, extra policy fields and invalid counter types. Never print raw metadata from damaged originals in list, show or logs. | NOT RUN |
 | PR-R29 | log_status and present | Lose complete.json. Distinguish missing, unsafe and present files without granting identity or deletion authority. | NOT RUN |
 | PR-R38 | minimum_plan_bytes and matches | Reject 100-byte and 143-byte success claims and short plans for each count, target and stage set. Recheck frames and stored facts. Preserve genuine negative observations. | NOT RUN |
 | PR-R44 | failure_lines | Omit known uncreated files from immediate hints and retain their explicit history statuses. | NOT RUN |

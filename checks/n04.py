@@ -2395,7 +2395,7 @@ except (OSError, RuntimeError):
 
 handoff = Path("docs/dev-verification.md").read_text(encoding="utf-8")
 latest = max(map(int, re.findall(r"^\| PR-R([0-9]+) \|", handoff, re.M)))
-check(latest >= 89 and f"PR-R01–PR-R{latest} below" in handoff.split("###", 1)[0],
+check(latest >= 91 and f"PR-R01–PR-R{latest} below" in handoff.split("###", 1)[0],
       "PR-R85 approval coverage")
 
 review(86, "test_verdicts", "observed_row", """
@@ -2439,11 +2439,14 @@ actual = {"packages/" + name for group in entries.values() for name in group}
 require(root == self.root and actual == expected, "candidate packages inventory changed, files preserved")
 """, "actual == expected", "expected <= actual")
 review(88, "dev_candidate", "catalog_bytes", """
+def checkpoint():
+    if self.deadline is not None:
+        self.check_time()
 _, oid, size = self.items[relative.as_posix()]
 with io.BytesIO() as verified:
-    blob(stream, size, oid, self.check_time, verified)
+    blob(stream, size, oid, checkpoint, verified)
     return verified.getvalue()
-""", "blob(stream, size, oid, self.check_time, verified)", "pass")
+""", "blob(stream, size, oid, checkpoint, verified)", "pass")
 review(88, "planner", "__init__", """
 ...
 for path in sorted((root / "packages").iterdir()):
@@ -2518,6 +2521,56 @@ for detail in ("unrecognized arguments: --al", "unrecognized arguments: --fun", 
                "--all cannot be combined with names", "argument --acceptance: not allowed with argument --functional",
                "standard plan or authorization mismatch", "installation failed"):
     check(not re.search(credential_detail, detail), "PR-R89 lost ordinary diagnostic")
+
+review(90, "dev_candidate", "catalog_bytes", """
+def checkpoint():
+    if self.deadline is not None:
+        self.check_time()
+...
+with io.BytesIO() as verified:
+    blob(stream, size, oid, checkpoint, verified)
+    return verified.getvalue()
+""", "self.deadline is not None", "True")
+review(91, "dev_runs", "history_start", r"""
+if isinstance(value, str) and re.fullmatch(
+        r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?(?:Z|\+00:00)", value):
+    with contextlib.suppress(ValueError):
+        datetime.datetime.fromisoformat(value)
+        return value
+return "-"
+""", 'return "-"', "return value")
+review(91, "dev_runs", "history_verdict", """
+if not isinstance(value, dict):
+    return "unavailable"
+status = value.get("status")
+if full and status == "NOT_EVALUATED":
+    return status
+labels = ("PASS", "FAIL", "INCOMPLETE") if full else ("PASS", "FAIL")
+fields = ("passed", "required") if full else ("passed", "required", "excluded")
+if status not in labels or not all(type(value.get(k)) is int and 0 <= value[k] <= 99999 for k in fields):
+    return "unavailable"
+counts = f"{status} {value['passed']}/{value['required']}"
+return counts if full else f"{counts} excluded={value['excluded']}"
+""", "status not in labels", "False")
+review(91, "dev_runs", "show", """
+...
+level = plan.get("level") if isinstance(plan, dict) else None
+if level not in ("functional", "acceptance"):
+    level = "unknown" if "tests" in run else "install"
+...
+started = history_start(run.get("started_at"))
+print(safe(f"{root.name} {started} {kind} {level} {state} environment={retention}"))
+...
+if operation != "list":
+    ...
+    outcome = summary.get("status")
+    print("Raw outcome", outcome if outcome in ("PASS", "FAIL", "INTERRUPTED") else "unavailable")
+    ...
+    if isinstance(tests, dict):
+        print("Policy", history_verdict(tests.get("policy_result")),
+              "Full", history_verdict(tests.get("full_acceptance"), full=True))
+    ...
+""", 'history_verdict(tests.get("policy_result"))', 'tests.get("policy_result")')
 
 # These are different from the PR-R controls and from external source copies.
 freeze_controls = []

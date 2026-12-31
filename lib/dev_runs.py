@@ -326,6 +326,30 @@ def show_verification(pair, complete, run, summary, verified):
     print(shlex.join(argv))
 
 
+def history_start(value):
+    if isinstance(value, str) and re.fullmatch(
+            r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?(?:Z|\+00:00)", value):
+        with contextlib.suppress(ValueError):
+            datetime.datetime.fromisoformat(value)
+            return value
+    return "-"
+
+
+def history_verdict(value, *, full=False):
+    """Render only known status labels and bounded counters, even for a damaged report."""
+    if not isinstance(value, dict):
+        return "unavailable"
+    status = value.get("status")
+    if full and status == "NOT_EVALUATED":
+        return status
+    labels = ("PASS", "FAIL", "INCOMPLETE") if full else ("PASS", "FAIL")
+    fields = ("passed", "required") if full else ("passed", "required", "excluded")
+    if status not in labels or not all(type(value.get(k)) is int and 0 <= value[k] <= 99999 for k in fields):
+        return "unavailable"
+    counts = f"{status} {value['passed']}/{value['required']}"
+    return counts if full else f"{counts} excluded={value['excluded']}"
+
+
 def show(pair, operation):
     root = pair.environment if pair.legacy else pair.logs
     fd = pair.env_fd if pair.legacy else pair.fd
@@ -382,7 +406,9 @@ def show(pair, operation):
                 with contextlib.suppress(OSError, ValueError):
                     value.update(record(fd, name))
     plan = run.get("tests") or {}
-    level = plan.get("level", "install") if isinstance(plan, dict) else "unknown"
+    level = plan.get("level") if isinstance(plan, dict) else None
+    if level not in ("functional", "acceptance"):
+        level = "unknown" if "tests" in run else "install"
     if not run:
         level = "pre-engine" if state in ("FAIL", "INTERRUPTED") else "unknown"
     if not pair.legacy and pair.marker["schema"] == 2 and state in ("PASS", "FAIL", "INTERRUPTED"):
@@ -390,7 +416,8 @@ def show(pair, operation):
         level = (f"{level} mode=with_smoke phase={complete['failed_phase'] or 'complete'} "
                  f"entered={activity['entered']} children={activity['children']} "
                  f"workers_recovered={complete['workers_recovered']}")
-    print(safe(f"{root.name} {run.get('started_at', '-')} {kind} {level} {state} environment={retention}"))
+    started = history_start(run.get("started_at"))
+    print(safe(f"{root.name} {started} {kind} {level} {state} environment={retention}"))
     if recovery:
         print("Recovery", safe(recovery))
     if detail:
@@ -405,11 +432,13 @@ def show(pair, operation):
         if pair.env_fd is not None:
             print(safe(f"Environment {pair.environment}"))
         tests = summary.get("tests")
-        print(safe(f"Raw outcome {summary.get('status', 'unavailable')}"))
+        outcome = summary.get("status")
+        print("Raw outcome", outcome if outcome in ("PASS", "FAIL", "INTERRUPTED") else "unavailable")
         if not pair.legacy and state in ("PASS", "FAIL", "INTERRUPTED"):
             print(safe(f"Engine {complete['engine']} Reader {complete['reader']} Exit {complete['code']}"))
         if isinstance(tests, dict):
-            print(safe(f"Policy {tests.get('policy_result')} Full {tests.get('full_acceptance')}"))
+            print("Policy", history_verdict(tests.get("policy_result")),
+                  "Full", history_verdict(tests.get("full_acceptance"), full=True))
         try:
             print("Registry", compatibility(run, kind))
         except (ValueError, KeyError, TypeError, AttributeError, IndexError) as error:
