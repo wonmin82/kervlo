@@ -215,7 +215,23 @@ N04 follows the producer and checks both the original and mutated branches. In a
 | Finding | AC / scenarios | Static evidence | Disposable checks | Runtime |
 | --- | --- | --- | --- | --- |
 | PR-R30 | 07, 08 / 02, 06, 08, 12, 15 | install_child → stopped_children → observed_row, failures and log_status. J suppresses the diagnostic. | Compare primary and auxiliary runner stops alone, before plain NOT_RUN rows and after log damage. Expect an unknown total, no confirmed child return and only verified hints. Contrast live locks, no spawn, normal returns and user interruption. | NOT RUN |
-| PR-R31 | 12 / 12–14 | Journal.summary → history_case_status and check_legacy_attempts → saved_exclusions. K includes placeholders in terminal checks. | Compare v1 zero affected, mixed unresolved with and without a real failure, absent flags on all terminals, partial or mistyped flags and false placeholders. Retain proven exclusions and strict reader behavior. | NOT RUN |
+| PR-R31 | 12 / 12–14 | Journal.summary → saved_exclusions → legacy_exclusions, then history_resolved → check_legacy_attempts and history_case_status. K includes placeholders in terminal checks. | Compare v1 zero affected, mixed unresolved with and without a real failure, absent flags on all terminals, partial or mistyped flags and false placeholders. Retain proven exclusions and strict reader behavior. | NOT RUN |
 | PR-R32 | 07, 12 / 04, 12–14 | history_resolved → integer and check_counts → failure_lines. L skips raw level comparison. | Compare one failed LLDB attach with a status-only change, incorrect passed total, redistributed level counts, missing or non-integer fields and another real failure. Check full, mirror, focused and functional plans. Never infer an example from totals. | NOT RUN |
+
+</details>
+
+<details>
+<summary>PR #30 re-review finding PR-R33 · AC12 · scenarios 12–14</summary>
+
+PR-R33 covers the remaining PR-R31 case. N04 traces the saved identities, scope and case order through individual grants, attempts and installation references. Probe M discards proven labels after a later exception in `failure_lines`. Probe N bypasses the explicit false flag in `legacy_exclusions`. Compare the following expectations on approved disposable copies only. Record the command, reader and lookup exits separately. A readable history lookup should return 0.
+
+| Case | Static evidence | Pending observation | Runtime |
+| --- | --- | --- | --- |
+| A | Legacy terminal and initial denial checks | Complete v1 local with 56 passes and nine denials retains command FAIL/1, required test evidence incomplete, Affected 0 and compatible reader PASS/0. | NOT RUN |
+| B | M, history_case_status and failures | Remove only the status key from the passing LLDB attach row. Expect unknown due to inconsistent evidence, no examples and summary.txt first. | NOT RUN |
+| C | M, failure_lines and log_status | Add a separate observed failure to B. Keep its example and log first with legacy presence or missing status. Compare the separate logs inventory. | NOT RUN |
+| D | K and check_legacy_attempts | Compare a producer placeholder with a terminal changed to null, each with and without another failure. Only the placeholder yields unresolved results. | NOT RUN |
+| E | N, saved_contract and check_saved_installation | Compare all flags absent, partial absence, wrong types and NOT_RUN with true. Damage an unrelated terminal and then a denial itself. Keep the other proven exclusions and distinguish disputed evidence from failures. | NOT RUN |
+| F | J, L, stopped_children and check_counts | Contrast a stopped child with a live lock. Check v2 LLDB attach alone gives one affected and stale counts give unknown without inventing an example. | NOT RUN |
 
 </details>

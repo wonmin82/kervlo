@@ -527,6 +527,17 @@ The count also depends on every planned row having a supported outcome. If a his
 
 A v1 acceptance journal may contain terminal events with boolean attempt flags alongside an unresolved placeholder without that flag. The placeholder must match its planned position, run and exact producer fields. History checks attempt consistency across the terminal events alone. With nine proven initial exclusions and one unresolved result, expect `Affected unknown (unresolved results)`. With no other failures, the summary is the fallback. A separate failed case remains visible. This history rule does not relax independent review.
 
+For v1 acceptance, history checks the saved identities, full selection and ordered cases before confirming each denial against its own grants, terminal event and installation. If a former PASS for `llvm/lldb-attach` loses its `status` key, or a terminal event has its status changed to null, the total is unreliable. With nine intact denials and no separate failure, the diagnostic can read as follows.
+
+```text
+Affected unknown (incomplete or inconsistent saved evidence)
+summary.txt present (legacy, identity unverified)
+```
+
+A separate failure such as `llvm/lldb-launch` still appears first, with the actual availability of `tests/llvm/lldb-launch.log` followed by the summary. A legacy path can establish presence only. The file inventory in `dev runs logs` may include other paths without identifying them as failures.
+
+The older format can omit `attempted` on every terminal event. Once flags are present, each terminal needs a boolean and a denial requires `false`. Partial omissions, a value such as `0` or a NOT_RUN with `true` leave the total unknown. A disputed initial denial produces `Some initial denials could not be verified`. It establishes neither an exclusion nor an observed failure. Other independently proven denials stay out of the examples.
+
 For example, suppose a v2 summary records 55 passes and one additional acceptance failure. Changing just the LLDB attach row to PASS contradicts those totals. Expect `Affected unknown (incomplete or inconsistent saved evidence)`, even if all remaining rows passed or were valid initial denials. History compares the raw counts for each planned level, including denials as NOT_RUN, before selecting examples. It cannot infer a particular failed case or log from an aggregate alone.
 
 Completion uses exclusive rename on Linux or macOS. Missing platform support prevents commitment. Installation logs, event files and case logs are indexed from creation even on failure or interruption. A missing binding or changed mandatory log makes the command indeterminate. Raw status remains visible separately. Optional diagnostic loss does not invalidate a completed command. Installation-only and functional runs have no local acceptance reread. Historical fixture identities may lack enough detail to establish compatibility. Changes to probes, levels, grants, targets or tool requirements can prevent current rereading without changing the stored verdict.
