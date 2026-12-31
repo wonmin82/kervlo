@@ -272,10 +272,18 @@ def saved_digest(run, report):
                             run["policy_exclusions"], run["options"], run.get("tests"), version=version)
 
 
+# report_model adds the result fields after sealing the initial inputs.
+# host_diagnostics is collected after that seal and may be absent.
+REPORT_FIELDS = frozenset({"host_diagnostics", "status", "reason", "runner_error", "interruption",
+                           "finished_at", "duration_seconds", "counts", "planned", "attempted",
+                           "failed_logs", "results"})
+
+
 def copied_inputs(run, report):
     # Only the test plan is replaced by a result. Other inputs are copied
     # unchanged, including fields added by a later producer.
-    return (("tests" in run) == ("tests" in report)
+    return (REPORT_FIELDS.isdisjoint(run) and report.keys() - run.keys() <= REPORT_FIELDS
+            and ("tests" in run) == ("tests" in report)
             and all(key in report and identity_hash(run[key]) == identity_hash(report[key])
                     for key in run if key != "tests"))
 
@@ -647,19 +655,46 @@ def history_resolved(run, report):
     return all(group["unresolved"] == 0 for group in counts.values())
 
 
+def historical_exclusions(run):
+    names = run["requested_names"]
+    return exclusions(run["tests"]["policy"]) if not names or len(names) == 26 else set()
+
+
 def check_report_activity(run, report):
     """Do not use a damaged start flag to waive a worker recovery check."""
     stopped = stopped_children(run, report)
     if report["status"] != "PASS":
-        check_install_totals(run, report)
+        if "tests" not in run:
+            check_install_totals(run, report)
+            check_label_paths(run)
+            check_label_paths(report)
+            return
+        # Genuine unresolved rows can explain a failure, but cannot attest
+        # cleanup. Missing rows cannot even establish the reported counts.
+        history_resolved(run, report)
+        saved_exclusions(run, report)
+        tests = report["tests"]
+        if tests["schema"] == 1:
+            require({"policy_result", "full_acceptance", "confirmed_exclusions",
+                     "confirmed_labels", "run_fingerprint"}.isdisjoint(tests), "mixed v1 results")
+        else:
+            excluded = historical_exclusions(run)
+            if "evidence_error" in tests and integer(tests["policy_result"]["excluded"], 0):
+                # A failed plan check can precede discovery of the exclusions.
+                excluded = set()
+            expected = verdicts(run, tests["passed"], excluded, False, historical=True)
+            require(identity_hash({key: tests[key] for key in expected}) == identity_hash(expected),
+                    "inconsistent historical failure verdicts")
         return
     require(not stopped and history_resolved(run, report), "unresolved successful report")
     auxiliary = report.get("tests", {}).get("auxiliary_installs", {})
-    require(report["runner_error"] is None and all(
+    require(report["reason"] is None and report["runner_error"] is None and all(
         row.get("runner_error") is None and (row["status"] == "SKIPPED" or
         (row["status"] == "PASS" and row["cleanup_confirmed"] is True and row["receipt_status"] == "PASS"))
         for row in [*report["results"], *auxiliary.values()]), "inconsistent successful installations")
     if "tests" not in run:
+        check_label_paths(run)
+        check_label_paths(report)
         return
     confirmed, uncertain = saved_exclusions(run, report)
     tests = report["tests"]
@@ -668,11 +703,19 @@ def check_report_activity(run, report):
             and all(row["cleanup"] is True and row.get("runner_error") is None
                     and row["status"] == ("NOT_RUN" if row["package"] + "/" + row["id"] in confirmed else "PASS")
                     for row in tests["cases"]), "inconsistent successful cases")
-    if tests["schema"] == 2:
-        required = tests["planned"] - len(confirmed)
-        require(identity_hash(tests["policy_result"]) == identity_hash(
-            dict(status="PASS", required=required, passed=required, excluded=len(confirmed))),
-            "inconsistent historical policy result")
+    require(tests["success"] is (not confirmed) and tests.get("runner_errors", []) == []
+            and "evidence_error" not in tests, "contradictory test success")
+    if tests["schema"] == 1:
+        # A v1 local denial could pass an independent reread, but the
+        # original command required every case to have passed.
+        require(tests["success"] and {"policy_result", "full_acceptance", "confirmed_exclusions",
+                "confirmed_labels", "run_fingerprint"}.isdisjoint(tests), "invalid v1 success")
+    else:
+        require(confirmed == historical_exclusions(run), "missing initial exclusions")
+        expected = verdicts(run, tests["passed"], confirmed, True, historical=True)
+        require(expected["policy_result"]["status"] == "PASS"
+                and all(identity_hash(tests[key]) == identity_hash(value) for key, value in expected.items()),
+                "inconsistent historical verdicts")
 
 
 def terminal_results(run, plan, tests, planned, helpers, builds, receipts, local, denied):
@@ -927,10 +970,17 @@ def verify_evidence(run, report, scope):
     return verdicts(run, len(passed), excluded, True)
 
 
-def verdicts(run, passed, excluded, valid):
+def verdicts(run, passed, excluded, valid, *, historical=False):
     names = run["requested_names"]
-    full = full_request(names)
-    required = sum(full or label.split("/")[0] in names for label in CASES) - len(excluded)
+    if historical:
+        # The saved scope and row order were validated by saved_exclusions.
+        full = not names or len(names) == 26
+        total = len(run["tests"]["cases"])
+        required = total - len(excluded)
+    else:
+        full = full_request(names)
+        total = len(CASES)
+        required = sum(full or label.split("/")[0] in names for label in CASES) - len(excluded)
     success = valid and passed == required > 0
     policy = dict(status="PASS" if success else "FAIL", required=required, passed=passed, excluded=len(excluded))
     if not full:
@@ -939,9 +989,9 @@ def verdicts(run, passed, excluded, valid):
         status = "FAIL"
         if success and excluded:
             status = "INCOMPLETE"
-        elif success and run["tests"]["policy"] == ALL_ID and passed == len(CASES):
+        elif success and run["tests"]["policy"] == ALL_ID and passed == total:
             status = "PASS"
-        acceptance = dict(status=status, required=len(CASES), passed=passed)
+        acceptance = dict(status=status, required=total, passed=passed)
     return dict(policy_result=policy, full_acceptance=acceptance)
 
 def standard_plan(run, packages):

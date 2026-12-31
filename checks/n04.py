@@ -2405,7 +2405,7 @@ except (OSError, RuntimeError):
 
 handoff = Path("docs/dev-verification.md").read_text(encoding="utf-8")
 latest = max(map(int, re.findall(r"^\| PR-R([0-9]+) \|", handoff, re.M)))
-check(latest >= 105 and f"PR-R01–PR-R{latest} below" in handoff.split("###", 1)[0],
+check(latest >= 106 and f"PR-R01–PR-R{latest} below" in handoff.split("###", 1)[0],
       "PR-R85 approval coverage")
 
 review(86, "test_verdicts", "observed_row", """
@@ -2629,7 +2629,8 @@ return "kervlo dev build: error: argument --acceptance: not allowed with argumen
 """, "argv[-1]", '"--al"')
 
 review(92, "test_verdicts", "copied_inputs", """
-return (("tests" in run) == ("tests" in report)
+return (REPORT_FIELDS.isdisjoint(run) and report.keys() - run.keys() <= REPORT_FIELDS
+        and ("tests" in run) == ("tests" in report)
         and all(key in report and identity_hash(run[key]) == identity_hash(report[key])
                 for key in run if key != "tests"))
 """, 'key != "tests"', 'key not in ("tests", "host")')
@@ -2913,11 +2914,20 @@ require(type(approved) is int and (mode == approved or partial and mode == appro
 review(103, "test_verdicts", "check_report_activity", """
 stopped = stopped_children(run, report)
 if report["status"] != "PASS":
-    check_install_totals(run, report)
+    if "tests" not in run:
+        check_install_totals(run, report)
+        check_label_paths(run)
+        check_label_paths(report)
+        return
+    history_resolved(run, report)
+    saved_exclusions(run, report)
+    ...
     return
 require(not stopped and history_resolved(run, report), "unresolved successful report")
 ...
 if "tests" not in run:
+    check_label_paths(run)
+    check_label_paths(report)
     return
 confirmed, uncertain = saved_exclusions(run, report)
 tests = report["tests"]
@@ -2971,6 +2981,89 @@ if logs:
 else:
     ...
 """, 'complete.get("host_entries", {}).keys()', '{"diagnostics", "diagnostics/host.json"}')
+
+# The result may extend the sealed inputs only with fields actually emitted
+# by report_model or by the host diagnostic collection after publication.
+report_fields = {"status", "reason", "runner_error", "interruption", "finished_at", "duration_seconds",
+                 "counts", "planned", "attempted", "failed_logs", "results"}
+report_value, = [statement.value for statement in function("dev_engine", "report_model").body
+                 if isinstance(statement, ast.Assign) and ast.unparse(statement.targets[0]) == "report"]
+check({key.value for key in report_value.keys if key is not None} == report_fields
+      and ast.literal_eval(assignment("test_verdicts", "REPORT_FIELDS").args[0]) == report_fields | {"host_diagnostics"},
+      "PR-R104 output-only fields must match the producer")
+review(104, "test_verdicts", "copied_inputs", """
+return (REPORT_FIELDS.isdisjoint(run) and report.keys() - run.keys() <= REPORT_FIELDS
+        and ("tests" in run) == ("tests" in report)
+        and all(key in report and identity_hash(run[key]) == identity_hash(report[key])
+                for key in run if key != "tests"))
+""", "report.keys() - run.keys() <= REPORT_FIELDS", "True")
+review(103, "test_verdicts", "check_report_activity", """
+...
+require(tests["success"] is (not confirmed) and tests.get("runner_errors", []) == []
+        and "evidence_error" not in tests, "contradictory test success")
+if tests["schema"] == 1:
+    require(tests["success"] and {"policy_result", "full_acceptance", "confirmed_exclusions",
+            "confirmed_labels", "run_fingerprint"}.isdisjoint(tests), "invalid v1 success")
+else:
+    require(confirmed == historical_exclusions(run), "missing initial exclusions")
+    expected = verdicts(run, tests["passed"], confirmed, True, historical=True)
+    require(expected["policy_result"]["status"] == "PASS"
+            and all(identity_hash(tests[key]) == identity_hash(value) for key, value in expected.items()),
+            "inconsistent historical verdicts")
+""", "expected.items()", '[("policy_result", expected["policy_result"])]')
+review(103, "test_verdicts", "verdicts", """
+names = run["requested_names"]
+if historical:
+    full = not names or len(names) == 26
+    total = len(run["tests"]["cases"])
+    required = total - len(excluded)
+else:
+    full = full_request(names)
+    total = len(CASES)
+    required = sum(full or label.split("/")[0] in names for label in CASES) - len(excluded)
+...
+""", 'total = len(run["tests"]["cases"])', "total = len(CASES)")
+review(18, "test_verdicts", "check_report_activity", """
+stopped = stopped_children(run, report)
+if report["status"] != "PASS":
+    ...
+    history_resolved(run, report)
+    saved_exclusions(run, report)
+    tests = report["tests"]
+    if tests["schema"] == 1:
+        require({"policy_result", "full_acceptance", "confirmed_exclusions",
+                 "confirmed_labels", "run_fingerprint"}.isdisjoint(tests), "mixed v1 results")
+    else:
+        ...
+    return
+...
+""", 'report["status"] != "PASS"', "False")
+review(106, "dev_runs", "check_scope", """
+...
+if "tests" in run:
+    cases = tests["cases"]
+    require(len(cases) == len(run["tests"]["cases"]) and all(
+        (row["package"], row["id"]) == tuple(case[:2]) and row.get("cleanup") is True
+        for row, case in zip(cases, run["tests"]["cases"], strict=True)), "case cleanup unconfirmed")
+...
+""", 'len(cases) == len(run["tests"]["cases"])', "True")
+
+review(103, "test_verdicts", "check_report_activity", """
+...
+if report["status"] != "PASS":
+    ...
+    if tests["schema"] == 1:
+        ...
+    else:
+        excluded = historical_exclusions(run)
+        if "evidence_error" in tests and integer(tests["policy_result"]["excluded"], 0):
+            excluded = set()
+        expected = verdicts(run, tests["passed"], excluded, False, historical=True)
+        require(identity_hash({key: tests[key] for key in expected}) == identity_hash(expected),
+                "inconsistent historical failure verdicts")
+    return
+...
+""", 'identity_hash({key: tests[key] for key in expected}) == identity_hash(expected)', "True")
 
 # These are different from the PR-R controls and from external source copies.
 freeze_controls = []
@@ -5824,8 +5917,14 @@ return set()
 ])
 contract("test_verdicts", "verdicts", """
 names = run["requested_names"]
-full = full_request(names)
-required = sum(full or label.split("/")[0] in names for label in CASES) - len(excluded)
+if historical:
+    full = not names or len(names) == 26
+    total = len(run["tests"]["cases"])
+    required = total - len(excluded)
+else:
+    full = full_request(names)
+    total = len(CASES)
+    required = sum(full or label.split("/")[0] in names for label in CASES) - len(excluded)
 success = valid and passed == required > 0
 policy = dict(status="PASS" if success else "FAIL", required=required, passed=passed, excluded=len(excluded))
 if not full:
@@ -5834,14 +5933,14 @@ else:
     status = "FAIL"
     if success and excluded:
         status = "INCOMPLETE"
-    elif success and run["tests"]["policy"] == ALL_ID and passed == len(CASES):
+    elif success and run["tests"]["policy"] == ALL_ID and passed == total:
         status = "PASS"
-    acceptance = dict(status=status, required=len(CASES), passed=passed)
+    acceptance = dict(status=status, required=total, passed=passed)
 return dict(policy_result=policy, full_acceptance=acceptance)
 """, [
     ("full_request(names)", "True"), ("passed == required > 0", "passed == required"),
     ("valid and passed == required > 0", "passed > 0"), ("success and excluded", "excluded"),
-    ('run["tests"]["policy"] == ALL_ID', "True"), ("passed == len(CASES)", "True"),
+    ('run["tests"]["policy"] == ALL_ID', "True"), ("passed == total", "True"),
     ('dict(status="NOT_EVALUATED")', 'dict(status="PASS")'),
 ])
 contract("dev_engine", "report_model", """

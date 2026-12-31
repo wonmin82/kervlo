@@ -716,7 +716,12 @@ def check_scope(pair, fd, entries, logs, *, retry=False, recovery=None):
     for row in [*summary["results"], *auxiliary.values()]:
         require(type(row["child_started"]) is bool and (not row["child_started"] or row.get("cleanup_confirmed") is True),
                 "worker cleanup unconfirmed")
-    require(all(row.get("cleanup") is True for row in tests.get("cases", [])), "case cleanup unconfirmed")
+    if "tests" in run:
+        # A shortened list, including an empty replacement, cannot prove cleanup.
+        cases = tests["cases"]
+        require(len(cases) == len(run["tests"]["cases"]) and all(
+            (row["package"], row["id"]) == tuple(case[:2]) and row.get("cleanup") is True
+            for row, case in zip(cases, run["tests"]["cases"], strict=True)), "case cleanup unconfirmed")
     plan = run.get("tests", {})
     require(set(auxiliary) <= set(plan.get("auxiliary", [])) & set(plan.get("tools", [])), "unexpected auxiliary")
     if tests:
