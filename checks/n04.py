@@ -3247,6 +3247,7 @@ if tests is not None and status == "PASS":
     if not passed:
         status = "FAIL"
         reason = ("required tests did not pass" if policy and "evidence_error" not in tests
+                  and not isinstance(report, EarlyIncomplete)
                   else "required test evidence incomplete")
 require(report["status"] == status and report["reason"] == reason, "contradictory command outcome")
 """, 'tests["success"] is True', 'report["status"] == "PASS"')
@@ -3531,7 +3532,7 @@ review(103, "test_verdicts", "check_saved_receipts", """
 ...
 success = report["status"] == "PASS"
 check_denial_observations(run, report)
-if plan["schema"] == 2 and "evidence_error" not in tests:
+if plan["schema"] == 2 and "evidence_error" not in tests and not isinstance(report, EarlyIncomplete):
     check_complete_denials(run, report)
     success = True
 ...
@@ -3599,7 +3600,7 @@ review(97, "test_verdicts", "check_saved_receipts", """
 ...
 success = report["status"] == "PASS"
 check_denial_observations(run, report)
-if plan["schema"] == 2 and "evidence_error" not in tests:
+if plan["schema"] == 2 and "evidence_error" not in tests and not isinstance(report, EarlyIncomplete):
     check_complete_denials(run, report)
     success = True
 ...
@@ -4356,7 +4357,15 @@ if (plan.get("schema") == 2 and "generation" not in run
                  for entry, level in zip(plan["cases"], plan["levels"], strict=True)
                  if entry[0] + "/" + entry[1] in excluded}
     labels = confirmed_labels(run, tests["cases"], excluded, contracts)
-    return dict(report, tests=dict(tests, confirmed_exclusions=len(labels)))
+    tests = dict(tests, confirmed_exclusions=len(labels))
+    report = dict(report, tests=tests)
+if (plan.get("schema") == 2 and "generation" not in run
+        and {"confirmed_labels", "evidence_error"}.isdisjoint(tests)
+        and report["status"] in ("FAIL", "INTERRUPTED") and tests["policy_result"]["status"] == "FAIL"):
+    auxiliary = tests["auxiliary_installs"]
+    if (any("installed_provenance" not in row for row in report["results"] if row["status"] != "SKIPPED")
+            or any("installed_provenance" not in auxiliary.get(name, {}) for name in plan["auxiliary"])):
+        return EarlyIncomplete(report)
 if (plan.get("schema") != 1 or "policy_source" in plan or "entrypoint" in run
         or any("attempted" in item for item in tests.get("cases", []))):
     return report
@@ -4672,6 +4681,25 @@ for row in [*report["results"], *ordered]:
         require(unexpected or report["interruption"], "missing receipt interruption")
     ...
 """, 'unexpected or report["interruption"]', 'error or report["interruption"]')
+
+review(17, "test_verdicts", "historical_view", """
+...
+if (plan.get("schema") == 2 and "generation" not in run
+        and {"confirmed_labels", "evidence_error"}.isdisjoint(tests)
+        and report["status"] in ("FAIL", "INTERRUPTED") and tests["policy_result"]["status"] == "FAIL"):
+    auxiliary = tests["auxiliary_installs"]
+    if (any("installed_provenance" not in row for row in report["results"] if row["status"] != "SKIPPED")
+            or any("installed_provenance" not in auxiliary.get(name, {}) for name in plan["auxiliary"])):
+        return EarlyIncomplete(report)
+...
+""", '{"confirmed_labels", "evidence_error"}.isdisjoint(tests)', "True")
+review(103, "test_verdicts", "check_saved_receipts", """
+...
+if plan["schema"] == 2 and "evidence_error" not in tests and not isinstance(report, EarlyIncomplete):
+    check_complete_denials(run, report)
+    success = True
+...
+""", 'not isinstance(report, EarlyIncomplete)', "True")
 
 # These are different from the PR-R controls and from external source copies.
 freeze_controls = []

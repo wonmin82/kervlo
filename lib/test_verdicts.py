@@ -877,6 +877,7 @@ def check_command_outcome(report, installations_failed):
         if not passed:
             status = "FAIL"
             reason = ("required tests did not pass" if policy and "evidence_error" not in tests
+                      and not isinstance(report, EarlyIncomplete)
                       else "required test evidence incomplete")
     require(report["status"] == status and report["reason"] == reason, "contradictory command outcome")
 
@@ -998,6 +999,10 @@ def historical_exclusions(run):
     return exclusions(run["tests"]["policy"]) if not names or len(names) == 26 else set()
 
 
+class EarlyIncomplete(dict):
+    """Display-only v2 failure whose writer did not describe missing installation fields."""
+
+
 class UnrecordedReference(dict):
     """The first v1 unresolved placeholder had no installation field."""
 
@@ -1073,7 +1078,17 @@ def historical_view(run, report):
                      for entry, level in zip(plan["cases"], plan["levels"], strict=True)
                      if entry[0] + "/" + entry[1] in excluded}
         labels = confirmed_labels(run, tests["cases"], excluded, contracts)
-        return dict(report, tests=dict(tests, confirmed_exclusions=len(labels)))
+        tests = dict(tests, confirmed_exclusions=len(labels))
+        report = dict(report, tests=tests)
+    if (plan.get("schema") == 2 and "generation" not in run
+            and {"confirmed_labels", "evidence_error"}.isdisjoint(tests)
+            and report["status"] in ("FAIL", "INTERRUPTED") and tests["policy_result"]["status"] == "FAIL"):
+        # Before all evidence errors were recorded, a missing installation
+        # raised KeyError before the reader could report a validation error.
+        auxiliary = tests["auxiliary_installs"]
+        if (any("installed_provenance" not in row for row in report["results"] if row["status"] != "SKIPPED")
+                or any("installed_provenance" not in auxiliary.get(name, {}) for name in plan["auxiliary"])):
+            return EarlyIncomplete(report)
     if (plan.get("schema") != 1 or "policy_source" in plan or "entrypoint" in run
             or any("attempted" in item for item in tests.get("cases", []))):
         return report
@@ -1546,7 +1561,7 @@ def check_saved_receipts(run, report):
     # Evidence success, independently of the policy result.
     success = report["status"] == "PASS"
     check_denial_observations(run, report)
-    if plan["schema"] == 2 and "evidence_error" not in tests:
+    if plan["schema"] == 2 and "evidence_error" not in tests and not isinstance(report, EarlyIncomplete):
         check_complete_denials(run, report)
         success = True
     auxiliary = tests["auxiliary_installs"]
