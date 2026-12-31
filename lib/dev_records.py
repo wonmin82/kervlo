@@ -280,9 +280,11 @@ def publish_once(fd, private, name, checkpoint=None):
 
 
 def present(fd, relative):
+    if relative not in {"run.json", "summary.json", "summary.txt", "verify.json", "verify.log", "complete.json"}:
+        if not re.fullmatch(r"(?:(?:auxiliary-[a-z][a-z0-9-]*/)?(?:results\.jsonl|logs/[a-z][a-z0-9-]*\.log)"
+                            r"|tests/(?:events\.jsonl|[a-z][a-z0-9-]*/[a-z0-9-]+\.log))", relative):
+            return False
     parts = relative.split("/")
-    if any(not re.fullmatch(r"[a-z0-9][a-z0-9_.-]*", part) for part in parts):
-        return False
     try:
         with contextlib.ExitStack() as handles:
             for part in parts[:-1]:
@@ -293,6 +295,29 @@ def present(fd, relative):
         return False
 
 
+def child_outcome(row):
+    started, completion, code = row.get("child_started"), row.get("completion"), row.get("exit_code")
+    if started is False and completion is None and code is None:
+        return "child not started"
+    if started is not True:
+        return "child outcome unknown"
+    if completion == "user_interruption":
+        return "child interrupted"
+    if completion == "normal_exit" and type(code) is int:
+        return f"child signal {-code}" if code < 0 else f"child exit {code}"
+    return "no confirmed child return"
+
+
+def installation_detail(row, reason):
+    diagnostics = row.get("diagnostics")
+    phase = diagnostics.get("failure_phase") if isinstance(diagnostics, dict) else None
+    # Composite phases can end in a workspace path or command context.
+    label = phase.partition(" ")[0] if isinstance(phase, str) else ""
+    known = re.fullmatch(r"[a-zA-Z0-9_-]+(?:/[a-zA-Z0-9_-]+){0,4}", label)
+    prefix = f"{label} | " if known else ""
+    return f"{prefix}{child_outcome(row)} | {reason}"
+
+
 def failures(report, confirmed):
     tests = report.get("tests", {})
     for rows, role in ((report["results"], "install"), (tests.get("auxiliary_installs", {}).values(), "auxiliary"),
@@ -300,6 +325,10 @@ def failures(report, confirmed):
         for row in sorted(rows, key=lambda item: item.get("status") == "NOT_RUN" and not item.get("runner_error")):
             package = row["package"]
             if row["status"] in ("PASS", "SKIPPED") and not row.get("runner_error") and row.get("cleanup", True) is True:
+                continue
+            if not (isinstance(package, str) and re.fullmatch("[a-z][a-z0-9-]*", package)) or (
+                    role == "test" and not re.fullmatch("[a-z0-9-]+", row["id"])):
+                yield "Unverified target, log unavailable", "summary.txt"
                 continue
             target = package
             path = "logs/" + package + ".log"
@@ -311,6 +340,8 @@ def failures(report, confirmed):
             elif role == "auxiliary":
                 path = "auxiliary-" + package + "/" + path
             reason = row.get("reason") or row.get("runner_error") or row["status"] or "unresolved"
+            if role != "test":
+                reason = installation_detail(row, reason)
             yield safe(redact(f"{role} {target} {reason}"))[:240], path
 
 
@@ -323,14 +354,14 @@ def failure_lines(fd, run, report, phase, reason, *, trusted):
             pass  # Keep every finding visible when a precise count is unavailable.
     findings = list(failures(report, confirmed or set())) if report else []
     if phase == "reader":
-        findings.insert(0, ("reader " + safe(reason), "verify.log"))
+        findings.insert(0, ("reader " + safe(redact(str(reason)))[:200], "verify.log"))
     if not findings:
         findings.append((safe(f"{phase} {reason}"), "summary.txt"))
     yield "Affected unknown" if confirmed is None else f"Affected {len(findings)}"
     for detail, path in findings[:3]:
         yield detail
     for name in dict.fromkeys((findings[0][1], "summary.txt")):
-        yield ("See " if present(fd, name) else "Missing ") + safe(name)
+        yield ("See " if present(fd, name) else "Missing or unsafe ") + safe(name)
 
 
 def columns(stream):
