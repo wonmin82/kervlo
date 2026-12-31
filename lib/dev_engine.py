@@ -545,6 +545,8 @@ def attempt(command, env, cwd, run, run_fd, logs_fd, validate, storage, events, 
                     try:
                         with measured(audits, stop, receipt_phase):
                             fields, observed = receipt(parent, storage.home, result, package, request)
+                            require(receipt_phase != "auxiliary_receipt" or fields["new_builds"] > 0,
+                                    "empty auxiliary installation")
                         result.update(fields, receipt_status="PASS")
                         if request is None:
                             rust = {k: v for k, v in observed["tools"].items() if k in ("cargo", "rustc")}

@@ -663,6 +663,18 @@ def implicit_receipt(run, row):
             and "receipt_status" not in row and row["status"] == "PASS" and "build" in row)
 
 
+def check_install_provenance(value):
+    """Installation-only reports retain job counts and just the Rust tool pair."""
+    require(type(value) is dict and value.keys() == {"build_id", "jobs", "link_jobs", "rust"}
+            and all(type(value[key]) is int and 1 <= value[key] <= 1024 for key in ("jobs", "link_jobs")),
+            "invalid installation provenance")
+    rust = value["rust"]
+    require(type(rust) is dict and (not rust or rust.keys() == {"cargo", "rustc"}) and all(
+        type(tool) is dict and tool.keys() == {"path", "version"} and type(tool["path"]) is str
+        and Path(tool["path"]).is_absolute() and type(tool["version"]) is str and tool["version"]
+        for tool in rust.values()), "invalid installation Rust tools")
+
+
 def check_child_receipt(run, row, *, auxiliary=False):
     """Check any claimed receipt independently of the eventual command verdict."""
     plan = run.get("tests", {})
@@ -698,7 +710,7 @@ def check_child_receipt(run, row, *, auxiliary=False):
             and type(build) is list and len(build) == 3 and build[:2] == [name, version]
             and matches(VERSION, version) and matches(ID, build[2])
             and row["installed_provenance"]["build_id"] == build[2]
-            and type(row["new_builds"]) is int and row["new_builds"] >= 0
+            and type(row["new_builds"]) is int and row["new_builds"] >= (1 if auxiliary else 0)
             and integer(row["completed_builds"], row["new_builds"])
             and row.get("integrity_failed", False) is False and row.get("counts_error") is None
             and row.get("error") is None and row["log"] == f"logs/{name}.log", "invalid installation receipt")
@@ -712,6 +724,10 @@ def check_child_receipt(run, row, *, auxiliary=False):
         check_installation(run, row, name, set(plan["tools"]))
     else:
         require("tool_inputs_digest" not in row, "unexpected installation input digest")
+        if plan:
+            build_provenance({key: value for key, value in row["installed_provenance"].items() if key != "build_id"})
+        else:
+            check_install_provenance(row["installed_provenance"])
 
 
 def check_command_outcome(report, installations_failed):
@@ -788,6 +804,15 @@ def check_install_totals(run, report):
             and integer(report["attempted"], sum(row["child_started"] for row in rows))
             and report["failed_logs"] == [row["log"] for row in rows if row["status"] == "FAIL"],
             "inconsistent installation totals")
+    # Successful primary installs can reuse each other's dependencies.
+    # A complete fresh store must still account for every installed target.
+    accepted = [row for row in rows if "prefix" in row]
+    roots = {Path(row["prefix"]).parents[5] for row in accepted}
+    require(len(roots) <= 1 and (len(accepted) != report["planned"]
+            or sum(row["completed_builds"] for row in accepted) >= len(accepted)), "inconsistent primary store")
+    for item in report.get("tests", {}).get("auxiliary_installs", {}).values():
+        if "prefix" in item:
+            require(Path(item["prefix"]).parents[6] in roots, "wrong auxiliary store")
     check_dispatch(run, report)
     check_command_outcome(report, counts["PASS"] != report["planned"])
 

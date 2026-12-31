@@ -495,6 +495,16 @@ def inspect_history(home, identifier, args):
             outside(home)
             try:
                 return manual(pair, args)
+            except (OSError, ValueError, RuntimeError) as error:
+                # Inventory and store checks can fail on unmanaged names.
+                # Only fixed, actionable messages may cross this boundary.
+                if type(error) is ValueError and str(error) in (
+                        "removal not approved", "legacy clean cannot preserve evidence",
+                        "resume the original removal operation", "unexplained environment absence",
+                        "worker cleanup unconfirmed", "case cleanup unconfirmed", "standard output unavailable",
+                        "no verified run", "implicit historical receipts are read-only"):
+                    raise
+                raise ValueError("removal failed: " + damage(error)) from None
             except (KeyError, TypeError, AttributeError, IndexError, EOFError, OverflowError) as error:
                 raise ValueError("invalid removal evidence or missing approval") from error
         try:

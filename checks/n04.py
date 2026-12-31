@@ -2424,7 +2424,7 @@ except (OSError, RuntimeError):
 
 handoff = Path("docs/dev-verification.md").read_text(encoding="utf-8")
 latest = max(map(int, re.findall(r"^\| PR-R([0-9]+) \|", handoff, re.M)))
-check(latest >= 114 and f"PR-R01–PR-R{latest} below" in handoff.split("###", 1)[0],
+check(latest >= 115 and f"PR-R01–PR-R{latest} below" in handoff.split("###", 1)[0],
       "PR-R85 approval coverage")
 
 review(86, "test_verdicts", "observed_row", """
@@ -3110,7 +3110,7 @@ require(row["status"] == "PASS" and row["cleanup_confirmed"] is True
         and type(build) is list and len(build) == 3 and build[:2] == [name, version]
         and matches(VERSION, version) and matches(ID, build[2])
         and row["installed_provenance"]["build_id"] == build[2]
-        and type(row["new_builds"]) is int and row["new_builds"] >= 0
+        and type(row["new_builds"]) is int and row["new_builds"] >= (1 if auxiliary else 0)
         and integer(row["completed_builds"], row["new_builds"])
         and row.get("integrity_failed", False) is False and row.get("counts_error") is None
         and row.get("error") is None and row["log"] == f"logs/{name}.log", "invalid installation receipt")
@@ -3639,6 +3639,72 @@ require(type(checked) is float and type(start) is float and math.isfinite(checke
         and 0 < checked <= start < plan["expires"], "Invalid planning time")
 ...
 """, '0 < checked <= start < plan["expires"]', '0 < checked <= start <= plan["expires"]')
+
+review(94, "test_verdicts", "check_child_receipt", """
+...
+build = row["build"]
+require(row["status"] == "PASS" and row["cleanup_confirmed"] is True
+        and type(build) is list and len(build) == 3 and build[:2] == [name, version]
+        and matches(VERSION, version) and matches(ID, build[2])
+        and row["installed_provenance"]["build_id"] == build[2]
+        and type(row["new_builds"]) is int and row["new_builds"] >= (1 if auxiliary else 0)
+        and integer(row["completed_builds"], row["new_builds"])
+        and row.get("integrity_failed", False) is False and row.get("counts_error") is None
+        and row.get("error") is None and row["log"] == f"logs/{name}.log", "invalid installation receipt")
+...
+""", "1 if auxiliary else 0", "0")
+review(103, "test_verdicts", "check_install_totals", """
+...
+accepted = [row for row in rows if "prefix" in row]
+roots = {Path(row["prefix"]).parents[5] for row in accepted}
+require(len(roots) <= 1 and (len(accepted) != report["planned"]
+        or sum(row["completed_builds"] for row in accepted) >= len(accepted)), "inconsistent primary store")
+for item in report.get("tests", {}).get("auxiliary_installs", {}).values():
+    if "prefix" in item:
+        require(Path(item["prefix"]).parents[6] in roots, "wrong auxiliary store")
+...
+""", 'Path(item["prefix"]).parents[6] in roots', "True")
+review(110, "test_verdicts", "check_install_provenance", """
+require(type(value) is dict and value.keys() == {"build_id", "jobs", "link_jobs", "rust"}
+        and all(type(value[key]) is int and 1 <= value[key] <= 1024 for key in ("jobs", "link_jobs")),
+        "invalid installation provenance")
+rust = value["rust"]
+require(type(rust) is dict and (not rust or rust.keys() == {"cargo", "rustc"}) and all(
+    type(tool) is dict and tool.keys() == {"path", "version"} and type(tool["path"]) is str
+    and Path(tool["path"]).is_absolute() and type(tool["version"]) is str and tool["version"]
+    for tool in rust.values()), "invalid installation Rust tools")
+""", "type(value[key]) is int", "isinstance(value[key], int)")
+review(110, "test_verdicts", "check_child_receipt", """
+...
+if plan.get("schema") == 2:
+    check_installation(run, row, name, set(plan["tools"]))
+else:
+    require("tool_inputs_digest" not in row, "unexpected installation input digest")
+    if plan:
+        build_provenance({key: value for key, value in row["installed_provenance"].items() if key != "build_id"})
+    else:
+        check_install_provenance(row["installed_provenance"])
+""", 'check_install_provenance(row["installed_provenance"])', "pass")
+review(115, "dev_runs", "inspect_history", """
+with contextlib.ExitStack() as stack:
+    pair = Pair(home, identifier, stack)
+    if args.operation in ("clean", "purge"):
+        outside(home)
+        try:
+            return manual(pair, args)
+        except (OSError, ValueError, RuntimeError) as error:
+            if type(error) is ValueError and str(error) in (
+                    "removal not approved", "legacy clean cannot preserve evidence",
+                    "resume the original removal operation", "unexplained environment absence",
+                    "worker cleanup unconfirmed", "case cleanup unconfirmed", "standard output unavailable",
+                    "no verified run", "implicit historical receipts are read-only"):
+                raise
+            raise ValueError("removal failed: " + damage(error)) from None
+        except (KeyError, TypeError, AttributeError, IndexError, EOFError, OverflowError) as error:
+            raise ValueError("invalid removal evidence or missing approval") from error
+    ...
+return 0
+""", "damage(error)", "str(error)")
 
 # These are different from the PR-R controls and from external source copies.
 freeze_controls = []
@@ -5344,6 +5410,8 @@ try:
                 try:
                     with measured(audits, stop, receipt_phase):
                         fields, observed = receipt(parent, storage.home, result, package, request)
+                        require(receipt_phase != "auxiliary_receipt" or fields["new_builds"] > 0,
+                                "empty auxiliary installation")
                     result.update(fields, receipt_status="PASS")
                     if request is None:
                         ...
