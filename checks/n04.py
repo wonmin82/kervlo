@@ -2670,9 +2670,11 @@ counts = dict.fromkeys(INSTALL_STATES, 0)
 ...
 for row in rows:
     check_child_result(row, interrupted, run["host"]["os"])
+    check_child_receipt(run, row)
     counts[row["status"]] += 1
 for row in report.get("tests", {}).get("auxiliary_installs", {}).values():
     check_child_result(row, interrupted, run["host"]["os"])
+    check_child_receipt(run, row, auxiliary=True)
 check_counts(report["counts"], counts, "summary.counts")
 require(integer(report["planned"], len(run["planned_builds"]))
         and integer(report["attempted"], sum(row["child_started"] for row in rows))
@@ -2927,8 +2929,7 @@ stopped = stopped_children(run, report)
 if report["status"] != "PASS":
     if "tests" not in run:
         check_install_totals(run, report)
-        check_label_paths(run)
-        check_label_paths(report)
+        history_level(run, report)
         return
     history_resolved(run, report)
     saved_exclusions(run, report)
@@ -2937,8 +2938,7 @@ if report["status"] != "PASS":
 require(not stopped and history_resolved(run, report), "unresolved successful report")
 ...
 if "tests" not in run:
-    check_label_paths(run)
-    check_label_paths(report)
+    history_level(run, report)
     return
 confirmed, uncertain = saved_exclusions(run, report)
 tests = report["tests"]
@@ -3075,6 +3075,54 @@ if report["status"] != "PASS":
     return
 ...
 """, 'identity_hash({key: tests[key] for key in expected}) == identity_hash(expected)', "True")
+
+review(54, "test_verdicts", "check_report_activity", """
+...
+if "tests" not in run:
+    history_level(run, report)
+    return
+confirmed, uncertain = saved_exclusions(run, report)
+...
+""", 'if "tests" not in run:\n    history_level(run, report)\n    return',
+     'if "tests" not in run:\n    return')
+review(103, "test_verdicts", "check_child_receipt", """
+...
+build = row["build"]
+require(row["status"] == "PASS" and row["cleanup_confirmed"] is True
+        and type(build) is list and len(build) == 3 and build[:2] == [name, version]
+        and matches(VERSION, version) and matches(ID, build[2])
+        and row["installed_provenance"]["build_id"] == build[2]
+        and type(row["new_builds"]) is int and row["new_builds"] >= 0
+        and integer(row["completed_builds"], row["new_builds"])
+        and row.get("integrity_failed", False) is False and row.get("counts_error") is None
+        and row.get("error") is None and row["log"] == f"logs/{name}.log", "invalid installation receipt")
+...
+""", 'row["installed_provenance"]["build_id"] == build[2]', 'matches(ID, row["installed_provenance"]["build_id"])')
+review(103, "test_verdicts", "check_saved_receipts", """
+...
+for tool in tools:
+    ...
+    if plan["schema"] == 2:
+        check_tool_inputs(tool, item)
+        ...
+    available[name] = reference
+referenced = set()
+for row in tests["cases"]:
+    if not success and row["status"] != "PASS":
+        continue
+    check_saved_installation(row, installed[row["package"]])
+    ...
+...
+""", "check_tool_inputs(tool, item)", "pass")
+review(103, "test_verdicts", "check_saved_receipts", """
+...
+for row in tests["cases"]:
+    if not success and row["status"] != "PASS":
+        continue
+    check_saved_installation(row, installed[row["package"]])
+    ...
+...
+""", 'not success and row["status"] != "PASS"', "not success")
 
 # These are different from the PR-R controls and from external source copies.
 freeze_controls = []
@@ -3491,9 +3539,16 @@ require(type(errors) is list and all(type(detail) is str and detail for detail i
 sequence("test_runner", "summary", "'passed': passed", "'success': not self.error and passed == len(cases) > 0")
 sequence("test_runner", "run_case", "status = 'PASS'", "post_audit = 'PASS'", "post_audit = 'FAIL'",
          "status, reason = ('FAIL'", "'post_audit': post_audit")
-sequence("test_verdicts", "check_report_activity", "check_saved_receipts(run, report)", "tests['success'] is")
+sequence("test_verdicts", "history_resolved", "check_install_totals(run, report)", "check_saved_receipts(run, report)",
+         "check_counts(")
 sequence("test_verdicts", "check_saved_receipts", "installations(", "check_audits(", "historical=True",
-         "tool['installation'] == receipts[name]", "row['installation'] == receipts[row['package']]")
+         "tool['installation'] == reference", "check_tool_inputs(tool, item)",
+         "check_saved_installation(row, installed[row['package']])")
+sequence("test_verdicts", "check_saved_installation", "row['installation'] == dict(build_id=build_id",
+         "version=version", "prefix=item['prefix']")
+sequence("test_verdicts", "check_report_activity", "if 'tests' not in run:", "history_level(run, report)",
+         "history_resolved(run, report)", "not stopped and history_resolved(", "if 'tests' not in run:",
+         "history_level(run, report)", "saved_exclusions(")
 review(107, "test_verdicts", "failed_selection", """
 tests = report["tests"]
 return (tests["schema"] == 2 and report["status"] in ("FAIL", "INTERRUPTED")

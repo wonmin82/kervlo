@@ -624,6 +624,47 @@ def check_child_result(row, interrupted, system):
             "invalid incomplete installation")
 
 
+def check_child_receipt(run, row, *, auxiliary=False):
+    """Check any claimed receipt independently of the eventual command verdict."""
+    plan = run.get("tests", {})
+    name, version = row["package"], row["version"]
+    accepted = row.get("receipt_status") == "PASS"
+    if not accepted:
+        require({"build", "prefix", "installed_provenance", "tool_inputs_digest"}.isdisjoint(row),
+                "installation without a receipt")
+        if row["status"] == "PASS":
+            require(row.get("receipt_status") in (None, "FAIL", "INTERRUPTED")
+                    and "cleanup_confirmed" not in row, "unverified receipt cleanup")
+        else:
+            require("receipt_status" not in row, "unexpected installation receipt")
+        if "cleanup_confirmed" in row:
+            require(type(row["cleanup_confirmed"]) is bool and type(row["integrity_failed"]) is bool
+                    and type(row["new_builds"]) is int and type(row["completed_builds"]) is int
+                    and 0 <= row["completed_builds"] <= row["new_builds"] and "counts_error" not in row,
+                    "contradictory failed installation counts")
+        return
+
+    build = row["build"]
+    require(row["status"] == "PASS" and row["cleanup_confirmed"] is True
+            and type(build) is list and len(build) == 3 and build[:2] == [name, version]
+            and matches(VERSION, version) and matches(ID, build[2])
+            and row["installed_provenance"]["build_id"] == build[2]
+            and type(row["new_builds"]) is int and row["new_builds"] >= 0
+            and integer(row["completed_builds"], row["new_builds"])
+            and row.get("integrity_failed", False) is False and row.get("counts_error") is None
+            and row.get("error") is None and row["log"] == f"logs/{name}.log", "invalid installation receipt")
+    path = Path(row["prefix"])
+    branch = ("auxiliary-" + name,) if auxiliary else ()
+    suffix = ("kervlo-test-runs", run["run_id"], *branch, "home", ".local", "kervlo",
+              "packages", name, version + "-" + build[2])
+    require(path.anchor == "/" and str(path) == row["prefix"] and ".." not in path.parts
+            and path.parts[-len(suffix):] == suffix, "wrong historical installation path")
+    if plan.get("schema") == 2:
+        check_installation(run, row, name, set(plan["tools"]))
+    else:
+        require("tool_inputs_digest" not in row, "unexpected installation input digest")
+
+
 def check_install_totals(run, report):
     rows = report["results"]
     counts = dict.fromkeys(INSTALL_STATES, 0)
@@ -632,9 +673,11 @@ def check_install_totals(run, report):
             and interrupted == (report["status"] == "INTERRUPTED"), "inconsistent interruption")
     for row in rows:
         check_child_result(row, interrupted, run["host"]["os"])
+        check_child_receipt(run, row)
         counts[row["status"]] += 1
     for row in report.get("tests", {}).get("auxiliary_installs", {}).values():
         check_child_result(row, interrupted, run["host"]["os"])
+        check_child_receipt(run, row, auxiliary=True)
     check_counts(report["counts"], counts, "summary.counts")
     require(integer(report["planned"], len(run["planned_builds"]))
             and integer(report["attempted"], sum(row["child_started"] for row in rows))
@@ -676,6 +719,7 @@ def history_resolved(run, report):
             and error == (errors[0] if errors else None)
             and tests["success"] is (not error and tests["passed"] == tests["planned"] > 0),
             "inconsistent test success")
+    check_saved_receipts(run, report)
     for level, group in counts.items():
         check_counts(tests["counts"][level], group, "summary.tests.counts." + level)
     return all(group["unresolved"] == 0 for group in counts.values())
@@ -687,38 +731,54 @@ def historical_exclusions(run):
 
 
 def check_saved_receipts(run, report):
-    """Cross-check successful journal references without loading today's fixtures."""
+    """Check every observed pass, including a prefix of a stopped run."""
     plan, tests = run["tests"], report["tests"]
+    success = report["status"] == "PASS"
     auxiliary = tests["auxiliary_installs"]
-    require(set(auxiliary) == set(plan["auxiliary"])
-            and [tool["name"] for tool in tests["tools"]] == plan["tools"], "missing historical tools")
+    tools = tests["tools"]
+    require(type(tools) is list and [tool["name"] for tool in tools] == plan["tools"][:len(tools)],
+            "unexpected historical tools")
     helpers = set(plan["tools"])
     primary = {item["package"] for item in run["planned_builds"]}
-    if plan["schema"] == 2:
-        installations(run, report, primary, helpers)
-        attached = len((set(plan["targets"]) | helpers) & primary)
-        check_audits(tests, len(primary), attached, None, None, historical=True)
-    receipts = {}
-    for item in [*report["results"], *auxiliary.values()]:
-        if item["status"] == "SKIPPED":
-            continue
-        name, version, build_id = item["build"]
-        require(name == item["package"] and version == item["version"] and matches(ID, build_id)
-                and item["installed_provenance"]["build_id"] == build_id
-                and item.get("integrity_failed", False) is False and item.get("counts_error") is None
-                and item.get("error") is None, "invalid historical receipt")
-        receipts[name] = dict(build_id=build_id, version=version, prefix=item["prefix"])
-    for tool in tests["tools"]:
+    if success:
+        require(set(auxiliary) == set(plan["auxiliary"]) and len(tools) == len(helpers),
+                "missing historical tools")
+        if plan["schema"] == 2:
+            installations(run, report, primary, helpers)
+            attached = len((set(plan["targets"]) | helpers) & primary)
+            check_audits(tests, len(primary), attached, None, None, historical=True)
+
+    installed = {item["package"]: item for item in [*report["results"], *auxiliary.values()]
+                 if item.get("receipt_status") == "PASS"}
+    available = {}
+    for tool in tools:
         name = tool["name"]
-        require(tool["available"] is True and tool.get("failure") is None
-                and tool["installation"] == receipts[name], "invalid historical tool")
+        require(type(tool["available"]) is bool and (tool["available"] or not success),
+                "inconsistent tool availability")
+        if not tool["available"]:
+            continue
+        item = installed[name]
+        reference = dict(build_id=item["build"][2], version=item["version"], prefix=item["prefix"])
+        require(tool["installation"] == reference and tool.get("failure") is None, "invalid historical tool")
+        if plan["schema"] == 2:
+            check_tool_inputs(tool, item)
+            source = "auxiliary" if name in auxiliary else "primary"
+            require(plan["provisioning"][name] == source and tool["reason"] == f"verified {source} installation"
+                    and "interrupted_at" not in tool and (tool["receipt"] == reference
+                    if name in auxiliary else "receipt" not in tool), "invalid tool provenance")
+        available[name] = reference
+    referenced = set()
     for row in tests["cases"]:
-        require(row["installation"] == receipts[row["package"]] and type(row["tools"]) is dict
-                and row["tools"].keys() <= helpers
-                and all(ref == receipts[name] for name, ref in row["tools"].items()),
+        if not success and row["status"] != "PASS":
+            continue
+        check_saved_installation(row, installed[row["package"]])
+        require(type(row["tools"]) is dict and row["tools"].keys() <= available.keys()
+                and all(ref == available[name] for name, ref in row["tools"].items()),
                 "contradictory historical references")
+        referenced.update(row["tools"])
         if plan["schema"] == 2:
             require(row["log"] == "tests/{package}/{id}.log".format(**row), "wrong historical log")
+    require(not success or referenced == helpers, "missing historical tool references")
 
 
 def check_report_activity(run, report):
@@ -727,8 +787,7 @@ def check_report_activity(run, report):
     if report["status"] != "PASS":
         if "tests" not in run:
             check_install_totals(run, report)
-            check_label_paths(run)
-            check_label_paths(report)
+            history_level(run, report)
             return
         # Genuine unresolved rows can explain a failure, but cannot attest
         # cleanup. Missing rows cannot even establish the reported counts.
@@ -754,8 +813,7 @@ def check_report_activity(run, report):
         (row["status"] == "PASS" and row["cleanup_confirmed"] is True and row["receipt_status"] == "PASS"))
         for row in [*report["results"], *auxiliary.values()]), "inconsistent successful installations")
     if "tests" not in run:
-        check_label_paths(run)
-        check_label_paths(report)
+        history_level(run, report)
         return
     confirmed, uncertain = saved_exclusions(run, report)
     tests = report["tests"]
@@ -764,7 +822,6 @@ def check_report_activity(run, report):
             and all(row["cleanup"] is True and row.get("runner_error") is None
                     and row["status"] == ("NOT_RUN" if row["package"] + "/" + row["id"] in confirmed else "PASS")
                     for row in tests["cases"]), "inconsistent successful cases")
-    check_saved_receipts(run, report)
     require(tests["success"] is (not confirmed) and tests.get("runner_errors", []) == []
             and "evidence_error" not in tests, "contradictory test success")
     if tests["schema"] == 1:
