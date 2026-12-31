@@ -659,7 +659,8 @@ except (ValueError, TypeError, KeyError, OSError, AttributeError):
 review(20, "dev_records", "installation_detail", """
 reason = failure_detail(reason)
 if receipt_problem(row):
-    reason = "receipt " + row["receipt_status"] + ("" if reason == "PASS" else f" | {reason}")
+    status = "receipt " + row["receipt_status"]
+    reason = f"{status} | {reason}" if live_plan is None and reason != "PASS" else status
 diagnostics = row.get("diagnostics")
 phase = diagnostics.get("failure_phase") if isinstance(diagnostics, dict) else None
 ...
@@ -4338,7 +4339,8 @@ for position, row in enumerate(rows, 1):
 review(94, "dev_records", "installation_detail", r"""
 reason = failure_detail(reason)
 if receipt_problem(row):
-    reason = "receipt " + row["receipt_status"] + ("" if reason == "PASS" else f" | {reason}")
+    status = "receipt " + row["receipt_status"]
+    reason = f"{status} | {reason}" if live_plan is None and reason != "PASS" else status
 ...
 known = (len(label) <= 80 and re.fullmatch(r"[a-zA-Z0-9_-]+(?:/[a-zA-Z0-9_-]+){0,4}", label)
          and not re.search(CREDENTIAL_DETAIL, label))
@@ -9239,6 +9241,26 @@ self.count = None
 if self.shown and not self.full and self.display.terminal:
     self.status(transition=True)
 """, [("self.count = None", "pass"), ("self.invocation = False", "pass")])
+# PR-R130. Check both command positions and distinguish objects and prose
+# using the literal patterns as data, without importing the recognizer.
+def nested_patterns(tree):
+    command, warning = (re.compile(ast.literal_eval(call.args[0])) for call in ast.walk(tree)
+                        if isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)
+                        and call.func.attr == "search")
+    return (all(command.search(line) for line in (
+                "cmake --build /other/nested", 'env X=1 "/usr/bin/cmake" --build .',
+                "cd /tmp && ninja -C other", "-- Performing build step for 'nested'", "meson compile -C sub"))
+            and not command.search("Building CXX object dir/ninja.cc.o")
+            and warning.search("build warning: ") and not warning.search("cd /tmp && "))
+
+
+contract("dev_progress", "nested_build", r'''
+command = re.search(
+    r"""(?i)^ *(?:-- +)?Performing +(?:configure|build|install) +step\b"""
+    r"""|(?:^|[ /'"\x60;|&(])(?:ninja(?:-build)?|cmake3?['"]? +['"]?--(?:build|install)"""
+    r"""|meson['"]? +['"]?compile)(?=$|[ '"\x60;|&)])""", line)
+return command is not None and not re.search(r"(?i)\bwarning(?:\s|:|$)", line[:command.start()])
+''', [("command is not None", "False"), ("line[:command.start()]", "line")], extra=nested_patterns)
 contract("dev_progress", "ProgressMirror.activity", r"""
 cmake = line.startswith("-- Build files have been written to: ")
 meson = line.startswith("ninja: Entering directory ")
@@ -9271,9 +9293,10 @@ if self.invocation and re.match(r"\[[0-9]+/[0-9]+\]", line):
     detail = "Compile" if activity.startswith(("Building ", "Compiling ")) else (
         "Link" if activity.startswith("Linking ") else "")
     self.status(detail if self.full else "")
-    if done == total or re.search(r"(?i)\b(?:ninja|cmake --build|performing (?:configure|build) step)\b",
-                                  activity):
+    if done == total or nested_build(activity):
         self.end_invocation()
+elif self.invocation and nested_build(line):
+    self.end_invocation()
 elif self.full:
     for prefix, label in (("-- Configuring ", "Configure"), ("checking ", "Configure"),
                           ("Compiling ", "Compile"), ("Building C", "Compile"), ("Linking ", "Link")):
@@ -9285,7 +9308,8 @@ elif self.full:
     ('self.work', '".*/"'), ('re.escape(self.stage)', '"build"'),
     ('self.scratch in (None, notice[1])', 'True'), ('self.scratch = notice[1]', 'pass'),
     ('self.generator = None', 'pass'),
-    ('self.invocation', 'True'),
+    (r'self.invocation and re.match(r"\[[0-9]+/[0-9]+\]", line)', r're.match(r"\[[0-9]+/[0-9]+\]", line)'),
+    ('nested_build(activity)', 'False'), ('nested_build(line)', 'False'),
     (r're.match(r"\[[0-9]+/[0-9]+\]", line)', 'line.startswith("[")'),
     ('done > total', 'False'), ('done <= self.count[0]', 'False'), ('total != self.count[1]', 'False'),
     ('done != 1', 'False'), ('detail if self.full else ""', 'activity'),
@@ -9388,7 +9412,8 @@ return ((operation == "bootstrap" and system == "bootstrap")
 contract("dev_records", "installation_detail", r"""
 reason = failure_detail(reason)
 if receipt_problem(row):
-    reason = "receipt " + row["receipt_status"] + ("" if reason == "PASS" else f" | {reason}")
+    status = "receipt " + row["receipt_status"]
+    reason = f"{status} | {reason}" if live_plan is None and reason != "PASS" else status
 diagnostics = row.get("diagnostics")
 phase = diagnostics.get("failure_phase") if isinstance(diagnostics, dict) else None
 label = phase.partition(" ")[0] if isinstance(phase, str) else ""
@@ -9399,8 +9424,31 @@ if known and live_plan is not None:
 prefix = f"{label} | " if known else ""
 return f"{prefix}{child_outcome(row)} | {reason}"
 """, [("public_phase(phase, label, live_plan)", "True"),
+      ('live_plan is None and reason != "PASS"', 'reason != "PASS"'),
+      ('live_plan is None and reason != "PASS"', 'False'),
       ("live_plan is not None", "live_plan is None"),
       ('f"{label} | "', 'f"{phase} | "')])
+
+# PR-R129. The runner error may also be the command-level report reason.
+contract("dev_records", "finish", """
+if self.phase in ("smoke", "handoff"):
+    ...
+elif error is not None:
+    ...
+elif self.engine is not None and self.engine != 0:
+    self.phase = "engine"
+    report = self.report or {}
+    if report.get("runner_error"):
+        self.reason = "runner error, inspect summary.txt"
+    elif report.get("counts", {}).get("FAIL"):
+        self.reason = "installation failed"
+    else:
+        self.reason = report.get("reason") or "required evidence incomplete"
+elif self.verify:
+    ...
+...
+""", [('"runner error, inspect summary.txt"', 'report["runner_error"]'),
+      ('report.get("runner_error")', 'False')])
 
 # The lookahead covers the longest incomplete human Run line (32
 # characters). The decoder, CR and ID fragments all survive split reads.

@@ -628,7 +628,9 @@ def public_phase(phase, label, plan):
 def installation_detail(row, reason, *, live_plan=None):
     reason = failure_detail(reason)
     if receipt_problem(row):
-        reason = "receipt " + row["receipt_status"] + ("" if reason == "PASS" else f" | {reason}")
+        # A parser error may quote the private receipt, even after exit 0.
+        status = "receipt " + row["receipt_status"]
+        reason = f"{status} | {reason}" if live_plan is None and reason != "PASS" else status
     diagnostics = row.get("diagnostics")
     phase = diagnostics.get("failure_phase") if isinstance(diagnostics, dict) else None
     # Composite phases can end in a workspace path or command context.

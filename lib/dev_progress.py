@@ -267,6 +267,17 @@ class Progress:
             self.sink.disable()
 
 
+def nested_build(line):
+    # Look for ExternalProject notices or executable tokens, including
+    # quoted paths, shell wrappers and env assignments. A source filename
+    # such as ninja.cc.o is not a command. Never execute or echo this text.
+    command = re.search(
+        r"""(?i)^ *(?:-- +)?Performing +(?:configure|build|install) +step\b"""
+        r"""|(?:^|[ /'"\x60;|&(])(?:ninja(?:-build)?|cmake3?['"]? +['"]?--(?:build|install)"""
+        r"""|meson['"]? +['"]?compile)(?=$|[ '"\x60;|&)])""", line)
+    return command is not None and not re.search(r"(?i)\bwarning(?:\s|:|$)", line[:command.start()])
+
+
 class ProgressMirror:
     """Recognize complete ASCII records in one installation's dependency closure."""
 
@@ -440,9 +451,10 @@ class ProgressMirror:
             detail = "Compile" if activity.startswith(("Building ", "Compiling ")) else (
                 "Link" if activity.startswith("Linking ") else "")
             self.status(detail if self.full else "")
-            if done == total or re.search(r"(?i)\b(?:ninja|cmake --build|performing (?:configure|build) step)\b",
-                                          activity):
+            if done == total or nested_build(activity):
                 self.end_invocation()
+        elif self.invocation and nested_build(line):
+            self.end_invocation()
         elif self.full:
             for prefix, label in (("-- Configuring ", "Configure"), ("checking ", "Configure"),
                                   ("Compiling ", "Compile"), ("Building C", "Compile"), ("Linking ", "Link")):
