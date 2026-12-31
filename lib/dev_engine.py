@@ -5,7 +5,6 @@ import datetime
 import hashlib
 import json
 import os
-import re
 import secrets
 import selectors
 import shutil
@@ -15,7 +14,9 @@ import sys
 import time
 from pathlib import Path
 
+from audit import interpreter_warnings
 from build_diagnostics import FD_KEY, diagnostic_result, exclusive_file, file_info, json_payload, redact, regular_file, save_file
+from dev_progress import Sink
 from dev_records import Command, inode, installation_detail, receipt_problem, record, revision, safe
 from dev_runs import new_run, signature
 from local_report import digest
@@ -114,45 +115,6 @@ def publish_reports(fd, files, validate, checkpoint, command, *, retain=False):
             raise
 
 
-class ProgressMirror:
-    """Recognize complete progress records. Never copy arbitrary child text."""
-
-    def __init__(self):
-        self.partial = b""
-        self.omitted = False
-
-    @staticmethod
-    def describe_line(line):
-        if not line or not line.isascii():
-            return None
-        # Only bounded counters and fixed labels may leave the private log.
-        if re.fullmatch(rb"Plan: [0-9]{1,4} identities \| [0-9]{1,4} required \| [0-9]{1,4} reusable \| [0-9]{1,4} new", line):
-            return line.decode("ascii")
-        if re.fullmatch(rb"reuse [a-z][a-z0-9-]* [^ ]+ [a-f0-9]{64}", line):
-            return "Reusing an existing build"
-        if re.fullmatch(rb"build [a-z][a-z0-9-]*:[a-f0-9]{64} stage [a-z0-9-]+", line):
-            return "Starting build stage"
-        progress = re.fullmatch(rb"\[([0-9]{1,7})/([0-9]{1,7})\] [ -~]+", line)
-        if progress and 0 < int(progress[1]) <= int(progress[2]):
-            return f"Build step {int(progress[1])}/{int(progress[2])}"
-        return None
-
-    def feed(self, data, *, final=False):
-        # Reads are capped by CHUNK_SIZE. Discard oversized lines through the delimiter.
-        parts = data.split(b"\n")
-        for index, part in enumerate(parts):
-            if self.partial is not None:
-                self.partial = self.partial + part if len(self.partial) + len(part) <= 4096 else None
-            if index == len(parts) - 1 and not final:
-                break
-            if self.partial != b"":
-                detail = self.describe_line(self.partial)
-                if detail or not self.omitted:
-                    yield detail or "[private output omitted]"
-                self.omitted = detail is None
-            self.partial = b""
-
-
 class Interruption:
     def __init__(self):
         self.signal = None
@@ -179,10 +141,14 @@ class Interruption:
         self.mirroring = True
         try:
             self.check()
-            if self.full:
-                for detail in mirror.feed(data, final=final):
-                    self.check()
-                    report_warning("  " + safe(detail) + "\n")
+            try:
+                if data is None:
+                    mirror.tick()
+                else:
+                    mirror.feed(data, final=final)
+            except (OSError, OverflowError, TypeError, ValueError, KeyError):
+                self.command.display_progress.sink.disable()
+            self.check()
         finally:
             self.mirroring = False
 
@@ -268,6 +234,7 @@ def install_child(command, env, cwd, log, stop, check_paths, result, started, di
             if active is None and authorize:
                 authorize()
 
+        progress = stop.command.display_progress.child(result["package"], stop.ordinal)
         stop.command.install_entered = True
         validate()
         stop.check()
@@ -279,8 +246,6 @@ def install_child(command, env, cwd, log, stop, check_paths, result, started, di
         normal_exit = None
         interrupted = False
         with child.stdout as output:
-            progress = ProgressMirror()
-
             def mirror(data):
                 log.write(data)
                 log.flush()
@@ -311,6 +276,7 @@ def install_child(command, env, cwd, log, stop, check_paths, result, started, di
                         pump(selector, mirror, 0.2)
                     else:
                         time.sleep(0.2)
+                    stop.console(progress, None)
                 stop.console(progress, b"", final=True)
             except ATTEMPT_ERRORS as failure:
                 # Poll before asking the child to stop. Its subsequent status is not an install outcome.
@@ -332,6 +298,7 @@ def install_child(command, env, cwd, log, stop, check_paths, result, started, di
                     result.update(status="INTERRUPTED", completion="user_interruption")
                 else:
                     result["completion"] = "unresolved"
+                stop.command.display_progress.end_child()
 
 
 class TestStorePaths:
@@ -705,6 +672,11 @@ def discard_failed_output(stream):
 
 
 def report_warning(message):
+    # Includes parser errors, checkout warnings and late cleanup diagnostics.
+    if sys.argv[1:3] in (["dev", "build"], ["dev", "verify"]):
+        with contextlib.closing(Sink()) as sink:
+            sink.write(message)
+        return
     stream = sys.stderr
     if stream is None:
         return
@@ -843,11 +815,12 @@ def run_engine(root, home, host, args, overrides, recipes, plan, excluded, host_
             run, run_fd, logs_fd, validate = pair.logs, pair.fd, pair.logs_fd, pair.validate
             environment = pair.environment
             pair.diagnostics_fd = None
-            command_state = Command(pair, args, stop, compare, started, discard_failed_output, report_warning)
+            display_plan = {**plan, **(request.auxiliary if request else {})}
+            command_state = Command(pair, args, stop, compare, started, discard_failed_output, display_plan)
             stop.command = command_state
             stop.progress = command_state.progress
-            stop.full = getattr(args, "progress", None) == "full"
             with command_state:
+                stack.enter_context(interpreter_warnings(forward=command_state.interpreter_warning))
                 if candidate:
                     command_state.publication_authority = publication_authority
                     command_state.boundary = boundary

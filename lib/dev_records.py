@@ -14,6 +14,7 @@ import sys
 import time
 
 from build_diagnostics import redact, child_directory, exclusive_file, file_info, regular_file, save_file
+from dev_progress import Progress, columns
 from dev_process import ERROR, FRAME, OUTPUT
 from dev_smoke import MODE, execute, expectation, fingerprint, probe_detail, rejection, validate_smoke
 from local_report import UNBOUND, check_digest, digest, read_json, report_local
@@ -731,20 +732,13 @@ def policy_expiry(epoch):
         return f"{epoch} UTC epoch"
 
 
-def columns(stream):
-    try:
-        return max(1, os.get_terminal_size(stream.fileno()).columns - 1)
-    except (OSError, ValueError, AttributeError):
-        return 79
-
-
 class Command:
     """Latch the outcome only at the successful no-replace rename."""
 
-    def __init__(self, pair, args, stop, compare, started, discard, warning):
+    def __init__(self, pair, args, stop, compare, started, discard, plan):
         self.pair, self.args, self.stop = pair, args, stop
         self.compare, self.started, self.validate = compare, started, pair.validate
-        self.discard, self.warning = discard, warning
+        self.discard = discard
         self.fd = pair.fd
         self.verify = args.action == "verify"
         self.integrated = pair.marker["schema"] == 2
@@ -766,8 +760,9 @@ class Command:
         self.code = 1
         self.reason = None
         self.removed = False
-        self.last_stage = None
-        self.terminal = all(s and s.isatty() for s in (sys.stdout, sys.stderr))
+        self.display_progress = Progress(started, getattr(args, "progress", None), plan)
+        self.warning = self.display_progress.warning
+        self.observations = {}
 
     def __enter__(self):
         return self
@@ -777,18 +772,12 @@ class Command:
         self.created[path] = inode(os.fstat(stream.fileno()))
 
     def progress(self, text, number=None, total=None):
-        stage_name = text.split()[0]
-        if number is None and stage_name != "Policy":
-            if not self.stop.full:
-                return
-        prefix = f"{number}/{total} " if number else ""
-        line = safe(f"{prefix}{time.monotonic()-self.started:.0f}s {text}")
-        if self.terminal and not self.stop.full:
-            width = columns(sys.stderr)
-            self.warning("\r" + line[:width].ljust(width))
-        elif self.stop.full or stage_name != self.last_stage:
-            self.warning(line + "\n")
-        self.last_stage = stage_name
+        self.display_progress.parent(safe(text), number, total)
+
+    def interpreter_warning(self, build, script, interpreter):
+        # Count observations by helper without echoing private receipt fields.
+        key = tuple(build), script, interpreter
+        self.observations[key] = self.observations.get(key, 0) + 1
 
     def warn(self, message):
         self.notes.append("Warning: " + message)
@@ -1084,17 +1073,20 @@ class Command:
     def display(self):
         output = sys.stdout
         try:
-            if self.terminal and not self.stop.full:
-                self.warning("\r" + " " * columns(sys.stderr) + "\r")
+            for (build, _, _), count in self.observations.items():
+                package = build[0] if build[0] in self.display_progress.plan else "a helper"
+                self.warning(f"Warning: optional interpreter unavailable for {package}\n")
+                if count > 1:
+                    self.warning(f"  {count - 1} additional observations\n")
             if self.publication_failure:
                 self.warning(publication_detail(self.publication_failure) + "\n")
+            self.display_progress.finish()
             if output is None:
                 raise OSError("standard output unavailable")
             identifier = self.pair.logs.name
-            interactive = output.isatty()
-            lines = ["Run " + identifier] if interactive else []
-            if not interactive:
-                print("RUN_ID=" + identifier, file=output, flush=True)
+            interactive = self.display_progress.stdout_tty
+            print(("Run " if interactive else "RUN_ID=") + identifier, file=output, flush=True)
+            lines = []
             lines.append(f"dev {self.args.action}  {stage(self.code, True)['status']}  {time.monotonic()-self.started:.1f}s")
             report = self.report or {}
             if self.code:
@@ -1140,20 +1132,23 @@ class Command:
             if self.integrated and not self.code:
                 lines.append("Post-clean check  PENDING")
             if visible(self.pair.logs, self.fd):
-                lines.append("Logs ~/kervlo-test-logs/" + ("<Run>" if interactive and not self.code else identifier))
+                lines.append("Logs ~/kervlo-test-logs/<Run>")
             if self.removed:
                 lines.append("Environment REMOVED")
             elif visible(self.pair.environment, self.pair.env_fd):
-                lines.append("Environment ~/kervlo-test-runs/" + ("<Run>" if interactive and not self.code else identifier))
+                lines.append("Environment ~/kervlo-test-runs/<Run>")
             if interactive:
                 width = columns(output)
                 # Let critical facts wrap intact. Shorten only secondary metadata.
                 lines = [line[:width] if line.startswith("Policy ") and "expires " in line else line
                          for line in lines]
+            self.display_progress.finish()
             print("\n".join(lines), file=output, flush=True)
         except (Exception, KeyboardInterrupt):
             self.discard(output)
             self.warning("Summary unavailable. Inspect retained evidence.\n")
+        finally:
+            self.display_progress.sink.close()
 
     def __exit__(self, kind, error, traceback):
         try:

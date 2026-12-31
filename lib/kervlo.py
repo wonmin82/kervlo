@@ -1764,6 +1764,13 @@ class CommandParser(argparse.ArgumentParser):
         self.exit(2)
 
 
+def progress_mode(value):
+    # argparse's choices diagnostic would quote an arbitrary argument.
+    if value not in ("compact", "full", "raw"):
+        raise argparse.ArgumentTypeError("expected compact, full or raw")
+    return value
+
+
 def arguments():
     parser = CommandParser(
         prog="kervlo",
@@ -1871,10 +1878,11 @@ def arguments():
 
     class ExecutionOption(argparse.Action):
         def __call__(self, parser, namespace, values, option_string=None):
+            if self.dest == "progress" and namespace.progress not in (None, values):
+                parser.error("conflicting --progress values")
             supplied.append(self.dest)
             setattr(namespace, self.dest, True if self.nargs == 0 else values)
 
-    verify.add_argument("--progress", choices=["full"], action=ExecutionOption)
     mode = verify.add_mutually_exclusive_group()
     mode.add_argument("--with-smoke", action="count", default=0,
                       help="require built-in Linux smoke before installation and retain both roots")
@@ -1890,6 +1898,16 @@ def arguments():
         execution.add_argument("--link-jobs", metavar="N", type=job_count, action=ExecutionOption)
         execution.add_argument("--diagnostics", action=ExecutionOption, nargs=0, default=False,
                                help="add advisory binary path scans")
+        execution.add_argument("--progress", metavar="{compact,full,raw}", type=progress_mode, action=ExecutionOption,
+                               help="choose compact status, full filtered history or raw live install output on stderr "
+                                    "(default: raw when stdout and stderr are both TTYs, compact otherwise)")
+        execution.epilog = (
+            "Raw output can expose credentials, paths and command arguments, including on recorded terminals, "
+            "shared tmux or SSH sessions, CI with a PTY and redirected stderr. Keep raw captures private. "
+            "Use --progress=compact or --progress=full when sharing. Warnings and diagnostics use stderr. "
+            "Read the final summary separately on stdout. After allocation it includes one Run line on a "
+            "terminal or one RUN_ID= line otherwise."
+        )
     runs = actions.add_parser("runs", allow_abbrev=False, help="inspect or remove a retained run")
     operations = runs.add_subparsers(dest="operation")
     for operation in ("list", "show", "logs", "clean", "purge"):
@@ -1899,6 +1917,9 @@ def arguments():
         if operation in ("clean", "purge"):
             sub.add_argument("--dry-run", action="store_true")
             sub.add_argument("-y", "--yes", action="store_true")
+    # Help exits during parsing, even if other, unsupported arguments are present.
+    if sys.argv[1:3] == ["dev", "smoke"] and sys.argv[3:] not in ([], ["-h"], ["--help"]):
+        smoke.error("dev smoke accepts only -h or --help")
     args = parser.parse_args()
     if args.command == "dev":
         if not args.action or (args.action == "runs" and not args.operation):
