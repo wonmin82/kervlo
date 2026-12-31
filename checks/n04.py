@@ -335,6 +335,8 @@ for rows, role in ((report.get("results", []), "install"),
             target += "/" + row["id"]
             if target in confirmed:
                 continue
+            if target in uncertain:
+                continue
             path = "tests/" + target + ".log"
         elif role == "auxiliary":
             path = "auxiliary-" + package + "/" + path
@@ -392,16 +394,16 @@ print("PR #30: PR-R01 through PR-R14 positive and negative AST controls")
 # Independent re-review probes A, B and C. Keep these distinct from the
 # membership, lock and type checks above.
 review(17, "dev_records", "failure_lines", """
-confirmed = None
-resolved = None
+confirmed, resolved = None, None
+uncertain = set()
 stopped = set()
 if (trusted or bound) and report:
     try:
-        confirmed = saved_exclusions(run, report)
+        confirmed, uncertain = saved_exclusions(run, report)
         ...
     except (AttributeError, KeyError, IndexError, TypeError, ValueError, OverflowError, OSError):
         ...
-findings = list(failures(report, confirmed or set(), stopped)) if report else []
+findings = list(failures(report, confirmed or set(), uncertain, stopped)) if report else []
 ...
 for detail, path in findings[:3]:
     yield detail
@@ -508,13 +510,17 @@ if excluded:
     if plan["schema"] == 2:
         require(plan["denials"].keys() == excluded, "inconsistent initial exclusions")
 ...
-labels = confirmed_labels(run, rows, excluded, saved)
-...
-if plan["schema"] == 2:
-    require(integer(tests["confirmed_exclusions"], len(labels))
-            and ("confirmed_labels" not in tests or tests["confirmed_labels"] == sorted(labels)),
-            "unverified exclusion summary")
-return labels
+if plan["schema"] == 1:
+    return legacy_exclusions(run, rows, excluded, saved, installs)
+contracts = {label: saved_contract(*saved[label]) for label in excluded}
+labels = confirmed_labels(run, rows, excluded, contracts)
+for label, row in zip(saved, rows, strict=True):
+    if label in labels:
+        check_saved_installation(row, installs[row["package"]])
+require(integer(tests["confirmed_exclusions"], len(labels))
+        and ("confirmed_labels" not in tests or tests["confirmed_labels"] == sorted(labels)),
+        "unverified exclusion summary")
+return labels, set()
 """, 'exclusions(plan["policy"]) if full else set()', 'exclusions(plan["policy"])')
 review(18, "test_verdicts", "verify_identity", """
 ...
@@ -634,12 +640,14 @@ def descend(fd, prefix, only=None):
 """, 'env_pair.anchors.pop(env_pair.environment / "home", None)', "pass")
 review(22, "dev_records", "failure_lines", """
 ...
-if resolved is None:
+if resolved is None or uncertain:
     yield "Affected unknown (incomplete or inconsistent saved evidence)"
 elif not resolved:
     yield "Affected unknown (unresolved results)"
 else:
     yield f"Affected {len(findings)}"
+if uncertain:
+    yield "Some initial denials could not be verified"
 for detail, path in findings[:3]:
     yield detail
 ...
@@ -835,18 +843,18 @@ self.logs[name] = fd, stamp
 return writer
 """, 'hashlib.file_digest(stream, "sha256").digest() == log.digest.digest()', "True")
 review(28, "dev_records", "failure_lines", """
-confirmed = None
-resolved = None
+confirmed, resolved = None, None
+uncertain = set()
 stopped = set()
 if (trusted or bound) and report:
     try:
-        confirmed = saved_exclusions(run, report)
+        confirmed, uncertain = saved_exclusions(run, report)
         stopped = stopped_children(run, report)
         if trusted:
             resolved = history_resolved(run, report) and not stopped
     except (AttributeError, KeyError, IndexError, TypeError, ValueError, OverflowError, OSError):
         ...
-findings = list(failures(report, confirmed or set(), stopped)) if report else []
+findings = list(failures(report, confirmed or set(), uncertain, stopped)) if report else []
 ...
 """, "resolved = history_resolved(run, report) and not stopped", "resolved = True")
 review(28, "test_verdicts", "history_case_status", """
@@ -997,6 +1005,8 @@ if "tests" not in run:
 plan, tests = run["tests"], report["tests"]
 require(type(tests["cases"]) is list and type(plan["cases"]) is list
         and len({tuple(entry[:2]) for entry in plan["cases"]}) == len(plan["cases"]), "invalid case history")
+if plan["level"] == "acceptance" and plan["schema"] == 1:
+    check_legacy_attempts(run, tests["cases"])
 counts = {}
 for row, entry, level in zip(tests["cases"], plan["cases"], plan["levels"], strict=True):
     require(level in ("functional", plan["level"]), "unexpected saved test level")
@@ -1018,14 +1028,86 @@ require(isinstance(actual, dict) and actual.keys() == expected.keys(), location 
 for key, count in expected.items():
     require(integer(actual[key], count), f"{location}.{key}: inconsistent count")
 """), "PR-R32 compare every raw count with strict integer types")
+check(len(calls_to(modules["test_verdicts"], "check_legacy_attempts")) == 1,
+      "PR-R33 check all legacy attempts only in history_resolved")
+# M and N. Keep individually proven v1 denials through a later validation
+# error, without extending that trust to an ambiguous attempt.
+review(33, "dev_records", "failure_lines", """
+...
+if (trusted or bound) and report:
+    try:
+        confirmed, uncertain = saved_exclusions(run, report)
+        stopped = stopped_children(run, report)
+        if trusted:
+            resolved = history_resolved(run, report) and not stopped
+    except (AttributeError, KeyError, IndexError, TypeError, ValueError, OverflowError, OSError):
+        resolved = None
+findings = list(failures(report, confirmed or set(), uncertain, stopped)) if report else []
+...
+""", "resolved = None", "confirmed, resolved = set(), None")
+review(33, "test_verdicts", "legacy_exclusions", """
+explicit = any("attempted" in row for row in rows)
+versions = {item["package"]: item.get("version") for item in run["planned_builds"]}
+confirmed, uncertain = set(), set()
+for label, row in zip(saved, rows, strict=True):
+    if label not in excluded or "status" not in row or row["status"] != "NOT_RUN":
+        continue
+    reason = row.get("reason")
+    if row.get("runner_error") or (isinstance(reason, str) and reason and reason != "missing or changed authorization: case"):
+        continue
+    try:
+        require(not explicit or row.get("attempted") is False, "unproven legacy attempt")
+        check_exclusion(run, label, row, {label: saved_contract(*saved[label])})
+        item = installs[row["package"]]
+        require(matches(VERSION, item["version"]) and item["version"] == versions[row["package"]]
+                and matches(ID, item["build"][2])
+                and isinstance(item["prefix"], str) and item["prefix"], "invalid legacy installation")
+        check_saved_installation(row, item)
+    except (KeyError, IndexError, TypeError, ValueError):
+        uncertain.add(label)
+    else:
+        confirmed.add(label)
+return confirmed, uncertain
+""", 'row.get("attempted") is False', "True")
 check(suite(normalized(function("test_verdicts", "saved_exclusions")), """
+level = history_level(run, report)
+builds = [*run["planned_builds"], *run["policy_exclusions"]]
+installs = {row["package"]: row for row in report["results"]}
+require(len(installs) == len(report["results"]) and list(installs) == [item["package"] for item in builds],
+        "inconsistent installation history")
+if level != "acceptance":
+    return set(), set()
+verify_identity(run, report)
 ...
+saved = {}
+for entry, level in zip(plan["cases"], plan["levels"], strict=True):
+    package, key, _, _, _ = entry
+    label = package + "/" + key
+    require(package in targets and label not in saved, "duplicate or unexpected selection")
+    saved[label] = entry, level
+rows = tests["cases"]
+require(excluded <= saved.keys() and {label.split("/")[0] for label in saved} == set(targets)
+        and [(row["package"], row["id"]) for row in rows] ==
+        [tuple(entry[:2]) for entry, level in saved.values()], "ambiguous case history")
 if plan["schema"] == 1:
-    check_legacy_attempts(run, rows)
-labels = confirmed_labels(run, rows, excluded, saved)
+    return legacy_exclusions(run, rows, excluded, saved, installs)
 ...
-return labels
-"""), "PR-R31 scope legacy attempts to acceptance before confirming exclusions")
+"""), "PR-R33 bind the original plan and ordered cases before candidate checks")
+check(suite(normalized(function("test_verdicts", "saved_contract")), """
+_, _, probe, fixture, grants = entry
+scopes = [grant[0] for grant in grants]
+require(isinstance(fixture, str) and fixture and isinstance(probe, str) and probe
+        and level == "acceptance" and "case" in scopes and len(set(scopes)) == len(scopes)
+        and identity_hash(grants) == identity_hash([[scope, "", False, 0] for scope in scopes]),
+        "unproven initial exclusion")
+return fixture, level, scopes
+"""), "PR-R33 bind denial scopes to saved grants")
+check(suite(normalized(function("test_verdicts", "check_saved_installation")), """
+name, version, build_id = item["build"]
+require(item["status"] == "PASS" and name == row["package"] and version == item["version"]
+        and row["installation"] == dict(build_id=build_id, version=version, prefix=item["prefix"]),
+        "wrong exclusion installation")
+"""), "PR-R33 require the matching installation for each candidate")
 
 check(suite(normalized(function("dev_records", "finish")), """
 ...
@@ -1172,7 +1254,7 @@ return {"schema": 2 if plan.level == "acceptance" else 1, "level": plan.level, "
         "tools": self.tools, "runner_error": self.error, "runner_errors": list(self.errors),
         "passed": passed, "planned": len(cases), "success": not self.error and passed == len(cases) > 0}
 """), "PR-R31/R32 journal placeholder and per-level raw totals")
-print("PR #30: PR-R30 through PR-R32, including probes J through L")
+print("PR #30: PR-R30 through PR-R33, including probes J through N")
 
 
 def sequence(module, name, *tokens):
@@ -1206,11 +1288,10 @@ check(suite(normalized(function("test_verdicts", "saved_exclusions")), """
 level = history_level(run, report)
 ...
 if level != "acceptance":
-    return set()
-...
+    return set(), set()
 verify_identity(run, report)
 ...
-return labels
+return labels, set()
 """), "PR-R22 history level before classification")
 check(suite(normalized(function("test_verdicts", "verify_identity")), """
 ...
@@ -4358,7 +4439,7 @@ sequence("dev_runs", "check_scope", "files.update(installation_logs(", "complete
 sequence("dev_runs", "apply", "plan_binding(plan)", "persist(", "check_early_tail(", "remove_tree(")
 sequence("dev_records", "display", "failure_lines(self.fd, run, report,", "trusted=self.stop.published")
 sequence("dev_runs", "show", "failure_lines(fd, run, summary,", "trusted=state in")
-sequence("dev_records", "failure_lines", "failures(report, confirmed or set(), stopped)", "findings[:3]",
+sequence("dev_records", "failure_lines", "failures(report, confirmed or set(), uncertain, stopped)", "findings[:3]",
          "'verify.log'", "phase == 'reader'", "findings[0][1]", "log_status(fd, name, guide)")
 sequence("dev_runs", "show", "recover(pair, plan, acquire=False)", "remainder(", "validate_result(",
          "compatibility(", "failure_lines(", "required_logs(", "log_status(fd, name, guide)")
