@@ -191,6 +191,22 @@ def exact(stream, data):
     return stream["length"] == len(data) and stream["sha256"] == sha(data)
 
 
+def minimum_plan_bytes(facts, arch):
+    """Smallest compact JSON consistent with the typed planning observations."""
+    # Additional unique names can each be a single ASCII letter. A failed
+    # comparison needs only one byte for its value and may short-circuit stages.
+    names = ["cmake", "ninja", "zlib", "zstd", *"abcdefghijklmnopqrstu"[:facts["count"] - 5], "llvm"]
+    packages = [dict(name=name) for name in names]
+    llvm = packages[-1]
+    llvm.update(options=dict(extra_target=facts["extra_target"]), profile=0)
+    if facts["bootstrap"]:
+        llvm.update(profile="llvm-bootstrap", stages=STAGES)
+    plan = dict(schema=1 if facts["schema"] else 0, kind="static" if facts["static"] else 0,
+                platform=dict(os="linux", arch=arch) if facts["platform"] else 0,
+                roots=["llvm"] if facts["roots"] else 0, order=names, packages=packages)
+    return len(json.dumps(plan, separators=(",", ":")).encode("ascii"))
+
+
 def matches(index, facts, extra, proc, arch, version):
     if proc["status"] in ("NOT_RUN", "UNOBSERVED"):
         require(facts is None, "observations without a probe")
@@ -211,9 +227,9 @@ def matches(index, facts, extra, proc, arch, version):
             return False
         flags = {"schema", "static", "roots", "platform", "order", "bootstrap"}
         require(set(facts) == flags | {"count", "extra_target"} and all(type(facts[k]) is bool for k in flags)
-                and facts["order"] and proc["stdout"]["length"] >= 100
-                and number(facts["count"], 26) and facts["count"] >= 5 and facts["extra_target"] in TARGETS,
-                "invalid plan observation")
+                and facts["order"] and number(facts["count"], 26) and facts["count"] >= 5
+                and facts["extra_target"] in TARGETS, "invalid plan observation")
+        require(proc["stdout"]["length"] >= minimum_plan_bytes(facts, arch), "impossible plan length")
         return all(facts[k] for k in flags) and facts["extra_target"] == extra
     require(set(facts) == {"diagnostic"} and type(facts["diagnostic"]) is bool, "invalid diagnostic")
     expected = (diagnostic(index, arch, PROBES[index - 1][1]) + "\n").encode()
@@ -310,7 +326,9 @@ def validate_calls(calls, extra, arch, version):
 
 def checker():
     request, arch, extra, head, tree, end, descriptor = sys.argv[1:]
-    deadline = float(end)
+    # Leave two five-second recovery windows plus ten seconds for the
+    # single frame, EOF, copy verification, cleanup and parent recheck.
+    deadline = float(end) - 20
     fd = int(descriptor)
     os.set_inheritable(fd, False)
     root = Path(__file__).resolve().parent.parent

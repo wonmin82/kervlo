@@ -2110,6 +2110,49 @@ def scan(path):
 ...
 """, "unexpected_path(name)", "name")
 
+review(38, "dev_smoke", "matches", """
+...
+if index == 2:
+    ...
+    require(proc["stdout"]["length"] >= minimum_plan_bytes(facts, arch), "impossible plan length")
+    return all(facts[k] for k in flags) and facts["extra_target"] == extra
+...
+""", "minimum_plan_bytes(facts, arch)", "100")
+review(38, "dev_smoke", "minimum_plan_bytes", """
+names = ["cmake", "ninja", "zlib", "zstd", *"abcdefghijklmnopqrstu"[:facts["count"] - 5], "llvm"]
+packages = [dict(name=name) for name in names]
+llvm = packages[-1]
+llvm.update(options=dict(extra_target=facts["extra_target"]), profile=0)
+if facts["bootstrap"]:
+    llvm.update(profile="llvm-bootstrap", stages=STAGES)
+plan = dict(schema=1 if facts["schema"] else 0, kind="static" if facts["static"] else 0,
+            platform=dict(os="linux", arch=arch) if facts["platform"] else 0,
+            roots=["llvm"] if facts["roots"] else 0, order=names, packages=packages)
+return len(json.dumps(plan, separators=(",", ":")).encode("ascii"))
+""", "STAGES", "[]")
+review(55, "dev_smoke", "checker", """
+request, arch, extra, head, tree, end, descriptor = sys.argv[1:]
+deadline = float(end) - 20
+...
+with os.fdopen(fd, "wb") as stream:
+    require(stream.write(frame) == len(frame), "short frame")
+return code
+""", "float(end) - 20", "float(end)")
+review(55, "dev_process", "drain", """
+while True:
+    checkpoint()
+    left = deadline - time.monotonic()
+    if left <= 0:
+        self.reason = "TIMEOUT"
+        return
+    if child.poll() is not None:
+        ...
+        if not selector.get_map():
+            self.reason = None if time.monotonic() < deadline else "TIMEOUT"
+            return
+    ...
+""", "time.monotonic() < deadline", "True")
+
 # These are different from the PR-R controls and from external source copies.
 freeze_controls = []
 
@@ -2290,7 +2333,7 @@ while True:
             self.reason = "RESIDUAL"
             return
         if not selector.get_map():
-            self.reason = None
+            self.reason = None if time.monotonic() < deadline else "TIMEOUT"
             return
     ...
 """, "has_children()", "False")

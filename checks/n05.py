@@ -246,6 +246,12 @@ def review(raw, system, arch):
           f"catalog totals: {totals}")
     check(len(graph(catalog, catalog)) == len(catalog), "incomplete graph")
     check(graph(catalog, ["llvm"]) == ["openssl", "cmake", "ninja", "zlib", "zstd", "llvm"], "LLVM plan")
+    minimum, = (node for node in tree("dev_smoke").body if isinstance(node, ast.FunctionDef)
+                and node.name == "minimum_plan_bytes")
+    names, = (node.value for node in minimum.body if isinstance(node, ast.Assign)
+              and ast.unparse(node.targets[0]) == "names")
+    required = [item.value for item in names.elts if isinstance(item, ast.Constant)]
+    check(required == graph(catalog, ["llvm"])[-5:] and len(catalog) == 26, "smoke plan names")
     chain = graph(catalog, ["repo"])
     check(chain.index("libcurl") < chain.index("git") < chain.index("repo"), "Repo consumer order")
     auxiliary = [tool for d in catalog.values() for case in d["tests"] for tool in case.get("tools", [])]

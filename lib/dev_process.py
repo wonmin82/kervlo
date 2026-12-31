@@ -174,7 +174,7 @@ class Process:
                     self.reason = "RESIDUAL"
                     return
                 if not selector.get_map():
-                    self.reason = None
+                    self.reason = None if time.monotonic() < deadline else "TIMEOUT"
                     return
             for key, _ in selector.select(min(.05, left)):
                 stream = key.data
