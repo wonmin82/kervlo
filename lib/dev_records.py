@@ -594,6 +594,9 @@ def installation_detail(row, reason):
 # argument. Omit the whole detail instead of guessing where the value ends.
 CREDENTIAL_DETAIL = (r"(?i)(?:bearer|pass[-_ ]?(?:word|phrase|wd)|credential|secret|token|cookie"
                      r"|(?:api|access|private)[-_ ]?key|--(?:auth|header|user)|authorization(?:\s*[:=]|(?=[-_.\/]))"
+                     r"|(?:gl(?:pat|rt|ptt|cbt|oas|deploy)|gh[pousr]|github_pat|xox[a-z])[_-]"
+                     r"|(?<![a-z0-9])(?:sk|rk|pk|npm|pypi)[_-]"
+                     r"|(?:akia|asia)[a-z0-9]{16}|[a-z0-9]{20,}"
                      r"|(?<![a-z0-9])(?:basic|auth|passwd|pwd)(?![a-z0-9]))")
 
 

@@ -14,6 +14,7 @@ from planner import Catalog, resolve
 from source import engine_digests
 from store import NAME, optional_interpreters, Store, identity_hash, public, ref, require, token, unique_pairs
 from test_contracts import test_plan
+from test_verdicts import check_build_counts
 
 
 CHANNEL = "KERVLO_DEV_SOCKET"
@@ -215,13 +216,14 @@ class Child:
             self.channel.shutdown(socket.SHUT_WR)
 
 
-def failed_counts(stream, result):
+def failed_counts(stream, result, limit):
     message = stream.message()
     require(isinstance(message, dict) and set(message) == {"started", "completed", "integrity_failed", "cleanup_confirmed"}
             and type(message["cleanup_confirmed"]) is bool
             and type(message["integrity_failed"]) is bool
             and type(message["started"]) is int and type(message["completed"]) is int
             and 0 <= message["completed"] <= message["started"], "invalid failed installation counts")
+    check_build_counts(message["started"], message["completed"], limit)
     result.update(new_builds=message["started"], completed_builds=message["completed"],
                   integrity_failed=message["integrity_failed"], cleanup_confirmed=message["cleanup_confirmed"])
 

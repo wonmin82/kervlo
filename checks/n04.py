@@ -2545,12 +2545,16 @@ self.exit(2)
 credential_detail = ast.literal_eval(assignment("dev_records", "CREDENTIAL_DETAIL"))
 for detail in ("unrecognized arguments: --password demo123", "engine: Bearer demo123", "Basic DEMO",
                "--header demo", "passphrase demo", "API_KEY demo", "client-secret demo", "auth demo",
+               "tests/git/glpat-aaaaaaaaaaaaaaaaaaaa.log", "logs/glrt-a1-b2-c3.log",
+               "auxiliary-xoxb-demo/logs/xoxb-demo.log", "argument ghp_demo", "logs/sk-live-demo.log",
+               "tests/git/abcdefghijklmnopqrst.log", "logs/AKIA0000000000000000.log",
                "tests/git/token-demo123.log", "logs/authorization-demo.log", "auxiliary-bearer-demo/results.jsonl"):
     check(re.search(credential_detail, detail), "PR-R89 exposed credential argument")
 for detail in ("unrecognized arguments: --al", "unrecognized arguments: --fun", "unrecognized arguments: --ac",
                "--all cannot be combined with names", "argument --acceptance: not allowed with argument --functional",
                "standard plan or authorization mismatch", "installation failed", "tests/git/https.log",
-               "logs/llvm.log", "auxiliary-ninja/logs/ninja.log"):
+               "logs/llvm.log", "logs/glib-tools.log", "tests/git/task-status.log",
+               "auxiliary-ninja/logs/ninja.log"):
     check(not re.search(credential_detail, detail), "PR-R89 lost ordinary diagnostic")
 
 review(90, "dev_candidate", "catalog_bytes", """
@@ -3683,6 +3687,7 @@ else:
         build_provenance({key: value for key, value in row["installed_provenance"].items() if key != "build_id"})
     else:
         check_install_provenance(row["installed_provenance"])
+    check_rust_pair(run, row, row["installed_provenance"]["tools" if plan else "rust"])
 """, 'check_install_provenance(row["installed_provenance"])', "pass")
 review(115, "dev_runs", "inspect_history", """
 with contextlib.ExitStack() as stack:
@@ -3750,6 +3755,37 @@ for tool in tools:
     available[name] = reference
 ...
 """, 'check_available_tool(tool, auxiliary, reference)', '"primary"')
+
+# Serial execution stops on its first unfinished build. The saved
+# primary plan excludes helpers in independent auxiliary homes.
+review(94, "test_verdicts", "check_build_counts", """
+require(type(started) is int and type(completed) is int and 0 <= completed <= started <= limit
+        and started - completed <= 1, "impossible serial build counts")
+""", "started - completed <= 1", "completed <= started")
+review(94, "test_verdicts", "check_saved_counts", """
+if auxiliary:
+    recipes = row["inputs"]["recipes"]
+    require(type(recipes) is dict and row["package"] in recipes, "missing auxiliary catalog")
+    limit = len(recipes)
+else:
+    limit = len(run["planned_builds"])
+check_build_counts(row["new_builds"], row["completed_builds"], limit)
+""", 'len(run["planned_builds"])', 'row["new_builds"]')
+review(94, "test_verdicts", "check_child_receipt", """
+...
+if row.get("new_builds") is not None:
+    check_saved_counts(run, row, auxiliary)
+accepted = row.get("receipt_status") == "PASS" or implicit_receipt(run, row)
+...
+""", 'row.get("new_builds") is not None', 'row["status"] == "PASS"')
+review(103, "test_verdicts", "check_rust_pair", """
+pair = {"cargo", "rustc"}
+if not pair.intersection(tools):
+    require((row["package"], row["version"]) != ("git", "2.56.1"), "missing Git Rust tools")
+    return
+require(pair <= tools.keys(), "incomplete Rust tool pair")
+...
+""", "pair <= tools.keys()", "bool(pair.intersection(tools))")
 
 # These are different from the PR-R controls and from external source copies.
 freeze_controls = []
@@ -4358,7 +4394,10 @@ sequence("test_probes_transfer", "repo_init", "run_launcher(")
 sequence("test_runtime", "start", "subprocess.Popen(", "before_spawn()", "self.checkpoint(force=True)",
          "self.remaining()", "self.check_expiry()", "parent.send(")
 sequence("test_install", "child_channel", "yield child", "child.incomplete(progress)")
-sequence("dev_engine", "attempt", "new_builds=None", "receipt(", "failed_counts(")
+sequence("dev_engine", "attempt", "len(request.auxiliary)", "len(stop.command.initial['planned_builds'])",
+         "new_builds=None", "receipt(", "check_build_counts(", "failed_counts(")
+sequence("kervlo", "execute", "self.progress.new_builds += 1", "self.install(build,", "raise",
+         "self.progress.completed.append(build)")
 sequence("test_runner", "emit", "self.inspect_files()", "self.events.write(", "self.stamp = current")
 sequence("dev_engine", "run_engine", "journal.inspect_files()", "extended(", "validate_run()", "finalize_run(")
 sequence("test_install", "compare_inputs", "index.source_inputs(())", "engine_digests(root, candidate=candidate)",
@@ -5288,6 +5327,10 @@ for row in report["results"]:
         check_installation(run, row, name, helpers)
     else:
         require("tool_inputs_digest" not in row, "Unexpected legacy tool digest")
+        provenance = row["installed_provenance"]
+        build_provenance({key: value for key, value in provenance.items() if key != "build_id"})
+        check_rust_pair(run, row, provenance["tools"])
+    check_saved_counts(run, row, False)
     for key, value in (("version", versions[name]), ("completion", "normal_exit"), ("status", "PASS"),
                        ("receipt_status", "PASS")):
         require(row[key] == value, f"results.{name}.{key}: inconsistent installation")
@@ -5415,9 +5458,11 @@ require(isinstance(message, dict) and set(message) == {"started", "completed", "
         and type(message["cleanup_confirmed"]) is bool and type(message["integrity_failed"]) is bool
         and type(message["started"]) is int and type(message["completed"]) is int
         and 0 <= message["completed"] <= message["started"], "invalid failed installation counts")
+check_build_counts(message["started"], message["completed"], limit)
 result.update(new_builds=message["started"], completed_builds=message["completed"],
               integrity_failed=message["integrity_failed"], cleanup_confirmed=message["cleanup_confirmed"])
-""", [("type(message['cleanup_confirmed']) is bool", "True")])
+""", [("type(message['cleanup_confirmed']) is bool", "True"),
+      ('check_build_counts(message["started"], message["completed"], limit)', "pass")])
 contract("test_install", "confirm", """
 require(progress.cleanup_confirmed is True, "worker cleanup unconfirmed")
 self.compare()
@@ -5456,6 +5501,7 @@ try:
                 try:
                     with measured(audits, stop, receipt_phase):
                         fields, observed = receipt(parent, storage.home, result, package, request)
+                        check_build_counts(fields["new_builds"], fields["completed_builds"], limit)
                         require(receipt_phase != "auxiliary_receipt" or fields["new_builds"] > 0,
                                 "empty auxiliary installation")
                     result.update(fields, receipt_status="PASS")
@@ -5471,7 +5517,7 @@ try:
                     add_runner_error(result, error)
             elif result["status"] != "PASS":
                 try:
-                    failed_counts(parent, result)
+                    failed_counts(parent, result, limit)
                     if not result["cleanup_confirmed"]:
                         add_runner_error(result, "child worker cleanup unconfirmed")
                     ...
@@ -5490,6 +5536,7 @@ if result["diagnostics"]["status"] in ("failed", "unavailable", "partial"):
     stop.command.warn("Incomplete failure diagnostics for " + result["package"])
 return result.get("runner_error")
 """, [
+    ('check_build_counts(fields["new_builds"], fields["completed_builds"], limit)', "pass"),
     ("not result['cleanup_confirmed']", "False"),
     ("measured(audits, stop, receipt_phase)", "contextlib.nullcontext()"),
     ("result['receipt_status'] = 'INTERRUPTED'", "return"),
@@ -6243,7 +6290,7 @@ for module, method, change in ordering:
     reject(function(module, method), predicates[module, method], change, method)
 
 check(len(revision_controls) == 72 and len(controls) == 194 + len(revision_controls)
-      and len(follow_up) == 125 + revision_mutations, "missing regression controls")
+      and len(follow_up) == 127 + revision_mutations, "missing regression controls")
 print(f"N04: {len(keys)} registrations, 6 probes, 3 invalid registries, 1 wrong binding, "
       f"{len(controls)} guards ({guard_count} mutations), {len(follow_up)} PR follow-up mutations, "
       f"{len(ordering)} ordering and scope mutations, {len(predicates)} positive controls")
@@ -6946,6 +6993,7 @@ receipts = {row["package"]: row for row in report["results"]}
 for name in plan["auxiliary"]:
     row = tests["auxiliary_installs"][name]
     check_installation(run, row, name, helpers)
+    check_saved_counts(run, row, True)
     receipts[name] = row
     ...
 ...
@@ -7043,6 +7091,7 @@ provenance = row["installed_provenance"]
 build = row["build"]
 ...
 build_provenance({key: value for key, value in provenance.items() if key != "build_id"})
+check_rust_pair(run, row, provenance["tools"])
 python, entry = run["python"], run["entrypoint"]
 ...
 interpreter = provenance["tools"]["python"]
@@ -7054,6 +7103,7 @@ require(row["command"] == [python, "-E", "-s", "-S", "-B", entry, "install", nam
         and row["log"] == f"logs/{name}.log", "Inconsistent installation command or log")
 """, [
     ('build_provenance({key: value for key, value in provenance.items() if key != "build_id"})', "pass"),
+    ('check_rust_pair(run, row, provenance["tools"])', "pass"),
     ('install_flags(run["options"])', "[]"), ('f"logs/{name}.log"', '"logs/git.log"'),
     ('[python, "-E", "-s", "-S", "-B", entry, "install", name, *flags]', 'row["command"]'),
 ])

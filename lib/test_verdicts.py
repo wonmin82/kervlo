@@ -68,6 +68,27 @@ def install_flags(options):
     return flags
 
 
+def check_rust_pair(run, row, tools):
+    """Read recorded native Rust tools without resolving any host paths."""
+    pair = {"cargo", "rustc"}
+    if not pair.intersection(tools):
+        require((row["package"], row["version"]) != ("git", "2.56.1"), "missing Git Rust tools")
+        return
+    require(pair <= tools.keys(), "incomplete Rust tool pair")
+    versions = set()
+    for name in pair:
+        tool = tools[name]
+        path = Path(tool["path"])
+        version = re.match(rf"{name} ([0-9]+)\.([0-9]+)\.[0-9]+(?:[ +\-]|$)", tool["version"])
+        require(version and re.fullmatch(rf"{name}(?:[-.][0-9][0-9.]*)?", path.name)
+                and "shims" not in path.parts, "invalid Rust tool")
+        versions.add(version.groups())
+    arch = "aarch64" if run["host"]["arch"] == "arm64" else "x86_64"
+    platform = "apple-darwin" if run["host"]["os"] == "Darwin" else "unknown-linux-gnu"
+    require(len(versions) == 1 and tools["rustc"]["version"].endswith(f" ({arch}-{platform})"),
+            "inconsistent Rust toolchain")
+
+
 def check_installation(run, row, name, helpers):
     """Check recorded paths lexically, even when the original checkout is gone."""
     if name in helpers:
@@ -80,6 +101,7 @@ def check_installation(run, row, name, helpers):
             and matches(VERSION, row["version"]) and matches(ID, build[2])
             and isinstance(provenance, dict) and provenance["build_id"] == build[2], "Invalid build reference")
     build_provenance({key: value for key, value in provenance.items() if key != "build_id"})
+    check_rust_pair(run, row, provenance["tools"])
     python, entry = run["python"], run["entrypoint"]
     require(isinstance(python, str) and Path(python).is_absolute() and "\0" not in python
             and isinstance(entry, str) and Path(entry).anchor == "/" and str(Path(entry)) == entry
@@ -104,6 +126,22 @@ def check_tool_inputs(item, receipt):
     require(isinstance(patches, dict) and all(valid_input_path(path) and matches(ID, digest)
                                               for path, digest in patches.items()), "Invalid tool patches")
     require(receipt["tool_inputs_digest"] == identity_hash([sources, patches]), "Tool inputs differ from receipt")
+
+
+def check_build_counts(started, completed, limit):
+    """Each node runs at most once per child. A failed build stops the loop."""
+    require(type(started) is int and type(completed) is int and 0 <= completed <= started <= limit
+            and started - completed <= 1, "impossible serial build counts")
+
+
+def check_saved_counts(run, row, auxiliary):
+    if auxiliary:
+        recipes = row["inputs"]["recipes"]
+        require(type(recipes) is dict and row["package"] in recipes, "missing auxiliary catalog")
+        limit = len(recipes)
+    else:
+        limit = len(run["planned_builds"])
+    check_build_counts(row["new_builds"], row["completed_builds"], limit)
 
 
 def check_primary_progress(rows):
@@ -141,6 +179,10 @@ def installations(run, report, packages, helpers):
             check_installation(run, row, name, helpers)
         else:
             require("tool_inputs_digest" not in row, "Unexpected legacy tool digest")
+            provenance = row["installed_provenance"]
+            build_provenance({key: value for key, value in provenance.items() if key != "build_id"})
+            check_rust_pair(run, row, provenance["tools"])
+        check_saved_counts(run, row, False)
         for key, value in (("version", versions[name]), ("completion", "normal_exit"), ("status", "PASS"),
                            ("receipt_status", "PASS")):
             require(row[key] == value, f"results.{name}.{key}: inconsistent installation")
@@ -692,6 +734,8 @@ def check_child_receipt(run, row, *, auxiliary=False):
     """Check any claimed receipt independently of the eventual command verdict."""
     plan = run.get("tests", {})
     name, version = row["package"], row["version"]
+    if row.get("new_builds") is not None:
+        check_saved_counts(run, row, auxiliary)
     accepted = row.get("receipt_status") == "PASS" or implicit_receipt(run, row)
     if not accepted:
         require({"build", "prefix", "installed_provenance", "tool_inputs_digest"}.isdisjoint(row),
@@ -741,6 +785,7 @@ def check_child_receipt(run, row, *, auxiliary=False):
             build_provenance({key: value for key, value in row["installed_provenance"].items() if key != "build_id"})
         else:
             check_install_provenance(row["installed_provenance"])
+        check_rust_pair(run, row, row["installed_provenance"]["tools" if plan else "rust"])
 
 
 def check_command_outcome(report, installations_failed):
@@ -1428,6 +1473,7 @@ def verify_evidence(run, report, scope):
     for name in plan["auxiliary"]:
         row = tests["auxiliary_installs"][name]
         check_installation(run, row, name, helpers)
+        check_saved_counts(run, row, True)
         receipts[name] = row
         # The auxiliary store has its own HOME beneath the same run.
         build = row["build"]

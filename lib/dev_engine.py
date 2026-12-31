@@ -23,7 +23,7 @@ from test_verdicts import INSTALL_STATES as STATES, check_planning, registry_ide
 from host_tools import SYSTEM_PATH
 from source import AUDIT_METER, audit_checkpoint
 from test_install import CHANNEL, compare_inputs, delivery, failed_counts, read_installation, receipt, snapshot
-from test_verdicts import confirmed_labels, execution_digest, install_flags, verdicts, verify_evidence, verify_plan
+from test_verdicts import check_build_counts, confirmed_labels, execution_digest, install_flags, verdicts, verify_evidence, verify_plan
 from test_runner import Denied, describe, remember_failure, run_tests
 from store import (GENERATION, MARKER, cache_snapshot, directory, identity_hash, lookup, observed_entry,
                    opened_directory, require, same_directory, store_snapshot)
@@ -540,11 +540,14 @@ def attempt(command, env, cwd, run, run_fd, logs_fd, validate, storage, events, 
                         check()
                     except RUN_ERRORS as error:
                         add_runner_error(result, error)
+                limit = (len(request.auxiliary) if receipt_phase == "auxiliary_receipt"
+                         else len(stop.command.initial["planned_builds"]))
                 result.update(new_builds=None, completed_builds=None)
                 if result["status"] == "PASS" and not result.get("runner_error"):
                     try:
                         with measured(audits, stop, receipt_phase):
                             fields, observed = receipt(parent, storage.home, result, package, request)
+                            check_build_counts(fields["new_builds"], fields["completed_builds"], limit)
                             require(receipt_phase != "auxiliary_receipt" or fields["new_builds"] > 0,
                                     "empty auxiliary installation")
                         result.update(fields, receipt_status="PASS")
@@ -562,7 +565,7 @@ def attempt(command, env, cwd, run, run_fd, logs_fd, validate, storage, events, 
                         add_runner_error(result, error)
                 elif result["status"] != "PASS":
                     try:
-                        failed_counts(parent, result)
+                        failed_counts(parent, result, limit)
                         if not result["cleanup_confirmed"]:
                             add_runner_error(result, "child worker cleanup unconfirmed")
                         if result["integrity_failed"]:
