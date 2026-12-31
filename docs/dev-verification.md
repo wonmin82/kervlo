@@ -519,6 +519,17 @@ The review covered `57d17c9aa1afdf506ee84d0d33b97b686603de47` (tree `579be1d35ad
 
 </details>
 
+<details>
+<summary>PR #30 focused review 34 · PR-R127 follow-up</summary>
+
+The review covered `da88354360640e3248d57dc719f78a3fd3c134a7` (tree `ddaec689b61449afab8793413ef84ff304a8fa50`). Retain the round 33 cases.
+
+| Finding | #32 decisions / #29 groups | Code | Required observation | Runtime |
+| --- | --- | --- | --- | --- |
+| PR-R127 | D03, D04, D09, D11 / 04, 21 | ProgressMirror.describe_line and activity | Between valid LLVM Ninja counters, insert `build warning: second stage uses fallback` and `[note] new build requested`. Require a fixed warning and an uninterrupted count on the same target and stage. Check `[2/5] new build metadata` as Ninja activity without exposing its suffix. A complete installer header takes precedence over Ninja. A conflicting complete header or stage marker must suppress further counts until the next known invocation. | NOT RUN |
+
+</details>
+
 ## Independent source comparisons
 
 The internal N04 controls compare the real owner and a changed AST in memory. For the independent series, use Python 3.11 with `-I -S -B` on separate source copies outside the checkout. Keep the checker identical. Parse each changed file with the CI grammar, require exactly the intended AST substitution and a distinct resulting AST, and require N04 exit 1 with the expected finding, module and function. Unchanged controls must return 0 before and after. Exclude syntax errors, duplicates, tool failures and unrelated diagnostics. No product imports or fixtures are involved.

@@ -2196,10 +2196,10 @@ if line.startswith("Plan:"):
                 self.display.line(f"Plan: {identities} identities | {required} required | "
                                   f"{reused} reusable | {new} new", self.ordinal)
     return
-if line.startswith("[") and "] new build " in line:
-    header = re.fullmatch(r"\[([1-9][0-9]{0,3})/([1-9][0-9]{0,3})\] new build "
-                          r"([a-z][a-z0-9-]*):([a-f0-9]{64}) \(([^ ]+)\)", line)
-    if (header and header[3] in self.targets and header[5] == self.targets[header[3]]["version"]
+header = re.fullmatch(r"\[([1-9][0-9]{0,3})/([1-9][0-9]{0,3})\] new build "
+                      r"([a-z][a-z0-9-]*):([a-f0-9]{64}) \(([^ ]+)\)", line)
+if header is not None:
+    if (header[3] in self.targets and header[5] == self.targets[header[3]]["version"]
             and self.index + 1 == int(header[1]) <= int(header[2]) == self.total):
         self.reset()
         self.index += 1
@@ -2209,9 +2209,9 @@ if line.startswith("[") and "] new build " in line:
     else:
         self.end_invocation()
     return
-if line.startswith("build ") and " stage " in line:
-    marker = re.fullmatch(r"build ([a-z][a-z0-9-]*):([a-f0-9]{64}) stage ([a-z0-9-]+)", line)
-    if not marker or (marker[1], marker[2]) != (self.target, self.identity):
+marker = re.fullmatch(r"build ([a-z][a-z0-9-]*):([a-f0-9]{64}) stage ([a-z0-9-]+)", line)
+if marker is not None:
+    if (marker[1], marker[2]) != (self.target, self.identity):
         self.end_invocation()
         return
     build = self.targets[self.target]["config"]["build"]
@@ -2231,10 +2231,12 @@ if line.startswith("build ") and " stage " in line:
 if self.stage:
     self.activity(line)
 """, 'self.activity(line)', 'self.display.line(line)',
-       ('" stage " in line', 'True'), (r'self.display.warning(message + "\n")', 'pass'),
+       ('marker is not None', 'line.startswith("build ") and " stage " in line'),
+       ('header is not None', 'line.startswith("[") and "] new build " in line'),
+       (r'self.display.warning(message + "\n")', 'pass'),
        ('self.display.line(message, self.ordinal)', 'self.display.line(line, self.ordinal)'),
-       ('if not marker or (marker[1], marker[2]) != (self.target, self.identity): self.end_invocation(); return',
-        'if not marker or (marker[1], marker[2]) != (self.target, self.identity): self.reset(); return'),
+       ('if (marker[1], marker[2]) != (self.target, self.identity): self.end_invocation(); return',
+        'if (marker[1], marker[2]) != (self.target, self.identity): self.reset(); return'),
        ('"Reuse " + match[1]', 'line'), ('match[1] in self.targets', 'True'),
        ('header[3] in self.targets', 'True'), ('self.target, self.identity = header[3], header[4]',
                                              'self.target, self.identity = self.package, header[4]'),
@@ -9245,7 +9247,7 @@ if cmake or meson:
     return
 if line.startswith(("ninja:", "-- Install", "Installing ", "FAILED:", "-- Configuring ")):
     self.end_invocation()
-if line.startswith("[") and self.invocation:
+if self.invocation and re.match(r"\[[0-9]+/[0-9]+\]", line):
     match = re.fullmatch(r"\[([1-9][0-9]{0,6})/([1-9][0-9]{0,6})\] (.+)", line)
     if not match:
         self.end_invocation()
@@ -9274,7 +9276,8 @@ elif self.full:
     ('self.work', '".*/"'), ('re.escape(self.stage)', '"build"'),
     ('self.scratch in (None, notice[1])', 'True'), ('self.scratch = notice[1]', 'pass'),
     ('self.generator = None', 'pass'),
-    ('line.startswith("[") and self.invocation', 'line.startswith("[")'),
+    ('self.invocation', 'True'),
+    (r're.match(r"\[[0-9]+/[0-9]+\]", line)', 'line.startswith("[")'),
     ('done > total', 'False'), ('done <= self.count[0]', 'False'), ('total != self.count[1]', 'False'),
     ('done != 1', 'False'), ('detail if self.full else ""', 'activity'),
     ('self.status(label)', 'self.status(line)'),
@@ -9284,6 +9287,33 @@ self.display.sink.drain()
 if not self.full and self.stage:
     self.status()
 """, [("not self.full", "True")])
+
+
+# PR-R127. Exercise the literal grammars as data, without running the
+# recognizer. A real installer header matches both grammars, so the AST
+# control above also requires its branch to return before Ninja activity.
+def check_marker_patterns():
+    describe = function("dev_progress", "ProgressMirror.describe_line")
+    activity = function("dev_progress", "ProgressMirror.activity")
+    patterns = {node.targets[0].id: re.compile(ast.literal_eval(node.value.args[0]))
+                for tree, names in ((describe, ("header", "marker")), (activity, ("match",)))
+                for node in ast.walk(tree) if isinstance(node, ast.Assign)
+                and isinstance(node.targets[0], ast.Name) and node.targets[0].id in names}
+    prefix, = [re.compile(ast.literal_eval(call.args[0])) for call in ast.walk(activity)
+               if isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute) and call.func.attr == "match"]
+    selector = "llvm:" + "a" * 64
+    header = f"[2/5] new build {selector} (23.1.7)"
+    action = "[2/5] new build metadata"
+    check(patterns["header"].fullmatch(header) and patterns["match"].fullmatch(header)
+          and patterns["marker"].fullmatch(f"build {selector} stage stage-2")
+          and not patterns["marker"].fullmatch("build warning: second stage uses fallback")
+          and not patterns["header"].fullmatch(action) and patterns["match"].fullmatch(action)
+          and not prefix.match("[note] new build requested") and prefix.match(action)
+          and prefix.match("[0/5] invalid") and not patterns["match"].fullmatch("[0/5] invalid"),
+          "PR-R127 distinguish installer records, warnings and Ninja counters")
+
+
+check_marker_patterns()
 
 # D12. Exercise the final ID route and the parent sanitization boundary.
 contract("dev_records", "Command.__init__", """

@@ -363,11 +363,12 @@ class ProgressMirror:
                         self.display.line(f"Plan: {identities} identities | {required} required | "
                                           f"{reused} reusable | {new} new", self.ordinal)
             return
-        # Kervlo's own ordinal is not a Ninja counter.
-        if line.startswith("[") and "] new build " in line:
-            header = re.fullmatch(r"\[([1-9][0-9]{0,3})/([1-9][0-9]{0,3})\] new build "
-                                  r"([a-z][a-z0-9-]*):([a-f0-9]{64}) \(([^ ]+)\)", line)
-            if (header and header[3] in self.targets and header[5] == self.targets[header[3]]["version"]
+        # A complete installer header takes precedence over Ninja. A Ninja
+        # action can itself start with "new build", so let other lines through.
+        header = re.fullmatch(r"\[([1-9][0-9]{0,3})/([1-9][0-9]{0,3})\] new build "
+                              r"([a-z][a-z0-9-]*):([a-f0-9]{64}) \(([^ ]+)\)", line)
+        if header is not None:
+            if (header[3] in self.targets and header[5] == self.targets[header[3]]["version"]
                     and self.index + 1 == int(header[1]) <= int(header[2]) == self.total):
                 self.reset()
                 self.index += 1
@@ -377,9 +378,9 @@ class ProgressMirror:
             else:
                 self.end_invocation()
             return
-        if line.startswith("build ") and " stage " in line:
-            marker = re.fullmatch(r"build ([a-z][a-z0-9-]*):([a-f0-9]{64}) stage ([a-z0-9-]+)", line)
-            if not marker or (marker[1], marker[2]) != (self.target, self.identity):
+        marker = re.fullmatch(r"build ([a-z][a-z0-9-]*):([a-f0-9]{64}) stage ([a-z0-9-]+)", line)
+        if marker is not None:
+            if (marker[1], marker[2]) != (self.target, self.identity):
                 self.end_invocation()
                 return
             build = self.targets[self.target]["config"]["build"]
@@ -422,7 +423,9 @@ class ProgressMirror:
             return
         if line.startswith(("ninja:", "-- Install", "Installing ", "FAILED:", "-- Configuring ")):
             self.end_invocation()
-        if line.startswith("[") and self.invocation:
+        # Bracketed prose is common. Only a numeric ordinal can suggest
+        # a conflicting counter, including zero or oversized values.
+        if self.invocation and re.match(r"\[[0-9]+/[0-9]+\]", line):
             match = re.fullmatch(r"\[([1-9][0-9]{0,6})/([1-9][0-9]{0,6})\] (.+)", line)
             if not match:
                 self.end_invocation()
