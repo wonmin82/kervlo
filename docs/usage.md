@@ -489,10 +489,28 @@ Saved report PASS
 
 Use `dev runs logs ID` to check locations and missing files. For example, inspect `tests/llvm/lldb-attach.log` for an attach failure or `verify.log` for a reader rejection. Only validated full-request exclusions are omitted from affected counts. A focused Git selection with two initial denials fails at 2/4. A successful offline check of historical v1 evidence leaves the original failed command intact.
 
+Failure details on stderr and in history identify the first affected target and up to two other examples. The following illustrative excerpt describes an installation child. The command has its own exit code.
+
+```text
+Affected 1
+install llvm staging_audit | child exit 1 | FAIL
+See logs/llvm.log
+See summary.txt
+```
+
+An auxiliary failure points to `auxiliary-NAME/logs/NAME.log`. Signals, interruptions, a child that never started and a child without a confirmed return have separate descriptions. An unavailable phase is omitted. Missing, replaced or unsafe logs can prevent a positive location hint.
+
+For historical and current local acceptance, the affected count discounts only uniquely established initial exclusions from a full selection. Nine such exclusions and a single failed LLDB attach give `Affected 1`. A missing or contradictory basis gives `Affected unknown` with available failure details. History uses saved evidence without invoking the reader or current policy. In acceptance v2, only `summary.json` under `tests` can contain `confirmed_labels`. A present list must exactly match the sorted confirmed cases. Earlier v2 reports may lack the list. Even an empty or null field is invalid in v1.
+
 Completion uses exclusive rename on Linux or macOS. Missing platform support prevents commitment. Installation logs, event files and case logs are indexed from creation even on failure or interruption. A missing binding or changed mandatory log makes the command indeterminate. Raw status remains visible separately. Optional diagnostic loss does not invalidate a completed command. Installation-only and functional runs have no local acceptance reread. Historical fixture identities may lack enough detail to establish compatibility. Changes to probes, levels, grants, targets or tool requirements can prevent current rereading without changing the stored verdict.
+
+Channel setup precedes creation of each installation log. The auxiliary event file can already exist when channel setup fails. An opened package log can also outlive a failed spawn. Check the creation index and per-installation records separately. Later loss of either registered writer makes modern history indeterminate even on a failed or interrupted run.
 
 Purge checks both roots before deleting the environment. Build evidence cannot include verification files. Test and auxiliary paths must correspond to the recorded selection and reached stages. A pre-engine failure without originals requires a verified completion explaining their absence, no started engine, matching role markers and an empty environment. Preserve ambiguous remains for inspection. Recovery rechecks surviving objects and reacquires existing exclusive store locks without creating replacements. Use `dev runs show ID` for the last verified phase and remaining paths. Stop other users, preview the same operation and give fresh approval. A missing or changed lock with surviving payload blocks retry. Never use purge to recover a failed clean. An optional cleanup warning may extend the original verified log prefix only while it is still intact.
 
+A damaged or contradictory `clean.json` leaves environment status unknown. Readable history still exits 0 and reports the command independently. Preserve both paths. Approval cannot override this error. A verified clean receipt with the environment absent allows a repeated clean to return 0 without prompting.
+
+For a pre-engine failure, the first check requires the empty internal `logs/` and all command-specific files. A new removal journal binds the verified completion to the original inventory and phase. Only an approved purge already in its logs phase with the environment gone can resume after removing that directory or either verify file in any order. The completion stays until those files are gone. The role marker comes last. Missing proof in an older journal can block recovery. Neither lookup nor preview repairs a run.
 
 ### Declarative tests on a dedicated host
 
@@ -683,7 +701,7 @@ The collector looks for nested Autotools `config.log` files, CMake `CMakeCache.t
 
 Collection allows up to 64 configuration files, 2 MiB per file and 16 MiB of configuration evidence per attempt. It scans to 24 relative path components, with up to 150,000 entries for each usual build or source root and for the remaining workspace, and a 10-second scan budget. Work HOME, temporary tool directories and LLVM bootstrap installation trees are skipped. Metadata output has a separate limit, with up to 48 KiB from the binary inspection tool. Missing optional files are normal. Unsafe, changed, clipped or skipped evidence is reported where detected.
 
-In `summary.json`, each result's `diagnostics` object records `status`, `directory`, `collected_files`, `warnings` and `failure_phase`. File names are relative to the diagnostic directory. `complete` means selected evidence was collected without a reported limit or error. `partial` identifies gaps or an interrupted collection with evidence. `unavailable` can mean the install failed before relevant files existed. `failed` records a collection or manifest error. `not_applicable` covers successful and unattempted installs. `summary.txt` and the console show the directory and status for failed attempts. Collection status is independent of the install result.
+In `summary.json`, each result's `diagnostics` object records `status`, `directory`, `collected_files`, `warnings` and `failure_phase`. File names are relative to the diagnostic directory. `complete` means selected evidence was collected without a reported limit or error. `partial` identifies gaps or an interrupted collection with evidence. `unavailable` can mean the install failed before relevant files existed. `failed` records a collection or manifest error. `not_applicable` covers successful and unattempted installs. `summary.txt` shows diagnostic collection status and available directories. The console shows available phases and child outcomes for representative failures. Collection status is independent of the install result.
 
 Exit codes are 0 for success, 1 for plan, install or runner failure, 2 for misuse and 130 for handled interruption. During installation the runner signals the child CLI first and bounds worker shutdown and output draining. The final no-replace publication of the completion record commits the exit status. Until then, handled SIGINT or SIGTERM returns 130 and operational failure returns 1. Late display failures and signals preserve the committed result. A forced termination can leave uncommitted evidence with no known exit code.
 
