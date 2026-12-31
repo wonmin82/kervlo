@@ -385,6 +385,207 @@ for execution in (build, verify):
 ...
 """, "range(3, len(option))", "range(4, len(option))")
 print("PR #30: PR-R01 through PR-R14 positive and negative AST controls")
+# Independent re-review probes A, B and C. Keep these distinct from the
+# membership, lock and type checks above.
+review(17, "dev_records", "failure_lines", """
+confirmed = None
+if trusted and report:
+    try:
+        confirmed = saved_exclusions(run, report)
+    except (AttributeError, KeyError, IndexError, TypeError, ValueError, OverflowError, OSError):
+        ...
+findings = list(failures(report, confirmed or set())) if report else []
+...
+yield "Affected unknown" if confirmed is None else f"Affected {len(findings)}"
+...
+""", "confirmed or set()", "set()")
+review(19, "dev_runs", "remainder", """
+try:
+    ...
+    pair.validate()
+    cleaned = pair.cleaned()
+    if plan:
+        require(plan["operation"] == operation, "wrong recovery operation")
+        recheck(pair, plan)
+    ...
+    for path in paths:
+        ...
+        held = pair.fd if path == pair.logs else pair.env_fd
+        if info:
+            require(held is not None and os.path.samestat(info, os.fstat(held)), "unverified root")
+            if plan:
+                require(scope and inode(info) == scope["root"], "replaced root")
+            ...
+        else:
+            require(held is None and (scope or cleaned), "unexplained absence")
+            ...
+    ...
+except (KeyError, TypeError, OSError, ValueError, AttributeError):
+    ...
+""", 'inode(info) == scope["root"]', "True")
+review(15, "dev_runs", "check_scope", """
+...
+deleting_logs = recovery is not None and recovery["phase"] == "logs" and recovery["operation"] == "purge"
+if logs and deleting_logs and "early" in recovery["scopes"][LOGS]:
+    check_early_tail(pair, entries, recovery)
+    return
+...
+if not pair.legacy and lookup(pair.logs / "complete.json"):
+    complete = record(pair.fd, "complete.json")
+    if not deleting_logs or not logs or not complete["originals"]:
+        originals = validate_result(pair.fd, pair.marker, complete)
+        if not originals:
+            require(complete["engine"]["status"] == "NOT_RUN" and complete["code"] in (1, 130)
+                    and not complete["created"] and (pair.env_fd is not None or recovery is not None or pair.cleaned())
+                    and (pair.env_fd is None or (set(os.listdir(pair.env_fd)) <= {ROLE, "home"}
+                         and (recovery is not None and not lookup(pair.environment / "home") or
+                              empty_child(pair.env_fd, "home"))))
+                    and set(os.listdir(pair.fd)) == files_for_early(pair, pair.cleaned())
+                    and empty_child(pair.fd, "logs"), "unproven early failure")
+            return identity_hash(complete)
+...
+""", 'empty_child(pair.fd, "logs")', "True")
+
+review(15, "dev_runs", "check_early_tail", """
+require(plan["schema"] == 3 and plan["operation"] == "purge" and plan["phase"] == "logs"
+        and pair.env_fd is None and not lookup(pair.environment), "wrong early removal phase")
+scope = plan["scopes"][LOGS]
+approved = scope["entries"]
+require(set(approved) == files_for_early(pair, RUNS not in plan["scopes"])
+        and all(stamp[2] == (stat.S_IFDIR if path == "logs" else stat.S_IFREG)
+                for path, stamp in approved.items())
+        and ROLE in entries and all(wire(v) == wire(approved[k]) for k, v in entries.items()),
+        "invalid early inventory")
+if "complete.json" not in entries:
+    require(set(entries) == {ROLE}, "missing early completion")
+    return
+complete = record(pair.fd, "complete.json")
+require(identity_hash(complete) == scope["early"] and complete["originals"] == {}
+        and complete["engine_started"] is False and complete["reader_started"] is False
+        and complete["code"] in (1, 130) and not complete["created"]
+        and all(complete[key] == pair.marker[key] for key in ("kind", "generation", "run_id")),
+        "changed early completion")
+if "logs" in entries:
+    require(empty_child(pair.fd, "logs"), "nonempty early logs")
+if "verify.json" in entries:
+    final = record(pair.fd, "verify.json", complete["verification"])
+    ...
+if "verify.log" in entries:
+    check_log(pair.fd, complete["log"])
+""", 'plan["phase"] == "logs"', "True")
+review(16, "dev_records", "installation_logs", """
+...
+for name, row in auxiliary.items():
+    ...
+    prefix = f"auxiliary-{name}/"
+    event = prefix + "results.jsonl"
+    if event in created or "log" in row:
+        require(row.get("events", "results.jsonl") == "results.jsonl", "wrong auxiliary event")
+        paths.add(event)
+    if "log" in row or row["child_started"]:
+        require(row["log"] == f"logs/{name}.log" and event in paths, "wrong auxiliary log")
+        paths.add(prefix + row["log"])
+return paths
+""", 'event in created or "log" in row', '"log" in row')
+review(17, "test_verdicts", "saved_exclusions", """
+...
+verify_identity(run, report)
+...
+full = not names or len(names) == 26
+excluded = exclusions(plan["policy"]) if full else set()
+...
+if excluded:
+    ...
+    if plan["schema"] == 2:
+        require(plan["denials"].keys() == excluded, "inconsistent initial exclusions")
+...
+labels = confirmed_labels(run, rows, excluded, saved)
+...
+if plan["schema"] == 2:
+    require(integer(tests["confirmed_exclusions"], len(labels))
+            and ("confirmed_labels" not in tests or tests["confirmed_labels"] == sorted(labels)),
+            "unverified exclusion summary")
+return labels
+""", 'exclusions(plan["policy"]) if full else set()', 'exclusions(plan["policy"])')
+review(18, "test_verdicts", "verify_identity", """
+...
+require(plan["level"] == tests["level"] == "acceptance", "Expected acceptance evidence")
+require(all("confirmed_labels" not in owner for owner in (run, report, plan))
+        and (version == 2 or "confirmed_labels" not in tests), "Misplaced confirmed labels")
+...
+""", 'version == 2 or "confirmed_labels" not in tests', "True")
+review(19, "dev_runs", "cleaned", """
+if self.legacy or not lookup(self.logs / "clean.json"):
+    return False
+proof = record(self.fd, "clean.json")
+require(self.env_fd is None and not lookup(self.environment) and proof.get("removed") is True
+        and wire(proof) == wire(dict(self.marker, removed=True)), "contradictory removal record")
+return True
+""", 'self.env_fd is None and not lookup(self.environment) and proof.get("removed") is True '
+     'and wire(proof) == wire(dict(self.marker, removed=True))',
+     'self.env_fd is None and not lookup(self.environment) and proof == dict(self.marker, removed=True)')
+review(20, "dev_records", "failures", """
+...
+for rows, role in ((report["results"], "install"), (tests.get("auxiliary_installs", {}).values(), "auxiliary"),
+                   (tests.get("cases", []), "test")):
+    for row in sorted(rows, key=lambda item: item.get("status") == "NOT_RUN" and not item.get("runner_error")):
+        ...
+        if role != "test":
+            reason = installation_detail(row, reason)
+        yield safe(redact(f"{role} {target} {reason}"))[:240], path
+""", "reason = installation_detail(row, reason)", "pass")
+review(20, "dev_records", "child_outcome", """
+started, completion, code = row.get("child_started"), row.get("completion"), row.get("exit_code")
+if started is False and completion is None and code is None:
+    return "child not started"
+if started is not True:
+    return "child outcome unknown"
+if completion == "user_interruption":
+    return "child interrupted"
+if completion == "normal_exit" and type(code) is int:
+    return f"child signal {-code}" if code < 0 else f"child exit {code}"
+return "no confirmed child return"
+""", "type(code) is int", "True")
+review(16, "dev_records", "required_logs", """
+...
+if report:
+    ...
+    for name, row in tests.get("auxiliary_installs", {}).items():
+        if row["child_started"] or "log" in row:
+            paths.add(f"auxiliary-{name}/logs/{name}.log")
+        if "events" in row or "log" in row or row["child_started"]:
+            paths.add(f"auxiliary-{name}/results.jsonl")
+return paths
+""", '"events" in row', "False")
+review(18, "local_report", "read_report", """
+...
+scope = verify_plan(run, report)
+computed = verify_evidence(run, report, scope)
+fields = {"policy_result", "full_acceptance", "run_fingerprint", "confirmed_exclusions", "confirmed_labels"}
+require(fields.isdisjoint(run) and fields.isdisjoint(report) and "evidence_error" not in tests
+        and fields.isdisjoint(plan) and {"denials", "authority_digest"}.isdisjoint(tests)
+        and tests["success"] is False, "Mixed report fields")
+...
+""", '"confirmed_labels"', '"unrecognized"')
+review(19, "dev_runs", "show", """
+...
+try:
+    cleaned = pair.cleaned()
+    if cleaned:
+        retention = "REMOVED"
+except (ValueError, TypeError, KeyError, OSError, AttributeError):
+    cleaned = None
+    retention = "UNKNOWN (clean.json invalid or inconsistent)"
+...
+""", "cleaned = None", "raise")
+review(20, "dev_records", "installation_detail", """
+diagnostics = row.get("diagnostics")
+phase = diagnostics.get("failure_phase") if isinstance(diagnostics, dict) else None
+...
+prefix = f"{label} | " if known else ""
+return f"{prefix}{child_outcome(row)} | {reason}"
+""", 'diagnostics.get("failure_phase")', "None")
+print("PR #30: PR-R15 through PR-R20, including probes A through C")
 
 
 def sequence(module, name, *tokens):
@@ -1544,8 +1745,10 @@ contract("dev_engine", "attempt", """
 try:
     ...
     with delivery(nodes, fingerprint) as (parent, child), exclusive_file(logs_fd, name) as stream:
-        ...
+        relative = log_path if receipt_phase == "primary_receipt" else "auxiliary-" + result["package"] + "/" + log_path
+        stop.command.track(relative, stream)
         result.update(command=command, log=log_path)
+        log = InstallLog(stream)
         ...
         if result["child_started"]:
             ...
@@ -1693,7 +1896,9 @@ def install_aux(name, authorize, outcome):
     command = [sys.executable, "-E", "-s", "-S", "-B", str(root / "lib/kervlo.py"), "install", name, *flags]
     ...
     with exclusive_file(fd, "results.jsonl") as events:
-        ...
+        stop.command.track("auxiliary-" + name + "/results.jsonl", events)
+        result["events"] = "results.jsonl"
+        pins.append("results.jsonl", events, b"")
         error = attempt(command, env, Path.cwd(), run, fd, child_fd, check_auxiliary, local, events,
                         result, item, stop, compare, pair.diagnostics_fd, None, pins, request, authorize,
                         audits=audits, receipt_phase="auxiliary_receipt",
@@ -3464,6 +3669,10 @@ sequence("dev_records", "display", "output.isatty()", "'RUN_ID='", "file=output,
 print("Issue #29: developer dispatch, dual roots, reader, commit, output and removal guards")
 
 # Connect the PR #30 contracts to their callers and the final outcome.
+for method, statement in (("attempt", "stop.command.track(relative, stream)"),
+                          ("extended", 'result["events"] = "results.jsonl"')):
+    reject(function("dev_engine", method), predicates["dev_engine", method],
+           lambda tree: substitute(tree, statement, "pass"), "PR-R16 " + method)
 sequence("dev_runs", "manual", "lock(pair.env_fd, True)", "read_plan(pair)", "recover(pair, plan, acquire=True)",
          "if args.dry_run:", "if not args.yes:", "apply(pair, plan,")
 sequence("dev_runs", "check_store", "stack.enter_context(store.locked(True))", "store.active()", "cleanup_plan(store)")
@@ -3482,6 +3691,11 @@ sequence("dev_engine", "extended", "stop.command.track(", "pins.append(", "attem
 sequence("test_runner", "run_tests", "journal.created = stop.command.created", "stop.command.track(", "dispatch(")
 sequence("test_runner", "log", "save_file(", "self.logs[package, key]", "self.created[")
 check(contains(modules["kervlo_policy"].body[-1], "sys.exit(main())"), "reader exit must reach the process")
+sequence("dev_records", "validate_result", "installation_logs(run, summary, created)", "required_logs(", "log_index(")
+sequence("dev_runs", "check_scope", "files.update(installation_logs(", "complete['created']", "for path, stamp")
+sequence("dev_runs", "apply", "plan_binding(plan)", "persist(", "check_early_tail(", "remove_tree(")
+sequence("dev_records", "display", "failure_lines(self.fd, run, report,", "trusted=self.stop.published")
+sequence("dev_runs", "show", "failure_lines(fd, run, summary,", "trusted=state in")
 sequence("dev_records", "failure_lines", "failures(report, confirmed or set())", "phase == 'reader'", "'verify.log'",
          "findings[:3]", "findings[0][1]", "present(fd, name)")
 sequence("dev_runs", "show", "recover(pair, plan, acquire=False)", "remainder(", "validate_result(",
