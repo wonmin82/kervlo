@@ -97,6 +97,7 @@ class Process:
         start = time.monotonic()
         self.reason = "START"
         child = None
+        self.recovered = False
         idle()
         previous = supervise()
         try:
@@ -131,7 +132,10 @@ class Process:
                 self.drain(child, selector, checkpoint, deadline)
         finally:
             try:
-                if child is not None:
+                if child is None:
+                    idle()
+                    self.recovered = True
+                else:
                     if child.poll() is not None and not has_children():
                         idle()
                         self.recovered = True
@@ -141,7 +145,10 @@ class Process:
             finally:
                 self.returncode = child.returncode if child is not None else None
                 self.elapsed = int((time.monotonic() - start) * 1000)
+                recovered = self.recovered
+                self.recovered = False
                 require(supervise(previous) == previous, "cannot restore supervision")
+                self.recovered = recovered
 
     def drain(self, child, selector, checkpoint, deadline):
         while True:

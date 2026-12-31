@@ -83,7 +83,7 @@ class Candidate:
                 managed = (home / name).resolve()
                 different_roots(root, managed)
                 require(not self.temporary.is_relative_to(managed), "temporary storage inside managed root")
-        idle()
+        self.check_idle()
         self.deadline = time.monotonic() + 600
         require(self.git("rev-parse", "--show-toplevel") == os.fsencode(root) + b"\n",
                 "launcher is outside the Git root")
@@ -99,6 +99,13 @@ class Candidate:
         self.remaining = self.deadline - time.monotonic()
         require(self.remaining > 0, "candidate inspection timed out")
         self.deadline = None  # Ordinary preflight and N07 are outside the N06 budget.
+
+    def check_idle(self):
+        try:
+            idle()
+        except (Exception, KeyboardInterrupt):
+            self.recovered = False
+            raise
 
     def check_time(self):
         self.checkpoint()
@@ -193,7 +200,7 @@ class Candidate:
         try:
             yield path
         finally:
-            idle()
+            self.check_idle()
             require(self.recovered and os.path.samestat(path.lstat(), stamp) and stamp.st_uid == os.getuid()
                     and shutil.rmtree.avoids_symlink_attacks, "temporary ownership or recovery uncertain")
             shutil.rmtree(path)

@@ -60,6 +60,31 @@ def outside(home):
     require(not {LOGS, RUNS}.intersection(home.parts), "HOME inside managed test data")
 
 
+def legacy_identity(item, identifier):
+    require(type(item["schema"]) is int and item["schema"] == 1 and item["run_id"] == identifier
+            and {"generation", "kind", "verification_mode", "smoke_sha256", "candidate", "smoke",
+                 "first_log", "handoff", "workers_recovered"}.isdisjoint(item)
+            and type(item["planned_builds"]) is list and item["planned_builds"]
+            and all(re.fullmatch("[a-f0-9]{64}", item[key]) for key in
+                    ("execution_fingerprint", "source_fingerprint")), "ambiguous legacy original")
+
+
+def legacy_pair(run, summary, identifier):
+    for item in (run, summary):
+        legacy_identity(item, identifier)
+    require(summary["status"] in ("PASS", "FAIL", "INTERRUPTED")
+            and all(wire(run[key]) == wire(summary[key]) for key in
+                    ("execution_fingerprint", "source_fingerprint", "started_at", "planned_builds"))
+            and ("tests" in run) == ("tests" in summary), "legacy mismatch")
+    if "tests" in run:
+        for item in (run, summary):
+            require(type(item["tests"]["schema"]) is int and
+                    (item["tests"]["level"], item["tests"]["schema"]) in
+                    (("functional", 1), ("acceptance", 1), ("acceptance", 2)), "legacy test format")
+        require(all(run["tests"][key] == summary["tests"][key] for key in ("level", "schema")),
+                "mixed legacy test formats")
+
+
 class Pair:
     def __init__(self, home, identifier, stack, create=False):
         self.home = home
@@ -111,7 +136,7 @@ class Pair:
                     require(wire(record(fd, ROLE)) == wire(dict(self.marker, role=role))
                             and wire(inode(os.fstat(fd))) == wire(self.marker[role]), "run identity changed")
 
-    def inspect(self):
+    def inspect(self, *, diagnostic=False):
         if lookup(self.logs):
             self.fd = self.hold(self.logs, self.parents[self.logs.parent])
             self.marker = record(self.fd, ROLE)
@@ -131,9 +156,12 @@ class Pair:
         if self.fd is None:
             require(self.env_fd is not None and not lookup(self.environment / ROLE), "no verified run")
             run = record(self.env_fd, "run.json")
-            require({"verification_mode", "smoke_sha256"}.isdisjoint(run)
-                    and run["run_id"] == self.logs.name and "generation" not in run and "kind" not in run
-                    and run["schema"] == 1 and run["planned_builds"], "ambiguous legacy run")
+            # A damaged original remains available for read-only diagnostics.
+            require(run["run_id"] == self.logs.name, "wrong legacy root")
+            if not diagnostic:
+                legacy_identity(run, self.logs.name)
+                if lookup(self.environment / "summary.json"):
+                    legacy_pair(run, record(self.env_fd, "summary.json"), self.logs.name)
             self.legacy = True
         self.validate()
 
@@ -313,8 +341,7 @@ def show(pair, operation):
             summary = record(fd, "summary.json")
             require(run["run_id"] == summary["run_id"] == root.name, "wrong run")
             if pair.legacy and state == "INDETERMINATE":
-                require(summary["status"] in ("PASS", "FAIL", "INTERRUPTED")
-                        and summary["execution_fingerprint"] == run["execution_fingerprint"], "legacy mismatch")
+                legacy_pair(run, summary, root.name)
                 state = summary["status"]
     except (ValueError, OSError, TypeError, KeyError, AttributeError) as error:
         detail = ("legacy originals" if pair.legacy else "complete.json") + " / " + damage(error)
@@ -392,7 +419,7 @@ def history(home, args):
                 except (KeyError, TypeError, AttributeError, IndexError, EOFError) as error:
                     raise ValueError("invalid removal evidence or missing approval") from error
             try:
-                pair.inspect()
+                pair.inspect(diagnostic=True)
                 show(pair, args.operation)
             except (KeyError, TypeError, AttributeError) as error:
                 raise ValueError("invalid history identity") from error
@@ -498,6 +525,8 @@ def check_scope(pair, fd, entries, logs, *, retry=False, recovery=None):
                 files.add("clean.json")
 
     deleting_logs = recovery is not None and recovery["phase"] == "logs" and recovery["operation"] == "purge"
+    if pair.legacy:
+        legacy_identity(record(evidence, "run.json"), root.name)
     if logs and deleting_logs and "initial" in recovery["scopes"][LOGS]:
         approved = recovery["scopes"][LOGS]
         require(pair.marker["schema"] == 2 and ROLE in entries and recovery["schema"] == 3
@@ -523,7 +552,8 @@ def check_scope(pair, fd, entries, logs, *, retry=False, recovery=None):
             originals = validate_result(pair.fd, pair.marker, complete)
             if pair.marker["schema"] == 2:
                 require(complete["smoke"]["recovered"] is True and complete["smoke"]["cleaned"] is True
-                        and complete["installs"]["recovered"] is True, "worker or copy recovery unconfirmed")
+                        and complete["installs"]["recovered"] is True and complete["workers_recovered"] is True,
+                        "worker or copy recovery unconfirmed")
                 if set(originals) == {"run.json"}:
                     check_initial_only(pair, complete, originals["run.json"], entries, logs, retry)
                     return
@@ -544,6 +574,7 @@ def check_scope(pair, fd, entries, logs, *, retry=False, recovery=None):
             and run["planned_builds"] == summary["planned_builds"]
             and ("tests" in run) == ("tests" in summary), "unproven run ownership")
     if pair.legacy:
+        legacy_pair(run, summary, root.name)
         require("generation" not in summary and "kind" not in summary and run["started_at"] == summary["started_at"]
                 and run["planned_builds"] == summary["planned_builds"] and run["source_fingerprint"] == summary["source_fingerprint"]
                 and [item["package"] for item in run["planned_builds"]] ==
@@ -767,6 +798,10 @@ def removal_plan(pair, operation):
         entries = inventory(fd, logs=logs)
         early = check_scope(pair, fd, entries, logs)
         scope = dict(root=inode(os.fstat(fd)), entries=entries)
+        if not pair.legacy and pair.marker["schema"] == 2:
+            complete = record(pair.fd, "complete.json")
+            require(complete["workers_recovered"] is True, "missing worker proof")
+            scope["recovery_digest"] = identity_hash(complete)
         if logs and pair.env_fd is None:
             require(pair.cleaned(), "missing clean proof")
             scope["clean"] = clean_binding(pair, entries)
@@ -840,6 +875,17 @@ def recheck(pair, plan, *, partial=True):
     require(plan["run_id"] == pair.logs.name and wire(plan["marker"]) == wire(pair.marker) and plan["legacy"] is pair.legacy,
             "wrong removal identity")
     pair.validate()
+    if not pair.legacy and pair.marker["schema"] == 2:
+        proofs = {scope["recovery_digest"] for scope in plan["scopes"].values()}
+        require(plan["schema"] == 3 and len(proofs) == 1 and re.fullmatch("[a-f0-9]{64}", next(iter(proofs))),
+                "missing approved recovery evidence")
+        if lookup(pair.logs / "complete.json"):
+            complete = record(pair.fd, "complete.json")
+            require(complete["workers_recovered"] is True and identity_hash(complete) in proofs,
+                    "unrecovered workers")
+        else:
+            require(plan["phase"] == "logs" and set(os.listdir(pair.fd)) <= {ROLE, "run.json", "summary.json"},
+                    "missing worker proof before log retirement")
     pair.cleaned()  # Any present proof must remain valid through approval.
     if not pair.legacy and pair.marker["schema"] == 2 and plan["operation"] == "clean":
         observed = inventory(pair.fd, logs=True)

@@ -241,6 +241,8 @@ def integrated_evidence(fd, marker, value, raw):
     check_log(fd, first)
     require(first == dict(digest(smoke_segment(smoke, value["smoke_sha256"])), inode=value["log"]["inode"])
             and first["length"] < value["log"]["length"], "invalid first log segment")
+    require(type(value["workers_recovered"]) is bool and
+            (value["workers_recovered"] or value["code"] != 0), "unproven worker recovery")
     installs = value["installs"]
     count = installs["children"]
     require(type(count) is int and count >= 0 and type(installs["entered"]) is bool
@@ -686,6 +688,12 @@ class Command:
                                        recovered=all(row.get("cleanup_confirmed") is True for row in self.children)))
             if code == 0:
                 self.boundary()
+            # Keep the frozen N06 verdict separate from subsequent supervision.
+            candidate = self.args.candidate
+            with contextlib.suppress(Exception, KeyboardInterrupt):
+                candidate.check_idle()
+            value["workers_recovered"] = candidate.recovered
+            require(code or candidate.recovered, "worker recovery unconfirmed")
         if self.verify:
             value["verification"] = write_record(self.fd, "verify.json", value)
         private = ".completion-" + secrets.token_hex(12)

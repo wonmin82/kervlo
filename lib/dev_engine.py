@@ -18,7 +18,6 @@ from pathlib import Path
 from build_diagnostics import FD_KEY, diagnostic_result, exclusive_file, file_info, json_payload, redact, regular_file, save_file
 from dev_records import Command, inode, installation_detail, record, revision, safe
 from dev_runs import new_run
-from dev_process import idle
 from local_report import digest
 from test_verdicts import INSTALL_STATES as STATES, registry_identity, standard_plan
 from host_tools import SYSTEM_PATH
@@ -724,7 +723,7 @@ def run_engine(root, home, host, args, overrides, recipes, plan, excluded, host_
             require(json.loads(json_line(request.policy.selection(request.tests))) ==
                     {key: value for key, value in selection.items() if key not in ("auxiliary", "levels", "provisioning")},
                     "authorization or planned denials changed")
-            idle()
+            candidate.check_idle()
             stop.check()
 
     def authorize():
@@ -886,7 +885,7 @@ def run_engine(root, home, host, args, overrides, recipes, plan, excluded, host_
                 except RUN_ERRORS as error:
                     runner_error = str(error)
                 if candidate:
-                    idle()
+                    candidate.check_idle()
                 if request is not None:
                     tests = extended(root, home, host, run, run_fd, validate_run, storage, compare, request, results,
                                      plan, flags, stop, runner_error, diagnostic_dirs, auxiliary_evidence, journals, audits, pair)

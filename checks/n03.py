@@ -533,8 +533,8 @@ print(f"N03: editor schema, {len(catalog)} recipes, {len(contracts)} contracts, 
 
 # Only inherited execution flags may register abbreviated spellings.
 includes("kervlo", "arguments", '("--jobs", "--link-jobs", "--diagnostics")',
-         'execution.add_argument("-j", "--jobs", metavar="N", type=job_count)',
-         'execution.add_argument("--link-jobs", metavar="N", type=job_count)',
+         'execution.add_argument("-j", "--jobs", metavar="N", type=job_count, action=ExecutionOption)',
+         'execution.add_argument("--link-jobs", metavar="N", type=job_count, action=ExecutionOption)',
          'sub.add_argument("-y", "--yes", action="store_true")')
 for node in ast.walk(entry):
     if isinstance(node, ast.Call) and ast.unparse(node.func) in ("actions.add_parser", "operations.add_parser"):

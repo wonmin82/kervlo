@@ -386,9 +386,9 @@ review(14, "kervlo", "arguments", """
 for execution in (build, verify):
     for option in ("--jobs", "--link-jobs", "--diagnostics"):
         prefixes = [option[:end] for end in range(3, len(option))]
-        options = {"action": "store_true"} if option == "--diagnostics" else {"type": job_count}
+        options = {"nargs": 0} if option == "--diagnostics" else {"type": job_count}
         execution.add_argument(*prefixes, dest=option[2:].replace("-", "_"), default=argparse.SUPPRESS,
-                               help=argparse.SUPPRESS, **options)
+                               help=argparse.SUPPRESS, action=ExecutionOption, **options)
     ...
 ...
 """, "range(3, len(option))", "range(4, len(option))")
@@ -439,6 +439,8 @@ except (KeyError, TypeError, OSError, ValueError, AttributeError):
 review(15, "dev_runs", "check_scope", """
 ...
 deleting_logs = recovery is not None and recovery["phase"] == "logs" and recovery["operation"] == "purge"
+if pair.legacy:
+    legacy_identity(record(evidence, "run.json"), root.name)
 if logs and deleting_logs and "initial" in recovery["scopes"][LOGS]:
     ...
 if logs and deleting_logs and "early" in recovery["scopes"][LOGS]:
@@ -451,7 +453,7 @@ if not pair.legacy and lookup(pair.logs / "complete.json"):
         originals = validate_result(pair.fd, pair.marker, complete)
         if pair.marker["schema"] == 2:
             require(complete["smoke"]["recovered"] is True and complete["smoke"]["cleaned"] is True
-                    and complete["installs"]["recovered"] is True, "worker or copy recovery unconfirmed")
+                    and complete["installs"]["recovered"] is True and complete["workers_recovered"] is True, "worker or copy recovery unconfirmed")
             if set(originals) == {"run.json"}:
                 check_initial_only(pair, complete, originals["run.json"], entries, logs, retry)
                 return
@@ -1372,6 +1374,72 @@ print("PR #30: PR-R30 through PR-R35, including probes J through T")
 
 
 # Issue #29 v1.4. Bind controls to the real branch and statement owner.
+review(36, "dev_candidate", "check_idle", """
+try:
+    idle()
+except (Exception, KeyboardInterrupt):
+    self.recovered = False
+    raise
+""", "self.recovered = False", "pass")
+review(36, "dev_records", "commit", """
+...
+if self.integrated:
+    ...
+    if code == 0:
+        self.boundary()
+    candidate = self.args.candidate
+    with contextlib.suppress(Exception, KeyboardInterrupt):
+        candidate.check_idle()
+    value["workers_recovered"] = candidate.recovered
+    require(code or candidate.recovered, "worker recovery unconfirmed")
+...
+""", 'value["workers_recovered"] = candidate.recovered', 'value["workers_recovered"] = True')
+review(36, "dev_runs", "recheck", """
+...
+if not pair.legacy and pair.marker["schema"] == 2:
+    ...
+    if lookup(pair.logs / "complete.json"):
+        complete = record(pair.fd, "complete.json")
+        require(complete["workers_recovered"] is True and identity_hash(complete) in proofs,
+                "unrecovered workers")
+    else:
+        ...
+...
+""", 'complete["workers_recovered"] is True', "True")
+review(37, "dev_runs", "legacy_pair", """
+for item in (run, summary):
+    legacy_identity(item, identifier)
+...
+""", "for item in (run, summary): legacy_identity(item, identifier)", "legacy_identity(run, identifier)")
+review(42, "kervlo", "arguments", """
+...
+args = parser.parse_args()
+if args.command == "dev":
+    ...
+    if args.action == "verify" and args.with_smoke and len(supplied) != len(set(supplied)):
+        verify.error("specify each execution option only once")
+    ...
+...
+""", "len(supplied) != len(set(supplied))", "False")
+review(43, "kervlo", "cli", """
+...
+try:
+    if sys.argv[1:3] in (["dev", "smoke"], ["dev", "verify"]):
+        signal.signal(signal.SIGINT, stop.receive)
+        signal.signal(signal.SIGTERM, stop.receive)
+    with interpreter_warnings():
+        try:
+            result = main(stop)
+        finally:
+            if stop.published is False:
+                stop.check()
+        ...
+    ...
+except (OSError, ValueError, KeyboardInterrupt):
+    ...
+...
+""", '["dev", "verify"]', '["dev", "build"]')
+
 # These are different from the PR-R controls and from external source copies.
 freeze_controls = []
 
@@ -1392,7 +1460,12 @@ smoke = actions.add_parser("smoke", allow_abbrev=False, help="check a clean loca
 smoke.set_defaults(names=[])
 verify = actions.add_parser("verify", allow_abbrev=False, help="verify the full standard local Linux plan")
 verify.set_defaults(level="acceptance", names=[])
-verify.add_argument("--progress", choices=["full"])
+supplied = []
+class ExecutionOption(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        supplied.append(self.dest)
+        setattr(namespace, self.dest, True if self.nargs == 0 else values)
+verify.add_argument("--progress", choices=["full"], action=ExecutionOption)
 mode = verify.add_mutually_exclusive_group()
 mode.add_argument("--with-smoke", action="count", default=0,
                   help="require built-in Linux smoke before installation and retain both roots")
@@ -1412,6 +1485,7 @@ if command == "dev" and args.action == "build":
     require(not os.path.isfile(os.environ.get("HOME", "")), "invalid build home")
 if command == "dev" and (args.action == "smoke" or getattr(args, "with_smoke", False)):
     args.candidate = Candidate(ROOT, args, stop.check)
+    stop.check()
     if args.action == "smoke":
         result = standalone(args.candidate)
         stop.check()
@@ -1664,7 +1738,7 @@ def boundary():
         standard_plan(dict(tests=selection, host=host, requested_names=args.names, policy_exclusions=exclusions), plan)
         authorize()
         ...
-        idle()
+        candidate.check_idle()
         stop.check()
 ...
 """), "R22 revalidate original source, plan, permissions and worker state")
@@ -3063,7 +3137,7 @@ with contextlib.ExitStack() as stack:
             except RUN_ERRORS as error:
                 runner_error = str(error)
             if candidate:
-                idle()
+                candidate.check_idle()
             if request is not None:
                 tests = extended(root, home, host, run, run_fd, validate_run, storage, compare, request, results,
                                  plan, flags, stop, runner_error, diagnostic_dirs, auxiliary_evidence, journals, audits, pair)
@@ -4591,11 +4665,15 @@ contract("kervlo", "cli", """
 stop = Interruption()
 result = None
 try:
-    if sys.argv[1:3] == ["dev", "smoke"]:
+    if sys.argv[1:3] in (["dev", "smoke"], ["dev", "verify"]):
         signal.signal(signal.SIGINT, stop.receive)
         signal.signal(signal.SIGTERM, stop.receive)
     with interpreter_warnings():
-        result = main(stop)
+        try:
+            result = main(stop)
+        finally:
+            if stop.published is False:
+                stop.check()
         stream = sys.stderr
     if stop.published and stream is not None:
         stream.flush()

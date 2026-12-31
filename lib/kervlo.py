@@ -1825,7 +1825,14 @@ def arguments():
     smoke.set_defaults(names=[])
     verify = actions.add_parser("verify", allow_abbrev=False, help="verify the full standard local Linux plan")
     verify.set_defaults(level="acceptance", names=[])
-    verify.add_argument("--progress", choices=["full"])
+    supplied = []
+
+    class ExecutionOption(argparse.Action):
+        def __call__(self, parser, namespace, values, option_string=None):
+            supplied.append(self.dest)
+            setattr(namespace, self.dest, True if self.nargs == 0 else values)
+
+    verify.add_argument("--progress", choices=["full"], action=ExecutionOption)
     mode = verify.add_mutually_exclusive_group()
     mode.add_argument("--with-smoke", action="count", default=0,
                       help="require built-in Linux smoke before installation and retain both roots")
@@ -1834,12 +1841,13 @@ def arguments():
     for execution in (build, verify):
         for option in ("--jobs", "--link-jobs", "--diagnostics"):
             prefixes = [option[:end] for end in range(3, len(option))]
-            options = {"action": "store_true"} if option == "--diagnostics" else {"type": job_count}
+            options = {"nargs": 0} if option == "--diagnostics" else {"type": job_count}
             execution.add_argument(*prefixes, dest=option[2:].replace("-", "_"), default=argparse.SUPPRESS,
-                                   help=argparse.SUPPRESS, **options)
-        execution.add_argument("-j", "--jobs", metavar="N", type=job_count)
-        execution.add_argument("--link-jobs", metavar="N", type=job_count)
-        execution.add_argument("--diagnostics", action="store_true", help="add advisory binary path scans")
+                                   help=argparse.SUPPRESS, action=ExecutionOption, **options)
+        execution.add_argument("-j", "--jobs", metavar="N", type=job_count, action=ExecutionOption)
+        execution.add_argument("--link-jobs", metavar="N", type=job_count, action=ExecutionOption)
+        execution.add_argument("--diagnostics", action=ExecutionOption, nargs=0, default=False,
+                               help="add advisory binary path scans")
     runs = actions.add_parser("runs", allow_abbrev=False, help="inspect or remove a retained run")
     operations = runs.add_subparsers(dest="operation")
     for operation in ("list", "show", "logs", "clean", "purge"):
@@ -1860,6 +1868,8 @@ def arguments():
             return args
         if args.action == "verify" and args.with_smoke > 1:
             verify.error("specify --with-smoke only once")
+        if args.action == "verify" and args.with_smoke and len(supplied) != len(set(supplied)):
+            verify.error("specify each execution option only once")
         children["dev"] = build
         if args.action == "build" and args.all and args.names:
             build.error("--all cannot be combined with names")
@@ -1894,6 +1904,7 @@ def main(stop):
         require(not os.path.isfile(os.environ.get("HOME", "")), "invalid build home")
     if command == "dev" and (args.action == "smoke" or getattr(args, "with_smoke", False)):
         args.candidate = Candidate(ROOT, args, stop.check)
+        stop.check()
         if args.action == "smoke":
             result = standalone(args.candidate)
             stop.check()
@@ -1923,10 +1934,12 @@ def main(stop):
             with open(os.devnull, "w") as sink, contextlib.redirect_stdout(sink), contextlib.redirect_stderr(sink):
                 require(doctor(host, [], overrides) == 0, "host preflight failed, inspect kervlo doctor")
 
+        stop.check()
         policy = Policy.load() if args.level else None
         if policy is not None:
             require(args.action != "verify" or policy.identifier == LOCAL_ID, "standard local policy required")
             plan, excluded, request = prepare(ROOT, host, args, policy, llvm_extra_target(host), verify_builds)
+            stop.check()
             return run_engine(ROOT, home, host, args, overrides, None, plan, excluded,
                                   lambda env, checkpoint: developer_host(host, overrides, plan, env, checkpoint,
                                                                           request.resources), stop=stop, request=request)
@@ -2332,11 +2345,15 @@ def cli():
     stop = Interruption()
     result = None
     try:
-        if sys.argv[1:3] == ["dev", "smoke"]:
+        if sys.argv[1:3] in (["dev", "smoke"], ["dev", "verify"]):
             signal.signal(signal.SIGINT, stop.receive)
             signal.signal(signal.SIGTERM, stop.receive)
         with interpreter_warnings():
-            result = main(stop)
+            try:
+                result = main(stop)
+            finally:
+                if stop.published is False:
+                    stop.check()
             # Keep the stream used while leaving the warning context.
             stream = sys.stderr
         if stop.published and stream is not None:
