@@ -455,6 +455,8 @@ def inspect_history(home, identifier, args):
 
 
 def history(home, args):
+    if args.operation not in ("clean", "purge"):
+        require(sys.stdout is not None, "standard output unavailable")
     if args.operation != "list":
         return inspect_history(home, args.id, args)
     ids = set()
@@ -841,7 +843,7 @@ def removal_plan(pair, operation):
             continue
         logs = path == pair.logs
         if logs and operation == "clean":
-            # Cleaning never traverses or changes package logs.
+            # Retained logs are checked separately and never enter the deletion set.
             continue
         entries = inventory(fd, logs=logs)
         early = check_scope(pair, fd, entries, logs)
@@ -857,10 +859,11 @@ def removal_plan(pair, operation):
             scope["early"] = early
         if logs and pair.marker["schema"] == 2 and "run.json" in entries and "summary.json" not in entries:
             scope["initial"] = identity_hash(record(fd, "complete.json"))
-        if not logs and not pair.legacy and pair.marker["schema"] == 2 and operation == "clean":
+        if not logs and not pair.legacy and operation == "clean":
             observed = inventory(pair.fd, logs=True)
             check_scope(pair, pair.fd, observed, True)
-            scope["evidence"] = identity_hash(observed)
+            if pair.marker["schema"] == 2:
+                scope["evidence"] = identity_hash(observed)
         scopes[path.parent.name] = scope
     plan = dict(schema=3, operation=operation, run_id=pair.logs.name, marker=pair.marker,
                 legacy=pair.legacy, scopes=scopes, phase="environment")
@@ -993,6 +996,8 @@ def recover(pair, plan, *, acquire):
     recheck(pair, plan)
     if plan["operation"] == "clean" and pair.env_fd is None:
         retained_evidence(pair, plan)
+    elif plan["operation"] == "clean":
+        check_scope(pair, pair.fd, inventory(pair.fd, logs=True), True, retry=True, recovery=plan)
     for path, fd in ((pair.environment, pair.env_fd), (pair.logs, pair.fd)):
         if fd is None or path.parent.name not in plan["scopes"]:
             continue
@@ -1048,6 +1053,9 @@ def apply(pair, plan, checkpoint, resume=False, verify=None):
         require(inventory(fd, logs=path == pair.logs) == inventory_names[path], "changed removal selection")
         if path == pair.logs and "early" in scope:
             check_early_tail(pair, inventory_names[path], plan)
+        if plan["operation"] == "clean":
+            check_scope(pair, pair.fd, inventory(pair.fd, logs=True), True, retry=True, recovery=plan)
+            pair.validate()
         if verify:
             verify()
         elif path == pair.environment and not pair.legacy:
@@ -1085,6 +1093,7 @@ def manual(pair, args):
         pair.validate()
         require(pair.cleaned() and not lookup(pair.recovery), "clean proof changed during inspection")
         return 0
+    require(sys.stdout is not None, "standard output unavailable")
     if not resume:
         require(pair.env_fd is not None or cleaned, "unexplained environment absence")
     if pair.fd is not None:
@@ -1104,6 +1113,7 @@ def manual(pair, args):
         print("with_smoke", pair.marker["generation"], safe(pair.marker["candidate"]["head"]))
         if lookup(pair.logs / "run.json") and not lookup(pair.logs / "summary.json"):
             print("Only the initial original remains. Confirm this limited scope separately.")
+    sys.stdout.flush()
     if args.dry_run:
         return 0
     if not args.yes:

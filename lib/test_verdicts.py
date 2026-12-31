@@ -503,11 +503,11 @@ def saved_exclusions(run, report):
 def observed_row(row, role, stopped=()):
     """Include confirmed runner diagnostics only when selecting examples."""
     if (not isinstance(row, dict) or not isinstance(row.get("package"), str)
-            or not re.fullmatch("[a-z][a-z0-9-]*", row["package"]) or "status" not in row):
+            or not re.fullmatch("[a-z][a-z0-9-]{0,47}", row["package"]) or "status" not in row):
         return False
     status = row["status"]
     if role == "test":
-        return (isinstance(row.get("id"), str) and re.fullmatch("[a-z0-9-]+", row["id"]) is not None
+        return (isinstance(row.get("id"), str) and re.fullmatch("[a-z0-9-]{1,48}", row["id"]) is not None
                 and status in CASE_STATES)
     if status == "RUNNING":
         return (role, row["package"]) in stopped

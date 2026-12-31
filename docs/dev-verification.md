@@ -5,7 +5,7 @@ Implementation and static review are separate from runtime evidence. All runtime
 ## Approval gates
 
 - [ ] Review the new [#30](https://github.com/wonmin82/kervlo/pull/30) head independently. Verify both repositories and refs, full commit, tree, #26 and #28 ancestry, [#27 Option C and D01–D06](https://github.com/wonmin82/kervlo/issues/27#issuecomment-8224800847), and the complete base diff. Run the static matrix on that exact clean candidate. The product reads local Git only. The operator verifies the PR separately.
-- [ ] Obtain separate approval for disposable regressions 01–30 and PR-R01–PR-R76 below. Use small cases, identify any substitutes for costly operations and record the real boundaries tested. Compare both streams, codes, files, permissions, handles and surviving workers separately. Exercise reverse finish order, interrupted publication and recovery, primary and auxiliary users and all TTY combinations. Keep this work out of ordinary CI.
+- [ ] Obtain separate approval for disposable regressions 01–30 and PR-R01–PR-R86 below. Use small cases, identify any substitutes for costly operations and record the real boundaries tested. Compare both streams, codes, files, permissions, handles and surviving workers separately. Exercise reverse finish order, interrupted publication and recovery, primary and auxiliary users and all TTY combinations. Keep this work out of ordinary CI.
 - [ ] Obtain approval for one physical glibc Linux x86_64 or ARM64 machine, a dedicated non-root account, Python 3.11+ in the 3.x series and a valid existing `n07-linux-local` policy. Use the reviewed checkout. Confirm that any private capture files for stdout and stderr are separate and outside the checkout, both managed roots and temporary storage. Redirection inside the checkout changes the candidate before it can be checked.
 - [ ] Run **`./bin/kervlo dev verify --with-smoke` once**. Save the actual status immediately. The [status-preserving example](usage.md#quick-start-on-a-dedicated-linux-host) is an alternative. Do not run standalone smoke first, repeat the installation with another command or reuse any earlier smoke result. AC05, integrated AC19 and AC20 share this invocation.
 - [ ] Verify one checker with exit 0, three groups, eight checks and parent `LINUX SMOKE PASS`. Compare the commit, tree, archive SHA-256, verified copy and cleanup, host, Python and requested, effective and observed LLVM values. Require a verified first log segment and successful handoff before engine entry. A smoke or handoff failure starts zero installs.
@@ -380,7 +380,7 @@ Use separate approval for the comparisons below. N04 checks changed syntax trees
 </details>
 
 <details>
-<summary>PR #30 findings PR-R66–PR-R81 and follow-up checks</summary>
+<summary>PR #30 findings PR-R66–PR-R86 and follow-up checks</summary>
 
 N01 traces the final authorization, inventory and publication calls. N02 checks LLVM bootstrap stages. N03 checks argument diagnostics. N04 checks positive and mutated syntax trees. N05 compares required plan names with the catalog. Keep the original numbering for follow-ups. Each runtime comparison requires separate approval.
 
@@ -402,6 +402,11 @@ N01 traces the final authorization, inventory and publication calls. N02 checks 
 | PR-R79 | recover, retained_evidence and apply | Interrupt clean after removing the environment, before or after the receipt. Damage logs or completion. Refuse approval and receipt publication, preserving the journal. | NOT RUN |
 | PR-R80 | cli | Fail the last buffered stdout write on a successful query. Return failure for undelivered output, preserving committed results and existing errors. | NOT RUN |
 | PR-R81 | main and Candidate.engine_snapshot | Place a large unknown file or credential-like symlink under lib before either smoke mode. Require inventory rejection before engine hashing. Suppress raw engine errors and check the deadline while hashing. | NOT RUN |
+| PR-R82 | removal_plan, recover and apply | Add an unmanaged log before planning or while awaiting confirmation. Refuse clean before touching the environment, including resume on either schema. | NOT RUN |
+| PR-R83 | history, manual and standalone | Start without stdout. Reject undeliverable query results, smoke success and removal previews before any removal. Preserve proven no-op clean. | NOT RUN |
+| PR-R84 | engine_digests | Add a sensitive symlink or replace an engine input during integrated preflight. Keep the failure and omit the path even before candidate reinspection. | NOT RUN |
+| PR-R85 | Approval gates and N04 | Compare the last numbered finding with the approval range after adding review cases. | STATIC ONLY |
+| PR-R86 | observed_row and writer_path | Supply an overlong package or case ID in raw or damaged evidence. Never present it as a log path. Keep bounded valid examples. | NOT RUN |
 | PR-R29 | log_status and present | Lose complete.json. Distinguish missing, unsafe and present files without granting identity or deletion authority. | NOT RUN |
 | PR-R38 | minimum_plan_bytes and matches | Reject 100-byte and 143-byte success claims and short plans for each count, target and stage set. Recheck frames and stored facts. Preserve genuine negative observations. | NOT RUN |
 | PR-R44 | failure_lines | Omit known uncreated files from immediate hints and retain their explicit history statuses. | NOT RUN |

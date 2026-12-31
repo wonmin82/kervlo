@@ -195,6 +195,8 @@ pair.remaining = {}
 recheck(pair, plan)
 if plan["operation"] == "clean" and pair.env_fd is None:
     retained_evidence(pair, plan)
+elif plan["operation"] == "clean":
+    check_scope(pair, pair.fd, inventory(pair.fd, logs=True), True, retry=True, recovery=plan)
 for path, fd in ((pair.environment, pair.env_fd), (pair.logs, pair.fd)):
     ...
     entries = inventory(fd, logs=path == pair.logs)
@@ -956,11 +958,11 @@ for producer, key, states in (
 # J through L exercise presentation only. The reader keeps its own strict checks.
 review(30, "test_verdicts", "observed_row", """
 if (not isinstance(row, dict) or not isinstance(row.get("package"), str)
-        or not re.fullmatch("[a-z][a-z0-9-]*", row["package"]) or "status" not in row):
+        or not re.fullmatch("[a-z][a-z0-9-]{0,47}", row["package"]) or "status" not in row):
     return False
 status = row["status"]
 if role == "test":
-    return (isinstance(row.get("id"), str) and re.fullmatch("[a-z0-9-]+", row["id"]) is not None
+    return (isinstance(row.get("id"), str) and re.fullmatch("[a-z0-9-]{1,48}", row["id"]) is not None
             and status in CASE_STATES)
 if status == "RUNNING":
     return (role, row["package"]) in stopped
@@ -1904,6 +1906,8 @@ if "summary.json" in raw:
 ...
 """, 'check_run_binding(run, summary["tests"])', "pass")
 review(69, "dev_runs", "history", """
+if args.operation not in ("clean", "purge"):
+    require(sys.stdout is not None, "standard output unavailable")
 if args.operation != "list":
     return inspect_history(home, args.id, args)
 ids = set()
@@ -2206,6 +2210,8 @@ pair.remaining = {}
 recheck(pair, plan)
 if plan["operation"] == "clean" and pair.env_fd is None:
     retained_evidence(pair, plan)
+elif plan["operation"] == "clean":
+    check_scope(pair, pair.fd, inventory(pair.fd, logs=True), True, retry=True, recovery=plan)
 ...
 """, "retained_evidence(pair, plan)", "pass")
 review(79, "dev_runs", "retained_evidence", """
@@ -2284,6 +2290,97 @@ self.check_time()
 ...
 return snapshot
 """, "lambda location, size: self.check_time()", "lambda location, size: None")
+
+review(82, "dev_runs", "removal_plan", """
+...
+for path, fd in ((pair.environment, pair.env_fd), (pair.logs, pair.fd)):
+    ...
+    if not logs and not pair.legacy and operation == "clean":
+        observed = inventory(pair.fd, logs=True)
+        check_scope(pair, pair.fd, observed, True)
+        if pair.marker["schema"] == 2:
+            scope["evidence"] = identity_hash(observed)
+    scopes[path.parent.name] = scope
+...
+""", 'not logs and not pair.legacy and operation == "clean"',
+     'not logs and not pair.legacy and pair.marker["schema"] == 2 and operation == "clean"')
+review(82, "dev_runs", "apply", """
+...
+for path, fd in ((pair.environment, pair.env_fd), (pair.logs, pair.fd)):
+    ...
+    if plan["operation"] == "clean":
+        check_scope(pair, pair.fd, inventory(pair.fd, logs=True), True, retry=True, recovery=plan)
+        pair.validate()
+    if verify:
+        verify()
+    elif path == pair.environment and not pair.legacy:
+        check_scope(pair, fd, inventory_names[path], False, retry=True, recovery=plan if resume else None)
+    remove_tree(pair.parents[path.parent], path.name, scope["root"], scope["entries"], checkpoint,
+                pair.legacy, after_homes, pair if path == pair.environment and not pair.legacy else None)
+    ...
+...
+""", "check_scope(pair, pair.fd, inventory(pair.fd, logs=True), True, retry=True, recovery=plan)", "pass")
+review(83, "dev_runs", "history", """
+if args.operation not in ("clean", "purge"):
+    require(sys.stdout is not None, "standard output unavailable")
+...
+""", "sys.stdout is not None", "True")
+review(83, "dev_runs", "manual", """
+...
+require(sys.stdout is not None, "standard output unavailable")
+...
+sys.stdout.flush()
+if args.dry_run:
+    return 0
+...
+""", "sys.stdout.flush()", "pass")
+review(83, "dev_smoke", "standalone", """
+...
+require(sys.stdout is not None, "standard output unavailable")
+print("HEAD", candidate.head)
+...
+""", "sys.stdout is not None", "True")
+review(84, "source", "engine_digests", """
+...
+def collect(path):
+    ...
+    if stat.S_ISLNK(info.st_mode) or not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode)):
+        raise ValueError("unsafe engine input")
+    ...
+    if not valid_input_path(relative):
+        raise ValueError("invalid engine input path")
+    ...
+try:
+    for name in ("bin", "lib", "fixtures"):
+        path = root / name
+        if name != "fixtures" or os.path.lexists(path):
+            collect(path)
+except (OSError, RuntimeError):
+    raise ValueError("cannot inspect engine input") from None
+...
+""", 'raise ValueError("unsafe engine input")', 'raise ValueError(f"unsafe engine input: {path}")')
+
+handoff = Path("docs/dev-verification.md").read_text(encoding="utf-8")
+latest = max(map(int, re.findall(r"^\| PR-R([0-9]+) \|", handoff, re.M)))
+check(latest >= 86 and f"PR-R01–PR-R{latest} below" in handoff.split("###", 1)[0],
+      "PR-R85 approval coverage")
+
+review(86, "test_verdicts", "observed_row", """
+if (not isinstance(row, dict) or not isinstance(row.get("package"), str)
+        or not re.fullmatch("[a-z][a-z0-9-]{0,47}", row["package"]) or "status" not in row):
+    return False
+status = row["status"]
+if role == "test":
+    return (isinstance(row.get("id"), str) and re.fullmatch("[a-z0-9-]{1,48}", row["id"]) is not None
+            and status in CASE_STATES)
+...
+""", '"[a-z][a-z0-9-]{0,47}"', '"[a-z][a-z0-9-]*"')
+review(86, "dev_records", "validate_result", """
+...
+require(all(writer_path(name) for name in created), "invalid evidence writer path")
+guide.update(dict.fromkeys(created, "identity unverified"))
+...
+""", "all(writer_path(name) for name in created)", "True")
 
 # These are different from the PR-R controls and from external source copies.
 freeze_controls = []

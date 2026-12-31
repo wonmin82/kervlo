@@ -550,6 +550,7 @@ def standalone(candidate):
         for item in rejected[:3]:
             candidate.warning(probe_detail(item, smoke) + "\n")
         return 1
+    require(sys.stdout is not None, "standard output unavailable")
     print("HEAD", candidate.head)
     print("Tree", candidate.tree)
     print("ZIP SHA-256", smoke["zip_sha256"])

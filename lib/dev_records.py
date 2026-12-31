@@ -96,10 +96,14 @@ def scope(run):
                 execution=run.get("execution_fingerprint"))
 
 
+def writer_path(relative):
+    return re.fullmatch(r"(?:(?:auxiliary-[a-z][a-z0-9-]{0,47}/)?(?:results\.jsonl|logs/[a-z][a-z0-9-]{0,47}\.log)"
+                        r"|tests/(?:events\.jsonl|[a-z][a-z0-9-]{0,47}/[a-z0-9-]{1,48}\.log))", relative) is not None
+
+
 def present(fd, relative, expected):
     """Inspect a fixed producer path. Unbound observations are diagnostic only."""
-    require(re.fullmatch(r"(?:(?:auxiliary-[a-z][a-z0-9-]*/)?(?:results\.jsonl|logs/[a-z][a-z0-9-]*\.log)"
-                         r"|tests/(?:events\.jsonl|[a-z][a-z0-9-]*/[a-z0-9-]+\.log))", relative)
+    require(writer_path(relative)
             or (expected is UNBOUND and relative in ("run.json", "summary.json", "summary.txt",
                                                       "complete.json", "verify.json", "verify.log")),
             "unexpected evidence path")
@@ -512,6 +516,7 @@ def validate_result(fd, marker, completion, *, exact=False, guide=None, bound=No
         require(all(re.fullmatch("[a-z][a-z0-9-]*", name) for name in packages)
                 and created.keys() <= {"results.jsonl", *(f"logs/{name}.log" for name in packages)},
                 "unknown early writer")
+    require(all(writer_path(name) for name in created), "invalid evidence writer path")
     guide.update(dict.fromkeys(created, "identity unverified"))
     require(type(created) is dict and required_logs(raw.get("summary.json")) <= created.keys()
             and all(type(v) is list and all(type(n) is int for n in v) for v in created.values())
