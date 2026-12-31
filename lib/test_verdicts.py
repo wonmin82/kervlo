@@ -349,8 +349,8 @@ def saved_exclusions(run, report):
     return labels
 
 
-def observed_row(row, role):
-    """Identify reportable outcomes without treating unresolved rows as failures."""
+def observed_row(row, role, stopped=()):
+    """Include confirmed runner diagnostics only when selecting examples."""
     if (not isinstance(row, dict) or not isinstance(row.get("package"), str)
             or not re.fullmatch("[a-z][a-z0-9-]*", row["package"]) or "status" not in row):
         return False
@@ -358,40 +358,61 @@ def observed_row(row, role):
     if role == "test":
         return (isinstance(row.get("id"), str) and re.fullmatch("[a-z0-9-]+", row["id"]) is not None
                 and status in CASE_STATES)
-    return status in INSTALL_STATES and status != "RUNNING" and (role == "install" or status != "SKIPPED")
+    if status == "RUNNING":
+        return (role, row["package"]) in stopped
+    return status in INSTALL_STATES and (role == "install" or status != "SKIPPED")
 
 
-def history_resolved(run, report):
-    """Check every producer row separately from the proof of individual exclusions."""
+def stopped_children(run, report):
+    """Return diagnostic targets, never child outcomes, from a finished report."""
+
+    def check_stop(row):
+        error = row.get("runner_error")
+        require(report["status"] in ("FAIL", "INTERRUPTED") and row["child_started"] is True
+                and row["completion"] == "unresolved" and isinstance(error, str) and error.strip()
+                and re.fullmatch("[a-z][a-z0-9-]*", row["package"]), "unproven runner stop")
+
     primary = run["planned_builds"]
     skipped = run["policy_exclusions"]
     rows = report["results"]
+    packages = {row["package"] for row in rows}
     require(type(rows) is list and len(rows) == len(primary) + len(skipped)
-            and len({row["package"] for row in rows}) == len(rows), "incomplete installation history")
-    resolved = True
+            and len(packages) == len(rows), "incomplete installation history")
+    targets = set()
     for index, (row, item) in enumerate(zip(rows, [*primary, *skipped], strict=True)):
         require(row["package"] == item["package"] and type(row["child_started"]) is bool
                 and (row["status"] == "SKIPPED") == (index >= len(primary))
                 and (index >= len(primary) or row["version"] == item["version"]), "wrong installation identity")
         if row["status"] == "RUNNING":
-            resolved = False
+            check_stop(row)
+            targets.add(("install", row["package"]))
         else:
             require(observed_row(row, "install"), "invalid installation status")
     if "tests" not in run:
-        return resolved
+        return targets
 
     plan, tests = run["tests"], report["tests"]
     auxiliary = tests["auxiliary_installs"]
     require(type(auxiliary) is dict and auxiliary.keys() <= set(plan["auxiliary"]) & set(plan["tools"]),
             "unexpected auxiliary history")
     for name, row in auxiliary.items():
-        require(row["package"] == name and type(row["child_started"]) is bool
+        require(name not in packages and row["package"] == name
+                and type(row["child_started"]) is bool
                 and matches(VERSION, row["version"]), "wrong auxiliary identity")
         if row["status"] == "RUNNING":
-            resolved = False
+            check_stop(row)
+            targets.add(("auxiliary", name))
         else:
             require(observed_row(row, "auxiliary"), "invalid auxiliary status")
+    return targets
 
+
+def history_resolved(run, report):
+    """Check test outcomes separately from the proof of individual exclusions."""
+    if "tests" not in run:
+        return True
+    plan, tests = run["tests"], report["tests"]
+    resolved = True
     require(type(tests["cases"]) is list, "invalid case history")
     for row, entry, level in zip(tests["cases"], plan["cases"], plan["levels"], strict=True):
         require(row["run_id"] == run["run_id"] and row["level"] == level

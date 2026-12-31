@@ -243,6 +243,7 @@ def show(pair, operation):
     except BlockingIOError:
         state = "RUNNING or removal in progress"
     run, summary = {}, {}
+    bound = {}
     detail = recovery = None
     complete = {}
     guide = None if pair.legacy else {}
@@ -260,7 +261,7 @@ def show(pair, operation):
     try:
         if not pair.legacy and state == "INDETERMINATE":
             complete = record(fd, "complete.json")
-            originals = validate_result(fd, pair.marker, complete, guide=guide)
+            originals = validate_result(fd, pair.marker, complete, guide=guide, bound=bound)
             run = originals.get("run.json", {})
             summary = originals.get("summary.json", {})
             state = complete["status"]
@@ -275,8 +276,11 @@ def show(pair, operation):
     except (ValueError, OSError, TypeError, KeyError, AttributeError) as error:
         detail = ("legacy originals" if pair.legacy else "complete.json") + " / " + damage(error)
         for value, name in ((run, "run.json"), (summary, "summary.json")):
-            with contextlib.suppress(OSError, ValueError):
-                value.update(record(fd, name))
+            if name in bound:
+                value.update(bound[name])
+            else:
+                with contextlib.suppress(OSError, ValueError):
+                    value.update(record(fd, name))
     plan = run.get("tests") or {}
     level = plan.get("level", "install") if isinstance(plan, dict) else "unknown"
     print(safe(f"{root.name} {run.get('started_at', '-')} {kind} {level} {state} environment={retention}"))
@@ -304,9 +308,11 @@ def show(pair, operation):
         if kind == "verify":
             files.update(("verify.log", "verify.json"))
         try:
-            if (summary and summary.get("status") != "PASS") or complete.get("code") or detail:
+            if state != "RUNNING or removal in progress" and (
+                    (summary and summary.get("status") != "PASS") or complete.get("code") or detail):
                 for line in failure_lines(fd, run, summary, complete.get("failed_phase"), complete.get("reason"),
-                                          trusted=state in ("PASS", "FAIL", "INTERRUPTED"), guide=guide):
+                                          trusted=state in ("PASS", "FAIL", "INTERRUPTED"), guide=guide,
+                                          bound=bool(bound)):
                     print(line)
             if operation == "logs":
                 files.update(required_logs(summary))

@@ -13,7 +13,7 @@ import time
 from build_diagnostics import redact, child_directory, exclusive_file, file_info, regular_file, save_file
 from local_report import UNBOUND, check_digest, digest, read_json, report_local
 from store import identity_hash, lookup, require
-from test_verdicts import LOCAL_ID, history_resolved, observed_row, saved_exclusions
+from test_verdicts import LOCAL_ID, history_resolved, observed_row, saved_exclusions, stopped_children
 
 
 def safe(value):
@@ -251,7 +251,7 @@ def validate_stages(kind, completion, raw):
                     "invalid engine failure")
 
 
-def validate_result(fd, marker, completion, *, exact=False, guide=None):
+def validate_result(fd, marker, completion, *, exact=False, guide=None, bound=None):
     """Validate stored bindings without invoking the policy engine or current registry."""
     guide = {} if guide is None else guide
     kind = marker["kind"]
@@ -314,6 +314,9 @@ def validate_result(fd, marker, completion, *, exact=False, guide=None):
                 require(wire(run["tests"][key]) == wire(summary["tests"][key]), "summary.json tests mismatch")
             if selected["test_schema"] == 2:
                 require(summary["tests"]["run_fingerprint"] == identity_hash(run), "summary.json run mismatch")
+        if bound is not None:
+            # Keep these exact originals for diagnostics if a later file check fails.
+            bound.update(raw)
     created = completion["created"]
     require(type(created) is dict, "invalid log index")
     if "summary.json" in raw:
@@ -379,7 +382,8 @@ def installation_detail(row, reason):
     return f"{prefix}{child_outcome(row)} | {reason}"
 
 
-def failures(report, confirmed):
+def failures(report, confirmed, stopped):
+    deferred = []
     tests = report.get("tests")
     tests = tests if isinstance(tests, dict) else {}
     auxiliary = tests.get("auxiliary_installs", {})
@@ -388,8 +392,8 @@ def failures(report, confirmed):
                        (tests.get("cases", []), "test")):
         if not isinstance(rows, list):
             continue
-        usable = [item for item in rows if observed_row(item, role)]
-        for row in sorted(usable, key=lambda item: item.get("status") == "NOT_RUN" and not item.get("runner_error")):
+        usable = [item for item in rows if observed_row(item, role, stopped)]
+        for row in usable:
             package = row["package"]
             if row["status"] in ("PASS", "SKIPPED") and not row.get("runner_error") and row.get("cleanup", True) is True:
                 continue
@@ -402,22 +406,32 @@ def failures(report, confirmed):
                 path = "tests/" + target + ".log"
             elif role == "auxiliary":
                 path = "auxiliary-" + package + "/" + path
-            reason = row.get("reason") or row.get("runner_error") or row["status"] or "unresolved"
+            reason = row.get("reason") or row.get("runner_error") or row["status"]
+            if row["status"] == "RUNNING":
+                reason = row["runner_error"]
             if role != "test":
                 reason = installation_detail(row, reason)
-            yield safe(redact(f"{role} {target} {reason}"))[:240], path
+            finding = safe(redact(f"{role} {target} {reason}"))[:240], path
+            if row["status"] == "NOT_RUN" and not row.get("runner_error"):
+                deferred.append(finding)
+            else:
+                yield finding
+    yield from deferred
 
 
-def failure_lines(fd, run, report, phase, reason, *, trusted, guide):
+def failure_lines(fd, run, report, phase, reason, *, trusted, guide, bound=False):
     confirmed = None
     resolved = None
-    if trusted and report:
+    stopped = set()
+    if (trusted or bound) and report:
         try:
             confirmed = saved_exclusions(run, report)
-            resolved = history_resolved(run, report)
+            stopped = stopped_children(run, report)
+            if trusted:
+                resolved = history_resolved(run, report) and not stopped
         except (AttributeError, KeyError, IndexError, TypeError, ValueError, OverflowError, OSError):
             pass  # Retain already proven exclusions even if the remaining rows are incomplete.
-    findings = list(failures(report, confirmed or set())) if report else []
+    findings = list(failures(report, confirmed or set(), stopped)) if report else []
     detail = reason or report.get("reason")
     if isinstance(detail, str) and detail:
         yield safe(redact(f"{phase or 'engine'}: {detail}"))[:240]

@@ -593,7 +593,7 @@ def describe_report(report):
         path = f" | {result['log']}" if "log" in result else ""
         detail = result.get("runner_error") or result.get("reason")
         duration = f"{result['duration_seconds']}s" if "duration_seconds" in result else "-"
-        code = result.get("exit_code")
+        code = result.get("exit_code") if result.get("completion") == "normal_exit" else None
         rows.append(f"{result['package']} {result['version']} | {result['status']} | {duration} "
                     f"| exit {code if code is not None else '-'}{path}")
         if detail:
