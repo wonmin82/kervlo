@@ -430,6 +430,10 @@ def show(pair, operation):
     print(safe(f"{root.name} {started} {kind} {level} {state} environment={retention}"))
     if recovery:
         print("Recovery", safe(recovery))
+    # A bound reader rejection can guide inspection even when an original
+    # was later lost. It cannot establish a phase, reason or verdict.
+    reader_hint = bool(guide and guide.get("verify.json") == "verified"
+                       and complete.get("failed_phase") == "reader")
     if detail:
         print("Evidence issue", detail)
         if not pair.legacy and pair.marker["schema"] == 2:
@@ -471,7 +475,7 @@ def show(pair, operation):
                     (summary and summary.get("status") != "PASS") or complete.get("code") or detail):
                 for line in failure_lines(fd, run, summary, complete.get("failed_phase"), complete.get("reason"),
                                           trusted=state in ("PASS", "FAIL", "INTERRUPTED"), guide=guide,
-                                          bound=bool(bound)):
+                                          bound=bool(bound), reader_hint=reader_hint):
                     print(line)
         except (ValueError, KeyError, TypeError, AttributeError, IndexError) as error:
             print("Incomplete details", damage(error))

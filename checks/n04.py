@@ -920,7 +920,7 @@ if row["status"] is None:
     return None
 require(observed_row(row, "test") and integer(row["schema"], 1) and row["event"] == "terminal"
         and row["fixture"] == entry[3] and type(row["cleanup"]) is bool, "invalid terminal case")
-require(row["status"] != "PASS" or row.get("runner_error") is None, "contradictory pass")
+require(row.get("runner_error") is None, "contradictory terminal error")
 if row["status"] == "PASS":
     require(row["phase"] == "execution" and row["post_audit"] == "PASS" and row["cleanup"] is True
             and row["reason"] is None and row["first_denial"] is None, "inconsistent historical pass")
@@ -1367,7 +1367,7 @@ if operation != "list":
                 (summary and summary.get("status") != "PASS") or complete.get("code") or detail):
             for line in failure_lines(fd, run, summary, complete.get("failed_phase"), complete.get("reason"),
                                       trusted=state in ("PASS", "FAIL", "INTERRUPTED"), guide=guide,
-                                      bound=bool(bound)):
+                                      bound=bool(bound), reader_hint=reader_hint):
                 print(line)
         ...
     except (ValueError, KeyError, TypeError, AttributeError, IndexError) as error:
@@ -2688,7 +2688,8 @@ status = row["status"]
 require(row["child_started"] is (status not in ("SKIPPED", "NOT_RUN")), "child activity mismatch")
 if not row["child_started"]:
     require({"completion", "exit_code", "started_at", "finished_at", "cleanup_confirmed",
-             "receipt_status", "prefix", "build"}.isdisjoint(row), "unstarted child returned")
+             "receipt_status", "prefix", "build", "duration_seconds", "new_builds", "completed_builds",
+             "integrity_failed", "counts_error", "installed_provenance", "tool_inputs_digest"}.isdisjoint(row), "unstarted child returned")
     return
 code = row["exit_code"]
 require(code is None or type(code) is int and child_code_in_range(code, system), "invalid child return")
@@ -3169,7 +3170,7 @@ require(report["status"] == status and report["reason"] == reason, "contradictor
 review(103, "test_verdicts", "check_partial_audits", """
 ...
 for phase, (minimum, maximum) in bounds.items():
-    incomplete = stopped_audits if phase == "auxiliary" else 0
+    incomplete = {"auxiliary": stopped_audits, "after": stopped_after}.get(phase, 0)
     if phase not in meters:
         require(minimum + incomplete == 0 and (not phase.endswith("_receipt") or maximum == 0),
                 "missing completed audits")
@@ -3329,13 +3330,85 @@ stopped_audits = sum(tool.get("interrupted_at") == "audit" or
                      tool.get("failure") == "auxiliary installation audit failed" for tool in tests["tools"])
 ...
 for phase, (minimum, maximum) in bounds.items():
-    incomplete = stopped_audits if phase == "auxiliary" else 0
+    incomplete = {"auxiliary": stopped_audits, "after": stopped_after}.get(phase, 0)
     if phase not in meters:
         require(minimum + incomplete == 0 and (not phase.endswith("_receipt") or maximum == 0),
                 "missing completed audits")
         continue
     ...
 """, "minimum + incomplete", "minimum")
+
+review(29, "dev_runs", "show", """
+...
+reader_hint = bool(guide and guide.get("verify.json") == "verified" and complete.get("failed_phase") == "reader")
+if detail:
+    print("Evidence issue", detail)
+    if not pair.legacy and pair.marker["schema"] == 2:
+        complete = {}
+...
+""", 'guide.get("verify.json") == "verified"', 'True')
+review(29, "dev_records", "failure_lines", """
+...
+first = "verify.log" if phase == "reader" or reader_hint else findings[0][1] if findings else "summary.txt"
+...
+""", 'phase == "reader" or reader_hint', 'phase == "reader"')
+review(73, "dev_candidate", "archive", """
+...
+return self.git("archive", "--format=zip", "-0", self.head, env=env)
+""", '"-0"', '"-9"')
+review(73, "dev_candidate", "extract", """
+...
+with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+    ...
+    for item in archive.infolist():
+        ...
+        require(item.orig_filename == item.filename and not item.flag_bits & 1
+                and item.compress_type == zipfile.ZIP_STORED and item.compress_size == item.file_size,
+                "unsafe ZIP record")
+        if item.is_dir():
+            require(item.file_size == item.CRC == 0 and (not mode or stat.S_ISDIR(mode)), "invalid ZIP directory")
+            with archive.open(item) as source:
+                require(not source.read(1), "nonempty ZIP directory")
+            continue
+        ...
+...
+""", "item.compress_size == item.file_size", "item.compress_size >= item.file_size")
+review(94, "test_verdicts", "check_child_result", """
+...
+if not row["child_started"]:
+    require({"completion", "exit_code", "started_at", "finished_at", "cleanup_confirmed",
+             "receipt_status", "prefix", "build", "duration_seconds", "new_builds", "completed_builds",
+             "integrity_failed", "counts_error", "installed_provenance", "tool_inputs_digest"}.isdisjoint(row),
+            "unstarted child returned")
+    return
+...
+""", '"completed_builds"', '"new_builds"')
+review(94, "test_verdicts", "check_child_receipt", """
+...
+if not accepted:
+    ...
+    if row["child_started"] and "cleanup_confirmed" not in row:
+        require(row["new_builds"] is None and row["completed_builds"] is None
+                and "integrity_failed" not in row and (
+                    "counts_error" not in row if row["status"] == "PASS"
+                    else row["counts_error"] == "child build counts unavailable"), "incomplete child counts")
+    ...
+    return
+...
+""", 'row["completed_builds"] is None', "True")
+review(97, "test_verdicts", "history_case_status", """
+...
+require(row.get("runner_error") is None, "contradictory terminal error")
+...
+""", 'row.get("runner_error") is None', 'row["status"] != "PASS" or row.get("runner_error") is None')
+review(103, "test_verdicts", "check_partial_audits", """
+...
+stopped_after = sum(row.get("post_audit") == "INTERRUPTED" for row in tests["cases"])
+...
+for phase, (minimum, maximum) in bounds.items():
+    incomplete = {"auxiliary": stopped_audits, "after": stopped_after}.get(phase, 0)
+    ...
+""", 'row.get("post_audit") == "INTERRUPTED"', "False")
 
 # These are different from the PR-R controls and from external source copies.
 freeze_controls = []
@@ -3849,7 +3922,7 @@ for path, fd in ((pair.environment, pair.env_fd), (pair.logs, pair.fd)):
 """), "PR-R25 verify inventory and prior cleanup")
 check(suite(normalized(function("dev_records", "failure_lines")), """
 ...
-first = "verify.log" if phase == "reader" else findings[0][1] if findings else "summary.txt"
+first = "verify.log" if phase == "reader" or reader_hint else findings[0][1] if findings else "summary.txt"
 if guide and guide.get("summary.txt") == "not created" and guide.get("verify.log") == "verified":
     first = "verify.log"
 for name in dict.fromkeys((first, "summary.txt")):

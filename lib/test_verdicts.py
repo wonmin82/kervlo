@@ -337,7 +337,7 @@ def history_case_status(run, row, entry, level):
         return None
     require(observed_row(row, "test") and integer(row["schema"], 1) and row["event"] == "terminal"
             and row["fixture"] == entry[3] and type(row["cleanup"]) is bool, "invalid terminal case")
-    require(row["status"] != "PASS" or row.get("runner_error") is None, "contradictory pass")
+    require(row.get("runner_error") is None, "contradictory terminal error")
     if row["status"] == "PASS":
         require(row["phase"] == "execution" and row["post_audit"] == "PASS" and row["cleanup"] is True
                 and row["reason"] is None and row["first_denial"] is None, "inconsistent historical pass")
@@ -609,7 +609,8 @@ def check_child_result(row, interrupted, system):
     require(row["child_started"] is (status not in ("SKIPPED", "NOT_RUN")), "child activity mismatch")
     if not row["child_started"]:
         require({"completion", "exit_code", "started_at", "finished_at", "cleanup_confirmed",
-                 "receipt_status", "prefix", "build"}.isdisjoint(row), "unstarted child returned")
+                 "receipt_status", "prefix", "build", "duration_seconds", "new_builds", "completed_builds",
+                 "integrity_failed", "counts_error", "installed_provenance", "tool_inputs_digest"}.isdisjoint(row), "unstarted child returned")
         return
     code = row["exit_code"]
     require(code is None or type(code) is int and child_code_in_range(code, system), "invalid child return")
@@ -644,6 +645,13 @@ def check_child_receipt(run, row, *, auxiliary=False):
                     and "cleanup_confirmed" not in row, "unverified receipt cleanup")
         else:
             require("receipt_status" not in row, "unexpected installation receipt")
+        if row["child_started"] and "cleanup_confirmed" not in row:
+            # A failed receipt leaves blank counts. A failed installation
+            # either supplies the entire count message or reports its loss.
+            require(row["new_builds"] is None and row["completed_builds"] is None
+                    and "integrity_failed" not in row and (
+                        "counts_error" not in row if row["status"] == "PASS"
+                        else row["counts_error"] == "child build counts unavailable"), "incomplete child counts")
         if "cleanup_confirmed" in row:
             require(row["cleanup_confirmed"] is not True or
                     "child worker cleanup unconfirmed" not in (row.get("runner_error") or ""),
@@ -847,9 +855,10 @@ def check_partial_audits(plan, report, auxiliary, available):
                          tool.get("failure") == "auxiliary installation audit failed" for tool in tests["tools"])
     bounds["before"] = before, possible_before
     bounds["after"] = after, possible_after
+    stopped_after = sum(row.get("post_audit") == "INTERRUPTED" for row in tests["cases"])
     require(meters.keys() <= bounds.keys(), "unexpected audit phase")
     for phase, (minimum, maximum) in bounds.items():
-        incomplete = stopped_audits if phase == "auxiliary" else 0
+        incomplete = {"auxiliary": stopped_audits, "after": stopped_after}.get(phase, 0)
         if phase not in meters:
             require(minimum + incomplete == 0 and (not phase.endswith("_receipt") or maximum == 0),
                     "missing completed audits")

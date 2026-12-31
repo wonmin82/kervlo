@@ -324,7 +324,9 @@ class Candidate:
         if len(self.head) == 64:
             (view / "config").write_text("[core]\nrepositoryFormatVersion = 1\n[extensions]\nobjectFormat = sha256\n")
         env = dict(GIT, GIT_DIR=str(view), GIT_OBJECT_DIRECTORY=str(objects))
-        return self.git("archive", "--format=zip", self.head, env=env)
+        # ZipExtFile may clip decompressed output at the advertised size.
+        # Ask Git for stored entries so the entire payload has a known extent.
+        return self.git("archive", "--format=zip", "-0", self.head, env=env)
 
     def extract(self, raw, root):
         directories = parents(self.items)
@@ -341,9 +343,13 @@ class Candidate:
                 self.check_time()
                 mode = item.external_attr >> 16
                 require(item.orig_filename == item.filename and not item.flag_bits & 1
-                        and item.compress_type in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED), "unsafe ZIP record")
+                        and item.compress_type == zipfile.ZIP_STORED
+                        and item.compress_size == item.file_size, "unsafe ZIP record")
                 if item.is_dir():
-                    require(item.file_size == 0 and (not mode or stat.S_ISDIR(mode)), "invalid ZIP directory")
+                    require(item.file_size == item.CRC == 0 and (not mode or stat.S_ISDIR(mode)),
+                            "invalid ZIP directory")
+                    with archive.open(item) as source:
+                        require(not source.read(1), "nonempty ZIP directory")
                     continue
                 name = item.filename
                 wanted, oid, size = self.items[name]

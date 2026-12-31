@@ -648,7 +648,7 @@ def failures(report, confirmed, uncertain, stopped, *, include_skips):
     yield from deferred
 
 
-def failure_lines(fd, run, report, phase, reason, *, trusted, guide, bound=False):
+def failure_lines(fd, run, report, phase, reason, *, trusted, guide, bound=False, reader_hint=False):
     confirmed, resolved = None, None
     uncertain = set()
     stopped = set()
@@ -676,7 +676,7 @@ def failure_lines(fd, run, report, phase, reason, *, trusted, guide, bound=False
         yield "Some initial denials could not be verified"
     for detail, path in findings[:3]:
         yield detail
-    first = "verify.log" if phase == "reader" else findings[0][1] if findings else "summary.txt"
+    first = "verify.log" if phase == "reader" or reader_hint else findings[0][1] if findings else "summary.txt"
     if guide and guide.get("summary.txt") == "not created" and guide.get("verify.log") == "verified":
         first = "verify.log"
     for name in dict.fromkeys((first, "summary.txt")):
