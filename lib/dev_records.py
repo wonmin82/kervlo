@@ -242,7 +242,7 @@ def history_logs(report):
         if row.get("child_started") is True or "log" in row:
             yield f"logs/{row['package']}.log"
     tests = report.get("tests")
-    if type(tests) is not dict:
+    if not isinstance(tests, dict):
         return
     yield "tests/events.jsonl"
     for row in rows(tests.get("cases")):

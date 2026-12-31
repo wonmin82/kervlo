@@ -2456,7 +2456,7 @@ except (OSError, RuntimeError):
 
 handoff = Path("docs/dev-verification.md").read_text(encoding="utf-8")
 latest = max(map(int, re.findall(r"^\| PR-R([0-9]+) \|", handoff, re.M)))
-check(latest >= 118 and f"PR-R01–PR-R{latest} below" in handoff.split("###", 1)[0],
+check(latest >= 119 and f"PR-R01–PR-R{latest} below" in handoff.split("###", 1)[0],
       "PR-R85 approval coverage")
 
 review(86, "test_verdicts", "observed_row", """
@@ -4467,8 +4467,9 @@ if error is None:
     return []
 errors = [error]
 if (error == "missing final installation audit" and report["runner_error"] != error
-        and any(row.get("runner_error") or row["status"] == "NOT_RUN" for row in report["results"])
-        and any(row["installation"].get("audit") == "recheck incomplete" for row in cases)):
+        and any(row["installation"].get("audit") == "recheck incomplete"
+                or row["installation"].get("missing") == "installation passed without a verified receipt"
+                for row in cases)):
     errors.append("stopped during installation")
 if error != "unconfirmed case cleanup" and any(row.get("cleanup") is False for row in cases):
     errors.append("unconfirmed case cleanup")
@@ -4503,6 +4504,49 @@ unknown_pattern, = [node.value for node in ast.walk(function("kervlo", "error"))
 for option in ("--al", "--fun", "--ac", "-pGreenRiver", "-uLocal", "--secret", "--ac\n"):
     check(bool(re.fullmatch(unknown_pattern, "unrecognized arguments: " + option))
           == (option in {"--al", "--fun", "--ac"}), "PR-R89 unknown argument boundary")
+
+review(119, "dev_records", "history_logs", """
+...
+tests = report.get("tests")
+if not isinstance(tests, dict):
+    return
+yield "tests/events.jsonl"
+for row in rows(tests.get("cases")):
+    ...
+auxiliary = tests.get("auxiliary_installs")
+if type(auxiliary) is dict:
+    ...
+""", "not isinstance(tests, dict)", "type(tests) is not dict")
+review(103, "test_verdicts", "check_audit_stops", """
+tools = tests["tools"]
+early = any(isinstance(tool, UnreturnedTool) for tool in tools)
+meter = meters.get("auxiliary", {})
+if not early:
+    require(meter.get("attempts", 0) - meter.get("completed", 0) == stopped_audits,
+            "missing auxiliary audit outcome")
+    if "interrupted_at" in meter:
+        require(any(tool.get("interrupted_at") == "audit" for tool in tools),
+                "missing interrupted auxiliary audit")
+if "interrupted_at" in meters.get("after", {}):
+    require(stopped_after or isinstance(tests, UnmeteredReceipts) or any(
+        row["status"] is None for row in tests["cases"]), "missing interrupted post-test audit")
+""", 'meter.get("attempts", 0) - meter.get("completed", 0) == stopped_audits', "True")
+review(103, "test_verdicts", "check_tool_receipt", """
+...
+if item is not None and tool["reason"] == "tool preparation interrupted":
+    if item.get("receipt_status") == "PASS":
+        require("receipt" in tool, "missing retained auxiliary receipt")
+    if item.get("receipt_status") == "INTERRUPTED":
+        require(tool.get("interrupted_at") == "receipt", "missing auxiliary receipt interruption")
+...
+""", 'require("receipt" in tool, "missing retained auxiliary receipt")', "pass")
+review(103, "test_verdicts", "check_partial_audits", """
+...
+require(meters.keys() <= bounds.keys(), "unexpected audit phase")
+check_audit_stops(tests, meters, stopped_audits, stopped_after)
+for phase, (minimum, maximum) in bounds.items():
+    ...
+""", "check_audit_stops(tests, meters, stopped_audits, stopped_after)", "pass")
 
 # These are different from the PR-R controls and from external source copies.
 freeze_controls = []

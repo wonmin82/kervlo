@@ -1003,6 +1003,10 @@ def early_terminal(row):
     return dict(row, post_audit=post)
 
 
+class UnreturnedTool(dict):
+    """Display only. The early writer lost the tool event when preparation raised."""
+
+
 def stopped_tool(plan, report, tests, auxiliary):
     """Before explicit availability, a raised install_aux left no tool event."""
     tools = tests["tools"]
@@ -1017,8 +1021,9 @@ def stopped_tool(plan, report, tests, auxiliary):
         row["reason"] in ("runner stopped", "interrupted before case") for row in tests["cases"]),
         "unproven early tool stop")
     # Only an unavailable display row. Never infer an audit or a receipt.
-    tests["tools"] = [*tools, dict(name=name, available=False, reason="tool preparation error: no return",
-                                  installation=dict(build_id=None, missing="no verified successful installation"))]
+    tests["tools"] = [*tools, UnreturnedTool(
+        name=name, available=False, reason="tool preparation error: no return",
+        installation=dict(build_id=None, missing="no verified successful installation"))]
 
 
 def early_errors(report, cases, error):
@@ -1027,8 +1032,9 @@ def early_errors(report, cases, error):
         return []
     errors = [error]
     if (error == "missing final installation audit" and report["runner_error"] != error
-            and any(row.get("runner_error") or row["status"] == "NOT_RUN" for row in report["results"])
-            and any(row["installation"].get("audit") == "recheck incomplete" for row in cases)):
+            and any(row["installation"].get("audit") == "recheck incomplete"
+                    or row["installation"].get("missing") == "installation passed without a verified receipt"
+                    for row in cases)):
         errors.append("stopped during installation")
     if error != "unconfirmed case cleanup" and any(row.get("cleanup") is False for row in cases):
         errors.append("unconfirmed case cleanup")
@@ -1101,6 +1107,22 @@ def check_attachment_prefix(report, attached, meter, available):
                     "contradictory attachment history")
 
 
+def check_audit_stops(tests, meters, stopped_audits, stopped_after):
+    """A raised auxiliary audit always leaves a stop in the tool outcome."""
+    tools = tests["tools"]
+    early = any(isinstance(tool, UnreturnedTool) for tool in tools)
+    meter = meters.get("auxiliary", {})
+    if not early:
+        require(meter.get("attempts", 0) - meter.get("completed", 0) == stopped_audits,
+                "missing auxiliary audit outcome")
+        if "interrupted_at" in meter:
+            require(any(tool.get("interrupted_at") == "audit" for tool in tools),
+                    "missing interrupted auxiliary audit")
+    if "interrupted_at" in meters.get("after", {}):
+        require(stopped_after or isinstance(tests, UnmeteredReceipts) or any(
+            row["status"] is None for row in tests["cases"]), "missing interrupted post-test audit")
+
+
 def check_partial_audits(plan, report, auxiliary, available):
     """Only credit audits required by the observed prefix of a stopped journal."""
     tests = report["tests"]
@@ -1118,6 +1140,8 @@ def check_partial_audits(plan, report, auxiliary, available):
             continue
         receipts = [row["receipt_status"] for row in rows if "receipt_status" in row]
         bounds[phase] = receipts.count("PASS"), len(receipts)
+        if "interrupted_at" in meters.get(phase, {}):
+            require("INTERRUPTED" in receipts, "missing interrupted receipt")
 
     targets = set(plan["targets"]) | set(plan["tools"])
     attached = {row["package"] for row in report["results"]
@@ -1157,6 +1181,7 @@ def check_partial_audits(plan, report, auxiliary, available):
     bounds["after"] = after, possible_after
     stopped_after = sum(row.get("post_audit") == "INTERRUPTED" for row in tests["cases"])
     require(meters.keys() <= bounds.keys(), "unexpected audit phase")
+    check_audit_stops(tests, meters, stopped_audits, stopped_after)
     for phase, (minimum, maximum) in bounds.items():
         incomplete = {"auxiliary": stopped_audits, "after": stopped_after}.get(phase, 0)
         if phase not in meters:
@@ -1203,6 +1228,13 @@ def check_tool_receipt(tool, auxiliary):
         require("receipt" in tool, "missing audited receipt")
     if tool.get("failure") == "auxiliary worker cleanup unconfirmed":
         require(item is not None and item.get("cleanup_confirmed") is False, "wrong auxiliary cleanup")
+    if item is not None and tool["reason"] == "tool preparation interrupted":
+        # A signal caught by stop.check() after attempt has already copied
+        # the receipt outcome. An event close error has a different reason.
+        if item.get("receipt_status") == "PASS":
+            require("receipt" in tool, "missing retained auxiliary receipt")
+        if item.get("receipt_status") == "INTERRUPTED":
+            require(tool.get("interrupted_at") == "receipt", "missing auxiliary receipt interruption")
     if item is not None and item.get("runner_error"):
         require(not tool["available"], "available tool after auxiliary error")
     if not tool["available"]:
