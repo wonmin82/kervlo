@@ -12,8 +12,9 @@ import stat
 import sys
 
 from build_diagnostics import CONFIG_FILES, MAX_DEPTH, child_directory, exclusive_file, regular_file
-from dev_records import (check_log, failure_lines, inode, installation_logs, log_status, publish_once, record, required_logs, safe,
+from dev_records import (check_log, failure_lines, inode, installation_logs, log_status, publish_once, record, history_logs, safe,
                          validate_result, wire, write_record)
+from dev_smoke import probe_detail
 from local_report import read_json
 from removal import cleanup_plan, retained
 from store import (GENERATION, MARKER, UID, Store, directory, identity_hash, lookup, opened_directory,
@@ -276,6 +277,9 @@ def show_verification(pair, complete, run, summary, verified):
         print("Mode with_smoke | ZIP", safe(smoke["zip_sha256"]))
         print("N06", smoke["status"], sum(smoke["groups"]), "groups",
               sum(item["result"] == "PASS" for item in smoke["calls"]), "checks")
+        for item in smoke["calls"]:
+            if item["result"] in ("FAIL", "BLOCKED"):
+                print(probe_detail(item, smoke))
         checker = smoke["checker"]
         print("Checker", checker["status"], "exit", checker["code"], "signal", checker["signal"])
         print("Handoff", safe(complete["handoff"]), "Installs", complete["installs"]["children"])
@@ -353,6 +357,13 @@ def show(pair, operation):
                     value.update(record(fd, name))
     plan = run.get("tests") or {}
     level = plan.get("level", "install") if isinstance(plan, dict) else "unknown"
+    if not run:
+        level = "pre-engine" if state in ("FAIL", "INTERRUPTED") else "unknown"
+    if not pair.legacy and pair.marker["schema"] == 2 and state in ("PASS", "FAIL", "INTERRUPTED"):
+        activity = complete["installs"]
+        level = (f"{level} mode=with_smoke phase={complete['failed_phase'] or 'complete'} "
+                 f"entered={activity['entered']} children={activity['children']} "
+                 f"workers_recovered={complete['workers_recovered']}")
     print(safe(f"{root.name} {run.get('started_at', '-')} {kind} {level} {state} environment={retention}"))
     if recovery:
         print("Recovery", safe(recovery))
@@ -389,11 +400,11 @@ def show(pair, operation):
                                           trusted=state in ("PASS", "FAIL", "INTERRUPTED"), guide=guide,
                                           bound=bool(bound)):
                     print(line)
-            if operation == "logs":
-                files.update(required_logs(summary))
-                files.update(guide or {})
         except (ValueError, KeyError, TypeError, AttributeError, IndexError) as error:
             print("Incomplete details", damage(error))
+        if operation == "logs":
+            files.update(guide or {})
+            files.update(history_logs(summary))
         for name in sorted(files):
             print(safe(name), log_status(fd, name, guide))
         info = lookup(root / "logs")

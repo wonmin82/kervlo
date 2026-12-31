@@ -399,13 +399,14 @@ review(17, "dev_records", "failure_lines", """
 confirmed, resolved = None, None
 uncertain = set()
 stopped = set()
-if (trusted or bound) and report:
+if report:
     try:
         confirmed, uncertain = saved_exclusions(run, report)
         ...
     except (AttributeError, KeyError, IndexError, TypeError, ValueError, OverflowError, OSError):
         ...
-findings = list(failures(report, confirmed or set(), uncertain, stopped)) if report else []
+findings = list(failures(report, confirmed or set(), uncertain, stopped,
+                         include_skips=confirmed is not None and (trusted or bound))) if report else []
 ...
 for detail, path in findings[:3]:
     yield detail
@@ -858,7 +859,7 @@ review(28, "dev_records", "failure_lines", """
 confirmed, resolved = None, None
 uncertain = set()
 stopped = set()
-if (trusted or bound) and report:
+if report:
     try:
         confirmed, uncertain = saved_exclusions(run, report)
         stopped = stopped_children(run, report)
@@ -866,7 +867,8 @@ if (trusted or bound) and report:
             resolved = history_resolved(run, report) and not stopped
     except (AttributeError, KeyError, IndexError, TypeError, ValueError, OverflowError, OSError):
         ...
-findings = list(failures(report, confirmed or set(), uncertain, stopped)) if report else []
+findings = list(failures(report, confirmed or set(), uncertain, stopped,
+                         include_skips=confirmed is not None and (trusted or bound))) if report else []
 ...
 """, "resolved = history_resolved(run, report) and not stopped", "resolved = True")
 review(28, "test_verdicts", "history_case_status", """
@@ -880,7 +882,9 @@ if row["status"] is None:
 require(observed_row(row, "test") and integer(row["schema"], 1) and row["event"] == "terminal"
         and row["fixture"] == entry[3] and type(row["cleanup"]) is bool, "invalid terminal case")
 if run["tests"]["schema"] == 2:
-    require(type(row["attempted"]) is bool, "invalid attempt history")
+    require(type(row["attempted"]) is bool and
+            (row["status"] != "PASS" or row["attempted"] is True) and
+            (row["status"] != "NOT_RUN" or row["attempted"] is False), "invalid attempt history")
 return row["status"]
 """, """if row["status"] is None:
     require(row["reason"] == "unresolved test result"
@@ -1008,6 +1012,7 @@ review(31, "test_verdicts", "check_legacy_attempts", """
 ...
 if any("attempted" in row for row in terminal):
     require(all(type(row.get("attempted")) is bool and
+                (row["status"] != "PASS" or row["attempted"] is True) and
                 (row["status"] != "NOT_RUN" or row["attempted"] is False) for row in terminal),
             "ambiguous historical attempts")
 """, 'any("attempted" in row for row in terminal)', 'all("attempted" in row for row in terminal)')
@@ -1017,7 +1022,7 @@ if "tests" not in run:
 plan, tests = run["tests"], report["tests"]
 require(type(tests["cases"]) is list and type(plan["cases"]) is list
         and len({tuple(entry[:2]) for entry in plan["cases"]}) == len(plan["cases"]), "invalid case history")
-if plan["level"] == "acceptance" and plan["schema"] == 1:
+if plan["schema"] == 1:
     check_legacy_attempts(run, tests["cases"])
 counts = {}
 for row, entry, level in zip(tests["cases"], plan["cases"], plan["levels"], strict=True):
@@ -1046,7 +1051,7 @@ check(len(calls_to(modules["test_verdicts"], "check_legacy_attempts")) == 1,
 # error, without extending that trust to an ambiguous attempt.
 review(33, "dev_records", "failure_lines", """
 ...
-if (trusted or bound) and report:
+if report:
     try:
         confirmed, uncertain = saved_exclusions(run, report)
         stopped = stopped_children(run, report)
@@ -1054,7 +1059,8 @@ if (trusted or bound) and report:
             resolved = history_resolved(run, report) and not stopped
     except (AttributeError, KeyError, IndexError, TypeError, ValueError, OverflowError, OSError):
         resolved = None
-findings = list(failures(report, confirmed or set(), uncertain, stopped)) if report else []
+findings = list(failures(report, confirmed or set(), uncertain, stopped,
+                         include_skips=confirmed is not None and (trusted or bound))) if report else []
 ...
 """, "resolved = None", "confirmed, resolved = set(), None")
 # S must fail on the traversal itself before the candidate checks below.
@@ -1501,6 +1507,41 @@ if index == 2:
 ...
 """, 'facts["error"] in PLAN_ERRORS', "True")
 
+review(44, "dev_records", "failure_lines", """
+...
+if guide and guide.get("summary.txt") == "not created" and guide.get("verify.log") == "verified":
+    first = "verify.log"
+...
+""", 'guide.get("verify.log") == "verified"', "True")
+review(45, "dev_records", "history_logs", """
+...
+for row in rows(tests.get("cases")):
+    if isinstance(row.get("id"), str) and re.fullmatch("[a-z0-9-]{1,48}", row["id"]):
+        yield f"tests/{row['package']}/{row['id']}.log"
+...
+""", 'rows(tests.get("cases"))', 'tests["cases"]')
+review(46, "test_verdicts", "check_legacy_attempts", """
+...
+if any("attempted" in row for row in terminal):
+    require(all(type(row.get("attempted")) is bool and
+                (row["status"] != "PASS" or row["attempted"] is True) and
+                (row["status"] != "NOT_RUN" or row["attempted"] is False) for row in terminal),
+            "ambiguous historical attempts")
+""", 'row["attempted"] is True', "True")
+review(47, "dev_records", "failures", """
+...
+for rows, role in ((report.get("results", []), "install"),
+                   (list(auxiliary.values()) if isinstance(auxiliary, dict) else [], "auxiliary"),
+                   (tests.get("cases", []), "test")):
+    ...
+    for row in usable:
+        ...
+        if row["status"] == "NOT_RUN" and not include_skips and not row.get("runner_error"):
+            continue
+        ...
+...
+""", "not include_skips", "False")
+
 # These are different from the PR-R controls and from external source copies.
 freeze_controls = []
 
@@ -1919,6 +1960,8 @@ for path, fd in ((pair.environment, pair.env_fd), (pair.logs, pair.fd)):
 check(suite(normalized(function("dev_records", "failure_lines")), """
 ...
 first = "verify.log" if phase == "reader" else findings[0][1] if findings else "summary.txt"
+if guide and guide.get("summary.txt") == "not created" and guide.get("verify.log") == "verified":
+    first = "verify.log"
 for name in dict.fromkeys((first, "summary.txt")):
     status = log_status(fd, name, guide)
     yield ("See " + safe(name)) if status == "verified" else (safe(name) + " " + status)
@@ -4397,6 +4440,8 @@ stop.command.summary_attempted = True
 for retry in (False, True):
     signum = stop.signal
     ...
+    stop.command.report = report
+    ...
     try:
         publish_reports(run_fd, files, validate, stop.check if signum is None else lambda: None, retain=stop.command.integrated)
     except KeyboardInterrupt:
@@ -4406,7 +4451,6 @@ for retry in (False, True):
     break
 stop.command.originals["summary.json"] = digest(files["summary.json"])
 stop.command.text_identity = digest(files["summary.txt"])
-stop.command.report = report
 if report["interruption"]:
     return 130
 return 0 if report["status"] == "PASS" else 1
@@ -5073,10 +5117,10 @@ sequence("dev_runs", "check_scope", "files.update(installation_logs(", "complete
 sequence("dev_runs", "apply", "plan_binding(plan)", "persist(", "check_early_tail(", "remove_tree(")
 sequence("dev_records", "display", "failure_lines(self.fd, run, report,", "trusted=self.stop.published")
 sequence("dev_runs", "show", "failure_lines(fd, run, summary,", "trusted=state in")
-sequence("dev_records", "failure_lines", "failures(report, confirmed or set(), uncertain, stopped)", "findings[:3]",
+sequence("dev_records", "failure_lines", "failures(report, confirmed or set(), uncertain, stopped, include_skips=", "findings[:3]",
          "'verify.log'", "phase == 'reader'", "findings[0][1]", "log_status(fd, name, guide)")
 sequence("dev_runs", "show", "recover(pair, plan, acquire=False)", "remainder(", "validate_result(",
-         "compatibility(", "failure_lines(", "required_logs(", "log_status(fd, name, guide)")
+         "compatibility(", "failure_lines(", "history_logs(", "log_status(fd, name, guide)")
 sequence("dev_records", "cleanup", "automatic_clean(", "remainder(", "self.warn(", "self.append_warning(")
 sequence("dev_runs", "compatibility", "'tests' not in run", "'functional'", "'acceptance'", "full_request(",
          "wire(stored) != wire(registry_identity())")

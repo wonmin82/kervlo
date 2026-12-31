@@ -650,6 +650,8 @@ def finalize_run(run, run_fd, initial, results, started, runner_error, stop, val
     for retry in (False, True):
         signum = stop.signal
         report = report_model(initial, results, started, runner_error, signum, tests)
+        # Diagnostics may survive a failed publish. Only closed originals bind a verdict.
+        stop.command.report = report
         description = describe_report(report)
         files = {"summary.json": json_line(report), "summary.txt": description.encode("utf-8", "backslashreplace")}
         try:
@@ -662,7 +664,6 @@ def finalize_run(run, run_fd, initial, results, started, runner_error, stop, val
         break
     stop.command.originals["summary.json"] = digest(files["summary.json"])
     stop.command.text_identity = digest(files["summary.txt"])
-    stop.command.report = report
     if report["interruption"]:
         return 130
     return 0 if report["status"] == "PASS" else 1

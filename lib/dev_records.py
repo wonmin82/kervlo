@@ -201,6 +201,34 @@ def installation_logs(run, report, created):
     return paths
 
 
+def history_logs(report):
+    """Derive fixed diagnostic paths independently for each recognizable row."""
+    def rows(items):
+        for row in items if type(items) is list else ():
+            if (type(row) is dict and isinstance(row.get("package"), str)
+                    and re.fullmatch("[a-z][a-z0-9-]{0,47}", row["package"])):
+                yield row
+
+    for row in rows(report.get("results")):
+        if row.get("child_started") is True or "log" in row:
+            yield f"logs/{row['package']}.log"
+    tests = report.get("tests")
+    if type(tests) is not dict:
+        return
+    yield "tests/events.jsonl"
+    for row in rows(tests.get("cases")):
+        if isinstance(row.get("id"), str) and re.fullmatch("[a-z0-9-]{1,48}", row["id"]):
+            yield f"tests/{row['package']}/{row['id']}.log"
+    auxiliary = tests.get("auxiliary_installs")
+    if type(auxiliary) is dict:
+        for row in rows(list(auxiliary.values())):
+            name = row["package"]
+            if name in auxiliary and auxiliary[name] is row:
+                yield f"auxiliary-{name}/results.jsonl"
+                if row.get("child_started") is True or "log" in row:
+                    yield f"auxiliary-{name}/logs/{name}.log"
+
+
 def required_logs(report):
     paths = set()
     if report:
@@ -458,12 +486,16 @@ def validate_result(fd, marker, completion, *, exact=False, guide=None, bound=No
         installed = {path for path in created if path.startswith(("logs/", "auxiliary-"))}
         require(installed == installation_logs(run, summary, created), "inconsistent installation log index")
         require(created.keys() <= eligible | installed, "unplanned evidence writer")
-        guide.update(dict.fromkeys(created, "identity unverified"))
+    elif "run.json" in raw:
+        packages = {item["package"] for item in raw["run.json"]["planned_builds"]}
+        require(all(re.fullmatch("[a-z][a-z0-9-]*", name) for name in packages)
+                and created.keys() <= {"results.jsonl", *(f"logs/{name}.log" for name in packages)},
+                "unknown early writer")
+    guide.update(dict.fromkeys(created, "identity unverified"))
     require(type(created) is dict and required_logs(raw.get("summary.json")) <= created.keys()
             and all(type(v) is list and all(type(n) is int for n in v) for v in created.values())
             and log_index(fd, created, guide) == completion["log_index"], "mandatory log evidence changed")
-    if "summary.json" in raw:
-        guide.update(dict.fromkeys(created, "verified"))
+    guide.update(dict.fromkeys(created, "verified"))
     for name in ("verify.log", "summary.txt"):
         require(guide[name] in ("verified", "not created"), name + " " + guide[name])
     guide["complete.json"] = "verified"
@@ -507,7 +539,7 @@ def installation_detail(row, reason):
     return f"{prefix}{child_outcome(row)} | {reason}"
 
 
-def failures(report, confirmed, uncertain, stopped):
+def failures(report, confirmed, uncertain, stopped, *, include_skips):
     deferred = []
     tests = report.get("tests")
     tests = tests if isinstance(tests, dict) else {}
@@ -521,6 +553,8 @@ def failures(report, confirmed, uncertain, stopped):
         for row in usable:
             package = row["package"]
             if row["status"] in ("PASS", "SKIPPED") and not row.get("runner_error") and row.get("cleanup", True) is True:
+                continue
+            if row["status"] == "NOT_RUN" and not include_skips and not row.get("runner_error"):
                 continue
             target = package
             path = "logs/" + package + ".log"
@@ -550,7 +584,7 @@ def failure_lines(fd, run, report, phase, reason, *, trusted, guide, bound=False
     confirmed, resolved = None, None
     uncertain = set()
     stopped = set()
-    if (trusted or bound) and report:
+    if report:
         try:
             confirmed, uncertain = saved_exclusions(run, report)
             stopped = stopped_children(run, report)
@@ -558,7 +592,9 @@ def failure_lines(fd, run, report, phase, reason, *, trusted, guide, bound=False
                 resolved = history_resolved(run, report) and not stopped
         except (AttributeError, KeyError, IndexError, TypeError, ValueError, OverflowError, OSError):
             resolved = None  # Keep any exclusions already established for individual rows.
-    findings = list(failures(report, confirmed or set(), uncertain, stopped)) if report else []
+    # A raw pair can explain a failure without establishing a count or granting deletion.
+    findings = list(failures(report, confirmed or set(), uncertain, stopped,
+                             include_skips=confirmed is not None and (trusted or bound))) if report else []
     detail = reason or report.get("reason")
     if isinstance(detail, str) and detail:
         yield safe(redact(f"{phase or 'engine'}: {detail}"))[:240]
@@ -573,6 +609,8 @@ def failure_lines(fd, run, report, phase, reason, *, trusted, guide, bound=False
     for detail, path in findings[:3]:
         yield detail
     first = "verify.log" if phase == "reader" else findings[0][1] if findings else "summary.txt"
+    if guide and guide.get("summary.txt") == "not created" and guide.get("verify.log") == "verified":
+        first = "verify.log"
     for name in dict.fromkeys((first, "summary.txt")):
         status = log_status(fd, name, guide)
         yield ("See " + safe(name)) if status == "verified" else (safe(name) + " " + status)
@@ -867,6 +905,8 @@ class Command:
                                           trusted=self.stop.published, guide=self.guide if self.stop.published else {}):
                     self.warning(line + "\n")
             if self.integrated and self.smoke:
+                lines.append(f"Mode with_smoke  Phase {self.phase}  Install entered {self.install_entered}  "
+                             f"Children {len(self.children)}")
                 if self.phase == "smoke":
                     failed = [item for item in self.smoke["calls"] if item["result"] in ("FAIL", "BLOCKED")]
                     for item in failed[:3]:

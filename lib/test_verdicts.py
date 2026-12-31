@@ -296,7 +296,9 @@ def history_case_status(run, row, entry, level):
     require(observed_row(row, "test") and integer(row["schema"], 1) and row["event"] == "terminal"
             and row["fixture"] == entry[3] and type(row["cleanup"]) is bool, "invalid terminal case")
     if run["tests"]["schema"] == 2:
-        require(type(row["attempted"]) is bool, "invalid attempt history")
+        require(type(row["attempted"]) is bool and
+                (row["status"] != "PASS" or row["attempted"] is True) and
+                (row["status"] != "NOT_RUN" or row["attempted"] is False), "invalid attempt history")
     return row["status"]
 
 
@@ -307,6 +309,7 @@ def check_legacy_attempts(run, rows):
                 if history_case_status(run, row, entry, level) is not None]
     if any("attempted" in row for row in terminal):
         require(all(type(row.get("attempted")) is bool and
+                    (row["status"] != "PASS" or row["attempted"] is True) and
                     (row["status"] != "NOT_RUN" or row["attempted"] is False) for row in terminal),
                 "ambiguous historical attempts")
 
@@ -546,7 +549,7 @@ def history_resolved(run, report):
     require(type(tests["cases"]) is list and type(plan["cases"]) is list
             and len({tuple(entry[:2]) for entry in plan["cases"]}) == len(plan["cases"]),
             "invalid case history")
-    if plan["level"] == "acceptance" and plan["schema"] == 1:
+    if plan["schema"] == 1:
         check_legacy_attempts(run, tests["cases"])
     counts = {}
     for row, entry, level in zip(tests["cases"], plan["cases"], plan["levels"], strict=True):
