@@ -1904,17 +1904,19 @@ def main(stop):
     command = args.command
     if command == "dev" and args.action == "runs":
         return history(mode_safe_home(), args)
-    if command == "dev":
-        args.engine = engine_digests(ROOT)
-        args.loaded = LOADED
-        require(LOADED and all(args.engine.get(name) == stamp for name, stamp in LOADED.items()),
-                "loaded engine changed, start a new run")
     if command == "dev" and args.action == "build":
         # A rejected selector must never reach account or system policy lookup.
         require(not os.path.isfile(os.environ.get("HOME", "")), "invalid build home")
-    if command == "dev" and (args.action == "smoke" or getattr(args, "with_smoke", False)):
-        args.candidate = Candidate(ROOT, args, stop.check, report_warning)
-        stop.check()
+    if command == "dev":
+        args.loaded = LOADED
+        if args.action == "smoke" or getattr(args, "with_smoke", False):
+            args.candidate = Candidate(ROOT, args, stop.check, report_warning)
+            args.engine = args.candidate.engine
+            stop.check()
+        else:
+            args.engine = engine_digests(ROOT)
+        require(LOADED and all(args.engine.get(name) == stamp for name, stamp in LOADED.items()),
+                "loaded engine changed, start a new run")
         if args.action == "smoke":
             result = standalone(args.candidate)
             stop.check()

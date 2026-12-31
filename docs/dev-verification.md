@@ -380,7 +380,7 @@ Use separate approval for the comparisons below. N04 checks changed syntax trees
 </details>
 
 <details>
-<summary>PR #30 findings PR-R66–PR-R80 and follow-up checks</summary>
+<summary>PR #30 findings PR-R66–PR-R81 and follow-up checks</summary>
 
 N01 traces the final authorization, inventory and publication calls. N02 checks LLVM bootstrap stages. N03 checks argument diagnostics. N04 checks positive and mutated syntax trees. N05 compares required plan names with the catalog. Keep the original numbering for follow-ups. Each runtime comparison requires separate approval.
 
@@ -401,6 +401,7 @@ N01 traces the final authorization, inventory and publication calls. N02 checks 
 | PR-R78 | failure_detail | Use a long unbound failure reason. Omit the entire detail before pattern matching. Keep short redacted reasons and affected counts. | NOT RUN |
 | PR-R79 | recover, retained_evidence and apply | Interrupt clean after removing the environment, before or after the receipt. Damage logs or completion. Refuse approval and receipt publication, preserving the journal. | NOT RUN |
 | PR-R80 | cli | Fail the last buffered stdout write on a successful query. Return failure for undelivered output, preserving committed results and existing errors. | NOT RUN |
+| PR-R81 | main and Candidate.engine_snapshot | Place a large unknown file or credential-like symlink under lib before either smoke mode. Require inventory rejection before engine hashing. Suppress raw engine errors and check the deadline while hashing. | NOT RUN |
 | PR-R29 | log_status and present | Lose complete.json. Distinguish missing, unsafe and present files without granting identity or deletion authority. | NOT RUN |
 | PR-R38 | minimum_plan_bytes and matches | Reject 100-byte and 143-byte success claims and short plans for each count, target and stage set. Recheck frames and stored facts. Preserve genuine negative observations. | NOT RUN |
 | PR-R44 | failure_lines | Omit known uncreated files from immediate hints and retain their explicit history statuses. | NOT RUN |

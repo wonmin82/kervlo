@@ -15,7 +15,7 @@ import zipfile
 
 from dev_process import Process, idle
 from planner import Catalog
-from source import engine_digests
+from source import AUDIT_METER, engine_digests
 from store import require
 
 
@@ -117,7 +117,7 @@ class Candidate:
         self.items = self.inventory()
         self.check_source(root, checkout=True)
         require(MISSING not in Catalog(root).entries, "negative smoke name is already registered")
-        self.check_engine()
+        self.engine = self.engine_snapshot()
         self.remaining = self.deadline - time.monotonic()
         require(self.remaining > 0, "candidate inspection timed out")
         self.deadline = None  # Ordinary preflight and N07 are outside the N06 budget.
@@ -204,10 +204,24 @@ class Candidate:
         scan(root)
         require(seen == expected, "candidate files missing")
 
-    def check_engine(self):
-        require(self.args.engine == engine_digests(self.root) and all(
-            self.args.engine.get(name) == stamp for name, stamp in self.args.loaded.items()), "engine changed")
+    def engine_snapshot(self):
+        # Only scan the engine after the checkout passes the complete Git inventory.
+        # A later replacement must not introduce an unfiltered diagnostic.
+        self.check_time()
+        token = AUDIT_METER.set(lambda location, size: self.check_time())
+        try:
+            snapshot = engine_digests(self.root)
+        except (OSError, ValueError):
+            raise ValueError("candidate engine unavailable or changed") from None
+        finally:
+            AUDIT_METER.reset(token)
+        self.check_time()
         require(os.environ.get("KERVLO_LLVM_EXTRA_TARGET", "") == self.request, "LLVM request changed")
+        return snapshot
+
+    def check_engine(self):
+        require(self.args.engine == self.engine_snapshot() and all(
+            self.args.engine.get(name) == stamp for name, stamp in self.args.loaded.items()), "engine changed")
 
     def recheck(self, compare=None):
         require(self.object_store() == self.objects, "Git object store changed")

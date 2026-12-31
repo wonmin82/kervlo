@@ -271,10 +271,19 @@ def authorize():
 review(5, "kervlo", "main", """
 ...
 if command == "dev":
-    args.engine = engine_digests(ROOT)
     args.loaded = LOADED
+    if args.action == "smoke" or getattr(args, "with_smoke", False):
+        args.candidate = Candidate(ROOT, args, stop.check, report_warning)
+        args.engine = args.candidate.engine
+        stop.check()
+    else:
+        args.engine = engine_digests(ROOT)
     require(LOADED and all(args.engine.get(name) == stamp for name, stamp in LOADED.items()),
             "loaded engine changed, start a new run")
+    if args.action == "smoke":
+        result = standalone(args.candidate)
+        stop.check()
+        return result
 ...
 """, "args.engine.get(name) == stamp", "True")
 review(6, "dev_engine", "run_engine", """
@@ -2240,6 +2249,42 @@ except (OSError, ValueError, KeyboardInterrupt):
 return result
 """, "sys.stdout.flush()", "pass")
 
+review(81, "kervlo", "main", """
+...
+if command == "dev":
+    args.loaded = LOADED
+    if args.action == "smoke" or getattr(args, "with_smoke", False):
+        args.candidate = Candidate(ROOT, args, stop.check, report_warning)
+        args.engine = args.candidate.engine
+        stop.check()
+    else:
+        args.engine = engine_digests(ROOT)
+    ...
+...
+""", "args.engine = args.candidate.engine", "args.engine = engine_digests(ROOT)")
+review(81, "dev_candidate", "__init__", """
+...
+self.items = self.inventory()
+self.check_source(root, checkout=True)
+require(MISSING not in Catalog(root).entries, "negative smoke name is already registered")
+self.engine = self.engine_snapshot()
+self.remaining = self.deadline - time.monotonic()
+...
+""", "self.check_source(root, checkout=True)", "pass")
+review(81, "dev_candidate", "engine_snapshot", """
+self.check_time()
+token = AUDIT_METER.set(lambda location, size: self.check_time())
+try:
+    snapshot = engine_digests(self.root)
+except (OSError, ValueError):
+    raise ValueError("candidate engine unavailable or changed") from None
+finally:
+    AUDIT_METER.reset(token)
+self.check_time()
+...
+return snapshot
+""", "lambda location, size: self.check_time()", "lambda location, size: None")
+
 # These are different from the PR-R controls and from external source copies.
 freeze_controls = []
 
@@ -2282,10 +2327,18 @@ if args.command == "dev":
 freeze_case(30, "kervlo", "main", """
 ...
 if command == "dev" and args.action == "build":
+    # A rejected selector must never reach account or system policy lookup.
     require(not os.path.isfile(os.environ.get("HOME", "")), "invalid build home")
-if command == "dev" and (args.action == "smoke" or getattr(args, "with_smoke", False)):
-    args.candidate = Candidate(ROOT, args, stop.check, report_warning)
-    stop.check()
+if command == "dev":
+    args.loaded = LOADED
+    if args.action == "smoke" or getattr(args, "with_smoke", False):
+        args.candidate = Candidate(ROOT, args, stop.check, report_warning)
+        args.engine = args.candidate.engine
+        stop.check()
+    else:
+        args.engine = engine_digests(ROOT)
+    require(LOADED and all(args.engine.get(name) == stamp for name, stamp in LOADED.items()),
+            "loaded engine changed, start a new run")
     if args.action == "smoke":
         result = standalone(args.candidate)
         stop.check()
