@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import secrets
 import shlex
+import signal
 import stat
 import sys
 
@@ -571,9 +572,17 @@ def check_directory_mode(info, key, modes, partial):
             "directory permissions changed after approval")
 
 
+def check_removal_root(fd):
+    # Unlike installed subdirectories a run root is never made writable
+    # during descent. Check both IDs before removing either one's contents.
+    info = os.fstat(fd)
+    require(info.st_uid == UID and stat.S_IMODE(info.st_mode) == 0o700, "unsafe run root permissions")
+    return info
+
+
 def inventory(fd, *, logs=False, capture=None, approved=None, partial=False):
     """Pin every removable entry. Never descend through a link or across a device."""
-    device = os.fstat(fd).st_dev
+    device = check_removal_root(fd).st_dev
     entries = {}
 
     def visit(parent, prefix):
@@ -862,8 +871,15 @@ def lock_remainders(pair, entries):
         lock(fd, True)
 
 
+def defer_retirement_interrupts(stack):
+    # Enter only for the last identity file. Restoring the caller's mask
+    # delivers pending signals after rmdir (and the final journal unlink).
+    previous = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT, signal.SIGTERM})
+    stack.callback(signal.pthread_sigmask, signal.SIG_SETMASK, previous)
+
+
 def remove_tree(parent, name, expected, entries, checkpoint, legacy=False, after_homes=None, env_pair=None,
-                *, modes=None, resume=False):
+                *, modes=None, resume=False, final_stack=None):
     """Use only enumerated names and re-open every directory relative to a pinned parent."""
     def descend(fd, prefix, only=None):
         def priority(item):
@@ -906,22 +922,27 @@ def remove_tree(parent, name, expected, entries, checkpoint, legacy=False, after
                     env_pair.anchors.pop(env_pair.environment / "home", None)
                     env_pair.home_removed = True
             else:
+                if not prefix and child == ("run.json" if legacy else ROLE):
+                    require(set(os.listdir(fd)) == {child}, "identity must be last")
+                    check_removal_root(fd)
+                    defer_retirement_interrupts(final_stack if final_stack is not None else local)
                 os.unlink(child, dir_fd=fd)
 
-    with child_directory(parent, name, private=True) as fd:
-        require(inode(os.fstat(fd)) == expected, "run replaced")
-        if legacy:
-            descend(fd, "", only="home")
-            for auxiliary in os.listdir(fd):
-                if auxiliary.startswith("auxiliary-"):
-                    with child_directory(fd, auxiliary, private=True) as aux:
-                        require(signature(os.fstat(aux)) == entries[auxiliary], "auxiliary replaced")
-                        descend(aux, auxiliary + "/", only="home")
-            after_homes()
-        descend(fd, "")
-    require(inode(os.stat(name, dir_fd=parent, follow_symlinks=False)) == expected, "run changed")
-    os.rmdir(name, dir_fd=parent)
-    require(name not in os.listdir(parent), "removal incomplete")
+    with contextlib.ExitStack() as local:
+        with child_directory(parent, name, private=True) as fd:
+            require(inode(check_removal_root(fd)) == expected, "run replaced")
+            if legacy:
+                descend(fd, "", only="home")
+                for auxiliary in os.listdir(fd):
+                    if auxiliary.startswith("auxiliary-"):
+                        with child_directory(fd, auxiliary, private=True) as aux:
+                            require(signature(os.fstat(aux)) == entries[auxiliary], "auxiliary replaced")
+                            descend(aux, auxiliary + "/", only="home")
+                after_homes()
+            descend(fd, "")
+        require(inode(os.stat(name, dir_fd=parent, follow_symlinks=False)) == expected, "run changed")
+        os.rmdir(name, dir_fd=parent)
+        require(name not in os.listdir(parent), "removal incomplete")
 
 
 def removal_plan(pair, operation):
@@ -1153,7 +1174,8 @@ def apply(pair, plan, checkpoint, resume=False, verify=None):
             check_scope(pair, fd, inventory_names[path], False, retry=True, recovery=plan if resume else None)
         remove_tree(pair.parents[path.parent], path.name, scope["root"], scope["entries"], checkpoint,
                     pair.legacy, after_homes, pair if path == pair.environment and not pair.legacy else None,
-                    modes=scope.get("modes"), resume=resume)
+                    modes=scope.get("modes"), resume=resume,
+                    final_stack=pair.stack if path == pair.logs or pair.legacy else None)
         if path == pair.environment:
             pair.env_fd = None
             pair.anchors.pop(pair.environment, None)

@@ -338,6 +338,9 @@ def history_case_status(run, row, entry, level):
     require(observed_row(row, "test") and integer(row["schema"], 1) and row["event"] == "terminal"
             and row["fixture"] == entry[3] and type(row["cleanup"]) is bool, "invalid terminal case")
     require(row["status"] != "PASS" or row.get("runner_error") is None, "contradictory pass")
+    if row["status"] == "PASS":
+        require(row["phase"] == "execution" and row["post_audit"] == "PASS" and row["cleanup"] is True
+                and row["reason"] is None and row["first_denial"] is None, "inconsistent historical pass")
     if run["tests"]["schema"] == 2:
         require(type(row["attempted"]) is bool and
                 (row["status"] != "PASS" or row["attempted"] is True) and
@@ -394,7 +397,7 @@ def legacy_selection_stop(report, row, item):
         return (report["status"] in ("FAIL", "INTERRUPTED")
                 and item["package"] == row["package"] and item["status"] == "FAIL"
                 and item["child_started"] is True and item["completion"] == "normal_exit"
-                and type(item["exit_code"]) is int and item["exit_code"] != 0
+                and type(item["exit_code"]) is int and child_code_in_range(item["exit_code"]) and item["exit_code"] != 0
                 and row["installation"] == {"build_id": None, "missing": "no verified successful installation"})
     return False
 
@@ -474,6 +477,15 @@ def legacy_exclusions(run, report, excluded, saved, installs):
     return confirmed, uncertain
 
 
+def failed_selection(report):
+    """A rejected v2 plan cannot grant even one exemption."""
+    tests = report["tests"]
+    return (tests["schema"] == 2 and report["status"] in ("FAIL", "INTERRUPTED")
+            and type(tests.get("evidence_error")) is str and bool(tests["evidence_error"])
+            and tests["policy_result"]["status"] == "FAIL" and integer(tests["policy_result"]["excluded"], 0)
+            and integer(tests["confirmed_exclusions"], 0) and "confirmed_labels" not in tests)
+
+
 def saved_exclusions(run, report):
     """Bind the saved selection before assessing individual initial denials."""
     level = history_level(run, report)
@@ -491,6 +503,8 @@ def saved_exclusions(run, report):
             and len(targets) == len(set(targets)), "ambiguous saved selection")
     full = not names or len(names) == 26
     excluded = exclusions(plan["policy"]) if full else set()
+    if failed_selection(report):
+        excluded = set()
     if full:
         require(len(targets) == 26 and [item["package"] for item in run["planned_builds"]] == list(targets)
                 and not run["policy_exclusions"] and len(plan["cases"]) == 65
@@ -584,7 +598,13 @@ def stopped_children(run, report):
     return targets
 
 
-def check_child_result(row, interrupted):
+def child_code_in_range(code, system=None):
+    # POSIX wait status encodes an eight-bit exit or a signal. A standalone
+    # diagnostic may not have a verified host, so use the supported union.
+    return -(31 if system == "Darwin" else 64) <= code <= 255
+
+
+def check_child_result(row, interrupted, system):
     status = row["status"]
     require(row["child_started"] is (status not in ("SKIPPED", "NOT_RUN")), "child activity mismatch")
     if not row["child_started"]:
@@ -592,6 +612,7 @@ def check_child_result(row, interrupted):
                  "receipt_status", "prefix", "build"}.isdisjoint(row), "unstarted child returned")
         return
     code = row["exit_code"]
+    require(code is None or type(code) is int and child_code_in_range(code, system), "invalid child return")
     if status in ("PASS", "FAIL"):
         # A negative return code records a signal observed by poll().
         require(row["completion"] == "normal_exit" and type(code) is int
@@ -610,10 +631,10 @@ def check_install_totals(run, report):
     require(report["interruption"] in (None, "SIGINT", "SIGTERM")
             and interrupted == (report["status"] == "INTERRUPTED"), "inconsistent interruption")
     for row in rows:
-        check_child_result(row, interrupted)
+        check_child_result(row, interrupted, run["host"]["os"])
         counts[row["status"]] += 1
     for row in report.get("tests", {}).get("auxiliary_installs", {}).values():
-        check_child_result(row, interrupted)
+        check_child_result(row, interrupted, run["host"]["os"])
     check_counts(report["counts"], counts, "summary.counts")
     require(integer(report["planned"], len(run["planned_builds"]))
             and integer(report["attempted"], sum(row["child_started"] for row in rows))
@@ -650,6 +671,11 @@ def history_resolved(run, report):
             and integer(tests["passed"], sum(group["PASS"] for group in counts.values()))
             and type(tests["counts"]) is dict and tests["counts"].keys() == counts.keys(),
             "inconsistent historical totals")
+    error, errors = tests["runner_error"], tests["runner_errors"]
+    require(type(errors) is list and all(type(detail) is str and detail for detail in errors)
+            and error == (errors[0] if errors else None)
+            and tests["success"] is (not error and tests["passed"] == tests["planned"] > 0),
+            "inconsistent test success")
     for level, group in counts.items():
         check_counts(tests["counts"][level], group, "summary.tests.counts." + level)
     return all(group["unresolved"] == 0 for group in counts.values())
@@ -658,6 +684,41 @@ def history_resolved(run, report):
 def historical_exclusions(run):
     names = run["requested_names"]
     return exclusions(run["tests"]["policy"]) if not names or len(names) == 26 else set()
+
+
+def check_saved_receipts(run, report):
+    """Cross-check successful journal references without loading today's fixtures."""
+    plan, tests = run["tests"], report["tests"]
+    auxiliary = tests["auxiliary_installs"]
+    require(set(auxiliary) == set(plan["auxiliary"])
+            and [tool["name"] for tool in tests["tools"]] == plan["tools"], "missing historical tools")
+    helpers = set(plan["tools"])
+    primary = {item["package"] for item in run["planned_builds"]}
+    if plan["schema"] == 2:
+        installations(run, report, primary, helpers)
+        attached = len((set(plan["targets"]) | helpers) & primary)
+        check_audits(tests, len(primary), attached, None, None, historical=True)
+    receipts = {}
+    for item in [*report["results"], *auxiliary.values()]:
+        if item["status"] == "SKIPPED":
+            continue
+        name, version, build_id = item["build"]
+        require(name == item["package"] and version == item["version"] and matches(ID, build_id)
+                and item["installed_provenance"]["build_id"] == build_id
+                and item.get("integrity_failed", False) is False and item.get("counts_error") is None
+                and item.get("error") is None, "invalid historical receipt")
+        receipts[name] = dict(build_id=build_id, version=version, prefix=item["prefix"])
+    for tool in tests["tools"]:
+        name = tool["name"]
+        require(tool["available"] is True and tool.get("failure") is None
+                and tool["installation"] == receipts[name], "invalid historical tool")
+    for row in tests["cases"]:
+        require(row["installation"] == receipts[row["package"]] and type(row["tools"]) is dict
+                and row["tools"].keys() <= helpers
+                and all(ref == receipts[name] for name, ref in row["tools"].items()),
+                "contradictory historical references")
+        if plan["schema"] == 2:
+            require(row["log"] == "tests/{package}/{id}.log".format(**row), "wrong historical log")
 
 
 def check_report_activity(run, report):
@@ -679,7 +740,7 @@ def check_report_activity(run, report):
                      "confirmed_labels", "run_fingerprint"}.isdisjoint(tests), "mixed v1 results")
         else:
             excluded = historical_exclusions(run)
-            if "evidence_error" in tests and integer(tests["policy_result"]["excluded"], 0):
+            if failed_selection(report):
                 # A failed plan check can precede discovery of the exclusions.
                 excluded = set()
             expected = verdicts(run, tests["passed"], excluded, False, historical=True)
@@ -703,6 +764,7 @@ def check_report_activity(run, report):
             and all(row["cleanup"] is True and row.get("runner_error") is None
                     and row["status"] == ("NOT_RUN" if row["package"] + "/" + row["id"] in confirmed else "PASS")
                     for row in tests["cases"]), "inconsistent successful cases")
+    check_saved_receipts(run, report)
     require(tests["success"] is (not confirmed) and tests.get("runner_errors", []) == []
             and "evidence_error" not in tests, "contradictory test success")
     if tests["schema"] == 1:
@@ -769,8 +831,11 @@ def terminal_results(run, plan, tests, planned, helpers, builds, receipts, local
     return passed, omitted
 
 
-def check_audits(tests, primary, attached, planned, passed):
-    case_audits = sum(1 + len(FIXTURES[planned[label]].tools) for label in passed)
+def check_audits(tests, primary, attached, planned, passed, *, historical=False):
+    if historical:
+        case_audits = sum(1 + len(row["tools"]) for row in tests["cases"] if row["status"] == "PASS")
+    else:
+        case_audits = sum(1 + len(FIXTURES[planned[label]].tools) for label in passed)
     expected_audits = dict(primary_receipt=primary, attachment=attached, before=case_audits, after=case_audits)
     if tests["auxiliary_installs"]:
         expected_audits.update(auxiliary_receipt=len(tests["auxiliary_installs"]),

@@ -18,7 +18,8 @@ from dev_process import ERROR, FRAME, OUTPUT
 from dev_smoke import MODE, execute, expectation, fingerprint, probe_detail, rejection, validate_smoke
 from local_report import UNBOUND, check_digest, digest, read_json, report_local
 from store import identity_hash, lookup, require
-from test_verdicts import (LOCAL_ID, check_registry, check_report_activity, check_run_binding, copied_inputs, history_resolved,
+from test_verdicts import (LOCAL_ID, check_registry, check_report_activity, check_run_binding, child_code_in_range,
+                           copied_inputs, history_resolved,
                            observed_row, saved_digest, saved_exclusions, stopped_children)
 
 
@@ -574,7 +575,7 @@ def child_outcome(row):
         return "child outcome unknown"
     if completion == "user_interruption":
         return "child interrupted"
-    if completion == "normal_exit" and type(code) is int:
+    if completion == "normal_exit" and type(code) is int and child_code_in_range(code):
         return f"child signal {-code}" if code < 0 else f"child exit {code}"
     return "no confirmed child return"
 

@@ -539,6 +539,8 @@ verify_identity(run, report)
 ...
 full = not names or len(names) == 26
 excluded = exclusions(plan["policy"]) if full else set()
+if failed_selection(report):
+    excluded = set()
 ...
 if excluded:
     ...
@@ -596,7 +598,7 @@ if started is not True:
     return "child outcome unknown"
 if completion == "user_interruption":
     return "child interrupted"
-if completion == "normal_exit" and type(code) is int:
+if completion == "normal_exit" and type(code) is int and child_code_in_range(code):
     return f"child signal {-code}" if code < 0 else f"child exit {code}"
 return "no confirmed child return"
 """, "type(code) is int", "True")
@@ -670,6 +672,10 @@ def descend(fd, prefix, only=None):
                 env_pair.anchors.pop(env_pair.environment / "home", None)
                 env_pair.home_removed = True
         else:
+            if not prefix and child == ("run.json" if legacy else ROLE):
+                require(set(os.listdir(fd)) == {child}, "identity must be last")
+                check_removal_root(fd)
+                defer_retirement_interrupts(final_stack if final_stack is not None else local)
             os.unlink(child, dir_fd=fd)
 ...
 """, 'env_pair.anchors.pop(env_pair.environment / "home", None)', "pass")
@@ -915,6 +921,9 @@ if row["status"] is None:
 require(observed_row(row, "test") and integer(row["schema"], 1) and row["event"] == "terminal"
         and row["fixture"] == entry[3] and type(row["cleanup"]) is bool, "invalid terminal case")
 require(row["status"] != "PASS" or row.get("runner_error") is None, "contradictory pass")
+if row["status"] == "PASS":
+    require(row["phase"] == "execution" and row["post_audit"] == "PASS" and row["cleanup"] is True
+            and row["reason"] is None and row["first_denial"] is None, "inconsistent historical pass")
 if run["tests"]["schema"] == 2:
     require(type(row["attempted"]) is bool and
             (row["status"] != "PASS" or row["attempted"] is True) and
@@ -1162,7 +1171,7 @@ if reason == "target installation failed":
     return (report["status"] in ("FAIL", "INTERRUPTED")
             and item["package"] == row["package"] and item["status"] == "FAIL"
             and item["child_started"] is True and item["completion"] == "normal_exit"
-            and type(item["exit_code"]) is int and item["exit_code"] != 0
+            and type(item["exit_code"]) is int and child_code_in_range(item["exit_code"]) and item["exit_code"] != 0
             and row["installation"] == {"build_id": None, "missing": "no verified successful installation"})
 ...
 """, 'return report["status"] == "INTERRUPTED" and report["interruption"] in ("SIGINT", "SIGTERM")', "return False")
@@ -2359,7 +2368,8 @@ for path, fd in ((pair.environment, pair.env_fd), (pair.logs, pair.fd)):
         check_scope(pair, fd, inventory_names[path], False, retry=True, recovery=plan if resume else None)
     remove_tree(pair.parents[path.parent], path.name, scope["root"], scope["entries"], checkpoint,
                 pair.legacy, after_homes, pair if path == pair.environment and not pair.legacy else None,
-                modes=scope.get("modes"), resume=resume)
+                modes=scope.get("modes"), resume=resume,
+                final_stack=pair.stack if path == pair.logs or pair.legacy else None)
     ...
 ...
 """, "check_scope(pair, pair.fd, inventory(pair.fd, logs=True), True, retry=True, recovery=plan)", "pass")
@@ -2405,7 +2415,7 @@ except (OSError, RuntimeError):
 
 handoff = Path("docs/dev-verification.md").read_text(encoding="utf-8")
 latest = max(map(int, re.findall(r"^\| PR-R([0-9]+) \|", handoff, re.M)))
-check(latest >= 106 and f"PR-R01–PR-R{latest} below" in handoff.split("###", 1)[0],
+check(latest >= 108 and f"PR-R01–PR-R{latest} below" in handoff.split("###", 1)[0],
       "PR-R85 approval coverage")
 
 review(86, "test_verdicts", "observed_row", """
@@ -2659,10 +2669,10 @@ rows = report["results"]
 counts = dict.fromkeys(INSTALL_STATES, 0)
 ...
 for row in rows:
-    check_child_result(row, interrupted)
+    check_child_result(row, interrupted, run["host"]["os"])
     counts[row["status"]] += 1
 for row in report.get("tests", {}).get("auxiliary_installs", {}).values():
-    check_child_result(row, interrupted)
+    check_child_result(row, interrupted, run["host"]["os"])
 check_counts(report["counts"], counts, "summary.counts")
 require(integer(report["planned"], len(run["planned_builds"]))
         and integer(report["attempted"], sum(row["child_started"] for row in rows))
@@ -2678,6 +2688,7 @@ if not row["child_started"]:
              "receipt_status", "prefix", "build"}.isdisjoint(row), "unstarted child returned")
     return
 code = row["exit_code"]
+require(code is None or type(code) is int and child_code_in_range(code, system), "invalid child return")
 if status in ("PASS", "FAIL"):
     require(row["completion"] == "normal_exit" and type(code) is int
             and (code == 0) == (status == "PASS"), "child result mismatch")
@@ -3056,7 +3067,7 @@ if report["status"] != "PASS":
         ...
     else:
         excluded = historical_exclusions(run)
-        if "evidence_error" in tests and integer(tests["policy_result"]["excluded"], 0):
+        if failed_selection(report):
             excluded = set()
         expected = verdicts(run, tests["passed"], excluded, False, historical=True)
         require(identity_hash({key: tests[key] for key in expected}) == identity_hash(expected),
@@ -3443,6 +3454,70 @@ def sequence(module, name, *tokens):
         check(position >= 0, f"{module}.{name} missing or out of order: {token}")
         text = text[position + len(token):]
 
+
+# Wait status uses eight exit bits. Linux and Darwin have different
+# signal ceilings, independent of the host inspecting a saved report.
+review(94, "test_verdicts", "child_code_in_range", """
+return -(31 if system == "Darwin" else 64) <= code <= 255
+""", "255", "256")
+review(94, "dev_records", "child_outcome", """
+...
+if completion == "normal_exit" and type(code) is int and child_code_in_range(code):
+    return f"child signal {-code}" if code < 0 else f"child exit {code}"
+...
+""", "child_code_in_range(code)", "True")
+review(99, "dev_runs", "check_removal_root", """
+info = os.fstat(fd)
+require(info.st_uid == UID and stat.S_IMODE(info.st_mode) == 0o700, "unsafe run root permissions")
+return info
+""", "0o700", "0o500")
+sequence("dev_runs", "inventory", "check_removal_root(fd)", "visit(fd, '')")
+review(103, "test_verdicts", "history_case_status", """
+...
+if row["status"] == "PASS":
+    require(row["phase"] == "execution" and row["post_audit"] == "PASS" and row["cleanup"] is True
+            and row["reason"] is None and row["first_denial"] is None, "inconsistent historical pass")
+...
+""", 'row["post_audit"] == "PASS"', "True")
+review(103, "test_verdicts", "history_resolved", """
+...
+error, errors = tests["runner_error"], tests["runner_errors"]
+require(type(errors) is list and all(type(detail) is str and detail for detail in errors)
+        and error == (errors[0] if errors else None)
+        and tests["success"] is (not error and tests["passed"] == tests["planned"] > 0),
+        "inconsistent test success")
+...
+""", 'tests["passed"] == tests["planned"] > 0', 'tests["passed"] > 0')
+sequence("test_runner", "summary", "'passed': passed", "'success': not self.error and passed == len(cases) > 0")
+sequence("test_runner", "run_case", "status = 'PASS'", "post_audit = 'PASS'", "post_audit = 'FAIL'",
+         "status, reason = ('FAIL'", "'post_audit': post_audit")
+sequence("test_verdicts", "check_report_activity", "check_saved_receipts(run, report)", "tests['success'] is")
+sequence("test_verdicts", "check_saved_receipts", "installations(", "check_audits(", "historical=True",
+         "tool['installation'] == receipts[name]", "row['installation'] == receipts[row['package']]")
+review(107, "test_verdicts", "failed_selection", """
+tests = report["tests"]
+return (tests["schema"] == 2 and report["status"] in ("FAIL", "INTERRUPTED")
+        and type(tests.get("evidence_error")) is str and bool(tests["evidence_error"])
+        and tests["policy_result"]["status"] == "FAIL" and integer(tests["policy_result"]["excluded"], 0)
+        and integer(tests["confirmed_exclusions"], 0) and "confirmed_labels" not in tests)
+""", 'integer(tests["confirmed_exclusions"], 0)', "True")
+review(107, "test_verdicts", "saved_exclusions", """
+...
+excluded = exclusions(plan["policy"]) if full else set()
+if failed_selection(report):
+    excluded = set()
+...
+""", "failed_selection(report)", "False")
+sequence("dev_engine", "report_model", "['confirmed_exclusions'] = 0", "excluded = set()", "verify_plan(",
+         "excluded = scope.excluded", "['confirmed_labels']", "['evidence_error']", "excluded, False)")
+review(108, "dev_runs", "defer_retirement_interrupts", """
+previous = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT, signal.SIGTERM})
+stack.callback(signal.pthread_sigmask, signal.SIG_SETMASK, previous)
+""", "signal.SIG_BLOCK", "signal.SIG_UNBLOCK")
+sequence("dev_runs", "remove_tree", "if not prefix and child == ('run.json' if legacy else ROLE)",
+         "set(os.listdir(fd)) == {child}", "check_removal_root(fd)", "defer_retirement_interrupts(",
+         "os.unlink(child", "with contextlib.ExitStack() as local:", "inode(check_removal_root(fd))",
+         "descend(fd, '')", "os.rmdir(name")
 
 # Follow the checked values through their production and consumption sites.
 check(suite(normalized(function("dev_records", "track")), """
@@ -6550,7 +6625,10 @@ else:
     sink(build, script, interpreter)
 """, [("sink is None", "True"), ("sink(build, script, interpreter)", "pass")])
 contract("test_verdicts", "check_audits", """
-case_audits = sum(1 + len(FIXTURES[planned[label]].tools) for label in passed)
+if historical:
+    case_audits = sum(1 + len(row["tools"]) for row in tests["cases"] if row["status"] == "PASS")
+else:
+    case_audits = sum(1 + len(FIXTURES[planned[label]].tools) for label in passed)
 expected_audits = dict(primary_receipt=primary, attachment=attached, before=case_audits, after=case_audits)
 ...
 """, [("passed", "planned")])
