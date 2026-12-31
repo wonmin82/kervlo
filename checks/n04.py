@@ -2088,21 +2088,24 @@ if not draining:
 """, "mirror.feed(data, final=final)", "report_warning(data.decode())",
        ("not draining and not data", "not draining"), ("if not draining: self.check()", "pass"),
        ("self.command.display_progress.sink.disable()", "report_warning(data.decode())"))
+# PR-R132. Batch the entire read, including warning and reset records.
 review(71, "dev_progress", "ProgressMirror.feed", r"""
-parts = data.split(b"\n")
-for index, part in enumerate(parts):
-    if self.partial is not None:
-        self.partial = self.partial + part if len(self.partial) + len(part) <= 4096 else None
-    if index == len(parts) - 1:
-        break
-    if self.partial and self.partial.isascii():
-        self.describe_line(self.partial.decode("ascii"))
-    elif self.partial != b"":
-        self.end_invocation()
-    self.partial = b""
-if final:
-    self.partial = b""
+with self.display.sink.batch():
+    parts = data.split(b"\n")
+    for index, part in enumerate(parts):
+        if self.partial is not None:
+            self.partial = self.partial + part if len(self.partial) + len(part) <= 4096 else None
+        if index == len(parts) - 1:
+            break
+        if self.partial and self.partial.isascii():
+            self.describe_line(self.partial.decode("ascii"))
+        elif self.partial != b"":
+            self.end_invocation()
+        self.partial = b""
+    if final:
+        self.partial = b""
 """, 'self.describe_line(self.partial.decode("ascii"))', 'self.display.line(self.partial.decode("ascii"))',
+       ("self.display.sink.batch()", "contextlib.nullcontext()"),
        ("self.partial.isascii()", "True"), ("4096", "65536"),
        ("index == len(parts) - 1", "index == len(parts) - 1 and not final"))
 review(71, "dev_engine", "install_child", """
@@ -9023,17 +9026,36 @@ def propagate_stream_error(tree):
     handler.body = ast.parse("raise").body
 
 
+# PR-R132 and PR-R125. Check each timed write path independently.
+def untimed_regular_file(tree):
+    regular, _ = matches_in(tree, ast.parse("self.timed = True").body[0])
+    replace_node(tree, regular, ast.Pass())
+
+
+def untimed_fallback(tree):
+    _, fallback = matches_in(tree, ast.parse("self.timed = True").body[0])
+    replace_node(tree, fallback, ast.Pass())
+
+
+# PR-R133. Check access on inherited stderr before attempting any reopen.
 contract("dev_progress", "Sink.__init__", """
 self.pending = bytearray()
+self.batching = False
 self.fd = self.owned = self.socket = None
 self.block = 65536
 self.timed = False
 try:
     fd = sys.stderr.fileno()
+    access = fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE
+    if access not in (os.O_WRONLY, os.O_RDWR):
+        return
     info = os.fstat(fd)
     if stat.S_ISSOCK(info.st_mode):
         ...
-    elif stat.S_ISREG(info.st_mode) or not os.get_blocking(fd):
+    elif stat.S_ISREG(info.st_mode):
+        self.timed = True
+        self.fd = fd
+    elif not os.get_blocking(fd):
         self.fd = fd
     elif stat.S_ISFIFO(info.st_mode) or os.isatty(fd):
         if not stat.S_ISFIFO(info.st_mode) or sys.platform == "linux":
@@ -9054,7 +9076,9 @@ try:
 except STREAM_ERRORS:
     self.disable()
 """, [("sys.stderr", "sys.stdout"), propagate_stream_error, ("os.O_NONBLOCK", "0"),
-      ("self.timed = True", "pass"), ("contextlib.suppress(OSError, ValueError)", "contextlib.nullcontext()"),
+      ("fcntl.F_GETFL", "fcntl.F_GETFD"), ("os.O_ACCMODE", "os.O_WRONLY"),
+      ("access not in (os.O_WRONLY, os.O_RDWR)", "False"), ("os.O_RDWR", "os.O_RDONLY"),
+      untimed_regular_file, untimed_fallback, ("contextlib.suppress(OSError, ValueError)", "contextlib.nullcontext()"),
       ("os.isatty(fd)", "False"), ("self.fd is None", "self.fd is None and stat.S_ISFIFO(info.st_mode)"),
       ("self.owned is not None", "False"), ("os.path.samestat(info, os.fstat(self.owned))", "True"),
       ("select.PIPE_BUF", "65536"), ("os.get_blocking(self.owned)", "False")])
@@ -9064,18 +9088,29 @@ self.pending.clear()
 with contextlib.suppress(OSError):
     ...
 """, [("self.fd = None", "pass"), ("self.pending.clear()", "pass")])
+# PR-R132. Even an overflowing batch cannot spend a drain budget per line.
+contract("dev_progress", "Sink.batch", """
+self.batching = True
+try:
+    yield
+finally:
+    self.batching = False
+    self.drain()
+""", [("self.batching = True", "pass"), ("self.batching = False", "pass"), ("self.drain()", "pass"),
+      ("contextlib.contextmanager", "contextlib.nullcontext")],
+         extra=lambda tree: structure(tree.decorator_list, [ast.parse("contextlib.contextmanager", mode="eval").body]))
 contract("dev_progress", "Sink.write", """
 if self.fd is None or not text:
     return
 data = text.encode("utf-8", "replace")
 if len(self.pending) + len(data) > self.LIMIT:
-    self.drain()
-    if self.fd is None or len(self.pending) + len(data) > self.LIMIT:
-        self.disable()
-        return
+    self.disable()
+    return
 self.pending.extend(data)
-self.drain()
-""", [("self.disable()", "pass"), ("self.pending.extend(data)", "self.pending.extend(data[:1])")])
+if not self.batching:
+    self.drain()
+""", [("self.disable()", "pass"), ("self.pending.extend(data)", "self.pending.extend(data[:1])"),
+      ("not self.batching", "True"), ("self.disable()", "self.drain()")])
 contract("dev_progress", "Sink.drain", """
 if self.fd is None or not self.pending:
     return
@@ -9128,10 +9163,12 @@ self.stdout_tty = is_terminal(sys.stdout)
 self.terminal = self.stdout_tty and is_terminal(sys.stderr)
 self.mode = selection or ("raw" if self.terminal else "compact")
 self.sink = Sink()
+self.next_counter = 0
 self.overwrite = False
 self.raw = None
 """, [
     ("is_terminal(sys.stdout)", "is_terminal(sys.stderr)"),
+    ("self.next_counter = 0", "pass"),
     ("self.stdout_tty and is_terminal(sys.stderr)", "self.stdout_tty or is_terminal(sys.stderr)"),
     ('"raw" if self.terminal else "compact"', '"compact"'),
     ('selection or ("raw" if self.terminal else "compact")', '"raw" if self.terminal else selection or "compact"'),
@@ -9223,11 +9260,16 @@ self.invocation = False
 self.count = self.shown = None
 self.refresh = 0
 """, [('self.count = self.shown = None', 'pass'), ('self.invocation = False', 'pass'),
-      ('self.scratch = None', 'pass')])
+      ('self.scratch = None', 'pass'), ('self.refresh = 0', 'self.display.next_counter = 0')])
+# PR-R131. Targets and stages transition immediately. Only a redirected
+# compact count advances the command-wide deadline shared across children.
 contract("dev_progress", "ProgressMirror.status", """
 now = time.monotonic()
 if not self.full and not transition:
-    if now < self.refresh or (not self.display.terminal and self.shown == self.count):
+    if self.display.terminal:
+        if now < self.refresh:
+            return
+    elif self.count is None or self.shown == self.count or now < self.display.next_counter:
         return
 target = self.target or self.package
 short = target
@@ -9245,9 +9287,15 @@ if detail:
     text += " | " + detail
 self.display.line(text, self.ordinal, short=short)
 self.shown = self.count
-self.refresh = now + (0.25 if self.display.terminal else 0 if transition else 30)
+if self.display.terminal:
+    self.refresh = now + 0.25
+elif not self.full and self.count is not None:
+    self.display.next_counter = now + 30
 """, [
-    ("not self.full", "True"), ("not transition", "True"), ("self.shown == self.count", "False"),
+    ("not self.full and not transition", "not transition"), ("not transition", "True"),
+    ("self.count is None", "False"), ("self.shown == self.count", "False"),
+    ("now < self.display.next_counter", "now < self.refresh"), ("self.count is not None", "True"),
+    ("self.display.next_counter = now + 30", "self.refresh = now + 30"),
     ("self.target or self.package", "self.package"), ("999", "1000"),
     ("0.25", "0.01"), ("30", "1"),
 ])
@@ -9347,10 +9395,10 @@ elif self.full:
     ('self.status(label)', 'self.status(line)'),
 ])
 contract("dev_progress", "ProgressMirror.tick", """
-self.display.sink.drain()
-if not self.full and self.stage:
-    self.status()
-""", [("not self.full", "True")])
+with self.display.sink.batch():
+    if not self.full and self.stage:
+        self.status()
+""", [("not self.full", "True"), ("self.display.sink.batch()", "contextlib.nullcontext()")])
 
 
 # PR-R127. Exercise the literal grammars as data, without running the
@@ -9509,17 +9557,19 @@ text = text.replace("RUN_ID=", "RUN ID ")
 text = re.sub(r"Run (?=[0-9]{8}T[0-9]{6}Z-[a-f0-9]{12})", "ID: ", text)
 end = len(text) if final else max(text.rfind("\n") + 1, len(text) - 32)
 self.tail = text[end:]
+output = text[:end]
 if end:
-    self.sink.write(text[:end])
     self.unfinished = text[end - 1] != "\n"
 if final and self.unfinished:
-    self.sink.write("\n")
+    output += "\n"
     self.unfinished = False
+self.sink.write(output)
 """, [
     ('self.decoder.decode(data, final)', 'data.decode("utf-8", "replace")'),
     ('c.isprintable()', 'True'), ('text.replace("RUN_ID=", "RUN ID ")', 'text'),
     ('"ID: "', '"Run "'), ('len(text) - 32', 'len(text) - 4'), ('self.tail = text[end:]', 'self.tail = ""'),
-    ('self.sink.write(text[:end])', 'self.sink.write(text[:4096])'),
+    ('output = text[:end]', 'output = text[:4096]'), ('self.sink.write(output)', 'pass'),
+    (r'output += "\n"', r'self.sink.write("\n")'),
     ('final and self.unfinished', 'False'),
 ])
 

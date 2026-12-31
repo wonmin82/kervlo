@@ -2,6 +2,7 @@
 
 import codecs
 import contextlib
+import fcntl
 import os
 import re
 import select
@@ -32,7 +33,7 @@ def columns(stream):
 
 
 def timed_write(fd, block):
-    """Bound a blocking write when the inherited pipe or terminal cannot be reopened."""
+    """Limit time spent writing to an inherited descriptor that may block."""
 
     def write():
         return os.write(fd, block)
@@ -76,16 +77,25 @@ class Sink:
 
     def __init__(self):
         self.pending = bytearray()
+        self.batching = False
         self.fd = self.owned = self.socket = None
         self.block = 65536
         self.timed = False
         try:
             fd = sys.stderr.fileno()
+            # Reopening a read end through /proc can grant write access.
+            access = fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE
+            if access not in (os.O_WRONLY, os.O_RDWR):
+                return
             info = os.fstat(fd)
             if stat.S_ISSOCK(info.st_mode):
                 self.socket = socket.fromfd(fd, socket.AF_UNIX, socket.SOCK_STREAM)
                 self.fd = self.socket.fileno()
-            elif stat.S_ISREG(info.st_mode) or not os.get_blocking(fd):
+            elif stat.S_ISREG(info.st_mode):
+                # Neither poll nor O_NONBLOCK limits regular file write latency.
+                self.timed = True
+                self.fd = fd
+            elif not os.get_blocking(fd):
                 self.fd = fd
             elif stat.S_ISFIFO(info.st_mode) or os.isatty(fd):
                 # dup and Darwin /dev/fd share the original open file description.
@@ -152,17 +162,27 @@ class Sink:
         except STREAM_ERRORS:
             self.disable()
 
+    @contextlib.contextmanager
+    def batch(self):
+        # A read can contain thousands of events. Give the entire callback
+        # one drain budget, including when the pending buffer fills.
+        self.batching = True
+        try:
+            yield
+        finally:
+            self.batching = False
+            self.drain()
+
     def write(self, text):
         if self.fd is None or not text:
             return
         data = text.encode("utf-8", "replace")
         if len(self.pending) + len(data) > self.LIMIT:
-            self.drain()
-            if self.fd is None or len(self.pending) + len(data) > self.LIMIT:
-                self.disable()
-                return
+            self.disable()
+            return
         self.pending.extend(data)
-        self.drain()
+        if not self.batching:
+            self.drain()
 
     def close(self):
         try:
@@ -198,12 +218,13 @@ class RawMirror:
         # No ID prefix crosses LF. Flush complete lines immediately.
         end = len(text) if final else max(text.rfind("\n") + 1, len(text) - 32)
         self.tail = text[end:]
+        output = text[:end]
         if end:
-            self.sink.write(text[:end])
             self.unfinished = text[end - 1] != "\n"
         if final and self.unfinished:
-            self.sink.write("\n")
+            output += "\n"
             self.unfinished = False
+        self.sink.write(output)
 
 
 class Progress:
@@ -216,6 +237,7 @@ class Progress:
         self.terminal = self.stdout_tty and is_terminal(sys.stderr)
         self.mode = selection or ("raw" if self.terminal else "compact")
         self.sink = Sink()
+        self.next_counter = 0
         self.overwrite = False
         self.raw = None
 
@@ -320,7 +342,10 @@ class ProgressMirror:
     def status(self, detail="", *, transition=False):
         now = time.monotonic()
         if not self.full and not transition:
-            if now < self.refresh or (not self.display.terminal and self.shown == self.count):
+            if self.display.terminal:
+                if now < self.refresh:
+                    return
+            elif self.count is None or self.shown == self.count or now < self.display.next_counter:
                 return
         target = self.target or self.package
         short = target
@@ -338,12 +363,16 @@ class ProgressMirror:
             text += " | " + detail
         self.display.line(text, self.ordinal, short=short)
         self.shown = self.count
-        self.refresh = now + (0.25 if self.display.terminal else 0 if transition else 30)
+        if self.display.terminal:
+            self.refresh = now + 0.25
+        elif not self.full and self.count is not None:
+            # Redirected counts share a deadline across every install child.
+            self.display.next_counter = now + 30
 
     def tick(self):
-        self.display.sink.drain()
-        if not self.full and self.stage:
-            self.status()
+        with self.display.sink.batch():
+            if not self.full and self.stage:
+                self.status()
 
     def end_invocation(self):
         self.invocation = False
@@ -477,16 +506,17 @@ class ProgressMirror:
     def feed(self, data, *, final=False):
         # A read is bounded by CHUNK_SIZE. Skip an oversized or incomplete
         # record through its delimiter, including an unterminated EOF tail.
-        parts = data.split(b"\n")
-        for index, part in enumerate(parts):
-            if self.partial is not None:
-                self.partial = self.partial + part if len(self.partial) + len(part) <= 4096 else None
-            if index == len(parts) - 1:
-                break
-            if self.partial and self.partial.isascii():
-                self.describe_line(self.partial.decode("ascii"))
-            elif self.partial != b"":
-                self.end_invocation()
-            self.partial = b""
-        if final:
-            self.partial = b""
+        with self.display.sink.batch():
+            parts = data.split(b"\n")
+            for index, part in enumerate(parts):
+                if self.partial is not None:
+                    self.partial = self.partial + part if len(self.partial) + len(part) <= 4096 else None
+                if index == len(parts) - 1:
+                    break
+                if self.partial and self.partial.isascii():
+                    self.describe_line(self.partial.decode("ascii"))
+                elif self.partial != b"":
+                    self.end_invocation()
+                self.partial = b""
+            if final:
+                self.partial = b""
