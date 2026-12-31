@@ -328,7 +328,33 @@ def check_saved_installation(row, item):
             "wrong exclusion installation")
 
 
-def legacy_exclusions(run, rows, excluded, saved, installs):
+def legacy_selection_stop(report, row, item):
+    """Corroborate the recorded branch. A later stop can also affect the final summary."""
+    reason = row["reason"]
+    if reason == "interrupted before case":
+        return report["status"] == "INTERRUPTED" and report["interruption"] in ("SIGINT", "SIGTERM")
+    if reason == "runner stopped":
+        tests = report["tests"]
+        error, errors = tests["runner_error"], tests["runner_errors"]
+        # An earlier installation error can take precedence in the command summary.
+        command_error = report["runner_error"]
+        return (report["status"] in ("FAIL", "INTERRUPTED") and tests["success"] is False
+                and isinstance(error, str) and bool(error) and not error.isspace()
+                and isinstance(errors, list) and errors[:1] == [error]
+                and isinstance(command_error, str) and bool(command_error) and not command_error.isspace()
+                and report["reason"] == command_error
+                and (command_error == error or "stopped during installation" in errors))
+    if reason == "target installation failed":
+        return (report["status"] in ("FAIL", "INTERRUPTED")
+                and item["package"] == row["package"] and item["status"] == "FAIL"
+                and item["child_started"] is True and item["completion"] == "normal_exit"
+                and type(item["exit_code"]) is int and item["exit_code"] != 0
+                and row["installation"] == {"build_id": None, "missing": "no verified successful installation"})
+    return False
+
+
+def legacy_exclusions(run, report, excluded, saved, installs):
+    rows = report["tests"]["cases"]
     # Any recorded flag rules out the older flagless format, even on a damaged row.
     explicit = any("attempted" in row for row in rows)
     versions = {item["package"]: item.get("version") for item in run["planned_builds"]}
@@ -336,18 +362,19 @@ def legacy_exclusions(run, rows, excluded, saved, installs):
     for label, row in zip(saved, rows, strict=True):
         if label not in excluded or "status" not in row or row["status"] != "NOT_RUN":
             continue
-        # A stopped runner or failed installation is a separate observed cause.
-        reason = row.get("reason")
-        if row.get("runner_error") or (isinstance(reason, str) and reason
-                                       and reason != "missing or changed authorization: case"):
-            continue
         try:
             require(not explicit or row.get("attempted") is False, "unproven legacy attempt")
-            check_exclusion(run, label, row, {label: saved_contract(*saved[label])})
+            require(history_case_status(run, row, *saved[label]) == "NOT_RUN"
+                    and row["phase"] == "selection" and row["post_audit"] == "NOT_RUN"
+                    and row["cleanup"] is True and not row.get("runner_error"), "invalid legacy selection")
             item = installs[row["package"]]
-            require(matches(VERSION, item["version"]) and item["version"] == versions[row["package"]]
-                    and matches(ID, item["build"][2])
-                    and isinstance(item["prefix"], str) and item["prefix"], "invalid legacy installation")
+            require(matches(VERSION, item["version"]) and item["version"] == versions[row["package"]],
+                    "invalid legacy installation version")
+            if legacy_selection_stop(report, row, item):
+                continue
+            check_exclusion(run, label, row, {label: saved_contract(*saved[label])})
+            require(matches(ID, item["build"][2]) and isinstance(item["prefix"], str) and item["prefix"],
+                    "invalid legacy installation")
             check_saved_installation(row, item)
         except (KeyError, IndexError, TypeError, ValueError):
             uncertain.add(label)
@@ -395,7 +422,7 @@ def saved_exclusions(run, report):
             and [(row["package"], row["id"]) for row in rows] ==
             [tuple(entry[:2]) for entry, level in saved.values()], "ambiguous case history")
     if plan["schema"] == 1:
-        return legacy_exclusions(run, rows, excluded, saved, installs)
+        return legacy_exclusions(run, report, excluded, saved, installs)
 
     contracts = {label: saved_contract(*saved[label]) for label in excluded}
     labels = confirmed_labels(run, rows, excluded, contracts)
