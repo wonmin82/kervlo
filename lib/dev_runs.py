@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import shlex
 import stat
 import sys
 
@@ -114,17 +115,24 @@ class Pair:
         if lookup(self.logs):
             self.fd = self.hold(self.logs, self.parents[self.logs.parent])
             self.marker = record(self.fd, ROLE)
-            require(self.marker["role"] == "logs" and type(self.marker["schema"]) is int and self.marker["schema"] == 1
+            require(self.marker["role"] == "logs" and type(self.marker["schema"]) is int and self.marker["schema"] in (1, 2)
                     and self.marker["run_id"] == self.logs.name and self.marker["kind"] in ("build", "verify")
                     and re.fullmatch("[0-9a-f]{32}", self.marker["generation"])
                     and all(type(root) is list and len(root) == 2 and all(type(n) is int for n in root)
                             for root in (self.marker["environment"], self.marker["logs"])), "invalid log marker")
+            keys = {"schema", "kind", "generation", "run_id", "role", "environment", "logs"}
+            if self.marker["schema"] == 2:
+                keys.update(("verification_mode", "candidate"))
+                require(self.marker["kind"] == "verify" and self.marker["verification_mode"] == "with_smoke",
+                        "unknown verification mode")
+            require(set(self.marker) == keys, "unexpected marker fields")
         if lookup(self.environment):
             self.env_fd = self.hold(self.environment, self.parents[self.environment.parent])
         if self.fd is None:
             require(self.env_fd is not None and not lookup(self.environment / ROLE), "no verified run")
             run = record(self.env_fd, "run.json")
-            require(run["run_id"] == self.logs.name and "generation" not in run and "kind" not in run
+            require({"verification_mode", "smoke_sha256"}.isdisjoint(run)
+                    and run["run_id"] == self.logs.name and "generation" not in run and "kind" not in run
                     and run["schema"] == 1 and run["planned_builds"], "ambiguous legacy run")
             self.legacy = True
         self.validate()
@@ -139,7 +147,7 @@ class Pair:
 
 
 @contextlib.contextmanager
-def new_run(home, kind):
+def new_run(home, kind, candidate=None):
     outside(home)
     identifier = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ-") + secrets.token_hex(6)
     with contextlib.ExitStack() as stack:
@@ -152,6 +160,8 @@ def new_run(home, kind):
         pair.generation = secrets.token_hex(16)
         pair.marker = dict(schema=1, kind=kind, generation=pair.generation, run_id=identifier, role="logs",
                            environment=inode(os.fstat(pair.env_fd)), logs=inode(os.fstat(pair.fd)))
+        if candidate:
+            pair.marker.update(schema=2, verification_mode="with_smoke", candidate=candidate.revision)
         write_record(pair.fd, ROLE, pair.marker)
         write_record(pair.env_fd, ROLE, dict(pair.marker, role="environment"))
         pair.make(pair.environment / "home", pair.env_fd)
@@ -225,6 +235,39 @@ def damage(error):
     return type(error).__name__ + " while checking required evidence"
 
 
+def show_verification(pair, complete, run, summary, verified):
+    if not verified:
+        print("Completion unverified. Reread command omitted because evidence is incomplete or damaged.")
+        return
+    print("Completion verified | Generation", pair.marker["generation"])
+    source = run.get("source_revision")
+    python = run.get("python")
+    if pair.marker["schema"] == 2:
+        smoke = complete["smoke"]
+        source, python = smoke["candidate"], smoke["python"]
+        print("Mode with_smoke | ZIP", safe(smoke["zip_sha256"]))
+        print("N06", smoke["status"], sum(smoke["groups"]), "groups",
+              sum(item["result"] == "PASS" for item in smoke["calls"]), "checks")
+        checker = smoke["checker"]
+        print("Checker", checker["status"], "exit", checker["code"], "signal", checker["signal"])
+        print("Handoff", safe(complete["handoff"]), "Installs", complete["installs"]["children"])
+        print("Verified first and committed log segments")
+    if isinstance(source, dict):
+        print("HEAD", safe(source.get("head")), "Tree", safe(source.get("tree")))
+    print("Original Python", safe(python))
+    entry = run.get("entrypoint")
+    if not (run and summary and isinstance(source, dict) and source.get("dirty") is False
+            and isinstance(entry, str) and isinstance(python, str) and Path(entry).is_absolute()
+            and Path(entry).parts[-2:] == ("lib", "kervlo.py") and Path(python).is_absolute()
+            and all(path.isprintable() and safe(path) == path and ".." not in Path(path).parts
+                    for path in (entry, python, str(pair.logs)))):
+        print("Reread command omitted because the original pair or safe candidate paths are unavailable.")
+        return
+    argv = [python, "-I", "-S", "-B", "tools/kervlo_policy.py", "report-local", str(pair.logs)]
+    print("From the matching reviewed checkout", shlex.quote(str(Path(entry).parent.parent)))
+    print(shlex.join(argv))
+
+
 def show(pair, operation):
     root = pair.environment if pair.legacy else pair.logs
     fd = pair.env_fd if pair.legacy else pair.fd
@@ -285,11 +328,16 @@ def show(pair, operation):
     level = plan.get("level", "install") if isinstance(plan, dict) else "unknown"
     print(safe(f"{root.name} {run.get('started_at', '-')} {kind} {level} {state} environment={retention}"))
     if recovery:
-        print("Recovery", recovery)
+        print("Recovery", safe(recovery))
     if detail:
         print("Evidence issue", detail)
+        if not pair.legacy and pair.marker["schema"] == 2:
+            complete = {}  # Do not display a reason from an unverified integrated record.
     if operation != "list":
         print(safe(f"Evidence {root}"))
+        if kind == "verify":
+            show_verification(pair, complete, run, summary, state in ("PASS", "FAIL", "INTERRUPTED")
+                              and cleaned is not None and (cleaned or pair.env_fd is not None) and not recovery)
         if pair.env_fd is not None:
             print(safe(f"Environment {pair.environment}"))
         tests = summary.get("tests")
@@ -404,6 +452,34 @@ def inventory(fd, *, logs=False):
     return entries
 
 
+def check_initial_only(pair, complete, run, entries, logs, retry):
+    """A sealed engine entry with no attempt to publish a summary."""
+    activity = complete["installs"]
+    require(complete["summary_attempted"] is False and activity["recovered"] is True
+            and complete["engine"] == dict(status="NO_RETURN", code=None)
+            and complete["reader"] == dict(status="NOT_RUN", code=None)
+            and complete["failed_phase"] == "engine" and complete["code"] in (1, 130),
+            "unproven single original")
+    created = complete["created"]
+    packages = [row["package"] for row in run["planned_builds"]]
+    count = activity["children"]
+    require(all(re.fullmatch("[a-z][a-z0-9-]*", name) for name in packages)
+            and created.keys() <= {"results.jsonl", *("logs/" + name + ".log" for name in packages)}
+            and (not count or "results.jsonl" in created and
+                 all("logs/" + name + ".log" in created for name in packages[:count])), "unknown install scope")
+    if logs:
+        files = files_for_early(pair, pair.cleaned()) | {"run.json"} | created.keys()
+        require(files <= entries.keys() <= files | {"diagnostics", "diagnostics/host.json"}
+                and all(info[2] == (stat.S_IFDIR if name in ("logs", "diagnostics") else stat.S_IFREG)
+                        for name, info in entries.items()), "unrecognized initial evidence")
+    else:
+        require(all(key in (ROLE, "home") or key.startswith("home/") for key in entries), "unknown environment")
+        if not count and "home" in entries:
+            require(empty_child(pair.env_fd, "home"), "unexpected installation")
+        if not retry:
+            check_store(pair.environment / "home", pair.stack)
+
+
 def check_scope(pair, fd, entries, logs, *, retry=False, recovery=None):
     """Derive removable names from the producer and independently bound originals."""
     root = pair.logs if logs else pair.environment
@@ -422,6 +498,16 @@ def check_scope(pair, fd, entries, logs, *, retry=False, recovery=None):
                 files.add("clean.json")
 
     deleting_logs = recovery is not None and recovery["phase"] == "logs" and recovery["operation"] == "purge"
+    if logs and deleting_logs and "initial" in recovery["scopes"][LOGS]:
+        approved = recovery["scopes"][LOGS]
+        require(pair.marker["schema"] == 2 and ROLE in entries and recovery["schema"] == 3
+                and all(stamp == approved["entries"][key] for key, stamp in entries.items())
+                and ("complete.json" in entries or entries.keys() <= {ROLE, "run.json"}),
+                "unproven single-original removal tail")
+        if "complete.json" in entries:
+            require("run.json" in entries and identity_hash(record(fd, "complete.json")) == approved["initial"],
+                    "changed initial completion")
+        return
     if logs and deleting_logs and "early" in recovery["scopes"][LOGS]:
         check_early_tail(pair, entries, recovery)
         return
@@ -435,6 +521,12 @@ def check_scope(pair, fd, entries, logs, *, retry=False, recovery=None):
         complete = record(pair.fd, "complete.json")
         if not deleting_logs or not logs or not complete["originals"]:
             originals = validate_result(pair.fd, pair.marker, complete)
+            if pair.marker["schema"] == 2:
+                require(complete["smoke"]["recovered"] is True and complete["smoke"]["cleaned"] is True
+                        and complete["installs"]["recovered"] is True, "worker or copy recovery unconfirmed")
+                if set(originals) == {"run.json"}:
+                    check_initial_only(pair, complete, originals["run.json"], entries, logs, retry)
+                    return
             if not originals:
                 require(complete["engine"]["status"] == "NOT_RUN" and complete["code"] in (1, 130)
                         and not complete["created"] and (pair.env_fd is not None or recovery is not None or pair.cleaned())
@@ -680,6 +772,12 @@ def removal_plan(pair, operation):
             scope["clean"] = clean_binding(pair, entries)
         if logs and early:
             scope["early"] = early
+        if logs and pair.marker["schema"] == 2 and "run.json" in entries and "summary.json" not in entries:
+            scope["initial"] = identity_hash(record(fd, "complete.json"))
+        if not logs and not pair.legacy and pair.marker["schema"] == 2 and operation == "clean":
+            observed = inventory(pair.fd, logs=True)
+            check_scope(pair, pair.fd, observed, True)
+            scope["evidence"] = identity_hash(observed)
         scopes[path.parent.name] = scope
     plan = dict(schema=3, operation=operation, run_id=pair.logs.name, marker=pair.marker,
                 legacy=pair.legacy, scopes=scopes, phase="environment")
@@ -743,6 +841,11 @@ def recheck(pair, plan, *, partial=True):
             "wrong removal identity")
     pair.validate()
     pair.cleaned()  # Any present proof must remain valid through approval.
+    if not pair.legacy and pair.marker["schema"] == 2 and plan["operation"] == "clean":
+        observed = inventory(pair.fd, logs=True)
+        if pair.cleaned():
+            observed.pop("clean.json")
+        require(identity_hash(observed) == plan["scopes"][RUNS]["evidence"], "changed approval evidence")
     require(plan["phase"] == "environment" or (plan["operation"] == "purge" and
             (pair.legacy or pair.env_fd is None)),
             "contradictory recovery phase")
@@ -859,6 +962,11 @@ def manual(pair, args):
     require(not pair.legacy or args.operation == "purge", "legacy clean cannot preserve evidence")
     cleaned = pair.cleaned()
     if not resume and cleaned and args.operation == "clean":
+        lock(pair.fd, True)
+        pair.validate()
+        require(pair.cleaned() and not lookup(pair.recovery), "clean proof changed")
+        if pair.marker["schema"] == 2:
+            check_scope(pair, pair.fd, inventory(pair.fd, logs=True), True)
         return 0
     if not resume:
         require(pair.env_fd is not None or cleaned, "unexplained environment absence")
@@ -875,6 +983,10 @@ def manual(pair, args):
     for path in (pair.environment, pair.logs):
         if path.parent.name in plan["scopes"]:
             print(args.operation, safe(path), "remaining" if lookup(path) else "already absent", flush=True)
+    if pair.marker and pair.marker["schema"] == 2:
+        print("with_smoke", pair.marker["generation"], safe(pair.marker["candidate"]["head"]))
+        if lookup(pair.logs / "run.json") and not lookup(pair.logs / "summary.json"):
+            print("Only the initial original remains. Confirm this limited scope separately.")
     if args.dry_run:
         return 0
     if not args.yes:

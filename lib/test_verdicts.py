@@ -684,6 +684,12 @@ def verify_identity(run, report):
             and (version == 2 or "confirmed_labels" not in tests), "Misplaced confirmed labels")
     check_label_paths(run)
     check_label_paths(report, allow_summary=version == 2)
+    fields = {"verification_mode", "smoke_sha256"}
+    if fields.intersection(run) or fields.intersection(report):
+        require(version == 2 and run["kind"] == "verify"
+                and run["verification_mode"] == report["verification_mode"] == "with_smoke"
+                and matches(ID, run["smoke_sha256"]) and run["smoke_sha256"] == report["smoke_sha256"],
+                "Mixed integrated verification inputs")
     layout = {"kind", "generation", "registry"}
     if layout.intersection(run) or layout.intersection(report):
         require(version == 2 and run["kind"] in ("build", "verify")

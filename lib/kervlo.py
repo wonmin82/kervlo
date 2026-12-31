@@ -24,7 +24,7 @@ from pathlib import Path
 # Record the exact bytes compiled for developer runs, even with stale bytecode
 # caches. Other commands keep the normal importer.
 LOADED = {}
-if sys.argv[1:3] in (["dev", "build"], ["dev", "verify"]):
+if sys.argv[1:3] in (["dev", "build"], ["dev", "verify"], ["dev", "smoke"]):
     import hashlib
     import importlib.machinery as machinery
 
@@ -57,6 +57,8 @@ from audit import (LLVM_TARGET_READELF, READELF_REQUIRED, Audit, VerifiedBuild, 
                    interpreter_warnings, readelf_common, readelf_missing, readelf_tool)
 from build_diagnostics import ERRORS as DIAGNOSTIC_ERRORS, UNCHANGED, FailureDiagnostics, redact
 from dev_runs import history, retain_home, run_id, worker_leases
+from dev_candidate import Candidate
+from dev_smoke import standalone
 from dev_engine import Interruption, discard_failed_output, run_engine
 from test_install import child_channel, prepare
 from test_runner import Policy
@@ -1819,10 +1821,15 @@ def arguments():
     levels = build.add_mutually_exclusive_group()
     for level in ("functional", "acceptance"):
         levels.add_argument("--" + level, dest="level", action="store_const", const=level)
+    smoke = actions.add_parser("smoke", allow_abbrev=False, help="check a clean local Linux candidate offline")
+    smoke.set_defaults(names=[])
     verify = actions.add_parser("verify", allow_abbrev=False, help="verify the full standard local Linux plan")
     verify.set_defaults(level="acceptance", names=[])
     verify.add_argument("--progress", choices=["full"])
-    verify.add_argument("--clean-on-success", action="store_true")
+    mode = verify.add_mutually_exclusive_group()
+    mode.add_argument("--with-smoke", action="count", default=0,
+                      help="require built-in Linux smoke before installation and retain both roots")
+    mode.add_argument("--clean-on-success", action="store_true", help="remove the routine environment after success")
     # Only the inherited resource and diagnostic flags accepted unique prefixes.
     for execution in (build, verify):
         for option in ("--jobs", "--link-jobs", "--diagnostics"):
@@ -1848,7 +1855,11 @@ def arguments():
             (runs if args.action else dev).print_help()
             parser.exit()
         if args.action == "runs":
+            if any(re.fullmatch("-y{2,}", value) for value in sys.argv[3:]):
+                runs.error("use exactly -y or --yes")
             return args
+        if args.action == "verify" and args.with_smoke > 1:
+            verify.error("specify --with-smoke only once")
         children["dev"] = build
         if args.action == "build" and args.all and args.names:
             build.error("--all cannot be combined with names")
@@ -1878,6 +1889,15 @@ def main(stop):
         args.loaded = LOADED
         require(LOADED and all(args.engine.get(name) == stamp for name, stamp in LOADED.items()),
                 "loaded engine changed, start a new run")
+    if command == "dev" and args.action == "build":
+        # A rejected selector must never reach account or system policy lookup.
+        require(not os.path.isfile(os.environ.get("HOME", "")), "invalid build home")
+    if command == "dev" and (args.action == "smoke" or getattr(args, "with_smoke", False)):
+        args.candidate = Candidate(ROOT, args, stop.check)
+        if args.action == "smoke":
+            result = standalone(args.candidate)
+            stop.check()
+            return result
     if command in ("recipe", "plan"):
         write_stdout(offline(ROOT, args).encode("utf-8"))
         return 0
@@ -2312,6 +2332,9 @@ def cli():
     stop = Interruption()
     result = None
     try:
+        if sys.argv[1:3] == ["dev", "smoke"]:
+            signal.signal(signal.SIGINT, stop.receive)
+            signal.signal(signal.SIGTERM, stop.receive)
         with interpreter_warnings():
             result = main(stop)
             # Keep the stream used while leaving the warning context.
@@ -2335,5 +2358,7 @@ if __name__ == "__main__":
         print("kervlo: interrupted", file=sys.stderr)
         sys.exit(130)
     except (ValueError, OSError, subprocess.SubprocessError, tarfile.TarError, RuntimeError) as error:
-        print(f"kervlo: {error}", file=sys.stderr)
+        from dev_records import safe
+        detail = safe(error) if sys.argv[1:2] == ["dev"] else str(error)
+        print("kervlo: " + detail, file=sys.stderr)
         sys.exit(1)

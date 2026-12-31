@@ -1,16 +1,19 @@
 """Command completion, stored evidence checks and bounded developer output."""
 
 import contextlib
+import datetime
 import hashlib
 import json
 import os
 import re
 import secrets
+import signal
 import subprocess
 import sys
 import time
 
 from build_diagnostics import redact, child_directory, exclusive_file, file_info, regular_file, save_file
+from dev_smoke import MODE, execute, fingerprint, validate_smoke
 from local_report import UNBOUND, check_digest, digest, read_json, report_local
 from store import identity_hash, lookup, require
 from test_verdicts import LOCAL_ID, history_resolved, observed_row, saved_exclusions, stopped_children
@@ -219,6 +222,65 @@ def required_logs(report):
     return paths
 
 
+def smoke_segment(smoke, stamp):
+    return (f"Linux smoke {smoke['status']} | {smoke['failure'] or 'complete'}\n"
+            f"Smoke SHA-256 {stamp}\n").encode("ascii")
+
+
+def integrated_evidence(fd, marker, value, raw):
+    smoke = value["smoke"]
+    validate_smoke(smoke)
+    source = marker["candidate"]
+    require(set(source) == {"head", "tree", "dirty"} and source["dirty"] is False
+            and re.fullmatch("[a-f0-9]{40}([a-f0-9]{24})?", source["head"])
+            and len(source["tree"]) == len(source["head"]) and re.fullmatch("[a-f0-9]+", source["tree"])
+            and source == smoke["candidate"] == value["candidate"], "mixed candidates")
+    require(value["kind"] == "verify" and value["verification_mode"] == marker["verification_mode"] == MODE
+            and value["smoke_sha256"] == fingerprint(value), "smoke binding mismatch")
+    first = value["first_log"]
+    check_log(fd, first)
+    require(first == dict(digest(smoke_segment(smoke, value["smoke_sha256"])), inode=value["log"]["inode"])
+            and first["length"] < value["log"]["length"], "invalid first log segment")
+    installs = value["installs"]
+    count = installs["children"]
+    require(type(count) is int and count >= 0 and type(installs["entered"]) is bool
+            and type(installs["recovered"]) is bool and (not count or installs["entered"])
+            and type(value["summary_attempted"]) is bool, "invalid install activity")
+    require(type(value["handoff"].get("code")) in (type(None), int), "invalid handoff code")
+    if not raw:
+        require(not installs["entered"] and count == 0 and not value["summary_attempted"] and not value["created"]
+                and value["failed_phase"] in ("smoke", "handoff") and not value["engine_started"]
+                and not value["reader_started"], "unproven pre-publication stop")
+        if smoke["status"] == "PASS":
+            require(value["failed_phase"] == "handoff" and value["handoff"] == stage(value["code"], True),
+                    "wrong handoff result")
+        else:
+            require(value["failed_phase"] == "smoke" and value["handoff"] == stage(None, False),
+                    "handoff after smoke failure")
+        return
+    require(smoke["status"] == "PASS" and value["handoff"] == stage(0, True)
+            and "run.json" in raw and value["engine_started"], "engine without smoke")
+    for item in raw.values():
+        require(item["verification_mode"] == MODE and item["smoke_sha256"] == value["smoke_sha256"]
+                and item["source_revision"] == source and item["python"] == smoke["python"]
+                and item["host"] == smoke["host"] and item["options"]["llvm_extra_target"] == smoke["request"],
+                "original smoke mismatch")
+    require(count <= len(raw["run.json"]["planned_builds"]), "too many installs")
+    if value["code"] == 0:
+        require(installs["entered"] and installs["recovered"] and count == len(raw["run.json"]["planned_builds"]),
+                "incomplete successful installation")
+    if "summary.json" in raw:
+        rows = raw["summary.json"]["results"]
+        started = [item for item in rows if item["child_started"] is True]
+        require(value["summary_attempted"] and count == len(started)
+                and installs["recovered"] is all(item.get("cleanup_confirmed") is True for item in started),
+                "install activity mismatch")
+    else:
+        require(not value["summary_attempted"] and value["engine"] == stage(None, True)
+                and value["reader"] == stage(None, False) and value["failed_phase"] == "engine"
+                and value["code"] in (1, 130), "unproven summary absence")
+
+
 def validate_stages(kind, completion, raw):
     engine, reader = completion["engine"], completion["reader"]
     for step in (engine, reader):
@@ -242,10 +304,13 @@ def validate_stages(kind, completion, raw):
     else:
         require(isinstance(completion["reason"], str) and completion["reason"], "missing failure reason")
         if engine["status"] == "NOT_RUN":
-            require(phase in ("preflight", "publication"), "invalid early failure")
+            require(phase in (("smoke", "handoff") if completion["schema"] == 2 else ("preflight", "publication")),
+                    "invalid early failure")
         elif engine["code"] == 0:
             require((kind == "verify" and phase == "reader" and (reader["code"] != 0 or code == 130))
-                    or (code == 130 and phase == "completion"), "invalid post-engine failure")
+                    or (phase == "completion" and (kind == "build" or reader == stage(0, True) or
+                                                   code == 130 and reader == stage(None, False))),
+                    "invalid post-engine failure")
         else:
             require(phase == "engine" or (phase == "publication" and engine["code"] is None),
                     "invalid engine failure")
@@ -282,7 +347,8 @@ def validate_result(fd, marker, completion, *, exact=False, guide=None, bound=No
     for name, stamp in originals.items():
         try:
             item = record(fd, name, stamp)
-            require(all(wire(item[key]) == wire(marker[key]) for key in ("schema", "kind", "generation", "run_id")),
+            require(type(item["schema"]) is int and item["schema"] == 1
+                    and all(wire(item[key]) == wire(marker[key]) for key in ("kind", "generation", "run_id")),
                     "mixed originals")
             raw[name] = item
             guide[name] = "verified"
@@ -291,6 +357,12 @@ def validate_result(fd, marker, completion, *, exact=False, guide=None, bound=No
     for name in originals:
         require(name in raw, name + " " + guide[name])
     validate_stages(kind, completion, raw)
+    if marker["schema"] == 2:
+        integrated_evidence(fd, marker, completion, raw)
+    else:
+        require(marker["schema"] == 1 and all({"verification_mode", "smoke_sha256", "smoke", "first_log",
+                "handoff", "candidate"}.isdisjoint(item) for item in (completion, *raw.values())),
+                "mixed management schema")
     if "run.json" in raw:
         run = raw["run.json"]
         for key in ("execution_fingerprint", "source_fingerprint"):
@@ -469,6 +541,10 @@ class Command:
         self.discard, self.warning = discard, warning
         self.fd = pair.fd
         self.verify = args.action == "verify"
+        self.integrated = pair.marker["schema"] == 2
+        self.install_entered = self.summary_attempted = self.handoff = False
+        self.children = []
+        self.smoke = self.first = None
         self.phase = "preflight"
         self.engine_started = False
         self.engine = self.reader = self.report = self.initial = self.prefix = None
@@ -509,14 +585,51 @@ class Command:
         self.notes.append("Warning: " + message)
         self.warning("Warning: " + safe(message) + "\n")
 
-    def close_log(self):
-        data = ("\n".join(self.notes) + "\n").encode()
+    def begin_smoke(self, candidate):
+        self.phase = "smoke"
+        self.smoke = execute(candidate)
+        validate_smoke(self.smoke)
+        self.smoke_hash = fingerprint(dict(self.pair.marker, smoke=self.smoke))
+        if self.smoke["status"] == "PASS":
+            self.phase = "handoff"
+        else:
+            self.reason = "N06 " + self.smoke["failure"]
+        self.validate()
+        self.first = self.create_log(smoke_segment(self.smoke, self.smoke_hash))
+        require(self.phase == "handoff", "Linux smoke failed")
+
+    def confirm_first(self):
+        check_log(self.fd, self.first, exact=True)
+
+    def create_log(self, data):
+        require(0 < len(data) <= 16 << 20, "invalid verification log length")
         with exclusive_file(self.fd, "verify.log") as stream:
             require(stream.write(data) == len(data), "short verification log")
             stream.flush()
             file_info(self.fd, "verify.log", stream)
             stamp = inode(os.fstat(stream.fileno()))
-        self.prefix = dict(digest(data), inode=stamp)
+        prefix = dict(digest(data), inode=stamp)
+        check_log(self.fd, prefix, exact=True)
+        return prefix
+
+    def close_log(self):
+        data = ("\n".join(self.notes) + "\n").encode()
+        if not self.integrated:
+            self.prefix = self.create_log(data)
+            return
+        self.confirm_first()
+        first = smoke_segment(self.smoke, self.smoke_hash)
+        require(len(first) + len(data) <= 16 << 20, "verification log too large")
+        flags = os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_APPEND
+        with os.fdopen(os.open("verify.log", flags, dir_fd=self.fd), "ab") as stream:
+            file_info(self.fd, "verify.log", stream)
+            stamp = os.fstat(stream.fileno())
+            require(inode(stamp) == self.first["inode"] and stamp.st_size == len(first), "log replaced")
+            self.confirm_first()
+            require(stream.write(data) == len(data), "short log suffix")
+            stream.flush()
+        self.prefix = dict(digest(first + data), inode=self.first["inode"])
+        check_log(self.fd, self.first)
         check_log(self.fd, self.prefix, exact=True)
 
     def append_warning(self, message):
@@ -536,6 +649,9 @@ class Command:
         self.stop.check()
         self.compare()
         self.validate()
+        if self.integrated:
+            self.confirm_first()
+            self.boundary()
         self.reading = True
         review = report_local(self.fd, invocation=(self.pair.logs.name, self.pair.generation, self.originals),
                                    emit=self.notes.append)
@@ -543,6 +659,11 @@ class Command:
         self.reason = review.reason
         require(review.status == stage(self.reader, True)["status"] and (review.reason is None) == (self.reader == 0),
                 "invalid reader response")
+
+    def before_completion(self):
+        self.stop.check()
+        if {signal.SIGINT, signal.SIGTERM} & signal.sigpending():
+            raise KeyboardInterrupt
 
     def commit(self, code):
         marker = self.pair.marker
@@ -555,6 +676,16 @@ class Command:
                      reader=stage(self.reader, self.reading), log=self.prefix, summary_text=self.text_identity)
         self.validate()
         value.update(created=self.created, log_index=log_index(self.fd, self.created))
+        if self.integrated:
+            handoff = stage(0 if self.handoff else code if self.phase == "handoff" else None,
+                            self.handoff or self.phase == "handoff")
+            value.update(verification_mode=MODE, candidate=marker["candidate"], smoke=self.smoke,
+                         smoke_sha256=self.smoke_hash, first_log=self.first, handoff=handoff,
+                         summary_attempted=self.summary_attempted,
+                         installs=dict(entered=self.install_entered, children=len(self.children),
+                                       recovered=all(row.get("cleanup_confirmed") is True for row in self.children)))
+            if code == 0:
+                self.boundary()
         if self.verify:
             value["verification"] = write_record(self.fd, "verify.json", value)
         private = ".completion-" + secrets.token_hex(12)
@@ -570,9 +701,17 @@ class Command:
             current = os.stat(private, dir_fd=self.fd, follow_symlinks=False)
             require(os.path.samestat(stamp, current) and stamp.st_ctime_ns == current.st_ctime_ns,
                     "completion changed")
+            if code == 0 and self.integrated:
+                self.boundary()
+                self.validate()
+                self.pair.validate()
+                validate_result(self.fd, marker, record(self.fd, private, expected), exact=True)
+                current = os.stat(private, dir_fd=self.fd, follow_symlinks=False)
+                require(os.path.samestat(stamp, current) and stamp.st_ctime_ns == current.st_ctime_ns,
+                        "completion replaced during final checks")
             if code != 130:
                 self.stop.check()
-            publish_once(self.fd, private, "complete.json", self.stop.check if code != 130 else None)
+            publish_once(self.fd, private, "complete.json", self.before_completion if code != 130 else None)
             self.stop.published = True
             self.code = code
         finally:
@@ -581,10 +720,12 @@ class Command:
         self.completion = expected
 
     def finish(self, error):
-        if error is not None:
+        if self.phase in ("smoke", "handoff"):
+            self.reason = self.reason or ("handoff failed" if self.phase == "handoff" else "smoke unavailable")
+        elif error is not None:
             self.reason = ("standard plan or authorization mismatch" if self.phase == "preflight" else
                            type(error).__name__ + " during " + self.phase)
-        elif self.engine != 0:
+        elif self.engine is not None and self.engine != 0:
             self.phase = "engine"
             report = self.report or {}
             if report.get("runner_error"):
@@ -601,6 +742,8 @@ class Command:
                     error = failure
                 self.reason = ("inputs changed or unavailable, start a new run" if not self.reading else
                                "saved evidence check failed (" + type(failure).__name__ + ")")
+        if self.engine == 0 and (not self.verify or self.reader == 0):
+            self.phase = "completion"
         if self.stop.signal is not None or isinstance(error, KeyboardInterrupt):
             if self.phase == "publication" and self.engine == 0:
                 self.phase = "completion"
@@ -612,8 +755,16 @@ class Command:
             self.notes.extend([f"Engine: {stage(self.engine, self.engine_started)}", f"Reader: {stage(self.reader, self.reading)}",
                                self.reason or "Ready for completion"])
             self.close_log()
-        self.commit(code)
-        if code == 0 and self.verify and self.args.clean_on_success:
+        try:
+            self.commit(code)
+        except (Exception, KeyboardInterrupt) as failure:
+            if (not self.integrated or code or self.stop.published or self.phase != "completion"
+                    or "verify.json" in os.listdir(self.fd)):
+                raise
+            code = 130 if self.stop.signal or isinstance(failure, KeyboardInterrupt) else 1
+            self.reason = "interrupted" if code == 130 else "final input or publication check failed"
+            self.commit(code)
+        if code == 0 and self.verify and not self.integrated and self.args.clean_on_success:
             self.cleanup()
 
     def cleanup(self):
@@ -656,13 +807,30 @@ class Command:
                 for line in failure_lines(self.fd, run, report, self.phase, self.reason,
                                           trusted=self.stop.published, guide=self.guide if self.stop.published else {}):
                     self.warning(line + "\n")
+            if self.integrated and self.smoke:
+                if self.phase == "smoke":
+                    failed = [item for item in self.smoke["calls"] if item["result"] in ("FAIL", "BLOCKED")]
+                    for item in failed[:3]:
+                        self.warning(f"N06 check {item['index']} {item['result']} | expected {item['expected']} | "
+                                     f"exit {item['process']['code']} signal {item['process']['signal']}\n")
+                source = self.smoke["candidate"]
+                host = self.smoke["host"]
+                lines.append(safe(f"Linux {host['arch']}  Python {self.smoke['python_version']}  {LOCAL_ID}"))
+                if self.initial:
+                    expiry = datetime.datetime.fromtimestamp(self.initial["tests"]["expires"], datetime.timezone.utc)
+                    lines.append("Policy expiry  " + expiry.strftime("%Y-%m-%dT%H:%M:%SZ"))
+                lines.append(f"Local Git  {source['head'][:9]}  Tree {source['tree'][:9]}  CLEAN at entry")
+                groups = sum(self.smoke["groups"])
+                checks = sum(item["result"] == "PASS" for item in self.smoke["calls"])
+                lines.append(f"N06  {groups}/3 groups  {checks}/8 checks  LINUX SMOKE {self.smoke['status']}")
             if report:
                 host = report["host"]
                 lines.append(safe(f"{host['os']} {host['arch']}  Install {report['counts']['PASS']}/{report['planned']}"))
                 tests = report.get("tests", {})
                 if tests:
                     plan = self.initial["tests"]
-                    lines.append(safe(f"Policy {plan['policy']}  expires {plan['expires']} UTC epoch"))
+                    if not self.integrated:
+                        lines.append(safe(f"Policy {plan['policy']}  expires {plan['expires']} UTC epoch"))
                     for level, counts in tests["counts"].items():
                         excluded = tests.get("policy_result", {}).get("excluded", 0) if level == "acceptance" else 0
                         lines.append(f"{level} {counts['PASS']}/{counts['planned']-excluded} required of {counts['planned']}")
@@ -673,12 +841,14 @@ class Command:
                         lines.append(f"Full {full['status']} {full.get('passed','-')}/{full.get('required','-')}")
             if self.verify:
                 lines.append("Saved report " + stage(self.reader, self.reading)["status"])
+            if self.integrated and not self.code:
+                lines.append("Post-clean check  PENDING")
             if visible(self.pair.logs, self.fd):
-                lines.append("Logs ~/kervlo-test-logs/" + identifier)
+                lines.append("Logs ~/kervlo-test-logs/" + ("<Run>" if interactive and not self.code else identifier))
             if self.removed:
                 lines.append("Environment REMOVED")
             elif visible(self.pair.environment, self.pair.env_fd):
-                lines.append("Environment ~/kervlo-test-runs/" + identifier)
+                lines.append("Environment ~/kervlo-test-runs/" + ("<Run>" if interactive and not self.code else identifier))
             if interactive:
                 width = columns(output)
                 # Let critical facts wrap intact. Shorten only secondary metadata.
@@ -695,8 +865,9 @@ class Command:
         except (Exception, KeyboardInterrupt) as failure:
             if not self.stop.published:
                 self.code = 130 if self.stop.signal or isinstance(failure, KeyboardInterrupt) else 1
-                self.phase = "completion"
-                self.reason = "interrupted" if self.code == 130 else "mandatory evidence unavailable or changed"
+                if self.phase not in ("smoke", "handoff", "publication"):
+                    self.phase = "completion"
+                self.reason = self.reason or ("interrupted" if self.code == 130 else "mandatory evidence unavailable or changed")
             self.warning("Check retained command records before cleanup. Start a new run after input changes.\n")
         self.display()
         return True

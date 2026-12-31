@@ -80,6 +80,9 @@ def prepare(root, host, args, policy, extra_target, audit):
                 for name, reason in graph.disabled.items()}
     nodes = tuple(dict.fromkeys((*primary, *auxiliary)))
     resources = {name: node.policy for name, node in graph.primary.items()}
+    if getattr(args, "with_smoke", False):
+        args.prepared_target = graph.primary["llvm"].options["extra_target"]
+        require(args.prepared_target == args.candidate.effective, "prepared LLVM target changed")
     request = Request(policy, tests, resources, auxiliary, nodes, snapshot(root, index, nodes), audit)
     request.compare(root)
     return primary, excluded, request

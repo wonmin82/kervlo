@@ -16,8 +16,9 @@ import time
 from pathlib import Path
 
 from build_diagnostics import FD_KEY, diagnostic_result, exclusive_file, file_info, json_payload, redact, regular_file, save_file
-from dev_records import Command, inode, installation_detail, revision, safe
+from dev_records import Command, inode, installation_detail, record, revision, safe
 from dev_runs import new_run
+from dev_process import idle
 from local_report import digest
 from test_verdicts import INSTALL_STATES as STATES, registry_identity, standard_plan
 from host_tools import SYSTEM_PATH
@@ -59,7 +60,7 @@ def remove_own_file(fd, name, stream):
     os.unlink(name, dir_fd=fd)
 
 
-def publish_reports(fd, files, validate, checkpoint):
+def publish_reports(fd, files, validate, checkpoint, *, retain=False):
     staged = []
     published = []
     with contextlib.ExitStack() as stack:
@@ -90,6 +91,8 @@ def publish_reports(fd, files, validate, checkpoint):
             # Raw publication is separate from command completion.
             checkpoint()
         except ATTEMPT_ERRORS as error:
+            if retain:
+                raise
             failures = []
             for name, stream in [*published, *((tmp, stream) for _, tmp, stream in staged)]:
                 try:
@@ -215,11 +218,13 @@ def install_child(command, env, cwd, log, stop, check_paths, result, started, di
             if active is None and authorize:
                 authorize()
 
+        stop.command.install_entered = True
         validate()
         stop.check()
         child = subprocess.Popen(command, cwd=cwd, env=env, stdin=subprocess.DEVNULL, pass_fds=pass_fds,
                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
         start = time.monotonic()
+        stop.command.children.append(result)
         result.update(status="RUNNING", child_started=True, started_at=timestamp())
         normal_exit = None
         interrupted = False
@@ -642,15 +647,17 @@ def report_warning(message):
 
 
 def finalize_run(run, run_fd, initial, results, started, runner_error, stop, validate, tests):
+    stop.command.summary_attempted = True
     for retry in (False, True):
         signum = stop.signal
         report = report_model(initial, results, started, runner_error, signum, tests)
         description = describe_report(report)
         files = {"summary.json": json_line(report), "summary.txt": description.encode("utf-8", "backslashreplace")}
         try:
-            publish_reports(run_fd, files, validate, stop.check if signum is None else lambda: None)
+            publish_reports(run_fd, files, validate, stop.check if signum is None else lambda: None,
+                            retain=stop.command.integrated)
         except KeyboardInterrupt:
-            if retry or stop.signal is None:
+            if stop.command.integrated or retry or stop.signal is None:
                 raise
             continue
         break
@@ -702,12 +709,32 @@ def run_engine(root, home, host, args, overrides, recipes, plan, excluded, host_
         standard_plan(dict(tests=selection, host=host, requested_names=args.names, policy_exclusions=exclusions), plan)
         require(request.policy.now() < selection["expires"], "expired verification plan")
 
+    candidate = getattr(args, "candidate", None)
+
+    def boundary():
+        if candidate:
+            candidate.recheck()
+            if command_state.first and not command_state.prefix:
+                command_state.confirm_first()
+            require(args.prepared_target == candidate.effective and options["llvm_extra_target"] == candidate.request,
+                    "LLVM inputs changed")
+            compare()
+            standard_plan(dict(tests=selection, host=host, requested_names=args.names, policy_exclusions=exclusions), plan)
+            authorize()
+            require(json.loads(json_line(request.policy.selection(request.tests))) ==
+                    {key: value for key, value in selection.items() if key not in ("auxiliary", "levels", "provisioning")},
+                    "authorization or planned denials changed")
+            idle()
+            stop.check()
+
     def authorize():
         first = args.action == "verify" and not results[0]["child_started"]
         if first:
+            if candidate:
+                candidate.check_engine()
             compare()
         current, now = request.policy.check()
-        if first:
+        if first or candidate:
             policy = request.policy
             require(now < selection["expires"] and current.expires == policy.expires
                     and current.grants == policy.grants and current.equipment == policy.equipment
@@ -727,8 +754,13 @@ def run_engine(root, home, host, args, overrides, recipes, plan, excluded, host_
         for signum in (signal.SIGINT, signal.SIGTERM):
             stack.callback(stop.restore, signum, signal.signal(signum, stop.receive))
         stop.check()
+        if candidate:
+            candidate.deadline = time.monotonic() + candidate.remaining
+            candidate.recheck()
+            candidate.remaining = candidate.deadline - time.monotonic()
+            candidate.deadline = None
         compare()
-        with new_run(home, args.action) as pair, contextlib.ExitStack() as diagnostic_dirs:
+        with new_run(home, args.action, candidate) as pair, contextlib.ExitStack() as diagnostic_dirs:
             run, run_fd, logs_fd, validate = pair.logs, pair.fd, pair.logs_fd, pair.validate
             environment = pair.environment
             pair.diagnostics_fd = None
@@ -737,18 +769,25 @@ def run_engine(root, home, host, args, overrides, recipes, plan, excluded, host_
             stop.progress = command_state.progress
             stop.full = getattr(args, "progress", None) == "full"
             with command_state:
+                if candidate:
+                    command_state.boundary = boundary
+                    command_state.begin_smoke(candidate)
+                    boundary()
                 available = None
                 try:
                     available = shutil.disk_usage(run).free
                 except OSError:
                     pass
                 initial = {"schema": 1, "run_id": run.name, "started_at": timestamp(), "host": host,
-                           "python": sys.executable, "source_fingerprint": source_fingerprint, "source_revision": revision(root),
+                           "python": sys.executable, "source_fingerprint": source_fingerprint,
+                           "source_revision": candidate.revision if candidate else revision(root),
                            "entrypoint": str(root / "lib/kervlo.py"), "kind": args.action,
                            "generation": pair.generation, "registry": registry_identity(),
                            "execution_fingerprint": execution_fingerprint, "options": options,
                            "requested_names": args.names, "planned_builds": planned_builds, "policy_exclusions": exclusions,
                            "available_bytes": available}
+                if candidate:
+                    initial.update(verification_mode=pair.marker["verification_mode"], smoke_sha256=command_state.smoke_hash)
                 if request is not None:
                     initial["tests"] = selection
                     if request.tests.level == "acceptance":
@@ -781,14 +820,23 @@ def run_engine(root, home, host, args, overrides, recipes, plan, excluded, host_
                                 "auxiliary log directory changed")
                         pins.check_files()
 
+                command_state.validate = validate_run
+                if candidate:
+                    validate_run()
+                    boundary()
+                    command_state.confirm_first()
+                    command_state.handoff = True
+                command_state.phase = "publication"
+                with exclusive_file(run_fd, "run.json") as stream:
+                    evidence.append("run.json", stream, json_line(initial))
+                stamp = digest(json_line(initial))
+                record(run_fd, "run.json", stamp)
+                command_state.originals["run.json"] = stamp
+                command_state.phase = "engine"
+                command_state.engine_started = True
+                if candidate:
+                    boundary()
                 try:
-                    command_state.validate = validate_run
-                    command_state.phase = "publication"
-                    with exclusive_file(run_fd, "run.json") as stream:
-                        evidence.append("run.json", stream, json_line(initial))
-                    command_state.originals["run.json"] = digest(json_line(initial))
-                    command_state.phase = "engine"
-                    command_state.engine_started = True
                     diagnostics_fd = None
                     diagnostic_warning = None
                     host_diagnostics = {"status": "unavailable", "path": None, "warnings": []}
@@ -823,7 +871,8 @@ def run_engine(root, home, host, args, overrides, recipes, plan, excluded, host_
                                        "install", name, *flags]
                             runner_error = attempt(command, env, cwd, run, run_fd, logs_fd, validate_run, storage, events,
                                                    result, plan[name], stop, compare, diagnostics_fd, diagnostic_warning,
-                                                   evidence, request, authorize if request else None,
+                                                   evidence, request, boundary if candidate and not command_state.children
+                                                   else authorize if request else None,
                                                    audits=audits, receipt_phase="primary_receipt",
                                                    nodes=request.nodes if request else tuple(plan), fingerprint=source_fingerprint)
                             if runner_error or stop.signal is not None:
@@ -836,6 +885,8 @@ def run_engine(root, home, host, args, overrides, recipes, plan, excluded, host_
                     pass
                 except RUN_ERRORS as error:
                     runner_error = str(error)
+                if candidate:
+                    idle()
                 if request is not None:
                     tests = extended(root, home, host, run, run_fd, validate_run, storage, compare, request, results,
                                      plan, flags, stop, runner_error, diagnostic_dirs, auxiliary_evidence, journals, audits, pair)
