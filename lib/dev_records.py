@@ -382,7 +382,7 @@ def installation_detail(row, reason):
     return f"{prefix}{child_outcome(row)} | {reason}"
 
 
-def failures(report, confirmed, stopped):
+def failures(report, confirmed, uncertain, stopped):
     deferred = []
     tests = report.get("tests")
     tests = tests if isinstance(tests, dict) else {}
@@ -403,6 +403,8 @@ def failures(report, confirmed, stopped):
                 target += "/" + row["id"]
                 if target in confirmed:
                     continue
+                if target in uncertain:
+                    continue
                 path = "tests/" + target + ".log"
             elif role == "auxiliary":
                 path = "auxiliary-" + package + "/" + path
@@ -420,27 +422,29 @@ def failures(report, confirmed, stopped):
 
 
 def failure_lines(fd, run, report, phase, reason, *, trusted, guide, bound=False):
-    confirmed = None
-    resolved = None
+    confirmed, resolved = None, None
+    uncertain = set()
     stopped = set()
     if (trusted or bound) and report:
         try:
-            confirmed = saved_exclusions(run, report)
+            confirmed, uncertain = saved_exclusions(run, report)
             stopped = stopped_children(run, report)
             if trusted:
                 resolved = history_resolved(run, report) and not stopped
         except (AttributeError, KeyError, IndexError, TypeError, ValueError, OverflowError, OSError):
-            pass  # Retain already proven exclusions even if the remaining rows are incomplete.
-    findings = list(failures(report, confirmed or set(), stopped)) if report else []
+            resolved = None  # Keep any exclusions already established for individual rows.
+    findings = list(failures(report, confirmed or set(), uncertain, stopped)) if report else []
     detail = reason or report.get("reason")
     if isinstance(detail, str) and detail:
         yield safe(redact(f"{phase or 'engine'}: {detail}"))[:240]
-    if resolved is None:
+    if resolved is None or uncertain:
         yield "Affected unknown (incomplete or inconsistent saved evidence)"
     elif not resolved:
         yield "Affected unknown (unresolved results)"
     else:
         yield f"Affected {len(findings)}"
+    if uncertain:
+        yield "Some initial denials could not be verified"
     for detail, path in findings[:3]:
         yield detail
     first = "verify.log" if phase == "reader" else findings[0][1] if findings else "summary.txt"
