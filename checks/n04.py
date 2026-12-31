@@ -1700,7 +1700,7 @@ review(56, "dev_records", "diagnostic_guide", """
 if self.stop.published:
     return self.guide
 guide = {}
-if self.integrated and self.first:
+if self.verify and (self.prefix or self.first):
     with contextlib.suppress(OSError, ValueError):
         self.pair.validate(logs_only=True)
         check_log(self.fd, self.prefix or self.first, exact=True)
@@ -1795,7 +1795,19 @@ for path, fd in ((pair.environment, pair.env_fd), (pair.logs, pair.fd)):
     ...
 ...
 """, "after_homes()", "pass")
-print("PR #30: PR-R36 through PR-R61 and independent smoke segment field controls")
+review(62, "dev_records", "diagnostic_guide", """
+if self.stop.published:
+    return self.guide
+guide = {}
+if self.verify and (self.prefix or self.first):
+    with contextlib.suppress(OSError, ValueError):
+        self.pair.validate(logs_only=True)
+        check_log(self.fd, self.prefix or self.first, exact=True)
+        guide["verify.log"] = "verified"
+        ...
+return guide
+""", "self.verify", "self.integrated")
+print("PR #30: PR-R36 through PR-R62 and independent smoke segment field controls")
 
 # These are different from the PR-R controls and from external source copies.
 freeze_controls = []

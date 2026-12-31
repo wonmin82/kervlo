@@ -893,7 +893,7 @@ class Command:
             return self.guide
         # A closed prefix can guide inspection even if final publication failed.
         guide = {}
-        if self.integrated and self.first:
+        if self.verify and (self.prefix or self.first):
             with contextlib.suppress(OSError, ValueError):
                 self.pair.validate(logs_only=True)
                 check_log(self.fd, self.prefix or self.first, exact=True)
