@@ -1,0 +1,245 @@
+"""Pin a local checkout and compare its index, complete contents and Git ZIP."""
+
+import contextlib
+import hashlib
+import io
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+import sys
+import tempfile
+import time
+import zipfile
+
+from dev_process import Process, idle
+from planner import Catalog
+from source import engine_digests
+from store import require
+
+
+MISSING = "n06-no-such-recipe"
+ENV = {"PATH": "/usr/bin:/bin", "LC_ALL": "C"}
+GIT = {**ENV, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+       "GIT_ATTR_NOSYSTEM": "1", "GIT_TERMINAL_PROMPT": "0", "GIT_OPTIONAL_LOCKS": "0",
+       "GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": "", "GIT_NO_REPLACE_OBJECTS": "1",
+       "GIT_CONFIG_COUNT": "2", "GIT_CONFIG_KEY_0": "core.fsmonitor", "GIT_CONFIG_VALUE_0": "false",
+       "GIT_CONFIG_KEY_1": "core.hooksPath", "GIT_CONFIG_VALUE_1": os.devnull}
+
+
+def different_roots(left, right):
+    require(not left.is_relative_to(right) and not right.is_relative_to(left), "overlapping verification roots")
+
+
+def valid_path(name):
+    require(name and all(part not in ("", ".", "..", ".git") for part in name.split("/"))
+            and "\\" not in name and name.isprintable(), "unsafe candidate path")
+
+
+def blob(data, expected):
+    algorithm = "sha1" if len(expected) == 40 else "sha256"
+    digest = hashlib.new(algorithm, f"blob {len(data)}\0".encode())
+    digest.update(data)
+    require(digest.hexdigest() == expected, "candidate blob mismatch")
+
+
+def listing(output, width):
+    items = {}
+    require(output.endswith(b"\0"), "incomplete tree inventory")
+    for line in output[:-1].split(b"\0"):
+        meta, name = line.decode().split("\t", 1)
+        mode, kind, oid, size = meta.split()
+        valid_path(name)
+        require(name not in items and mode in ("100644", "100755") and kind == "blob"
+                and re.fullmatch("[a-f0-9]+", oid) and len(oid) == width and size.isdecimal(),
+                "unsupported Git entry")
+        items[name] = mode, oid, int(size)
+    return items
+
+
+def parents(items):
+    return {parent.as_posix() for name in items for parent in Path(name).parents if parent != Path(".")}
+
+
+class Candidate:
+    def __init__(self, root, args, checkpoint):
+        uname = os.uname()
+        arch = {"aarch64": "arm64"}.get(uname.machine, uname.machine)
+        require(uname.sysname == "Linux" and arch in ("x86_64", "arm64")
+                and (os.confstr("CS_GNU_LIBC_VERSION") or "").startswith("glibc ")
+                and Path(sys.executable).is_absolute(), "smoke requires glibc Linux x86_64 or ARM64")
+        self.root, self.args, self.checkpoint = root, args, checkpoint
+        self.host = dict(os="Linux", arch=arch)
+        self.request = os.environ.get("KERVLO_LLVM_EXTRA_TARGET", "")
+        require(self.request in ("", "X86", "AArch64"), "invalid KERVLO_LLVM_EXTRA_TARGET")
+        self.effective = "" if self.request == ("X86" if arch == "x86_64" else "AArch64") else self.request
+        self.recovered = True
+        self.temporary = Path("/tmp").resolve(strict=True)
+        require(not self.temporary.is_relative_to(root), "temporary storage inside checkout")
+        home = Path(os.environ.get("HOME", ""))
+        for name in ("kervlo-test-runs", "kervlo-test-logs"):
+            if home.is_absolute():
+                managed = (home / name).resolve()
+                different_roots(root, managed)
+                require(not self.temporary.is_relative_to(managed), "temporary storage inside managed root")
+        idle()
+        self.deadline = time.monotonic() + 600
+        require(self.git("rev-parse", "--show-toplevel") == os.fsencode(root) + b"\n",
+                "launcher is outside the Git root")
+        self.objects = self.object_store()
+        self.head = self.git("rev-parse", "--verify", "HEAD^{commit}").decode().strip()
+        require(re.fullmatch("[a-f0-9]{40}([a-f0-9]{24})?", self.head), "invalid Git HEAD")
+        self.tree = self.tree_id()
+        self.revision = dict(head=self.head, tree=self.tree, dirty=False)
+        self.items = self.inventory()
+        self.check_source(root, checkout=True)
+        require(MISSING not in Catalog(root).entries, "negative smoke name is already registered")
+        self.check_engine()
+        self.remaining = self.deadline - time.monotonic()
+        require(self.remaining > 0, "candidate inspection timed out")
+        self.deadline = None  # Ordinary preflight and N07 are outside the N06 budget.
+
+    def check_time(self):
+        self.checkpoint()
+        require(self.deadline is None or time.monotonic() < self.deadline, "smoke deadline exceeded")
+
+    def git(self, *args, env=GIT):
+        self.check_time()
+        end = time.monotonic() + 60
+        proc = Process()
+        try:
+            proc.run(["git", "--no-replace-objects", *args], self.root, env,
+                     min(end, self.deadline or end), self.checkpoint)
+        finally:
+            self.recovered &= proc.recovered
+        require(proc.reason is None and proc.recovered and proc.returncode == 0,
+                "local Git " + args[0] + " failed, check objects and checkout")
+        return bytes(proc.out.data)
+
+    def object_store(self):
+        path = self.git("rev-parse", "--path-format=absolute", "--git-path", "objects")
+        objects = Path(os.fsdecode(path[:-1]))
+        require(objects.is_absolute() and objects.resolve(strict=True) == objects
+                and not os.path.lexists(objects / "info/alternates")
+                and not os.path.lexists(objects / "info/http-alternates"), "alternate Git objects")
+        return objects
+
+    def tree_id(self):
+        tree = self.git("rev-parse", "--verify", self.head + "^{tree}").decode().strip()
+        require(len(tree) == len(self.head) and re.fullmatch("[a-f0-9]+", tree), "invalid Git tree")
+        return tree
+
+    def inventory(self):
+        require(not self.git("for-each-ref", "--format=%(refname)", "refs/replace/"), "replacement refs present")
+        items = listing(self.git("ls-tree", "-r", "-z", "-l", self.head), len(self.head))
+        index = self.git("ls-files", "--stage", "-v", "-z")
+        expected = b"".join(f"H {mode} {oid} 0\t{name}\0".encode()
+                            for name, (mode, oid, _) in sorted(items.items()))
+        require(index == expected, "index differs from pinned tree or hides entries")
+        return items
+
+    def check_source(self, root, *, checkout=False):
+        require(root.resolve(strict=True) == root and stat.S_ISDIR(root.lstat().st_mode), "candidate root replaced")
+        expected = set(self.items) | parents(self.items)
+        seen = set()
+
+        def scan(path):
+            for entry in path.iterdir():
+                self.check_time()
+                if checkout and path == root and entry.name == ".git":
+                    continue
+                name = entry.relative_to(root).as_posix()
+                require(name in expected and name not in seen, "unexpected candidate entry")
+                seen.add(name)
+                before = entry.lstat()
+                require(before.st_uid in (0, os.getuid()) and not before.st_mode & 0o6022, "unsafe candidate permissions")
+                if name not in self.items:
+                    require(stat.S_ISDIR(before.st_mode), "unsafe candidate directory")
+                    scan(entry)
+                    continue
+                mode, oid, size = self.items[name]
+                require(stat.S_ISREG(before.st_mode) and before.st_nlink == 1 and before.st_size == size
+                        and bool(before.st_mode & 0o100) == (mode == "100755")
+                        and not (mode == "100644" and before.st_mode & 0o111), "file mode or size changed")
+                with os.fdopen(os.open(entry, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+                    require(os.path.samestat(before, os.fstat(stream.fileno())), "candidate file replaced")
+                    blob(stream.read(size + 1), oid)
+                    after = entry.lstat()
+                    require(os.path.samestat(before, after) and before.st_ctime_ns == after.st_ctime_ns,
+                            "candidate file changed")
+
+        scan(root)
+        require(seen == expected, "candidate files missing")
+
+    def check_engine(self):
+        require(self.args.engine == engine_digests(self.root) and all(
+            self.args.engine.get(name) == stamp for name, stamp in self.args.loaded.items()), "engine changed")
+        require(os.environ.get("KERVLO_LLVM_EXTRA_TARGET", "") == self.request, "LLVM request changed")
+
+    def recheck(self):
+        require(self.object_store() == self.objects, "Git object store changed")
+        require(self.tree_id() == self.tree and self.inventory() == self.items, "pinned tree changed")
+        self.check_source(self.root, checkout=True)
+        self.check_engine()
+        require(self.git("rev-parse", "--verify", "HEAD^{commit}") == self.head.encode() + b"\n",
+                "HEAD changed during verification")
+        self.check_time()
+
+    @contextlib.contextmanager
+    def workspace(self):
+        path = Path(tempfile.mkdtemp(prefix="kervlo-", dir=self.temporary))
+        stamp = path.lstat()
+        try:
+            yield path
+        finally:
+            idle()
+            require(self.recovered and os.path.samestat(path.lstat(), stamp) and stamp.st_uid == os.getuid()
+                    and shutil.rmtree.avoids_symlink_attacks, "temporary ownership or recovery uncertain")
+            shutil.rmtree(path)
+            require(not os.path.lexists(path), "temporary cleanup incomplete")
+
+    def archive(self, work):
+        # Read only the original object store. Exclude local archive filters,
+        # remote configuration, worktree attributes and repository hooks.
+        objects = self.object_store()
+        require(objects == self.objects, "Git object store changed")
+        view = work / "git"
+        view.mkdir()
+        (view / "refs").mkdir()
+        (view / "objects").mkdir()
+        (view / "HEAD").write_text(self.head + "\n")
+        if len(self.head) == 64:
+            (view / "config").write_text("[core]\nrepositoryFormatVersion = 1\n[extensions]\nobjectFormat = sha256\n")
+        env = dict(GIT, GIT_DIR=str(view), GIT_OBJECT_DIRECTORY=str(objects))
+        return self.git("archive", "--format=zip", self.head, env=env)
+
+    def extract(self, raw, root):
+        directories = parents(self.items)
+        expected = set(self.items) | {name + "/" for name in directories}
+        root.mkdir()
+        with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+            names = archive.namelist()
+            require(archive.comment == self.head.encode() and len(names) == len(expected)
+                    and set(names) == expected, "ZIP identity or inventory mismatch")
+            for name in sorted(directories):
+                (root / name).mkdir()
+            for item in archive.infolist():
+                self.check_time()
+                mode = item.external_attr >> 16
+                require(item.orig_filename == item.filename and not item.flag_bits & 1
+                        and item.compress_type in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED), "unsafe ZIP record")
+                if item.is_dir():
+                    require(item.file_size == 0 and (not mode or stat.S_ISDIR(mode)), "invalid ZIP directory")
+                    continue
+                name = item.filename
+                wanted, oid, size = self.items[name]
+                require((not mode or stat.S_ISREG(mode)) and bool(mode & 0o111) == (wanted == "100755")
+                        and item.file_size == size, "ZIP file mode or size mismatch")
+                with archive.open(item) as source, (root / name).open("xb") as target:
+                    data = source.read(size + 1)
+                    require(len(data) == size and not source.read(1), "ZIP size mismatch")
+                    blob(data, oid)
+                    require(target.write(data) == size, "short ZIP write")
+                    os.fchmod(target.fileno(), 0o700 if wanted == "100755" else 0o600)
+        self.check_source(root)
