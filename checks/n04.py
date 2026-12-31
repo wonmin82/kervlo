@@ -4002,6 +4002,9 @@ for row in [*report["results"], *ordered]:
     ...
     if row["status"] == "NOT_RUN" and row["package"] not in auxiliary:
         require(report["runner_error"] is not None or report["interruption"], "unexplained primary stop")
+    unexpected = (error or "").partition("; ")[0] == "unexpected receipt interruption"
+    if unexpected:
+        require(row.get("receipt_status") == "INTERRUPTED", "wrong interrupted receipt")
     if row.get("receipt_status") == "FAIL":
         require(error is not None, "missing receipt error")
     ...
@@ -4073,7 +4076,7 @@ for row in [*report["results"], *ordered]:
     if row["status"] == "PASS" and not (row.get("receipt_status") == "PASS" or implicit_receipt(run, row)):
         require(error or row.get("receipt_status") == "INTERRUPTED", "missing receipt failure")
     if row.get("receipt_status") == "INTERRUPTED":
-        require(error or report["interruption"], "missing receipt interruption")
+        require(unexpected or report["interruption"], "missing receipt interruption")
     ...
 """, 'error or row.get("receipt_status") == "INTERRUPTED"', 'error or report["interruption"]')
 review(94, "test_verdicts", "check_child_receipt", """
@@ -4111,7 +4114,8 @@ primary_stop = any(item.get("runner_error") or item["status"] in ("NOT_RUN", "RU
                    or item.get("receipt_status") == "INTERRUPTED" for item in report["results"])
 if primary_stop:
     require(not tests["tools"] and "attachment" not in tests.get("integrity_audits", {})
-            and all(ref["build_id"] is None or ref.get("audit") == "recheck incomplete"
+            and all(isinstance(ref, UnrecordedReference) or ref["build_id"] is None
+                    or ref.get("audit") == "recheck incomplete"
                     for ref in (row["installation"] for row in tests["cases"])),
             "activity after installation stop")
     return True
@@ -4345,6 +4349,14 @@ for diagnostic in diagnostics:
 """, 'summary.get("runner_error")', "None")
 review(117, "test_verdicts", "historical_view", """
 plan, tests = run.get("tests", {}), report.get("tests", {})
+if (plan.get("schema") == 2 and "generation" not in run
+        and {"confirmed_exclusions", "confirmed_labels"}.isdisjoint(tests)):
+    excluded = historical_exclusions(run)
+    contracts = {entry[0] + "/" + entry[1]: saved_contract(entry, level)
+                 for entry, level in zip(plan["cases"], plan["levels"], strict=True)
+                 if entry[0] + "/" + entry[1] in excluded}
+    labels = confirmed_labels(run, tests["cases"], excluded, contracts)
+    return dict(report, tests=dict(tests, confirmed_exclusions=len(labels)))
 if (plan.get("schema") != 1 or "policy_source" in plan or "entrypoint" in run
         or any("attempted" in item for item in tests.get("cases", []))):
     return report
@@ -4569,14 +4581,16 @@ for phase, (minimum, maximum) in bounds.items():
 """, "check_audit_stops(tests, meters, stopped_audits, stopped_after)", "pass")
 
 review(120, "dev_smoke", "supported_python", r"""
-match = re.fullmatch(r"3\.([1-9][0-9]*)\.[0-9]+[a-zA-Z0-9.+-]*", version)
+match = re.fullmatch(r"3\.([1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:(?:a|b|rc)[0-9]+)?\+?", version)
 return match is not None and int(match[1]) >= 11
 """, "int(match[1]) >= 11", "True")
 version_rule, = [
     node for node in ast.walk(function("dev_smoke", "supported_python"))
     if isinstance(node, ast.Call) and ast.unparse(node.func) == "re.fullmatch"]
 for word, expected in (("3.10.18", False), ("3.11.0", True), ("3.15.0rc1", True),
-                       ("3.15.3+", True), ("3.9.0", False), ("3.11.x", False), ("4.11.0", False)):
+                       ("3.15.3+", True), ("3.15.0a2+", True), ("3.11.00", False),
+                       ("3.11.0..", False), ("3.11.0.4", False), ("3.11.0+..", False),
+                       ("3.9.0", False), ("3.11.x", False), ("4.11.0", False)):
     parsed = re.fullmatch(ast.literal_eval(version_rule.args[0]), word)
     check((parsed is not None and int(parsed[1]) >= 11) == expected, "PR-R120 version boundary")
 review(120, "dev_smoke", "validate_smoke", """
@@ -4609,6 +4623,55 @@ if not isinstance(text, str):
     return "Failure detail omitted (invalid type)"
 ...
 """, "not isinstance(text, str)", "False")
+
+review(117, "test_verdicts", "historical_view", """
+...
+if "runner_errors" not in tests:
+    ...
+    single_count = not metered and not any("completed_builds" in item for item in children)
+    if single_count and tests["runner_error"]:
+        cases = [dict(row, installation=UnrecordedReference())
+                 if row["status"] is None and "installation" not in row else row for row in cases]
+    def result(item):
+        ...
+        if "build" in item:
+            ...
+        elif single_count and item["status"] == "PASS":
+            require("new_builds" not in item and item.get("runner_error"), "unproven early receipt failure")
+            saved.update(new_builds=None, completed_builds=None)
+        return saved
+    ...
+else:
+    ...
+...
+""", 'single_count and tests["runner_error"]', "True")
+review(103, "test_verdicts", "journal_tools", """
+registry = report.get("registry")
+if registry is None or registry == identity_hash(CASES):
+    return {"meson-ninja": ("ninja",)}
+if type(registry) is dict and identity_hash(registry) == identity_hash(registry_identity()):
+    return {name: fixture.tools for name, fixture in FIXTURES.items() if fixture.tools}
+return None
+""", '{"meson-ninja": ("ninja",)}', '{}')
+review(103, "test_verdicts", "check_case_transitions", """
+...
+required = journal_tools(report)
+halted = preparation_stopped(report)
+for row in tests["cases"]:
+    ...
+    require(type(row["tools"]) is dict, "invalid case tools")
+    if required is not None:
+        require(row["tools"].keys() == set(required.get(row["fixture"], ())), "wrong historical case tools")
+    ...
+""", 'row["tools"].keys() == set(required.get(row["fixture"], ()))', 'row["tools"].keys() <= helpers')
+review(94, "test_verdicts", "check_dispatch", """
+...
+for row in [*report["results"], *ordered]:
+    ...
+    if row.get("receipt_status") == "INTERRUPTED":
+        require(unexpected or report["interruption"], "missing receipt interruption")
+    ...
+""", 'unexpected or report["interruption"]', 'error or report["interruption"]')
 
 # These are different from the PR-R controls and from external source copies.
 freeze_controls = []

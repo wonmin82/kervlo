@@ -914,12 +914,15 @@ def check_dispatch(run, report):
             require(tests["runner_error"], "missing auxiliary runner error")
         if row["status"] == "NOT_RUN" and row["package"] not in auxiliary:
             require(report["runner_error"] is not None or report["interruption"], "unexplained primary stop")
+        unexpected = (error or "").partition("; ")[0] == "unexpected receipt interruption"
+        if unexpected:
+            require(row.get("receipt_status") == "INTERRUPTED", "wrong interrupted receipt")
         if row.get("receipt_status") == "FAIL":
             require(error is not None, "missing receipt error")
         if row["status"] == "PASS" and not (row.get("receipt_status") == "PASS" or implicit_receipt(run, row)):
             require(error or row.get("receipt_status") == "INTERRUPTED", "missing receipt failure")
         if row.get("receipt_status") == "INTERRUPTED":
-            require(error or report["interruption"], "missing receipt interruption")
+            require(unexpected or report["interruption"], "missing receipt interruption")
         stopped = stopped or bool(error) or row["status"] in ("NOT_RUN", "RUNNING", "INTERRUPTED") or (
             row.get("receipt_status") == "INTERRUPTED")
 
@@ -995,6 +998,10 @@ def historical_exclusions(run):
     return exclusions(run["tests"]["policy"]) if not names or len(names) == 26 else set()
 
 
+class UnrecordedReference(dict):
+    """The first v1 unresolved placeholder had no installation field."""
+
+
 class PreRecovery(dict):
     """Display-only installation written before worker recovery was recorded."""
 
@@ -1055,8 +1062,18 @@ def early_errors(report, cases, error):
 
 
 def historical_view(run, report):
-    """Adapt early single-root v1 for display only, without changing either original."""
+    """Adapt early single-root journals for display only, without changing either original."""
     plan, tests = run.get("tests", {}), report.get("tests", {})
+    if (plan.get("schema") == 2 and "generation" not in run
+            and {"confirmed_exclusions", "confirmed_labels"}.isdisjoint(tests)):
+        # The first single-root v2 writer predates both summary fields.
+        # Count only independently proven exclusions, never the policy total.
+        excluded = historical_exclusions(run)
+        contracts = {entry[0] + "/" + entry[1]: saved_contract(entry, level)
+                     for entry, level in zip(plan["cases"], plan["levels"], strict=True)
+                     if entry[0] + "/" + entry[1] in excluded}
+        labels = confirmed_labels(run, tests["cases"], excluded, contracts)
+        return dict(report, tests=dict(tests, confirmed_exclusions=len(labels)))
     if (plan.get("schema") != 1 or "policy_source" in plan or "entrypoint" in run
             or any("attempted" in item for item in tests.get("cases", []))):
         return report
@@ -1082,6 +1099,10 @@ def historical_view(run, report):
                     case["first_denial"] = None
         single_count = not metered and not any("completed_builds" in item for item in children)
 
+        if single_count and tests["runner_error"]:
+            cases = [dict(row, installation=UnrecordedReference())
+                     if row["status"] is None and "installation" not in row else row for row in cases]
+
         def result(item):
             saved = PreRecovery(item) if early and item["child_started"] else dict(item)
             if "build" in item:
@@ -1089,6 +1110,10 @@ def historical_view(run, report):
                 if single_count:
                     # The first writer sent one count only after installation returned.
                     saved["completed_builds"] = item["new_builds"]
+            elif single_count and item["status"] == "PASS":
+                # This writer only attached a count with a successful receipt.
+                require("new_builds" not in item and item.get("runner_error"), "unproven early receipt failure")
+                saved.update(new_builds=None, completed_builds=None)
             return saved
 
         rows = [result(item) for item in rows]
@@ -1284,7 +1309,8 @@ def preparation_stopped(report):
                        or item.get("receipt_status") == "INTERRUPTED" for item in report["results"])
     if primary_stop:
         require(not tests["tools"] and "attachment" not in tests.get("integrity_audits", {})
-                and all(ref["build_id"] is None or ref.get("audit") == "recheck incomplete"
+                and all(isinstance(ref, UnrecordedReference) or ref["build_id"] is None
+                        or ref.get("audit") == "recheck incomplete"
                         for ref in (row["installation"] for row in tests["cases"])),
                 "activity after installation stop")
         return True
@@ -1305,15 +1331,30 @@ def preparation_stopped(report):
     return halted
 
 
+def journal_tools(report):
+    """Bind recorded case tools only to a known generation of the contract."""
+    registry = report.get("registry")
+    if registry is None or registry == identity_hash(CASES):
+        # Single roots and the original case-only digest used this fixed map.
+        return {"meson-ninja": ("ninja",)}
+    if type(registry) is dict and identity_hash(registry) == identity_hash(registry_identity()):
+        return {name: fixture.tools for name, fixture in FIXTURES.items() if fixture.tools}
+    return None
+
+
 def check_case_transitions(report, available, helpers):
     """Validate case states and references even when the whole run stopped."""
     tests = report["tests"]
     errors = tests["runner_errors"]
     primary = {row["package"]: row for row in report["results"]}
     references = {}
+    required = journal_tools(report)
     halted = preparation_stopped(report)
     for row in tests["cases"]:
         name, ref, status = row["package"], row["installation"], row["status"]
+        if isinstance(ref, UnrecordedReference):
+            require(status is None and isinstance(tests, UnmeteredReceipts), "unexpected missing reference")
+            continue
         item = primary[name]
         require(type(ref) is dict and ref == references.setdefault(name, ref), "inconsistent journal references")
         if item.get("receipt_status") == "PASS":
@@ -1361,6 +1402,8 @@ def check_case_transitions(report, available, helpers):
         if phase != "selection":
             require(ref["build_id"] is not None and "audit" not in ref, "unattached case")
         require(type(row["tools"]) is dict, "invalid case tools")
+        if required is not None:
+            require(row["tools"].keys() == set(required.get(row["fixture"], ())), "wrong historical case tools")
         for tool, reference in row["tools"].items():
             require(tool in helpers, "unknown case tool")
             expected = available.get(tool, {"build_id": None, "missing": "no verified successful installation"})

@@ -493,8 +493,8 @@ def call_groups(smoke):
 
 
 def supported_python(version):
-    # sys.version's leading word can include a prerelease or a local suffix.
-    match = re.fullmatch(r"3\.([1-9][0-9]*)\.[0-9]+[a-zA-Z0-9.+-]*", version)
+    # sys.version's leading word can include a prerelease and a development '+' marker.
+    match = re.fullmatch(r"3\.([1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:(?:a|b|rc)[0-9]+)?\+?", version)
     return match is not None and int(match[1]) >= 11
 
 
