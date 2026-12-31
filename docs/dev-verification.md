@@ -553,6 +553,18 @@ The review covered `9a804e0c497d5e72dc450dd40ea2ddbc91947fec` (tree `71d2b4ae8b2
 
 </details>
 
+<details>
+<summary>PR #30 focused review 37 · PR-R125 and PR-R130 follow-up</summary>
+
+The review covered `594a8ebca3d46aeb4cb1f74fda6f0c6211a8bbd1` (tree `62604d71f96dd5cfe10cbd6db61c06c647caf388`). Retain the pipe and nested build cases from rounds 32 and 36.
+
+| Finding | #32 decisions / #29 groups | Code | Required observation | Runtime |
+| --- | --- | --- | --- | --- |
+| PR-R125 | D09, D10, D13 / 04, 21, 29 | Sink | Give stderr a writable blocking terminal that cannot be reopened. Cover exclusive access (`TIOCEXCL`), a different owner and failed `ttyname` lookup. Require delivery on a healthy terminal and bounded writes if a competing writer stalls it after poll. Check unchanged inherited flags, restored signal state, prompt interruption, child drainage and original private bytes in all modes. | NOT RUN |
+| PR-R130 | D03, D04, D09, D11 / 04, 21 | ProgressMirror.activity and nested_build | During a valid outer LLVM invocation try `env LOG_LEVEL=warning cmake --build /other/nested` and `cd /tmp/warning && ninja` both alone and as numbered activities. Neither may attribute subsequent nested counters to LLVM. Contrast a genuine `build warning:` diagnostic quoting the same commands. Require the next valid outer count after that diagnostic in compact and full. | NOT RUN |
+
+</details>
+
 ## Independent source comparisons
 
 The internal N04 controls compare the real owner and a changed AST in memory. For the independent series, use Python 3.11 with `-I -S -B` on separate source copies outside the checkout. Keep the checker identical. Parse each changed file with the CI grammar, require exactly the intended AST substitution and a distinct resulting AST, and require N04 exit 1 with the expected finding, module and function. Unchanged controls must return 0 before and after. Exclude syntax errors, duplicates, tool failures and unrelated diagnostics. No product imports or fixtures are involved.

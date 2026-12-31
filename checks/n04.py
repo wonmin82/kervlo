@@ -8971,14 +8971,14 @@ check(suite(normalized(sink_class), "LIMIT = 1 << 20\n...")
       and structure(assignment("dev_progress", "STREAM_ERRORS"), ast.parse(
           "(AttributeError, OSError, OverflowError, RuntimeError, TypeError, ValueError)", mode="eval").body),
       "D13 bounded reads, pending writes and stream exceptions")
-# PR-R125. When the parent only has the inherited blocking pipe, a second
-# writer can consume the capacity between the poll and the atomic write.
-contract("dev_progress", "pipe_write", """
+# PR-R125. On an inherited blocking pipe or terminal, a competing writer
+# can consume the available capacity between the poll and the write.
+contract("dev_progress", "timed_write", """
 def write():
     return os.write(fd, block)
 def timeout(_signum, frame):
     if frame is not None and frame.f_code is write.__code__:
-        raise TimeoutError("progress pipe stalled")
+        raise TimeoutError("progress output stalled")
 alarm = signal.SIGALRM
 previous = signal.pthread_sigmask(signal.SIG_BLOCK, {alarm, signal.SIGINT, signal.SIGTERM})
 try:
@@ -9009,11 +9009,19 @@ finally:
     ("signal.signal(alarm, signal.SIG_IGN)", "pass"), ("signal.signal(alarm, signal.SIG_DFL)", "pass"),
     ("signal.pthread_sigmask(signal.SIG_SETMASK, previous)", "pass"),
 ])
+
+
+def propagate_stream_error(tree):
+    # Keep the exception guard independent of the invalid reopen cleanup.
+    handler, = (node for node in ast.walk(tree) if isinstance(node, ast.ExceptHandler))
+    handler.body = ast.parse("raise").body
+
+
 contract("dev_progress", "Sink.__init__", """
 self.pending = bytearray()
 self.fd = self.owned = self.socket = None
 self.block = 65536
-self.shared_pipe = False
+self.timed = False
 try:
     fd = sys.stderr.fileno()
     info = os.fstat(fd)
@@ -9023,15 +9031,15 @@ try:
         self.fd = fd
     elif stat.S_ISFIFO(info.st_mode) or os.isatty(fd):
         if not stat.S_ISFIFO(info.st_mode) or sys.platform == "linux":
-            path = f"/proc/self/fd/{fd}" if sys.platform == "linux" else os.ttyname(fd)
-            with contextlib.suppress(OSError):
+            with contextlib.suppress(OSError, ValueError):
+                path = f"/proc/self/fd/{fd}" if sys.platform == "linux" else os.ttyname(fd)
                 self.owned = os.open(path, os.O_WRONLY | os.O_NONBLOCK | os.O_NOCTTY)
-        if self.owned is not None:
-            if not os.path.samestat(info, os.fstat(self.owned)) or os.get_blocking(self.owned):
-                raise OSError("cannot isolate progress output")
-            self.fd = self.owned
-        elif stat.S_ISFIFO(info.st_mode):
-            self.shared_pipe = True
+                if os.path.samestat(info, os.fstat(self.owned)) and not os.get_blocking(self.owned):
+                    self.fd = self.owned
+        if self.fd is None:
+            if self.owned is not None:
+                self.disable()
+            self.timed = True
             self.block = select.PIPE_BUF
             self.fd = fd
     if self.fd is not None:
@@ -9039,8 +9047,10 @@ try:
         self.ready.register(self.fd, select.POLLOUT)
 except STREAM_ERRORS:
     self.disable()
-""", [("sys.stderr", "sys.stdout"), ("self.disable()", "raise"), ("os.O_NONBLOCK", "0"),
-      ("self.shared_pipe = True", "pass"), ("contextlib.suppress(OSError)", "contextlib.nullcontext()"),
+""", [("sys.stderr", "sys.stdout"), propagate_stream_error, ("os.O_NONBLOCK", "0"),
+      ("self.timed = True", "pass"), ("contextlib.suppress(OSError, ValueError)", "contextlib.nullcontext()"),
+      ("os.isatty(fd)", "False"), ("self.fd is None", "self.fd is None and stat.S_ISFIFO(info.st_mode)"),
+      ("self.owned is not None", "False"), ("os.path.samestat(info, os.fstat(self.owned))", "True"),
       ("select.PIPE_BUF", "65536"), ("os.get_blocking(self.owned)", "False")])
 contract("dev_progress", "Sink.disable", """
 self.fd = None
@@ -9075,8 +9085,8 @@ try:
             raise OSError("progress output unavailable")
         block = self.pending[:self.block]
         try:
-            if self.shared_pipe:
-                written = pipe_write(self.fd, block)
+            if self.timed:
+                written = timed_write(self.fd, block)
             elif self.socket is None:
                 written = os.write(self.fd, block)
             else:
@@ -9092,7 +9102,7 @@ except STREAM_ERRORS:
     self.disable()
 """, [
     ("time.monotonic() < deadline", "True"), ("self.ready.poll(10 if final else 0)", "self.ready.poll()"),
-    ("pipe_write(self.fd, block)", "os.write(self.fd, block)"), ("not ready[0][1] & select.POLLOUT", "False"),
+    ("timed_write(self.fd, block)", "os.write(self.fd, block)"), ("not ready[0][1] & select.POLLOUT", "False"),
     ("socket.MSG_DONTWAIT", "0"), ("del self.pending[:written]", "self.pending.clear()"),
     ("self.disable()", "raise"),
 ])
@@ -9244,23 +9254,33 @@ if self.shown and not self.full and self.display.terminal:
 # PR-R130. Check both command positions and distinguish objects and prose
 # using the literal patterns as data, without importing the recognizer.
 def nested_patterns(tree):
-    command, warning = (re.compile(ast.literal_eval(call.args[0])) for call in ast.walk(tree)
-                        if isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)
-                        and call.func.attr == "search")
-    return (all(command.search(line) for line in (
-                "cmake --build /other/nested", 'env X=1 "/usr/bin/cmake" --build .',
-                "cd /tmp && ninja -C other", "-- Performing build step for 'nested'", "meson compile -C sub"))
-            and not command.search("Building CXX object dir/ninja.cc.o")
-            and warning.search("build warning: ") and not warning.search("cd /tmp && "))
+    patterns = {call.func.attr: re.compile(ast.literal_eval(call.args[0])) for call in ast.walk(tree)
+                if isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)}
+    for line in ("cmake --build /other/nested", 'env X=1 "/usr/bin/cmake" --build .',
+                 "cd /tmp && ninja -C other", "-- Performing build step for 'nested'", "meson compile -C sub",
+                 "env LOG_LEVEL=warning cmake --build /other/nested", "cd /tmp/warning && ninja"):
+        if patterns["match"].match(line) or not patterns["match"].match("build warning: " + line):
+            return False
+        if not any(patterns["search"].search(patterns["sub"].sub("", part))
+                   for part in patterns["split"].split(line)):
+            return False
+    return not patterns["search"].search("Building CXX object dir/ninja.cc.o")
 
 
 contract("dev_progress", "nested_build", r'''
-command = re.search(
-    r"""(?i)^ *(?:-- +)?Performing +(?:configure|build|install) +step\b"""
-    r"""|(?:^|[ /'"\x60;|&(])(?:ninja(?:-build)?|cmake3?['"]? +['"]?--(?:build|install)"""
-    r"""|meson['"]? +['"]?compile)(?=$|[ '"\x60;|&)])""", line)
-return command is not None and not re.search(r"(?i)\bwarning(?:\s|:|$)", line[:command.start()])
-''', [("command is not None", "False"), ("line[:command.start()]", "line")], extra=nested_patterns)
+if re.match(r"(?i)^ *(?:(?:build|cmake|meson|ninja) +|[^ ]+: +)?warning(?: *:| +at )", line):
+    return False
+for part in re.split(r"[;&|]+", line):
+    part = re.sub(r"""\\?['"]""", "", part)
+    if re.search(
+            r"(?i)^ *(?:-- +)?Performing +(?:configure|build|install) +step\b"
+            r"|(?:^|[ /\x60(])(?:ninja(?:-build)?|cmake3? +--(?:build|install)"
+            r"|meson +compile)(?=$|[ \x60)<>])", part):
+        return True
+return False
+''', [("return True", "return False"), ('re.split(r"[;&|]+", line)', '[line]'),
+      (r'r"(?i)^ *(?:(?:build|cmake|meson|ninja) +|[^ ]+: +)?warning(?: *:| +at )"',
+       r'r"(?i).*\bwarning\b"')], extra=nested_patterns)
 contract("dev_progress", "ProgressMirror.activity", r"""
 cmake = line.startswith("-- Build files have been written to: ")
 meson = line.startswith("ninja: Entering directory ")

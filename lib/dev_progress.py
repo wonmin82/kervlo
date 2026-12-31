@@ -31,8 +31,8 @@ def columns(stream):
         return 79
 
 
-def pipe_write(fd, block):
-    """Bound the race between POLLOUT and a competing writer on a shared pipe."""
+def timed_write(fd, block):
+    """Bound a blocking write when the inherited pipe or terminal cannot be reopened."""
 
     def write():
         return os.write(fd, block)
@@ -40,7 +40,7 @@ def pipe_write(fd, block):
     def timeout(_signum, frame):
         # Only interrupt the syscall's frame, never timer setup or cleanup.
         if frame is not None and frame.f_code is write.__code__:
-            raise TimeoutError("progress pipe stalled")
+            raise TimeoutError("progress output stalled")
 
     alarm = signal.SIGALRM
     previous = signal.pthread_sigmask(signal.SIG_BLOCK, {alarm, signal.SIGINT, signal.SIGTERM})
@@ -76,7 +76,7 @@ class Sink:
         self.pending = bytearray()
         self.fd = self.owned = self.socket = None
         self.block = 65536
-        self.shared_pipe = False
+        self.timed = False
         try:
             fd = sys.stderr.fileno()
             info = os.fstat(fd)
@@ -87,17 +87,17 @@ class Sink:
                 self.fd = fd
             elif stat.S_ISFIFO(info.st_mode) or os.isatty(fd):
                 # dup and Darwin /dev/fd share the original open file description.
-                # Linux may deny reopening an inherited writable FIFO.
+                # A usable inherited terminal or pipe may deny a second open.
                 if not stat.S_ISFIFO(info.st_mode) or sys.platform == "linux":
-                    path = f"/proc/self/fd/{fd}" if sys.platform == "linux" else os.ttyname(fd)
-                    with contextlib.suppress(OSError):
+                    with contextlib.suppress(OSError, ValueError):
+                        path = f"/proc/self/fd/{fd}" if sys.platform == "linux" else os.ttyname(fd)
                         self.owned = os.open(path, os.O_WRONLY | os.O_NONBLOCK | os.O_NOCTTY)
-                if self.owned is not None:
-                    if not os.path.samestat(info, os.fstat(self.owned)) or os.get_blocking(self.owned):
-                        raise OSError("cannot isolate progress output")
-                    self.fd = self.owned
-                elif stat.S_ISFIFO(info.st_mode):
-                    self.shared_pipe = True
+                        if os.path.samestat(info, os.fstat(self.owned)) and not os.get_blocking(self.owned):
+                            self.fd = self.owned
+                if self.fd is None:
+                    if self.owned is not None:
+                        self.disable()
+                    self.timed = True
                     self.block = select.PIPE_BUF
                     self.fd = fd
             if self.fd is not None:
@@ -134,8 +134,8 @@ class Sink:
                     raise OSError("progress output unavailable")
                 block = self.pending[:self.block]
                 try:
-                    if self.shared_pipe:
-                        written = pipe_write(self.fd, block)
+                    if self.timed:
+                        written = timed_write(self.fd, block)
                     elif self.socket is None:
                         written = os.write(self.fd, block)
                     else:
@@ -271,11 +271,18 @@ def nested_build(line):
     # Look for ExternalProject notices or executable tokens, including
     # quoted paths, shell wrappers and env assignments. A source filename
     # such as ninja.cc.o is not a command. Never execute or echo this text.
-    command = re.search(
-        r"""(?i)^ *(?:-- +)?Performing +(?:configure|build|install) +step\b"""
-        r"""|(?:^|[ /'"\x60;|&(])(?:ninja(?:-build)?|cmake3?['"]? +['"]?--(?:build|install)"""
-        r"""|meson['"]? +['"]?compile)(?=$|[ '"\x60;|&)])""", line)
-    return command is not None and not re.search(r"(?i)\bwarning(?:\s|:|$)", line[:command.start()])
+    # Only a diagnostic prefix marks prose. "warning" may also be a
+    # directory or the value of an environment variable in a command.
+    if re.match(r"(?i)^ *(?:(?:build|cmake|meson|ninja) +|[^ ]+: +)?warning(?: *:| +at )", line):
+        return False
+    for part in re.split(r"[;&|]+", line):
+        part = re.sub(r"""\\?['"]""", "", part)
+        if re.search(
+                r"(?i)^ *(?:-- +)?Performing +(?:configure|build|install) +step\b"
+                r"|(?:^|[ /\x60(])(?:ninja(?:-build)?|cmake3? +--(?:build|install)"
+                r"|meson +compile)(?=$|[ \x60)<>])", part):
+            return True
+    return False
 
 
 class ProgressMirror:
