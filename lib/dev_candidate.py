@@ -15,7 +15,7 @@ import zipfile
 
 from dev_process import Process, idle
 from planner import Catalog
-from source import AUDIT_METER, engine_digests
+from source import AUDIT_METER, audit_checkpoint, engine_digests
 from store import require
 
 
@@ -37,7 +37,7 @@ def valid_path(name):
             and "\\" not in name and name.isprintable(), "unsafe candidate path")
 
 
-def blob(source, size, expected, checkpoint, target=None):
+def blob(source, size, expected, checkpoint, target=None, *, content=None):
     """Hash the Git header and the exact body, optionally staging a private copy."""
     algorithm = "sha1" if len(expected) == 40 else "sha256"
     digest = hashlib.new(algorithm, f"blob {size}\0".encode())
@@ -47,6 +47,9 @@ def blob(source, size, expected, checkpoint, target=None):
         block = source.read(min(left, 65536))
         require(0 < len(block) <= left, "short or oversized candidate blob")
         digest.update(block)
+        if content is not None:
+            content.update(block)
+            audit_checkpoint("hash", len(block))
         if target is not None:
             require(target.write(block) == len(block), "short ZIP write")
         left -= len(block)
@@ -127,6 +130,7 @@ class Candidate:
         self.tree = self.tree_id()
         self.revision = dict(head=self.head, tree=self.tree, dirty=False)
         self.items = self.inventory()
+        self.directories = parents(self.items)
         self.check_source(root, checkout=True)
         require(MISSING not in Catalog(root).entries, "negative smoke name is already registered")
         self.engine = self.engine_snapshot()
@@ -235,13 +239,39 @@ class Candidate:
             blob(stream, size, oid, checkpoint, verified)
             return verified.getvalue()
 
+    def engine_checkpoint(self):
+        if self.deadline is not None:
+            self.check_time()
+
+    def engine_entry(self, relative, info):
+        self.engine_checkpoint()
+        if stat.S_ISDIR(info.st_mode):
+            require(relative in self.directories, "unexpected engine directory")
+        else:
+            require(relative in self.items and self.items[relative][2] == info.st_size,
+                    "unexpected engine input")
+
+    def engine_digest(self, path, relative, before):
+        mode, oid, size = self.items[relative]
+        require(before.st_uid in (0, os.getuid()) and not before.st_mode & 0o6022
+                and bool(before.st_mode & 0o100) == (mode == "100755")
+                and not (mode == "100644" and before.st_mode & 0o111), "unsafe engine permissions")
+        content = hashlib.sha256()
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+            require(os.path.samestat(before, os.fstat(stream.fileno())), "engine input replaced")
+            blob(stream, size, oid, self.engine_checkpoint, content=content)
+            after = path.lstat()
+            require(os.path.samestat(before, after) and before.st_ctime_ns == after.st_ctime_ns,
+                    "engine input changed")
+        return content.hexdigest()
+
     def engine_snapshot(self):
         # Only scan the engine after the checkout passes the complete Git inventory.
         # A later replacement must not introduce an unfiltered diagnostic.
         self.check_time()
         token = AUDIT_METER.set(lambda location, size: self.check_time())
         try:
-            snapshot = engine_digests(self.root)
+            snapshot = engine_digests(self.root, candidate=self)
         except (OSError, ValueError):
             raise ValueError("candidate engine unavailable or changed") from None
         finally:

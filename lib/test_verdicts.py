@@ -213,8 +213,8 @@ def check_exclusion(run, label, row, saved=None):
         level, scopes = FIXTURES[fixture].minimum, case_scopes(label)
     else:
         fixture, level, scopes = saved[label]
-        require(not row.get("runner_error") and (plan["schema"] == 1 or row["log"] == f"tests/{label}.log"),
-                "contradictory saved exclusion")
+    require(row.get("runner_error") is None and (plan["schema"] == 1 or row["log"] == f"tests/{label}.log"),
+            "contradictory saved exclusion")
     require(row["package"] + "/" + row["id"] == label and row["fixture"] == fixture
             and row["level"] == level and integer(row["schema"], 1)
             and row["event"] == "terminal" and row["run_id"] == run["run_id"] and row["cleanup"] is True
@@ -272,10 +272,26 @@ def saved_digest(run, report):
                             run["policy_exclusions"], run["options"], run.get("tests"), version=version)
 
 
+def copied_inputs(run, report):
+    # Only the test plan is replaced by a result. Other inputs are copied
+    # unchanged, including fields added by a later producer.
+    return (("tests" in run) == ("tests" in report)
+            and all(identity_hash(run[key]) == identity_hash(report[key]) for key in run if key != "tests"))
+
+
+def check_registry(run, report):
+    stored = run["registry"]
+    require((matches(ID, stored) if type(stored) is str else
+             type(stored) is dict and set(stored) == {"version", "digest"}
+             and integer(stored["version"], 1) and matches(ID, stored["digest"]))
+            and identity_hash(stored) == identity_hash(report["registry"]), "Invalid registry identity")
+
+
 def history_level(run, report):
     """Validate the pair before selecting any counting rules."""
     layout = {"kind", "generation", "registry"}
     if layout.intersection(run) or layout.intersection(report):
+        check_registry(run, report)
         require(run["kind"] in ("build", "verify") and re.fullmatch("[0-9a-f]{32}", run["generation"])
                 and all(run[key] == report[key] for key in (*layout, "entrypoint")), "mixed run layout")
     require(integer(run["schema"], 1) and integer(report["schema"], 1)
@@ -296,7 +312,7 @@ def history_level(run, report):
     check_label_paths(run)
     check_label_paths(report)
     require(run["execution_fingerprint"] == report["execution_fingerprint"] == saved_digest(run, report)
-            and all(identity_hash(run[key]) == identity_hash(report[key]) for key in run if key != "tests"),
+            and copied_inputs(run, report),
             "inconsistent build inputs")
     return level
 
@@ -312,6 +328,7 @@ def history_case_status(run, row, entry, level):
         return None
     require(observed_row(row, "test") and integer(row["schema"], 1) and row["event"] == "terminal"
             and row["fixture"] == entry[3] and type(row["cleanup"]) is bool, "invalid terminal case")
+    require(row["status"] != "PASS" or row.get("runner_error") is None, "contradictory pass")
     if run["tests"]["schema"] == 2:
         require(type(row["attempted"]) is bool and
                 (row["status"] != "PASS" or row["attempted"] is True) and
@@ -558,8 +575,50 @@ def stopped_children(run, report):
     return targets
 
 
+def check_child_result(row, interrupted):
+    status = row["status"]
+    require(row["child_started"] is (status not in ("SKIPPED", "NOT_RUN")), "child activity mismatch")
+    if not row["child_started"]:
+        require("completion" not in row and "exit_code" not in row, "unstarted child returned")
+        return
+    code = row["exit_code"]
+    if status in ("PASS", "FAIL"):
+        # A negative return code records a signal observed by poll().
+        require(row["completion"] == "normal_exit" and type(code) is int
+                and (code == 0) == (status == "PASS"), "child result mismatch")
+    else:
+        require((code is None or type(code) is int) and (
+            (status == "INTERRUPTED" and interrupted and row["completion"] == "user_interruption")
+            or (status == "RUNNING" and row["completion"] == "unresolved" and row.get("runner_error"))),
+            "invalid incomplete installation")
+
+
+def check_install_totals(run, report):
+    rows = report["results"]
+    counts = dict.fromkeys(INSTALL_STATES, 0)
+    interrupted = report["interruption"] is not None
+    require(report["interruption"] in (None, "SIGINT", "SIGTERM")
+            and interrupted == (report["status"] == "INTERRUPTED"), "inconsistent interruption")
+    for row in rows:
+        check_child_result(row, interrupted)
+        counts[row["status"]] += 1
+    for row in report.get("tests", {}).get("auxiliary_installs", {}).values():
+        check_child_result(row, interrupted)
+    check_counts(report["counts"], counts, "summary.counts")
+    require(integer(report["planned"], len(run["planned_builds"]))
+            and integer(report["attempted"], sum(row["child_started"] for row in rows))
+            and report["failed_logs"] == [row["log"] for row in rows if row["status"] == "FAIL"],
+            "inconsistent installation totals")
+    failed = bool(report["runner_error"]) or counts["PASS"] != report["planned"]
+    if not interrupted:
+        require(report["status"] in ("PASS", "FAIL") and
+                (report["status"] == "FAIL" if failed else "tests" in run or report["status"] == "PASS"),
+                "inconsistent installation verdict")
+
+
 def history_resolved(run, report):
-    """Check test outcomes separately from the proof of individual exclusions."""
+    """Check outcomes separately from the proof of individual exclusions."""
+    check_install_totals(run, report)
     if "tests" not in run:
         return True
     plan, tests = run["tests"], report["tests"]
@@ -613,6 +672,7 @@ def terminal_results(run, plan, tests, planned, helpers, builds, receipts, local
         label = row["package"] + "/" + row["id"]
         require(label in planned and label not in passed and label not in omitted, "Unknown or duplicate terminal case")
         fixture = planned[label]
+        require(row.get("runner_error") is None, "Contradictory terminal error")
         require(row["event"] == "terminal" and integer(row["schema"], 1) and row["run_id"] == run_id
                 and row["fixture"] == fixture and row["level"] == FIXTURES[fixture].minimum
                 and row["cleanup"] is True and row["installation"] == builds[row["package"]]
@@ -717,11 +777,13 @@ def verify_identity(run, report):
                 "Mixed integrated verification inputs")
     layout = {"kind", "generation", "registry"}
     if layout.intersection(run) or layout.intersection(report):
+        check_registry(run, report)
         require(version == 2 and run["kind"] in ("build", "verify")
                 and re.fullmatch("[0-9a-f]{32}", run["generation"])
                 and all(run[key] == report[key] for key in layout), "Inconsistent developer run")
         if run["kind"] == "verify":
             require(run["requested_names"] == [] and plan["policy"] == LOCAL_ID, "Wrong verification scope")
+    require(copied_inputs(run, report), "Inconsistent copied inputs")
     for key in ("python", "started_at", "source_revision", "available_bytes", "run_id", "source_fingerprint",
                 "execution_fingerprint", "host", "planned_builds", "requested_names", "policy_exclusions", "options"):
         require(identity_hash(run[key]) == identity_hash(report[key]), f"summary.{key}: differs from run.json")
@@ -744,7 +806,8 @@ def verify_identity(run, report):
 def verify_plan(run, report):
     verify_identity(run, report)
     if "generation" in run:
-        require(run["registry"] in (registry_identity(), identity_hash(CASES)), "Different case registry")
+        require(identity_hash(run["registry"]) == identity_hash(registry_identity())
+                or run["registry"] == identity_hash(CASES), "Different case registry")
     return selection_scope(run)
 
 

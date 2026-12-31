@@ -8,6 +8,7 @@ import os
 import re
 import secrets
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -17,7 +18,8 @@ from dev_process import ERROR, FRAME, OUTPUT
 from dev_smoke import MODE, execute, expectation, fingerprint, probe_detail, rejection, validate_smoke
 from local_report import UNBOUND, check_digest, digest, read_json, report_local
 from store import identity_hash, lookup, require
-from test_verdicts import LOCAL_ID, check_run_binding, history_resolved, observed_row, saved_digest, saved_exclusions, stopped_children
+from test_verdicts import (LOCAL_ID, check_registry, check_run_binding, copied_inputs, history_resolved,
+                           observed_row, saved_digest, saved_exclusions, stopped_children)
 
 
 def safe(value):
@@ -72,6 +74,10 @@ def check_log(fd, prefix, *, exact=False):
         require(type(length) is int and 0 < length <= 16 << 20 and inode(info) == prefix["inode"]
                 and (not exact or info.st_size == length)
                 and dict(digest(stream.read(length)), inode=inode(info)) == prefix, "verification log changed")
+        file_info(fd, "verify.log", stream)
+        after = os.fstat(stream.fileno())
+        require(after.st_size == info.st_size and after.st_ctime_ns == info.st_ctime_ns,
+                "verification log changed while reading")
         return info
 
 
@@ -420,10 +426,25 @@ def validate_stages(kind, completion, raw):
                     "invalid engine failure")
 
 
+RAW_FILES = ("run.json", "summary.json", "summary.txt")
+
+
+def publication_detail(value):
+    """Render only fixed diagnostic vocabulary, even on an unbound reread."""
+    name, operation, files = value["name"], value["operation"], value["files"]
+    require(name in RAW_FILES and operation in ("prepare", "open", "write", "flush", "link", "unlink",
+            "close", "recheck", "checkpoint") and type(files) is dict and set(files) == set(RAW_FILES)
+            and all(state in ("not created", "partial", "confirmed", "unknown") for state in files.values()),
+            "invalid publication diagnostic")
+    return f"Publication incomplete: {name} {operation} | " + " | ".join(
+        f"{key} {files[key]}" for key in RAW_FILES)
+
+
 def validate_result(fd, marker, completion, *, exact=False, guide=None, bound=None):
     """Validate stored bindings without invoking the policy engine or current registry."""
     guide = {} if guide is None else guide
     kind = marker["kind"]
+    require("publication_failure" not in completion, "incomplete raw publication")
     for key in ("schema", "generation", "kind", "run_id"):
         require(wire(completion[key]) == wire(marker[key]), "wrong completion identity")
     code = completion["code"]
@@ -461,6 +482,8 @@ def validate_result(fd, marker, completion, *, exact=False, guide=None, bound=No
     for name in originals:
         require(name in raw, name + " " + guide[name])
     validate_stages(kind, completion, raw)
+    if not raw:
+        require(completion["selection"] is None, "selection without a published plan")
     if marker["schema"] == 2:
         integrated_evidence(fd, marker, completion, raw)
     else:
@@ -469,6 +492,7 @@ def validate_result(fd, marker, completion, *, exact=False, guide=None, bound=No
                 "mixed management schema")
     if "run.json" in raw:
         run = raw["run.json"]
+        check_registry(run, raw.get("summary.json", run))
         require(run["execution_fingerprint"] == saved_digest(run, raw.get("summary.json", run)),
                 "wrong execution identity")
         for key in ("execution_fingerprint", "source_fingerprint"):
@@ -485,8 +509,7 @@ def validate_result(fd, marker, completion, *, exact=False, guide=None, bound=No
                     and selected["scope"] == "all", "wrong saved scope")
     if "summary.json" in raw:
         summary = raw["summary.json"]
-        require(all(wire(value) == wire(summary[key]) for key, value in run.items() if key != "tests")
-                and ("tests" in run) == ("tests" in summary), "summary.json inputs differ")
+        require(copied_inputs(run, summary), "summary.json inputs differ")
         if "tests" in run:
             for key in ("schema", "level"):
                 require(wire(run["tests"][key]) == wire(summary["tests"][key]), "summary.json tests mismatch")
@@ -694,6 +717,8 @@ class Command:
         self.engine = self.reader = self.report = self.initial = self.prefix = None
         self.reading = False
         self.originals = {}
+        self.publishing = self.publication_failure = None
+        self.writers = {}
         self.created = {}
         self.guide = {}
         self.text_identity = None
@@ -728,6 +753,37 @@ class Command:
     def warn(self, message):
         self.notes.append("Warning: " + message)
         self.warning("Warning: " + safe(message) + "\n")
+
+    @contextlib.contextmanager
+    def raw_writer(self, name, path):
+        self.publishing = name, "open"
+        closing = False
+        try:
+            with exclusive_file(self.fd, path) as stream:
+                self.writers[name] = inode(os.fstat(stream.fileno()))
+                self.publishing = name, "write"
+                yield stream
+                closing = True
+        except (Exception, KeyboardInterrupt):
+            if closing:
+                self.publishing = name, "close"
+            raise
+
+    def publication_state(self, name):
+        try:
+            info = os.stat(name, dir_fd=self.fd, follow_symlinks=False)
+            if (not stat.S_ISREG(info.st_mode) or inode(info) != self.writers.get(name)
+                    or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o600
+                    or info.st_nlink not in (1, 2)):
+                return "unknown"
+            if name in self.originals:
+                record(self.fd, name, self.originals[name])
+                return "confirmed"
+            return "partial"
+        except FileNotFoundError:
+            return "unknown" if name in self.originals else "not created"
+        except (OSError, ValueError):
+            return "unknown"
 
     def begin_smoke(self, candidate):
         self.phase = "smoke"
@@ -819,8 +875,18 @@ class Command:
                      failed_phase=self.phase if code else None, originals=self.originals,
                      absent={name: self.reason for name in ("run.json", "summary.json") if name not in self.originals},
                      engine_started=self.engine_started, reader_started=self.reading,
-                     selection=scope(self.initial or {}), engine=stage(self.engine, self.engine_started),
+                     selection=scope(self.initial) if "run.json" in self.originals else None,
+                     engine=stage(self.engine, self.engine_started),
                      reader=stage(self.reader, self.reading), log=self.prefix, summary_text=self.text_identity)
+        if self.publication_failure:
+            # Diagnostic only. No absence claims, completion or removal authority.
+            value.pop("absent")
+            value.update(publication_failure=self.publication_failure, verification_mode=MODE,
+                         smoke=self.smoke, smoke_sha256=self.smoke_hash, first_log=self.first)
+            self.pair.validate(logs_only=True)
+            write_record(self.fd, "verify.json", value)
+            self.code = value["code"]
+            return
         self.validate()
         value.update(created=self.created, log_index=log_index(self.fd, self.created))
         if self.integrated:
@@ -904,6 +970,15 @@ class Command:
             code = 130
         else:
             code = 1 if self.reason else 0
+        if self.integrated and self.phase == "publication" and self.publishing:
+            name, operation = self.publishing
+            files = dict.fromkeys(RAW_FILES, "unknown")
+            with contextlib.suppress(OSError, ValueError):
+                self.pair.validate(logs_only=True)
+                files = {key: self.publication_state(key) for key in RAW_FILES}
+            self.publication_failure = dict(name=name, operation=operation, files=files)
+            self.reason = "interrupted during raw publication" if code == 130 else "raw publication failed"
+            self.notes.append(publication_detail(self.publication_failure))
         if self.verify:
             self.notes.extend([f"Engine: {stage(self.engine, self.engine_started)}", f"Reader: {stage(self.reader, self.reading)}",
                                self.reason or "Ready for completion"])
@@ -960,6 +1035,8 @@ class Command:
         try:
             if self.terminal and not self.stop.full:
                 self.warning("\r" + " " * columns(sys.stderr) + "\r")
+            if self.publication_failure:
+                self.warning(publication_detail(self.publication_failure) + "\n")
             if output is None:
                 raise OSError("standard output unavailable")
             identifier = self.pair.logs.name
@@ -991,7 +1068,7 @@ class Command:
                 groups = sum(self.smoke["groups"])
                 checks = sum(item["result"] == "PASS" for item in self.smoke["calls"])
                 lines.append(f"N06  {groups}/3 groups  {checks}/8 checks  LINUX SMOKE {self.smoke['status']}")
-            if report:
+            if report and not self.publication_failure:
                 host = report["host"]
                 lines.append(safe(f"{host['os']} {host['arch']}  Install {report['counts']['PASS']}/{report['planned']}"))
                 tests = report.get("tests", {})

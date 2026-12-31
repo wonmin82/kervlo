@@ -59,34 +59,44 @@ def remove_own_file(fd, name, stream):
     os.unlink(name, dir_fd=fd)
 
 
-def publish_reports(fd, files, validate, checkpoint, *, retain=False):
+def publish_reports(fd, files, validate, checkpoint, command, *, retain=False):
     staged = []
     published = []
     with contextlib.ExitStack() as stack:
         try:
             for name, payload in files.items():
+                command.publishing = name, "checkpoint"
                 checkpoint()
+                command.publishing = name, "recheck"
                 validate()
                 temporary = "." + name + "." + secrets.token_hex(6)
-                stream = stack.enter_context(exclusive_file(fd, temporary))
+                stream = stack.enter_context(command.raw_writer(name, temporary))
                 staged.append((name, temporary, stream))
-                stream.write(payload)
+                require(stream.write(payload) == len(payload), "short report write")
+                command.publishing = name, "flush"
                 stream.flush()
             for name, temporary, stream in staged:
+                command.publishing = name, "checkpoint"
                 checkpoint()
+                command.publishing = name, "recheck"
                 validate()
                 file_info(fd, temporary, stream)
+                command.publishing = name, "link"
                 os.link(temporary, name, src_dir_fd=fd, dst_dir_fd=fd, follow_symlinks=False)
                 published.append((name, stream))
             for name, temporary, stream in staged:
+                command.publishing = name, "unlink"
                 remove_own_file(fd, temporary, stream)
+                command.publishing = name, "recheck"
                 file_info(fd, name, stream)
             validate()
             for name, writer in published:
+                command.publishing = name, "recheck"
                 with regular_file(fd, name, os.fstat(writer.fileno())) as reader:
                     file_info(fd, name, reader)
                     expected = files[name]
                     require(reader.read(len(expected) + 1) == expected, f"published report changed: {name}")
+            command.publishing = name, "checkpoint"
             # Raw publication is separate from command completion.
             checkpoint()
         except ATTEMPT_ERRORS as error:
@@ -688,16 +698,18 @@ def report_warning(message):
 
 def finalize_run(run, run_fd, initial, results, started, runner_error, stop, validate, tests):
     stop.command.summary_attempted = True
+    stop.command.publishing = "summary.json", "prepare"
     for retry in (False, True):
         signum = stop.signal
         report = report_model(initial, results, started, runner_error, signum, tests)
         # Diagnostics may survive a failed publish. Only closed originals bind a verdict.
         stop.command.report = report
-        description = describe_report(report)
-        files = {"summary.json": json_line(report), "summary.txt": description.encode("utf-8", "backslashreplace")}
+        files = {"summary.json": json_line(report)}
+        stop.command.publishing = "summary.txt", "prepare"
+        files["summary.txt"] = describe_report(report).encode("utf-8", "backslashreplace")
         try:
             publish_reports(run_fd, files, validate, stop.check if signum is None else lambda: None,
-                            retain=stop.command.integrated)
+                            stop.command, retain=stop.command.integrated)
         except KeyboardInterrupt:
             if stop.command.integrated or retry or stop.signal is None:
                 raise
@@ -705,6 +717,7 @@ def finalize_run(run, run_fd, initial, results, started, runner_error, stop, val
         break
     stop.command.originals["summary.json"] = digest(files["summary.json"])
     stop.command.text_identity = digest(files["summary.txt"])
+    stop.command.publishing = None
     if report["interruption"]:
         return 130
     return 0 if report["status"] == "PASS" else 1
@@ -876,11 +889,14 @@ def run_engine(root, home, host, args, overrides, recipes, plan, excluded, host_
                     command_state.confirm_first()
                     command_state.handoff = True
                 command_state.phase = "publication"
-                with exclusive_file(run_fd, "run.json") as stream:
+                with command_state.raw_writer("run.json", "run.json") as stream:
                     evidence.append("run.json", stream, json_line(initial))
+                command_state.publishing = "run.json", "recheck"
                 stamp = digest(json_line(initial))
                 record(run_fd, "run.json", stamp)
+                evidence.check_files()
                 command_state.originals["run.json"] = stamp
+                command_state.publishing = None
                 command_state.phase = "engine"
                 command_state.engine_started = True
                 if candidate:

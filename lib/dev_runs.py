@@ -12,14 +12,14 @@ import stat
 import sys
 
 from build_diagnostics import CONFIG_FILES, MAX_DEPTH, child_directory, exclusive_file, regular_file
-from dev_records import (check_log, failure_lines, inode, installation_logs, log_status, publish_once, record, history_logs, safe,
+from dev_records import (check_log, failure_lines, inode, installation_logs, log_status, publication_detail, publish_once, record, history_logs, safe,
                          validate_result, wire, write_record)
 from dev_smoke import probe_detail
 from local_report import read_json
 from removal import cleanup_plan, retained
 from store import (GENERATION, MARKER, UID, Store, directory, identity_hash, lookup, opened_directory,
                    require, same_directory)
-from test_verdicts import CASES, LOCAL_ID, LOCAL_MIRROR_ID, check_run_binding, full_request, registry_identity
+from test_verdicts import CASES, LOCAL_ID, LOCAL_MIRROR_ID, check_run_binding, copied_inputs, full_request, registry_identity
 
 
 LOGS = "kervlo-test-logs"
@@ -97,6 +97,7 @@ def legacy_identity(item, identifier):
 def legacy_pair(run, summary, identifier):
     for item in (run, summary):
         legacy_identity(item, identifier)
+    require(copied_inputs(run, summary), "legacy inputs differ")
     require(summary["status"] in ("PASS", "FAIL", "INTERRUPTED")
             and all(wire(run[key]) == wire(summary[key]) for key in
                     ("execution_fingerprint", "source_fingerprint", "started_at", "planned_builds"))
@@ -226,6 +227,8 @@ def new_run(home, kind, candidate=None):
 
 
 def compatibility(run, kind):
+    if not run:
+        return "unknown (no published plan)"
     if "tests" not in run:
         return "not applicable (installation only)"
     plan = run["tests"]
@@ -416,6 +419,8 @@ def show(pair, operation):
         level = (f"{level} mode=with_smoke phase={complete['failed_phase'] or 'complete'} "
                  f"entered={activity['entered']} children={activity['children']} "
                  f"workers_recovered={complete['workers_recovered']}")
+    elif not pair.legacy and pair.marker["schema"] == 2:
+        level = "unknown mode=with_smoke"
     started = history_start(run.get("started_at"))
     print(safe(f"{root.name} {started} {kind} {level} {state} environment={retention}"))
     if recovery:
@@ -427,11 +432,19 @@ def show(pair, operation):
     if operation != "list":
         print(safe(f"Evidence {root}"))
         if kind == "verify":
+            if state == "INDETERMINATE" and pair.marker["schema"] == 2:
+                with contextlib.suppress(ValueError, TypeError, KeyError, OSError):
+                    saved = record(fd, "verify.json")
+                    require(all(wire(saved[k]) == wire(pair.marker[k]) for k in
+                                ("schema", "kind", "run_id", "generation", "verification_mode")), "wrong diagnostic")
+                    print("Unverified at publication |", publication_detail(saved["publication_failure"]))
             show_verification(pair, complete, run, summary, state in ("PASS", "FAIL", "INTERRUPTED")
                               and cleaned is not None and (cleaned or pair.env_fd is not None) and not recovery)
         if pair.env_fd is not None:
             print(safe(f"Environment {pair.environment}"))
         tests = summary.get("tests")
+        if not pair.legacy and pair.marker["schema"] == 2 and state not in ("PASS", "FAIL", "INTERRUPTED"):
+            tests = None  # Unbound policy counts do not establish activity.
         outcome = summary.get("status")
         print("Raw outcome", outcome if outcome in ("PASS", "FAIL", "INTERRUPTED") else "unavailable")
         if not pair.legacy and state in ("PASS", "FAIL", "INTERRUPTED"):
@@ -535,6 +548,15 @@ def signature(info):
     return fields
 
 
+def private_directory(path):
+    # Remain checkable after partial deletion, without reopening a store
+    # whose lock or ownership markers may already have been removed.
+    return re.fullmatch(
+        r"(?:auxiliary-[a-z][a-z0-9-]*/)?home(?:/\.local/kervlo"
+        r"(?:/state(?:/staging)?|/packages(?:/[^/]+)?|/profiles)?"
+        r"|/\.cache/kervlo(?:/downloads|/work)?)?", path) is not None
+
+
 def inventory(fd, *, logs=False):
     """Pin every removable entry. Never descend through a link or across a device."""
     device = os.fstat(fd).st_dev
@@ -548,7 +570,7 @@ def inventory(fd, *, logs=False):
             require(info.st_uid == UID and info.st_dev == device, "foreign removal entry")
             if stat.S_ISDIR(mode):
                 require(not mode & 0o7022, "unsafe directory")
-                with child_directory(parent, name) as child:
+                with child_directory(parent, name, private=private_directory(path)) as child:
                     require(os.path.samestat(info, os.fstat(child)), "replaced directory")
                     visit(child, path + "/")
             elif stat.S_ISLNK(mode):
@@ -830,12 +852,14 @@ def remove_tree(parent, name, expected, entries, checkpoint, legacy=False, after
             require(signature(before) == entries.get(key)
                     and before.st_uid == UID, "entry replaced during removal")
             if stat.S_ISDIR(before.st_mode):
-                with child_directory(fd, child) as held:
+                with child_directory(fd, child, private=private_directory(key)) as held:
                     require(os.path.samestat(before, os.fstat(held)), "directory changed")
                     if not before.st_mode & stat.S_IWUSR and os.listdir(held):
                         os.fchmod(held, stat.S_IMODE(before.st_mode) | stat.S_IWUSR)
                     descend(held, key + "/")
-                require(os.path.samestat(before, os.stat(child, dir_fd=fd, follow_symlinks=False)), "path changed")
+                current = os.stat(child, dir_fd=fd, follow_symlinks=False)
+                require(os.path.samestat(before, current) and current.st_uid == UID
+                        and not current.st_mode & (0o7077 if private_directory(key) else 0o7022), "path changed")
                 home = env_pair is not None and key == "home"
                 if home and env_pair.environment / "home" in env_pair.anchors:
                     held_home = env_pair.anchors[env_pair.environment / "home"]

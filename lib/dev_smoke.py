@@ -81,6 +81,18 @@ BUILD_USAGE = (b"usage: kervlo dev build [NAME ... | --all] (default: all enable
                b"kervlo dev build [NAME ... | --all] [--functional | --acceptance] [options]")
 
 
+def usage_bytes(index, version):
+    """The checker has piped streams, C locale and no terminal width override."""
+    if index >= 7:
+        return BUILD_USAGE.replace(b") kervlo", b")\n       kervlo") + b"\n"
+    # From 3.13 argparse wraps the whole subparser action as one unit.
+    continuation = b"\n              "
+    root = ROOT_USAGE.replace(b" {", continuation + b"{")
+    if version.split(".")[1] in ("11", "12"):
+        root = root.replace(b" ...", continuation + b"...")
+    return root + b"\n"
+
+
 def usage_matches(index, lines):
     # Width varies between argparse releases. Compare the grammar after wrapping.
     text = b" ".join(line.strip() for line in lines)
@@ -143,7 +155,8 @@ def observe(index, process, arch, argv):
                    and usage[0].startswith(b"usage: kervlo ")
                    and all(line.startswith(b" ") for line in usage[1:])
                    and all(re.fullmatch(rb"[ -~]+", line) for line in usage)
-                   and usage_matches(index, usage))
+                   and usage_matches(index, usage)
+                   and err == usage_bytes(index, sys.version.split()[0]) + expected + b"\n")
     return dict(diagnostic=matched)
 
 
@@ -239,6 +252,9 @@ def matches(index, facts, extra, proc, arch, version):
         minimum = len(BUILD_USAGE) if index >= 7 else len(ROOT_USAGE)
         require(proc["stderr"]["length"] >= len(expected) + minimum + 1,
                 "missing usage or diagnostic")
+    if index >= 4:
+        require(facts["diagnostic"] is exact(proc["stderr"], usage_bytes(index, version) + expected),
+                "usage or diagnostic mismatch")
     return facts["diagnostic"] and proc["stdout"]["length"] == 0
 
 

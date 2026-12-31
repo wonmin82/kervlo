@@ -912,6 +912,7 @@ if row["status"] is None:
     return None
 require(observed_row(row, "test") and integer(row["schema"], 1) and row["event"] == "terminal"
         and row["fixture"] == entry[3] and type(row["cleanup"]) is bool, "invalid terminal case")
+require(row["status"] != "PASS" or row.get("runner_error") is None, "contradictory pass")
 if run["tests"]["schema"] == 2:
     require(type(row["attempted"]) is bool and
             (row["status"] != "PASS" or row["attempted"] is True) and
@@ -1048,6 +1049,7 @@ if any("attempted" in row for row in terminal):
             "ambiguous historical attempts")
 """, 'any("attempted" in row for row in terminal)', 'all("attempted" in row for row in terminal)')
 review(32, "test_verdicts", "history_resolved", """
+check_install_totals(run, report)
 if "tests" not in run:
     return True
 plan, tests = run["tests"], report["tests"]
@@ -1659,6 +1661,7 @@ review(54, "dev_records", "validate_result", """
 ...
 if "run.json" in raw:
     run = raw["run.json"]
+    check_registry(run, raw.get("summary.json", run))
     require(run["execution_fingerprint"] == saved_digest(run, raw.get("summary.json", run)),
             "wrong execution identity")
     ...
@@ -2096,6 +2099,9 @@ while left:
     block = source.read(min(left, 65536))
     require(0 < len(block) <= left, "short or oversized candidate blob")
     digest.update(block)
+    if content is not None:
+        content.update(block)
+        audit_checkpoint("hash", len(block))
     if target is not None:
         require(target.write(block) == len(block), "short ZIP write")
     left -= len(block)
@@ -2304,6 +2310,7 @@ if command == "dev":
 review(81, "dev_candidate", "__init__", """
 ...
 self.items = self.inventory()
+self.directories = parents(self.items)
 self.check_source(root, checkout=True)
 require(MISSING not in Catalog(root).entries, "negative smoke name is already registered")
 self.engine = self.engine_snapshot()
@@ -2314,7 +2321,7 @@ review(81, "dev_candidate", "engine_snapshot", """
 self.check_time()
 token = AUDIT_METER.set(lambda location, size: self.check_time())
 try:
-    snapshot = engine_digests(self.root)
+    snapshot = engine_digests(self.root, candidate=self)
 except (OSError, ValueError):
     raise ValueError("candidate engine unavailable or changed") from None
 finally:
@@ -2395,7 +2402,7 @@ except (OSError, RuntimeError):
 
 handoff = Path("docs/dev-verification.md").read_text(encoding="utf-8")
 latest = max(map(int, re.findall(r"^\| PR-R([0-9]+) \|", handoff, re.M)))
-check(latest >= 91 and f"PR-R01–PR-R{latest} below" in handoff.split("###", 1)[0],
+check(latest >= 102 and f"PR-R01–PR-R{latest} below" in handoff.split("###", 1)[0],
       "PR-R85 approval coverage")
 
 review(86, "test_verdicts", "observed_row", """
@@ -2572,6 +2579,315 @@ if operation != "list":
     ...
 """, 'history_verdict(tests.get("policy_result"))', 'tests.get("policy_result")')
 
+# The launcher writes usage before the error. Derive bytes from the actual
+# parser declaration, independently of the checker's normalized grammar.
+build_usage, = [ast.literal_eval(keyword.value) for call in ast.walk(function("kervlo", "arguments"))
+                if isinstance(call, ast.Call) and ast.unparse(call.func) == "actions.add_parser"
+                and ast.literal_eval(call.args[0]) == "build" for keyword in call.keywords if keyword.arg == "usage"]
+build_bytes = ("usage: " + build_usage % {"prog": "kervlo dev build"} + "\n").encode()
+build_messages = ("--all cannot be combined with names", "argument --acceptance: not allowed with argument --functional")
+build_errors = [build_bytes + b"kervlo dev build: error: " + m.encode() + b"\n" for m in build_messages]
+check(len(build_bytes) == 168 and [len(data) for data in build_errors] == [229, 255]
+      and b" ".join(build_bytes.split()) == ast.literal_eval(assignment("dev_smoke", "BUILD_USAGE"))
+      and [sha256(data).hexdigest() for data in build_errors] ==
+      ["66d6afd355165902b1b79a32ca19e2d4de7f8b0078b0e2475514ad06a9144921",
+       "5b1e82faa7f4ae138b693c6e6e2b8024bcf69d197532e8dec1281a301ef77697"], "PR-R38 build stderr bytes")
+for suffix, lengths in (("\n              ...", [234, 235, 234]), (" ...", [220, 221, 220])):
+    root_lines = "usage: kervlo [-h]\n              {" + ",".join(usage_names) + "}" + suffix + "\n"
+    errors = [(root_lines + "kervlo: error: unrecognized arguments: " + flag + "\n").encode()
+              for flag in ("--al", "--fun", "--ac")]
+    check([len(data) for data in errors] == lengths and len({sha256(data).digest() for data in errors}) == 3,
+          "PR-R38 abbreviation-specific stderr bytes")
+review(38, "dev_smoke", "usage_bytes", r"""
+if index >= 7:
+    return BUILD_USAGE.replace(b") kervlo", b")\n       kervlo") + b"\n"
+continuation = b"\n              "
+root = ROOT_USAGE.replace(b" {", continuation + b"{")
+if version.split(".")[1] in ("11", "12"):
+    root = root.replace(b" ...", continuation + b"...")
+return root + b"\n"
+""", 'version.split(".")[1]', '"11"')
+review(38, "dev_smoke", "matches", """
+...
+expected = (diagnostic(index, arch, PROBES[index - 1][1]) + "\\n").encode()
+...
+if index >= 4:
+    require(facts["diagnostic"] is exact(proc["stderr"], usage_bytes(index, version) + expected),
+            "usage or diagnostic mismatch")
+return facts["diagnostic"] and proc["stdout"]["length"] == 0
+""", 'exact(proc["stderr"], usage_bytes(index, version) + expected)', 'facts["diagnostic"]')
+review(38, "dev_smoke", "diagnostic", """
+...
+if index <= 6:
+    return "kervlo: error: unrecognized arguments: " + argv[-1]
+if index == 7:
+    return "kervlo dev build: error: --all cannot be combined with names"
+return "kervlo dev build: error: argument --acceptance: not allowed with argument --functional"
+""", "argv[-1]", '"--al"')
+
+review(92, "test_verdicts", "copied_inputs", """
+return (("tests" in run) == ("tests" in report)
+        and all(identity_hash(run[key]) == identity_hash(report[key]) for key in run if key != "tests"))
+""", 'key != "tests"', 'key not in ("tests", "host")')
+review(92, "dev_runs", "legacy_pair", """
+for item in (run, summary):
+    legacy_identity(item, identifier)
+require(copied_inputs(run, summary), "legacy inputs differ")
+...
+""", "copied_inputs(run, summary)", "True")
+review(93, "test_verdicts", "check_registry", """
+stored = run["registry"]
+require((matches(ID, stored) if type(stored) is str else
+         type(stored) is dict and set(stored) == {"version", "digest"}
+         and integer(stored["version"], 1) and matches(ID, stored["digest"]))
+        and identity_hash(stored) == identity_hash(report["registry"]), "Invalid registry identity")
+""", 'integer(stored["version"], 1)', 'stored["version"] == 1')
+review(93, "test_verdicts", "verify_plan", """
+verify_identity(run, report)
+if "generation" in run:
+    require(identity_hash(run["registry"]) == identity_hash(registry_identity())
+            or run["registry"] == identity_hash(CASES), "Different case registry")
+return selection_scope(run)
+""", 'identity_hash(run["registry"]) == identity_hash(registry_identity())', 'run["registry"] == registry_identity()')
+review(94, "test_verdicts", "check_install_totals", """
+rows = report["results"]
+counts = dict.fromkeys(INSTALL_STATES, 0)
+...
+for row in rows:
+    check_child_result(row, interrupted)
+    counts[row["status"]] += 1
+for row in report.get("tests", {}).get("auxiliary_installs", {}).values():
+    check_child_result(row, interrupted)
+check_counts(report["counts"], counts, "summary.counts")
+require(integer(report["planned"], len(run["planned_builds"]))
+        and integer(report["attempted"], sum(row["child_started"] for row in rows))
+        and report["failed_logs"] == [row["log"] for row in rows if row["status"] == "FAIL"],
+        "inconsistent installation totals")
+...
+""", 'check_counts(report["counts"], counts, "summary.counts")', "pass")
+review(94, "test_verdicts", "check_child_result", """
+status = row["status"]
+require(row["child_started"] is (status not in ("SKIPPED", "NOT_RUN")), "child activity mismatch")
+if not row["child_started"]:
+    require("completion" not in row and "exit_code" not in row, "unstarted child returned")
+    return
+code = row["exit_code"]
+if status in ("PASS", "FAIL"):
+    require(row["completion"] == "normal_exit" and type(code) is int
+            and (code == 0) == (status == "PASS"), "child result mismatch")
+else:
+    require((code is None or type(code) is int) and (
+        (status == "INTERRUPTED" and interrupted and row["completion"] == "user_interruption")
+        or (status == "RUNNING" and row["completion"] == "unresolved" and row.get("runner_error"))),
+        "invalid incomplete installation")
+""", '(code == 0) == (status == "PASS")', "True")
+review(96, "test_install", "prepare", """
+...
+graph = resolve(index, target, roots, validate=not args.names, extra_target=extra_target)
+if getattr(args, "with_smoke", False):
+    llvm = graph.primary.get("llvm")
+    require(llvm is not None and isinstance(llvm.options, Mapping)
+            and type(llvm.options.get("extra_target")) is str, "missing or invalid prepared LLVM target")
+    args.prepared_target = llvm.options["extra_target"]
+    require(args.prepared_target == args.candidate.effective, "prepared LLVM target changed")
+...
+""", 'llvm.options.get("extra_target")', 'llvm.options.get("extra_target", "")')
+review(97, "test_verdicts", "check_exclusion", """
+...
+require(row.get("runner_error") is None and (plan["schema"] == 1 or row["log"] == f"tests/{label}.log"),
+        "contradictory saved exclusion")
+...
+""", 'row.get("runner_error") is None', "True")
+review(97, "test_verdicts", "terminal_results", """
+...
+for row in tests["cases"]:
+    ...
+    require(row.get("runner_error") is None, "Contradictory terminal error")
+    ...
+    if label in local:
+        ...
+    else:
+        check_exclusion(run, label, row)
+        omitted.add(label)
+...
+""", 'row.get("runner_error") is None', "True")
+
+review(44, "dev_records", "validate_result", """
+...
+validate_stages(kind, completion, raw)
+if not raw:
+    require(completion["selection"] is None, "selection without a published plan")
+...
+if "run.json" in raw:
+    ...
+    selected = scope(run)
+    require(wire(selected) == wire(completion["selection"]), "wrong run scope")
+    ...
+...
+""", 'completion["selection"] is None', "True")
+selection_site, = [kw.value for kw in ast.walk(function("dev_records", "commit"))
+                   if isinstance(kw, ast.keyword) and kw.arg == "selection"]
+check(ast.dump(selection_site) == ast.dump(ast.parse(
+    'scope(self.initial) if "run.json" in self.originals else None', mode="eval").body),
+    "PR-R44 missing publication must not imply install/all")
+review(44, "dev_runs", "show", """
+...
+if not pair.legacy and pair.marker["schema"] == 2 and state in ("PASS", "FAIL", "INTERRUPTED"):
+    activity = complete["installs"]
+    ...
+elif not pair.legacy and pair.marker["schema"] == 2:
+    level = "unknown mode=with_smoke"
+...
+""", 'level = "unknown mode=with_smoke"', 'level = "install"')
+check(ast.literal_eval(assignment("dev_records", "RAW_FILES")) == ("run.json", "summary.json", "summary.txt"),
+      "PR-R95 fixed public names")
+review(95, "dev_records", "raw_writer", """
+self.publishing = name, "open"
+closing = False
+try:
+    with exclusive_file(self.fd, path) as stream:
+        self.writers[name] = inode(os.fstat(stream.fileno()))
+        self.publishing = name, "write"
+        yield stream
+        closing = True
+except (Exception, KeyboardInterrupt):
+    if closing:
+        self.publishing = name, "close"
+    raise
+""", 'self.publishing = name, "close"', 'self.publishing = path, "close"')
+review(95, "dev_engine", "publish_reports", """
+...
+with contextlib.ExitStack() as stack:
+    try:
+        for name, payload in files.items():
+            ...
+            stream = stack.enter_context(command.raw_writer(name, temporary))
+            ...
+            require(stream.write(payload) == len(payload), "short report write")
+            command.publishing = name, "flush"
+            stream.flush()
+        for name, temporary, stream in staged:
+            ...
+            command.publishing = name, "link"
+            os.link(temporary, name, src_dir_fd=fd, dst_dir_fd=fd, follow_symlinks=False)
+            published.append((name, stream))
+        ...
+    except ATTEMPT_ERRORS as error:
+        if retain:
+            raise
+        ...
+""", 'command.publishing = name, "link"', 'command.publishing = temporary, "link"')
+review(95, "dev_records", "commit", """
+...
+if self.publication_failure:
+    value.pop("absent")
+    value.update(publication_failure=self.publication_failure, verification_mode=MODE,
+                 smoke=self.smoke, smoke_sha256=self.smoke_hash, first_log=self.first)
+    self.pair.validate(logs_only=True)
+    write_record(self.fd, "verify.json", value)
+    self.code = value["code"]
+    return
+self.validate()
+...
+""", 'value.pop("absent")', "pass")
+review(95, "dev_records", "publication_state", """
+try:
+    ...
+    if name in self.originals:
+        record(self.fd, name, self.originals[name])
+        return "confirmed"
+    return "partial"
+except FileNotFoundError:
+    return "unknown" if name in self.originals else "not created"
+except (OSError, ValueError):
+    return "unknown"
+""", 'return "partial"', 'return "not created"')
+review(98, "kervlo", "cli", """
+...
+try:
+    ...
+except (OSError, ValueError, KeyboardInterrupt):
+    if result is None and stop.published:
+        ...
+        return stop.command.code
+    if result is None or not stop.published:
+        stop.check()
+        raise
+    discard_failed_output(stream)
+return result
+""", "return stop.command.code", "return 1")
+review(99, "dev_runs", "inventory", """
+...
+def visit(parent, prefix):
+    for name in sorted(os.listdir(parent)):
+        ...
+        if stat.S_ISDIR(mode):
+            ...
+            with child_directory(parent, name, private=private_directory(path)) as child:
+                require(os.path.samestat(info, os.fstat(child)), "replaced directory")
+                visit(child, path + "/")
+        elif stat.S_ISLNK(mode):
+            ...
+        else:
+            ...
+        ...
+...
+""", "private_directory(path)", "False")
+directory_rule, = [ast.literal_eval(n.args[0]) for n in ast.walk(function("dev_runs", "private_directory"))
+                   if isinstance(n, ast.Call) and ast.unparse(n.func) == "re.fullmatch"]
+for home in ("home", "auxiliary-cmake/home"):
+    check(all(re.fullmatch(directory_rule, home + suffix) for suffix in
+              ("", "/.local/kervlo", "/.local/kervlo/state/staging", "/.local/kervlo/packages/llvm",
+               "/.cache/kervlo/downloads")) and not re.fullmatch(directory_rule, home + "/.local/kervlo/packages/llvm/id/bin"),
+          "PR-R99 private store boundaries and ordinary installed directories")
+review(100, "kervlo", "job_count", """
+if not re.fullmatch(r"[0-9]{1,4}", value) or not 1 <= int(value) <= MAX_JOBS:
+    raise argparse.ArgumentTypeError(f"expected an integer from 1 to {MAX_JOBS}")
+return int(value)
+""", 'f"expected an integer from 1 to {MAX_JOBS}"', 'f"invalid {value!r}"')
+review(101, "dev_candidate", "engine_entry", """
+self.engine_checkpoint()
+if stat.S_ISDIR(info.st_mode):
+    require(relative in self.directories, "unexpected engine directory")
+else:
+    require(relative in self.items and self.items[relative][2] == info.st_size,
+            "unexpected engine input")
+""", "relative in self.items", "True")
+review(101, "dev_candidate", "engine_digest", """
+...
+with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+    require(os.path.samestat(before, os.fstat(stream.fileno())), "engine input replaced")
+    blob(stream, size, oid, self.engine_checkpoint, content=content)
+    ...
+return content.hexdigest()
+""", "self.engine_checkpoint", "lambda: None")
+review(101, "source", "engine_digests", """
+...
+def collect(path):
+    ...
+    if candidate is not None:
+        candidate.engine_entry(relative, info)
+    ...
+    if stat.S_ISDIR(info.st_mode):
+        ...
+    else:
+        ...
+        files[relative] = digest(path) if candidate is None else candidate.engine_digest(path, relative, info)
+        ...
+...
+""", "candidate.engine_digest(path, relative, info)", "digest(path)")
+review(102, "dev_records", "check_log", """
+...
+with regular_file(fd, "verify.log") as stream:
+    file_info(fd, "verify.log", stream)
+    ...
+    file_info(fd, "verify.log", stream)
+    after = os.fstat(stream.fileno())
+    require(after.st_size == info.st_size and after.st_ctime_ns == info.st_ctime_ns,
+            "verification log changed while reading")
+    return info
+""", "after.st_ctime_ns == info.st_ctime_ns", "True")
+
 # These are different from the PR-R controls and from external source copies.
 freeze_controls = []
 
@@ -2721,7 +3037,8 @@ matched = bool(usage and lines[-1] == expected and err.endswith(b"\n")
                and usage[0].startswith(b"usage: kervlo ")
                and all(line.startswith(b" ") for line in usage[1:])
                and all(re.fullmatch(rb"[ -~]+", line) for line in usage)
-               and usage_matches(index, usage))
+               and usage_matches(index, usage)
+               and err == usage_bytes(index, sys.version.split()[0]) + expected + b"\n")
 return dict(diagnostic=matched)
 """, "lines[-1] == expected", "True")
 freeze_case(31, "dev_smoke", "validate_calls", """
@@ -3042,7 +3359,13 @@ sequence("dev_engine", "run_engine", "if request is None:", "snapshot(root, reci
          "if request is not None:", "initial['tests'] = selection", "if request is not None:", "tests = extended(")
 sequence("test_install", "prepare", "resolve(", "selected =", "test_plan(", "for name in tests.tools",
          "if name not in primary", "snapshot(", "request.compare(")
-sequence("test_install", "snapshot", "index.source_inputs(nodes)", "engine_digests(root)")
+sequence("test_verdicts", "history_level", "check_registry(run, report)", "return level", "copied_inputs(run, report)")
+sequence("test_verdicts", "verify_identity", "check_registry(run, report)", "copied_inputs(run, report)")
+sequence("dev_records", "validate_result", "check_registry(", "copied_inputs(run, summary)", "check_run_binding(")
+sequence("dev_records", "finish", "self.publication_state(key)", "publication_detail(self.publication_failure)",
+         "self.close_log()", "self.commit(code)")
+sequence("dev_runs", "show", "level = 'unknown mode=with_smoke'", "publication_detail(", "tests = None", "history_verdict(")
+sequence("test_install", "snapshot", "index.source_inputs(nodes)", "engine_digests(root, candidate=index.candidate)")
 sequence("dev_engine", "run_engine", "execution_digest(", "request.selection()", "execution_digest(", "new_run(",
          "initial['tests'] = selection",
          "'run.json'", "'results.jsonl'", "attempt(", "extended(", "finalize_run(")
@@ -3094,7 +3417,7 @@ sequence("test_install", "child_channel", "yield child", "child.incomplete(progr
 sequence("dev_engine", "attempt", "new_builds=None", "receipt(", "failed_counts(")
 sequence("test_runner", "emit", "self.inspect_files()", "self.events.write(", "self.stamp = current")
 sequence("dev_engine", "run_engine", "journal.inspect_files()", "extended(", "validate_run()", "finalize_run(")
-sequence("test_install", "compare_inputs", "index.source_inputs(())", "engine_digests(root)",
+sequence("test_install", "compare_inputs", "index.source_inputs(())", "engine_digests(root, candidate=candidate)",
          "sha256(index.read(Path(path))).hexdigest() == digest")
 for kind, expressions in {
     "Request": ("compare_inputs(root, self.inputs, candidate=self.candidate)",),
@@ -3775,7 +4098,7 @@ check(suite(normalized(nested(request, "compare")), "compare_inputs(root, self.i
 check(suite(normalized(nested(modules["test_install"], "compare_inputs")), """
 index = Catalog(root, candidate=candidate)
 recipes, _ = index.source_inputs(())
-require(recipes == inputs["recipes"] and engine_digests(root) == inputs["engine"], "dev build inputs changed")
+require(recipes == inputs["recipes"] and engine_digests(root, candidate=candidate) == inputs["engine"], "dev build inputs changed")
 for path, digest in inputs["patches"].items():
     require(sha256(index.read(Path(path))).hexdigest() == digest, "dev build patch changed")
 """), "incomplete input comparison")
@@ -4289,11 +4612,14 @@ with contextlib.ExitStack() as stack:
                 command_state.confirm_first()
                 command_state.handoff = True
             command_state.phase = "publication"
-            with exclusive_file(run_fd, "run.json") as stream:
+            with command_state.raw_writer("run.json", "run.json") as stream:
                 evidence.append("run.json", stream, json_line(initial))
+            command_state.publishing = "run.json", "recheck"
             stamp = digest(json_line(initial))
             record(run_fd, "run.json", stamp)
+            evidence.check_files()
             command_state.originals["run.json"] = stamp
+            command_state.publishing = None
             command_state.phase = "engine"
             command_state.engine_started = True
             if candidate:
@@ -5493,13 +5819,14 @@ else:
 ])
 contract("dev_engine", "finalize_run", """
 stop.command.summary_attempted = True
+stop.command.publishing = "summary.json", "prepare"
 for retry in (False, True):
     signum = stop.signal
     ...
     stop.command.report = report
     ...
     try:
-        publish_reports(run_fd, files, validate, stop.check if signum is None else lambda: None, retain=stop.command.integrated)
+        publish_reports(run_fd, files, validate, stop.check if signum is None else lambda: None, stop.command, retain=stop.command.integrated)
     except KeyboardInterrupt:
         if stop.command.integrated or retry or stop.signal is None:
             raise
@@ -5507,6 +5834,7 @@ for retry in (False, True):
     break
 stop.command.originals["summary.json"] = digest(files["summary.json"])
 stop.command.text_identity = digest(files["summary.txt"])
+stop.command.publishing = None
 if report["interruption"]:
     return 130
 return 0 if report["status"] == "PASS" else 1
@@ -5605,6 +5933,7 @@ for method, expressions in guards.items():
 contract("test_verdicts", "verify_identity", """
 ...
 if layout.intersection(run) or layout.intersection(report):
+    check_registry(run, report)
     require(version == 2 and run["kind"] in ("build", "verify")
             and re.fullmatch("[0-9a-f]{32}", run["generation"])
             and all(run[key] == report[key] for key in layout), "Inconsistent developer run")
@@ -5619,7 +5948,8 @@ if version == 2:
 contract("test_verdicts", "verify_plan", """
 verify_identity(run, report)
 if "generation" in run:
-    require(run["registry"] in (registry_identity(), identity_hash(CASES)), "Different case registry")
+    require(identity_hash(run["registry"]) == identity_hash(registry_identity())
+            or run["registry"] == identity_hash(CASES), "Different case registry")
 return selection_scope(run)
 """, [("selection_scope(run)", "None"), ("verify_identity(run, report)", "pass")])
 contract("test_verdicts", "selection_scope", """
@@ -5808,10 +6138,12 @@ with contextlib.ExitStack() as stack:
         ...
         validate()
         for name, writer in published:
+            command.publishing = name, "recheck"
             with regular_file(fd, name, os.fstat(writer.fileno())) as reader:
                 file_info(fd, name, reader)
                 expected = files[name]
                 require(reader.read(len(expected) + 1) == expected, f"published report changed: {name}")
+        command.publishing = name, "checkpoint"
         checkpoint()
     except ATTEMPT_ERRORS as error:
         ...
@@ -5868,6 +6200,9 @@ try:
     if stop.published and stream is not None:
         stream.flush()
 except (OSError, ValueError, KeyboardInterrupt):
+    if result is None and stop.published:
+        report_warning("kervlo: post-completion resource cleanup failed\\n")
+        return stop.command.code
     if result is None or not stop.published:
         stop.check()
         raise
@@ -6151,7 +6486,8 @@ sequence("dev_runs", "manual", "pair.inspect()", "pair.cleaned()", "lock(pair.fd
          "removal_plan(", "if args.dry_run:", "return 0", "if not args.yes:", "sys.stdin.isatty()", "apply(")
 sequence("dev_runs", "apply", "recheck(", "persist(", "recheck(", "(pair.environment, pair.env_fd)", "(pair.logs, pair.fd)",
          "not lookup(pair.environment)", "plan['operation'] == 'clean'", "write_record(", "break", "remove_tree(")
-sequence("dev_runs", "remove_tree", "signature(before)", "child_directory(", "os.path.samestat(", "os.fchmod(",
+sequence("dev_runs", "remove_tree", "signature(before)", "child_directory(fd, child, private=private_directory(key))",
+         "os.path.samestat(", "os.fchmod(", "private_directory(key)",
          "os.rmdir(", "os.unlink(")
 sequence("dev_runs", "retain_home", "os.O_NOFOLLOW", "lock(fd, False)", "same_directory(root, fd)", "'.removal'")
 sequence("kervlo", "spawn", "pass_fds=worker_leases(store.home)", "drain_worker(")

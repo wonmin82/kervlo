@@ -361,7 +361,7 @@ def check_updates(recipes):
 
 def job_count(value):
     if not re.fullmatch(r"[0-9]{1,4}", value) or not 1 <= int(value) <= MAX_JOBS:
-        raise argparse.ArgumentTypeError(f"expected an integer from 1 to {MAX_JOBS}, got {value!r}")
+        raise argparse.ArgumentTypeError(f"expected an integer from 1 to {MAX_JOBS}")
     return int(value)
 
 
@@ -2377,7 +2377,11 @@ def cli():
         if stop.published and stream is not None:
             stream.flush()
     except (OSError, ValueError, KeyboardInterrupt):
-        # Only the warning context's final output can fail after main returns.
+        # Directory and lock contexts can fail after the command published
+        # its result but before main returned to this frame.
+        if result is None and stop.published:
+            report_warning("kervlo: post-completion resource cleanup failed\n")
+            return stop.command.code
         if result is None or not stop.published:
             stop.check()
             raise

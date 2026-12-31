@@ -42,7 +42,7 @@ def valid_input_path(key):
                                          for part in key.split("/")))
 
 
-def engine_digests(root):
+def engine_digests(root, *, candidate=None):
     """Hash the complete executable tree, including unused policies and fixture data."""
     if root.resolve(strict=True) != root:
         raise ValueError("noncanonical engine root")
@@ -53,6 +53,8 @@ def engine_digests(root):
         relative = path.relative_to(root).as_posix()
         if stat.S_ISLNK(info.st_mode) or not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode)):
             raise ValueError("unsafe engine input")
+        if candidate is not None:
+            candidate.engine_entry(relative, info)
         if path.name in ("__pycache__", ".pytest_cache", ".mypy_cache", ".DS_Store", "docs", ".vscode") or (
                 path.name.endswith((".pyc", ".pyo", "~", ".swp", ".tmp", ".md", ".rst", ".schema.json"))):
             return
@@ -64,7 +66,8 @@ def engine_digests(root):
         else:
             if path.resolve(strict=True) != path or info.st_nlink != 1:
                 raise ValueError("unsafe engine file")
-            files[relative] = digest(path)
+            files[relative] = (digest(path) if candidate is None else
+                               candidate.engine_digest(path, relative, info))
             if not os.path.samestat(info, path.lstat()):
                 raise ValueError("engine file replaced")
 

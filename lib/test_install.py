@@ -1,6 +1,7 @@
 """Bind a successful single-package child to its exact, audited installation."""
 
 import contextlib
+from collections.abc import Mapping
 from dataclasses import dataclass
 from hashlib import sha256
 import json
@@ -20,7 +21,7 @@ CHANNEL = "KERVLO_DEV_SOCKET"
 
 def snapshot(root, index, nodes):
     recipes, patches = index.source_inputs(nodes)
-    return {"engine": engine_digests(root), "recipes": recipes, "patches": patches}
+    return {"engine": engine_digests(root, candidate=index.candidate), "recipes": recipes, "patches": patches}
 
 
 @dataclass(frozen=True)
@@ -48,7 +49,7 @@ def compare_inputs(root, inputs, *, candidate=None):
     """Rehash the full index, engine and pinned patches without repeating TOML validation."""
     index = Catalog(root, candidate=candidate)
     recipes, _ = index.source_inputs(())
-    require(recipes == inputs["recipes"] and engine_digests(root) == inputs["engine"],
+    require(recipes == inputs["recipes"] and engine_digests(root, candidate=candidate) == inputs["engine"],
             "dev build inputs changed")
     for path, digest in inputs["patches"].items():
         require(sha256(index.read(Path(path))).hexdigest() == digest, "dev build patch changed")
@@ -60,6 +61,12 @@ def prepare(root, host, args, policy, extra_target, audit):
     target = ("macos" if host["os"] == "Darwin" else "linux", host["arch"])
     roots = args.names or index.names()
     graph = resolve(index, target, roots, validate=not args.names, extra_target=extra_target)
+    if getattr(args, "with_smoke", False):
+        llvm = graph.primary.get("llvm")
+        require(llvm is not None and isinstance(llvm.options, Mapping)
+                and type(llvm.options.get("extra_target")) is str, "missing or invalid prepared LLVM target")
+        args.prepared_target = llvm.options["extra_target"]
+        require(args.prepared_target == args.candidate.effective, "prepared LLVM target changed")
     primary = {name: node.recipe.declaration for name, node in graph.primary.items()}
     selected = [name for name in primary if name in roots]
     require(selected, "dev build has no executable targets")
@@ -82,9 +89,6 @@ def prepare(root, host, args, policy, extra_target, audit):
                 for name, reason in graph.disabled.items()}
     nodes = tuple(dict.fromkeys((*primary, *auxiliary)))
     resources = {name: node.policy for name, node in graph.primary.items()}
-    if getattr(args, "with_smoke", False):
-        args.prepared_target = graph.primary["llvm"].options["extra_target"]
-        require(args.prepared_target == args.candidate.effective, "prepared LLVM target changed")
     request = Request(policy, tests, resources, auxiliary, nodes, snapshot(root, index, nodes), audit, candidate)
     request.compare(root)
     return primary, excluded, request
