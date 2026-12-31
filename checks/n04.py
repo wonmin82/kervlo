@@ -3169,8 +3169,10 @@ require(report["status"] == status and report["reason"] == reason, "contradictor
 review(103, "test_verdicts", "check_partial_audits", """
 ...
 for phase, (minimum, maximum) in bounds.items():
+    incomplete = stopped_audits if phase == "auxiliary" else 0
     if phase not in meters:
-        require(minimum == 0 and (not phase.endswith("_receipt") or maximum == 0), "missing completed audits")
+        require(minimum + incomplete == 0 and (not phase.endswith("_receipt") or maximum == 0),
+                "missing completed audits")
         continue
     meter = meters[phase]
     if phase.endswith("_receipt"):
@@ -3178,6 +3180,7 @@ for phase, (minimum, maximum) in bounds.items():
     require(all(type(meter[key]) is int and meter[key] >= 0
                 for key in ("attempts", "completed", "elapsed_ns", "hashed_bytes"))
             and 0 < meter["attempts"] <= maximum and minimum <= meter["completed"] <= meter["attempts"]
+            and meter["completed"] + incomplete <= meter["attempts"]
             and ("interrupted_at" not in meter or meter["completed"] < meter["attempts"]),
             "inconsistent partial audit history")
 """, 'minimum <= meter["completed"] <= meter["attempts"]', 'meter["completed"] <= meter["attempts"]')
@@ -3260,7 +3263,10 @@ for row in tests["cases"]:
 
 review(103, "test_verdicts", "check_dispatch", """
 ...
-for row in report["results"]:
+names = [tool["name"] for tool in tests.get("tools", [])]
+require(len(names) == len(set(names)) and auxiliary.keys() <= set(names), "missing auxiliary outcome")
+ordered = [auxiliary[name] for name in names if name in auxiliary]
+for row in [*report["results"], *ordered]:
     ...
     if stopped:
         require(not row["child_started"] and not error and "log" not in row and "command" not in row,
@@ -3304,6 +3310,32 @@ for path, fd in ((pair.environment, pair.env_fd), (pair.logs, pair.fd)):
     ...
 ...
 """, "defer_retirement_interrupts(pair.stack)", "pass")
+
+review(103, "test_verdicts", "check_dispatch", """
+...
+require(len(names) == len(set(names)) and auxiliary.keys() <= set(names), "missing auxiliary outcome")
+ordered = [auxiliary[name] for name in names if name in auxiliary]
+for row in [*report["results"], *ordered]:
+    ...
+    if row.get("integrity_failed") is True:
+        require("child observed changed or inaccessible inputs" in error, "missing child integrity error")
+    if row["package"] in auxiliary and error:
+        require(tests["runner_error"], "missing auxiliary runner error")
+    ...
+""", '[*report["results"], *ordered]', 'report["results"]')
+review(103, "test_verdicts", "check_partial_audits", """
+...
+stopped_audits = sum(tool.get("interrupted_at") == "audit" or
+                     tool.get("failure") == "auxiliary installation audit failed" for tool in tests["tools"])
+...
+for phase, (minimum, maximum) in bounds.items():
+    incomplete = stopped_audits if phase == "auxiliary" else 0
+    if phase not in meters:
+        require(minimum + incomplete == 0 and (not phase.endswith("_receipt") or maximum == 0),
+                "missing completed audits")
+        continue
+    ...
+""", "minimum + incomplete", "minimum")
 
 # These are different from the PR-R controls and from external source copies.
 freeze_controls = []
@@ -3712,6 +3744,7 @@ review(103, "test_verdicts", "history_resolved", """
 ...
 error, errors = tests["runner_error"], tests["runner_errors"]
 require(type(errors) is list and all(type(detail) is str and detail for detail in errors)
+        and len(set(errors)) == len(errors) and (not error or report["runner_error"])
         and error == (errors[0] if errors else None)
         and tests["success"] is (not error and tests["passed"] == tests["planned"] > 0),
         "inconsistent test success")

@@ -693,10 +693,17 @@ def check_command_outcome(report, installations_failed):
 
 
 def check_dispatch(run, report):
-    """Only an uninterrupted primary loop can start another installation."""
+    """The same attempt runner supplies primary and auxiliary diagnostics."""
     stopped = False
     old = any(implicit_receipt(run, row) for row in report["results"])
-    for row in report["results"]:
+    tests = report.get("tests", {})
+    auxiliary = tests.get("auxiliary_installs", {})
+    # JSON object order does not encode dispatch order. Every prepared
+    # auxiliary has a tool outcome, even on a failed audit or interruption.
+    names = [tool["name"] for tool in tests.get("tools", [])]
+    require(len(names) == len(set(names)) and auxiliary.keys() <= set(names), "missing auxiliary outcome")
+    ordered = [auxiliary[name] for name in names if name in auxiliary]
+    for row in [*report["results"], *ordered]:
         error = row.get("runner_error")
         require(error is None or type(error) is str, "invalid child error")
         if old:
@@ -712,6 +719,10 @@ def check_dispatch(run, report):
             require(report["runner_error"], "missing installation runner error")
         if row.get("integrity_failed") is True or row.get("cleanup_confirmed") is False or "counts_error" in row:
             require(error, "missing failed child diagnostic")
+        if row.get("integrity_failed") is True:
+            require("child observed changed or inaccessible inputs" in error, "missing child integrity error")
+        if row["package"] in auxiliary and error:
+            require(tests["runner_error"], "missing auxiliary runner error")
         if row["status"] == "PASS" and not (row.get("receipt_status") == "PASS" or implicit_receipt(run, row)):
             require(error or report["interruption"], "missing receipt failure")
         if row.get("receipt_status") == "INTERRUPTED":
@@ -768,6 +779,7 @@ def history_resolved(run, report):
             "inconsistent historical totals")
     error, errors = tests["runner_error"], tests["runner_errors"]
     require(type(errors) is list and all(type(detail) is str and detail for detail in errors)
+            and len(set(errors)) == len(errors) and (not error or report["runner_error"])
             and error == (errors[0] if errors else None)
             and tests["success"] is (not error and tests["passed"] == tests["planned"] > 0),
             "inconsistent test success")
@@ -830,12 +842,17 @@ def check_partial_audits(plan, report, auxiliary, available):
     bounds["attachment"] = len(used & attached), len(attached)
     bounds["auxiliary"] = len(used & auxiliary.keys()), sum(
         item.get("receipt_status") == "PASS" for item in auxiliary.values())
+    # Entering an auxiliary audit is observable even without a return.
+    stopped_audits = sum(tool.get("interrupted_at") == "audit" or
+                         tool.get("failure") == "auxiliary installation audit failed" for tool in tests["tools"])
     bounds["before"] = before, possible_before
     bounds["after"] = after, possible_after
     require(meters.keys() <= bounds.keys(), "unexpected audit phase")
     for phase, (minimum, maximum) in bounds.items():
+        incomplete = stopped_audits if phase == "auxiliary" else 0
         if phase not in meters:
-            require(minimum == 0 and (not phase.endswith("_receipt") or maximum == 0), "missing completed audits")
+            require(minimum + incomplete == 0 and (not phase.endswith("_receipt") or maximum == 0),
+                    "missing completed audits")
             continue
         meter = meters[phase]
         if phase.endswith("_receipt"):
@@ -843,6 +860,7 @@ def check_partial_audits(plan, report, auxiliary, available):
         require(all(type(meter[key]) is int and meter[key] >= 0
                     for key in ("attempts", "completed", "elapsed_ns", "hashed_bytes"))
                 and 0 < meter["attempts"] <= maximum and minimum <= meter["completed"] <= meter["attempts"]
+                and meter["completed"] + incomplete <= meter["attempts"]
                 and ("interrupted_at" not in meter or meter["completed"] < meter["attempts"]),
                 "inconsistent partial audit history")
 
@@ -865,6 +883,8 @@ def check_tool_receipt(tool, auxiliary):
         require("receipt" in tool, "missing audited receipt")
     if tool.get("failure") == "auxiliary worker cleanup unconfirmed":
         require(item is not None and item.get("cleanup_confirmed") is False, "wrong auxiliary cleanup")
+    if item is not None and item.get("runner_error"):
+        require(not tool["available"], "available tool after auxiliary error")
     if not tool["available"]:
         require(tool["installation"] == {"build_id": None, "missing": "no verified successful installation"}
                 and {"source", "patches"}.isdisjoint(tool), "unavailable tool has installation inputs")
@@ -946,6 +966,13 @@ def check_saved_receipts(run, report):
         require(type(tool["available"]) is bool and (tool["available"] or not success),
                 "inconsistent tool availability")
         check_tool_receipt(tool, auxiliary)
+        if "failure" in tool:
+            require(not tool["available"] and name in auxiliary and tool["failure"] in tests["runner_errors"]
+                    and tool["reason"] == tool["failure"], "unproven auxiliary failure")
+        if tool.get("interrupted_at") == "audit":
+            require(tool["reason"] == "tool preparation interrupted" and (report["interruption"]
+                    or "unexpected tool preparation interruption" in tests["runner_errors"]),
+                    "unproven auxiliary interruption")
         if not tool["available"]:
             continue
         item = installed[name]
