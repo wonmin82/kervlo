@@ -639,6 +639,8 @@ except (ValueError, TypeError, KeyError, OSError, AttributeError):
 ...
 """, "cleaned = None", "raise")
 review(20, "dev_records", "installation_detail", """
+if receipt_problem(row):
+    reason = "receipt " + row["receipt_status"] + ("" if reason == "PASS" else f" | {reason}")
 diagnostics = row.get("diagnostics")
 phase = diagnostics.get("failure_phase") if isinstance(diagnostics, dict) else None
 ...
@@ -852,7 +854,8 @@ for rows, role in ((report.get("results", []), "install"),
     usable = [item for item in rows if observed_row(item, role, stopped)]
     for row in usable:
         package = row["package"]
-        if row["status"] in ("PASS", "SKIPPED") and not row.get("runner_error") and row.get("cleanup", True) is True:
+        if (row["status"] in ("PASS", "SKIPPED") and not row.get("runner_error")
+                and row.get("cleanup", True) is True and (role == "test" or not receipt_problem(row))):
             continue
         ...
         finding = failure_detail(f"{role} {target} {reason}"), path
@@ -1407,7 +1410,7 @@ for result in report["results"]:
     ...
     code = result.get("exit_code") if result.get("completion") == "normal_exit" else None
     ...
-    if result["status"] not in ("PASS", "SKIPPED"):
+    if result["status"] not in ("PASS", "SKIPPED") or receipt_problem(result):
         rows.append("  " + safe(redact(installation_detail(result, result["status"]))))
     ...
 ...
@@ -3217,6 +3220,9 @@ for phase, (minimum, maximum) in bounds.items():
                 "missing completed audits")
         continue
     meter = meters[phase]
+    if "interrupted_at" in meter:
+        require(report["interruption"] and type(meter["interrupted_at"]) is str
+                and meter["interrupted_at"], "unproven audit signal")
     if phase.endswith("_receipt"):
         require(meter["attempts"] == maximum and meter["completed"] == minimum, "wrong receipt audits")
     require(all(type(meter[key]) is int and meter[key] >= 0
@@ -3563,6 +3569,9 @@ for row, entry in zip(report["tests"]["cases"], plan["cases"], strict=True):
                 and "audit" not in row["installation"]), "unexplained planning denial")
     elif loss is not None:
         ...
+    elif row["phase"] == "selection" and not legacy_selection_stop(report, row, primary[row["package"]]):
+        require(reason == "required managed tool not installed" and any(
+            ref.get("build_id") is None for ref in row["tools"].values()), "unexplained selection stop")
 """, "matches_planning(run, label, loss)", "True")
 
 review(97, "test_verdicts", "check_denial_observations", """
@@ -3881,6 +3890,64 @@ for row in tests["cases"]:
         require(row["cleanup"] is True and post == "PASS", "unconfirmed unavailable case")
     ...
 """, 'status != "FAIL" or errors', "True")
+
+# A normal child exit cannot erase a failed or interrupted receipt.
+review(94, "dev_records", "receipt_problem", """
+return row["status"] == "PASS" and row.get("receipt_status") in ("FAIL", "INTERRUPTED")
+""", '("FAIL", "INTERRUPTED")', '("FAIL",)')
+review(94, "dev_records", "failures", """
+...
+for rows, role in ((report.get("results", []), "install"),
+                   (list(auxiliary.values()) if isinstance(auxiliary, dict) else [], "auxiliary"),
+                   (tests.get("cases", []), "test")):
+    ...
+    for row in usable:
+        ...
+        if (row["status"] in ("PASS", "SKIPPED") and not row.get("runner_error")
+                and row.get("cleanup", True) is True and (role == "test" or not receipt_problem(row))):
+            continue
+        ...
+yield from deferred
+""", "not receipt_problem(row)", "True")
+review(94, "test_verdicts", "check_dispatch", """
+...
+for row in [*report["results"], *ordered]:
+    ...
+    if row["status"] == "NOT_RUN" and row["package"] not in auxiliary:
+        require(report["runner_error"] is not None or report["interruption"], "unexplained primary stop")
+    if row.get("receipt_status") == "FAIL":
+        require(error is not None, "missing receipt error")
+    ...
+""", 'row["package"] not in auxiliary', "True")
+review(103, "test_verdicts", "check_case_transitions", """
+...
+halted = False
+for row in tests["cases"]:
+    ...
+    if halted:
+        require(phase == "selection" and row["reason"] in ("runner stopped", "interrupted before case"),
+                "case after failed audit or cleanup")
+    halted = halted or not row["cleanup"] or post in ("FAIL", "INTERRUPTED") or status == "INTERRUPTED"
+    ...
+""", 'post in ("FAIL", "INTERRUPTED")', 'post == "INTERRUPTED"')
+review(97, "test_verdicts", "check_denial_observations", """
+...
+for row, entry in zip(report["tests"]["cases"], plan["cases"], strict=True):
+    ...
+    if label in plan["denials"]:
+        ...
+    elif loss is not None:
+        ...
+        if row["phase"] == "selection":
+            require(legacy_selection_stop(report, row, primary[row["package"]]) or reason == loss["reason"],
+                    "wrong saved denial reason")
+        else:
+            require((row["phase"] == "authorization" and loss["phase"] == "authorization")
+                    or (row["phase"] in ("prerequisites", "execution") and loss["phase"] == "use"),
+                    "case entered after authorization loss")
+    elif row["phase"] == "selection" and not legacy_selection_stop(report, row, primary[row["package"]]):
+        ...
+""", 'loss["phase"] == "use"', "True")
 
 # These are different from the PR-R controls and from external source copies.
 freeze_controls = []
@@ -4489,6 +4556,18 @@ sequence("test_probes_transfer", "repo_init", "run_launcher(")
 sequence("test_runtime", "start", "subprocess.Popen(", "before_spawn()", "self.checkpoint(force=True)",
          "self.remaining()", "self.check_expiry()", "parent.send(")
 sequence("test_install", "child_channel", "yield child", "child.incomplete(progress)")
+sequence("dev_engine", "attempt", "if result['child_started']:", "if result['status'] == 'PASS' and", "not result.get('runner_error')",
+         "with measured(", "receipt(", "receipt_status='PASS'", "except KeyboardInterrupt:",
+         "result['receipt_status'] = 'INTERRUPTED'", "if stop.signal is None:", "result['receipt_status'] = 'FAIL'",
+         "elif result['status'] != 'PASS':", "failed_counts(")
+sequence("dev_engine", "describe_report", "receipt_problem(result)", "installation_detail(result,",
+         "receipt_problem(item)", "installation_detail(item,")
+sequence("dev_engine", "measured", "if stop.signal is not None:", "totals['interrupted_at'] = location",
+         "stop.check()", "audit_checkpoint('start')", "audit_checkpoint('completion')")
+sequence("test_runner", "run_case", "elif journal.error:", "elif not installation:", "in permissions.blocked:",
+         "required managed tool not installed", "phase = 'integrity'", "phase = 'authorization'",
+         "phase = 'setup'", "phase = 'prerequisites'", "phase = 'execution'", "post_audit = 'FAIL'",
+         "journal.fail('post-test integrity check failed')", "journal.fail('unconfirmed case cleanup')")
 sequence("dev_engine", "attempt", "len(request.auxiliary)", "len(stop.command.initial['planned_builds'])",
          "new_builds=None", "receipt(", "check_build_counts(", "failed_counts(")
 sequence("rust_tools", "rust_toolchain", "check_rust_versions(cargo_version, rust_version)", "return RustToolchain(")

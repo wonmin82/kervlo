@@ -16,7 +16,7 @@ import time
 from pathlib import Path
 
 from build_diagnostics import FD_KEY, diagnostic_result, exclusive_file, file_info, json_payload, redact, regular_file, save_file
-from dev_records import Command, inode, installation_detail, record, revision, safe
+from dev_records import Command, inode, installation_detail, receipt_problem, record, revision, safe
 from dev_runs import new_run, signature
 from local_report import digest
 from test_verdicts import INSTALL_STATES as STATES, check_planning, registry_identity, standard_plan
@@ -669,7 +669,7 @@ def describe_report(report):
                     f"| exit {code if code is not None else '-'}{path}")
         if detail:
             rows.append(f"  {detail}")
-        if result["status"] not in ("PASS", "SKIPPED"):
+        if result["status"] not in ("PASS", "SKIPPED") or receipt_problem(result):
             rows.append("  " + safe(redact(installation_detail(result, result["status"]))))
         evidence = result.get("diagnostics")
         if isinstance(evidence, dict) and evidence.get("status") not in (None, "not_applicable"):
@@ -677,7 +677,7 @@ def describe_report(report):
             rows.append(f"  Diagnostics {evidence['status']}{location}")
     if "tests" in report:
         for name, item in report["tests"].get("auxiliary_installs", {}).items():
-            if item["status"] != "PASS" or item.get("runner_error"):
+            if item["status"] != "PASS" or item.get("runner_error") or receipt_problem(item):
                 detail = installation_detail(item, item.get("runner_error") or item["status"])
                 rows.append(safe(redact(f"Auxiliary {name} | {detail}"))[:240])
         rows.extend(describe(report["tests"]))

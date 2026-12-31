@@ -876,6 +876,10 @@ def check_dispatch(run, report):
             require("child observed changed or inaccessible inputs" in error, "missing child integrity error")
         if row["package"] in auxiliary and error:
             require(tests["runner_error"], "missing auxiliary runner error")
+        if row["status"] == "NOT_RUN" and row["package"] not in auxiliary:
+            require(report["runner_error"] is not None or report["interruption"], "unexplained primary stop")
+        if row.get("receipt_status") == "FAIL":
+            require(error is not None, "missing receipt error")
         if row["status"] == "PASS" and not (row.get("receipt_status") == "PASS" or implicit_receipt(run, row)):
             require(error or report["interruption"], "missing receipt failure")
         if row.get("receipt_status") == "INTERRUPTED":
@@ -1015,6 +1019,9 @@ def check_partial_audits(plan, report, auxiliary, available):
                     "missing completed audits")
             continue
         meter = meters[phase]
+        if "interrupted_at" in meter:
+            require(report["interruption"] and type(meter["interrupted_at"]) is str
+                    and meter["interrupted_at"], "unproven audit signal")
         if phase.endswith("_receipt"):
             require(meter["attempts"] == maximum and meter["completed"] == minimum, "wrong receipt audits")
         require(all(type(meter[key]) is int and meter[key] >= 0
@@ -1064,6 +1071,7 @@ def check_case_transitions(report, available, helpers):
     errors = tests["runner_errors"]
     primary = {row["package"]: row for row in report["results"]}
     references = {}
+    halted = False
     for row in tests["cases"]:
         name, ref, status = row["package"], row["installation"], row["status"]
         item = primary[name]
@@ -1079,6 +1087,12 @@ def check_case_transitions(report, available, helpers):
         if status is None:
             continue
         phase, post = row["phase"], row["post_audit"]
+        if halted:
+            require(phase == "selection" and row["reason"] in ("runner stopped", "interrupted before case"),
+                    "case after failed audit or cleanup")
+        # Ordinary mismatches do not stop dispatch. These failures set
+        # Journal.error or a latched signal before the next selection.
+        halted = halted or not row["cleanup"] or post in ("FAIL", "INTERRUPTED") or status == "INTERRUPTED"
         require(phase in ("selection", "integrity", "authorization", "setup", "prerequisites", "execution")
                 and post in ("NOT_RUN", "PASS", "FAIL", "INTERRUPTED")
                 and (status == "PASS" or type(row["reason"]) is str and row["reason"]),
@@ -1149,6 +1163,18 @@ def check_denial_observations(run, report):
                     and type(loss["reason"]) is str and loss["reason"]
                     and loss["initial"] == {grant[0]: grant[1] for grant in entry[4]}
                     and type(loss["current"]) is dict, "invalid later denial")
+            # An earlier check can block a pending case, including during
+            # another case. It cannot then enter setup or execution.
+            if row["phase"] == "selection":
+                require(legacy_selection_stop(report, row, primary[row["package"]]) or reason == loss["reason"],
+                        "wrong saved denial reason")
+            else:
+                require((row["phase"] == "authorization" and loss["phase"] == "authorization")
+                        or (row["phase"] in ("prerequisites", "execution") and loss["phase"] == "use"),
+                        "case entered after authorization loss")
+        elif row["phase"] == "selection" and not legacy_selection_stop(report, row, primary[row["package"]]):
+            require(reason == "required managed tool not installed" and any(
+                ref.get("build_id") is None for ref in row["tools"].values()), "unexplained selection stop")
 
 
 def check_complete_denials(run, report):

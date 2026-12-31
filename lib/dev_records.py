@@ -580,7 +580,14 @@ def child_outcome(row):
     return "no confirmed child return"
 
 
+def receipt_problem(row):
+    # Old installation-only successes can omit receipt_status altogether.
+    return row["status"] == "PASS" and row.get("receipt_status") in ("FAIL", "INTERRUPTED")
+
+
 def installation_detail(row, reason):
+    if receipt_problem(row):
+        reason = "receipt " + row["receipt_status"] + ("" if reason == "PASS" else f" | {reason}")
     diagnostics = row.get("diagnostics")
     phase = diagnostics.get("failure_phase") if isinstance(diagnostics, dict) else None
     # Composite phases can end in a workspace path or command context.
@@ -631,7 +638,8 @@ def failures(report, confirmed, uncertain, stopped, *, include_skips):
         usable = [item for item in rows if observed_row(item, role, stopped)]
         for row in usable:
             package = row["package"]
-            if row["status"] in ("PASS", "SKIPPED") and not row.get("runner_error") and row.get("cleanup", True) is True:
+            if (row["status"] in ("PASS", "SKIPPED") and not row.get("runner_error")
+                    and row.get("cleanup", True) is True and (role == "test" or not receipt_problem(row))):
                 continue
             if row["status"] == "NOT_RUN" and not include_skips and not row.get("runner_error"):
                 continue
