@@ -919,7 +919,11 @@ class Command:
                 self.compare()
             self.validate()
             self.pair.validate()
-            validate_result(self.fd, marker, record(self.fd, private, expected), exact=True, guide=self.guide)
+            originals = validate_result(self.fd, marker, record(self.fd, private, expected), exact=True, guide=self.guide)
+            # Use the validated wire representation for immediate diagnostics
+            # as well as history. In-memory receipts can contain tuples.
+            if "summary.json" in originals:
+                self.report = originals["summary.json"]
             current = os.stat(private, dir_fd=self.fd, follow_symlinks=False)
             require(os.path.samestat(stamp, current) and stamp.st_ctime_ns == current.st_ctime_ns,
                     "completion changed")

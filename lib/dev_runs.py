@@ -723,8 +723,11 @@ def check_scope(pair, fd, entries, logs, *, retry=False, recovery=None):
     tests = summary.get("tests", {})
     auxiliary = tests.get("auxiliary_installs", {})
     for row in [*summary["results"], *auxiliary.values()]:
-        require(type(row["child_started"]) is bool and (not row["child_started"] or row.get("cleanup_confirmed") is True),
-                "worker cleanup unconfirmed")
+        diagnostic = row.get("runner_error") or ""
+        require(type(row["child_started"]) is bool and (not row["child_started"] or row.get("cleanup_confirmed") is True)
+                and type(diagnostic) is str and not any(fragment in diagnostic for fragment in (
+                    "worker cleanup may be incomplete", "child worker cleanup unconfirmed",
+                    "cannot establish child input integrity or worker cleanup")), "worker cleanup unconfirmed")
     if "tests" in run:
         # A shortened list, including an empty replacement, cannot prove cleanup.
         cases = tests["cases"]

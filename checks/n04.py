@@ -2415,7 +2415,7 @@ except (OSError, RuntimeError):
 
 handoff = Path("docs/dev-verification.md").read_text(encoding="utf-8")
 latest = max(map(int, re.findall(r"^\| PR-R([0-9]+) \|", handoff, re.M)))
-check(latest >= 108 and f"PR-R01–PR-R{latest} below" in handoff.split("###", 1)[0],
+check(latest >= 109 and f"PR-R01–PR-R{latest} below" in handoff.split("###", 1)[0],
       "PR-R85 approval coverage")
 
 review(86, "test_verdicts", "observed_row", """
@@ -3123,6 +3123,91 @@ for row in tests["cases"]:
     ...
 ...
 """, 'not success and row["status"] != "PASS"', "not success")
+
+# Derive the entire wire request independently of the checker and of
+# diagnostic(index, argv). In particular probes four and six cannot alias.
+missing = "n06-no-such-recipe"
+check(ast.literal_eval(assignment("dev_candidate", "MISSING")) == missing, "PR-R38 negative package")
+probe_plan = ((1, ["recipe", "validate", "--all"], 0), (2, ["plan", "llvm", "--json"], 0),
+              (2, ["plan", missing, "--json"], 1),
+              *((3, ["dev", "build", missing, *flags], 2) for flags in
+                (("--al",), ("--fun",), ("--ac",), ("--all",), ("--functional", "--acceptance"))))
+actual_probes = deepcopy(assignment("dev_smoke", "PROBES"))
+for operand in list(ast.walk(actual_probes)):
+    if isinstance(operand, ast.Name) and operand.id == "MISSING":
+        replace_node(actual_probes, operand, ast.Constant(missing))
+check(ast.dump(actual_probes) == ast.dump(ast.parse(repr(probe_plan), mode="eval").body),
+      "PR-R38 eight distinct ordered probes, groups and strict codes")
+review(38, "dev_process", "facts", """
+return dict(length=len(self.data), sha256=hashlib.sha256(self.data).hexdigest(), eof=self.eof)
+""", "hashlib.sha256(self.data)", "hashlib.sha256(self.data.strip())")
+git_env = assignment("dev_candidate", "GIT")
+git_settings = {ast.literal_eval(k) if k else "**": ast.unparse(v)
+                for k, v in zip(git_env.keys, git_env.values, strict=True)}
+git_required = {"GIT_CONFIG_NOSYSTEM": "1", "GIT_ATTR_NOSYSTEM": "1", "GIT_TERMINAL_PROMPT": "0",
+                "GIT_OPTIONAL_LOCKS": "0", "GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": "",
+                "GIT_NO_REPLACE_OBJECTS": "1", "GIT_CONFIG_COUNT": "2", "GIT_CONFIG_KEY_0": "core.fsmonitor",
+                "GIT_CONFIG_VALUE_0": "false", "GIT_CONFIG_KEY_1": "core.hooksPath"}
+check(ast.literal_eval(assignment("dev_candidate", "ENV")) == {"PATH": "/usr/bin:/bin", "LC_ALL": "C"}
+      and len(git_settings) == len(git_env.keys)
+      and git_settings == {**{key: repr(value) for key, value in git_required.items()},
+                           "**": "ENV", "GIT_CONFIG_GLOBAL": "os.devnull", "GIT_CONFIG_VALUE_1": "os.devnull"},
+      "AD50 local Git authority")
+review(103, "test_verdicts", "check_command_outcome", """
+...
+if tests is not None and status == "PASS":
+    policy = tests["schema"] == 2
+    passed = tests["policy_result"]["status"] == "PASS" if policy else tests["success"] is True
+    if not passed:
+        status = "FAIL"
+        reason = ("required tests did not pass" if policy and "evidence_error" not in tests
+                  else "required test evidence incomplete")
+require(report["status"] == status and report["reason"] == reason, "contradictory command outcome")
+""", 'tests["success"] is True', 'report["status"] == "PASS"')
+review(103, "test_verdicts", "check_partial_audits", """
+...
+for phase, (minimum, maximum) in bounds.items():
+    if phase not in meters:
+        require(minimum == 0, "missing completed audits")
+        continue
+    meter = meters[phase]
+    require(all(type(meter[key]) is int and meter[key] >= 0
+                for key in ("attempts", "completed", "elapsed_ns", "hashed_bytes"))
+            and 0 < meter["attempts"] <= maximum and minimum <= meter["completed"] <= meter["attempts"]
+            and ("interrupted_at" not in meter or meter["completed"] < meter["attempts"]),
+            "inconsistent partial audit history")
+""", 'minimum <= meter["completed"] <= meter["attempts"]', 'meter["completed"] <= meter["attempts"]')
+review(106, "test_verdicts", "history_resolved", """
+...
+require(not {"unconfirmed case cleanup", "unconfirmed cleanup"}.intersection(errors)
+        or any(row.get("cleanup") is not True for row in tests["cases"]), "contradictory case cleanup")
+check_saved_receipts(run, report)
+...
+""", 'not {"unconfirmed case cleanup", "unconfirmed cleanup"}.intersection(errors)', "True")
+review(106, "dev_runs", "check_scope", """
+...
+for row in [*summary["results"], *auxiliary.values()]:
+    diagnostic = row.get("runner_error") or ""
+    require(type(row["child_started"]) is bool and (not row["child_started"] or row.get("cleanup_confirmed") is True)
+            and type(diagnostic) is str and not any(fragment in diagnostic for fragment in (
+                "worker cleanup may be incomplete", "child worker cleanup unconfirmed",
+                "cannot establish child input integrity or worker cleanup")), "worker cleanup unconfirmed")
+...
+""", '"child worker cleanup unconfirmed"', '"other error"')
+review(109, "dev_records", "commit", """
+...
+try:
+    ...
+    originals = validate_result(self.fd, marker, record(self.fd, private, expected), exact=True, guide=self.guide)
+    if "summary.json" in originals:
+        self.report = originals["summary.json"]
+    ...
+    self.stop.published = True
+    self.code = code
+finally:
+    ...
+...
+""", 'self.report = originals["summary.json"]', "pass")
 
 # These are different from the PR-R controls and from external source copies.
 freeze_controls = []
@@ -6168,7 +6253,9 @@ try:
         self.compare()
     self.validate()
     self.pair.validate()
-    validate_result(self.fd, marker, record(self.fd, private, expected), exact=True, guide=self.guide)
+    originals = validate_result(self.fd, marker, record(self.fd, private, expected), exact=True, guide=self.guide)
+    if "summary.json" in originals:
+        self.report = originals["summary.json"]
     ...
     if code == 0 and self.integrated:
         self.boundary()

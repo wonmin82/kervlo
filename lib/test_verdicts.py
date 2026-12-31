@@ -638,6 +638,9 @@ def check_child_receipt(run, row, *, auxiliary=False):
         else:
             require("receipt_status" not in row, "unexpected installation receipt")
         if "cleanup_confirmed" in row:
+            require(row["cleanup_confirmed"] is not True or
+                    "child worker cleanup unconfirmed" not in (row.get("runner_error") or ""),
+                    "contradictory worker cleanup")
             require(type(row["cleanup_confirmed"]) is bool and type(row["integrity_failed"]) is bool
                     and type(row["new_builds"]) is int and type(row["completed_builds"]) is int
                     and 0 <= row["completed_builds"] <= row["new_builds"] and "counts_error" not in row,
@@ -665,6 +668,23 @@ def check_child_receipt(run, row, *, auxiliary=False):
         require("tool_inputs_digest" not in row, "unexpected installation input digest")
 
 
+def check_command_outcome(report, installations_failed):
+    """Reconstruct the command outcome independently of any later local reread."""
+    error, signal_name = report["runner_error"], report["interruption"]
+    require(error is None or type(error) is str, "invalid command error")
+    reason = error or (f"received signal {signal_name}" if signal_name else None)
+    status = "INTERRUPTED" if signal_name else "FAIL" if error or installations_failed else "PASS"
+    tests = report.get("tests")
+    if tests is not None and status == "PASS":
+        policy = tests["schema"] == 2
+        passed = tests["policy_result"]["status"] == "PASS" if policy else tests["success"] is True
+        if not passed:
+            status = "FAIL"
+            reason = ("required tests did not pass" if policy and "evidence_error" not in tests
+                      else "required test evidence incomplete")
+    require(report["status"] == status and report["reason"] == reason, "contradictory command outcome")
+
+
 def check_install_totals(run, report):
     rows = report["results"]
     counts = dict.fromkeys(INSTALL_STATES, 0)
@@ -683,11 +703,7 @@ def check_install_totals(run, report):
             and integer(report["attempted"], sum(row["child_started"] for row in rows))
             and report["failed_logs"] == [row["log"] for row in rows if row["status"] == "FAIL"],
             "inconsistent installation totals")
-    failed = bool(report["runner_error"]) or counts["PASS"] != report["planned"]
-    if not interrupted:
-        require(report["status"] in ("PASS", "FAIL") and
-                (report["status"] == "FAIL" if failed else "tests" in run or report["status"] == "PASS"),
-                "inconsistent installation verdict")
+    check_command_outcome(report, counts["PASS"] != report["planned"])
 
 
 def history_resolved(run, report):
@@ -719,6 +735,8 @@ def history_resolved(run, report):
             and error == (errors[0] if errors else None)
             and tests["success"] is (not error and tests["passed"] == tests["planned"] > 0),
             "inconsistent test success")
+    require(not {"unconfirmed case cleanup", "unconfirmed cleanup"}.intersection(errors)
+            or any(row.get("cleanup") is not True for row in tests["cases"]), "contradictory case cleanup")
     check_saved_receipts(run, report)
     for level, group in counts.items():
         check_counts(tests["counts"][level], group, "summary.tests.counts." + level)
@@ -728,6 +746,57 @@ def history_resolved(run, report):
 def historical_exclusions(run):
     names = run["requested_names"]
     return exclusions(run["tests"]["policy"]) if not names or len(names) == 26 else set()
+
+
+def check_partial_audits(plan, report, auxiliary, available):
+    """Only credit audits required by the observed prefix of a stopped journal."""
+    tests = report["tests"]
+    if plan["schema"] == 1 and "integrity_audits" not in tests:
+        return  # Early journals omitted the meters.
+    meters = tests["integrity_audits"]
+    require(type(meters) is dict, "invalid audit history")
+    bounds = {}
+    for phase, rows in (("primary_receipt", report["results"]), ("auxiliary_receipt", auxiliary.values())):
+        receipts = [row["receipt_status"] for row in rows if "receipt_status" in row]
+        bounds[phase] = receipts.count("PASS"), len(receipts)
+
+    targets = set(plan["targets"]) | set(plan["tools"])
+    attached = {row["package"] for row in report["results"]
+                if row["package"] in targets and row.get("receipt_status") == "PASS"}
+    used = set(available)
+    before = after = possible_before = possible_after = 0
+    for row in tests["cases"]:
+        if row["status"] is None:
+            possible_before += 1 + len(plan["tools"])
+            possible_after += 1 + len(plan["tools"])
+            continue
+        if row["phase"] == "selection":
+            continue
+        used.add(row["package"])
+        weight = 1 + len(row["tools"])
+        possible_before += weight
+        if row["phase"] != "integrity":
+            before += weight
+        if row["post_audit"] != "NOT_RUN":
+            possible_after += weight
+            if row["post_audit"] == "PASS":
+                after += weight
+    bounds["attachment"] = len(used & attached), len(attached)
+    bounds["auxiliary"] = len(used & auxiliary.keys()), sum(
+        item.get("receipt_status") == "PASS" for item in auxiliary.values())
+    bounds["before"] = before, possible_before
+    bounds["after"] = after, possible_after
+    require(meters.keys() <= bounds.keys(), "unexpected audit phase")
+    for phase, (minimum, maximum) in bounds.items():
+        if phase not in meters:
+            require(minimum == 0, "missing completed audits")
+            continue
+        meter = meters[phase]
+        require(all(type(meter[key]) is int and meter[key] >= 0
+                    for key in ("attempts", "completed", "elapsed_ns", "hashed_bytes"))
+                and 0 < meter["attempts"] <= maximum and minimum <= meter["completed"] <= meter["attempts"]
+                and ("interrupted_at" not in meter or meter["completed"] < meter["attempts"]),
+                "inconsistent partial audit history")
 
 
 def check_saved_receipts(run, report):
@@ -779,6 +848,8 @@ def check_saved_receipts(run, report):
         if plan["schema"] == 2:
             require(row["log"] == "tests/{package}/{id}.log".format(**row), "wrong historical log")
     require(not success or referenced == helpers, "missing historical tool references")
+    if not success or plan["schema"] == 1:
+        check_partial_audits(plan, report, auxiliary, available)
 
 
 def check_report_activity(run, report):
