@@ -97,6 +97,10 @@ check(not correct_bindings(swapped), "wrong existing handler accepted")
 
 def function(module, name):
     scopes = [modules[module], *(n for n in modules[module].body if isinstance(n, ast.ClassDef))]
+    if "." in name:
+        owner, name = name.split(".")
+        scope, = (n for n in scopes if isinstance(n, ast.ClassDef) and n.name == owner)
+        scopes = [scope]
     node, = (n for scope in scopes for n in scope.body if isinstance(n, ast.FunctionDef) and n.name == name
              and (module != "test_runtime" or name != "command" or scope == modules[module]))
     return node
@@ -181,13 +185,15 @@ def replace_node(tree, target, replacement):
 # PR #30. Match real statements in their owning suites before the slower
 # catalog checks. A new return, shadow function or disabled block cannot
 # supply a missing call. Reuse the same patterns on mutated source copies.
-def review(number, module, method, pattern, before, after):
-    tree = deepcopy(function(module, method))
+def review(number, module, method, pattern, before, after, *additional):
+    original = function(module, method)
     diagnostic = f"PR-R{number:02d} {module}.{method}"
-    check(suite(normalized(tree), pattern), diagnostic)
-    substitute(tree, before, after)
-    altered, = ast.parse(ast.unparse(tree), feature_version=(3, 11)).body
-    check(not suite(normalized(altered), pattern), diagnostic + " accepted mutation")
+    check(suite(normalized(original), pattern), diagnostic)
+    for target, replacement in ((before, after), *additional):
+        tree = deepcopy(original)
+        substitute(tree, target, replacement)
+        altered, = ast.parse(ast.unparse(tree), feature_version=(3, 11)).body
+        check(not suite(normalized(altered), pattern), diagnostic + " accepted mutation of " + target)
 
 
 review(1, "dev_runs", "recover", """
@@ -391,18 +397,23 @@ fixtures = {label: (name, asdict(FIXTURES[name]), case_scopes(label)) for label,
 return dict(version=1, digest=identity_hash(fixtures))
 """, "asdict(FIXTURES[name])", "name")
 review(13, "dev_records", "display", """
-...
+output = sys.stdout
 try:
     ...
-    interactive = output.isatty()
-    lines = ["Run " + identifier] if interactive else []
-    if not interactive:
-        print("RUN_ID=" + identifier, file=output, flush=True)
+    self.display_progress.finish()
+    if output is None:
+        raise OSError("standard output unavailable")
+    identifier = self.pair.logs.name
+    interactive = self.display_progress.stdout_tty
+    print(("Run " if interactive else "RUN_ID=") + identifier, file=output, flush=True)
+    lines = []
     ...
 except (Exception, KeyboardInterrupt):
     self.discard(output)
     ...
-""", "not interactive", "True")
+finally:
+    self.display_progress.sink.close()
+""", '"Run " if interactive else "RUN_ID="', '"RUN_ID="')
 review(14, "kervlo", "arguments", """
 ...
 for execution in (build, verify):
@@ -1349,6 +1360,7 @@ with selectors.DefaultSelector() as selector:
                     pump(selector, mirror, 0.2)
                 else:
                     time.sleep(0.2)
+                stop.console(progress, None)
             ...
         except ATTEMPT_ERRORS as failure:
             normal_exit = child.poll()
@@ -1367,6 +1379,7 @@ with selectors.DefaultSelector() as selector:
                 result.update(status="INTERRUPTED", completion="user_interruption")
             else:
                 result["completion"] = "unresolved"
+            stop.command.display_progress.end_child()
 """, 'result["completion"] = "unresolved"', 'result["completion"] = "normal_exit"')
 review(30, "dev_runs", "show", """
 ...
@@ -1675,6 +1688,8 @@ try:
     ...
 except (Exception, KeyboardInterrupt):
     ...
+finally:
+    self.display_progress.sink.close()
 """, 'self.integrated and self.smoke', 'self.integrated')
 review(53, "dev_process", "run", """
 ...
@@ -2061,44 +2076,69 @@ review(71, "dev_engine", "console", r"""
 self.mirroring = True
 try:
     self.check()
-    if self.full:
-        for detail in mirror.feed(data, final=final):
-            self.check()
-            report_warning("  " + safe(detail) + "\n")
+    try:
+        if data is None:
+            mirror.tick()
+        else:
+            mirror.feed(data, final=final)
+    except (OSError, OverflowError, TypeError, ValueError, KeyError):
+        self.command.display_progress.sink.disable()
+    self.check()
 finally:
     self.mirroring = False
-""", "mirror.feed(data, final=final)", "data")
-review(71, "dev_engine", "feed", r"""
+""", "mirror.feed(data, final=final)", "report_warning(data.decode())", ("self.mirroring = True", "pass"),
+       ("self.command.display_progress.sink.disable()", "report_warning(data.decode())"))
+review(71, "dev_progress", "ProgressMirror.feed", r"""
 parts = data.split(b"\n")
 for index, part in enumerate(parts):
     if self.partial is not None:
         self.partial = self.partial + part if len(self.partial) + len(part) <= 4096 else None
-    if index == len(parts) - 1 and not final:
+    if index == len(parts) - 1:
         break
-    if self.partial != b"":
-        detail = self.describe_line(self.partial)
-        if detail or not self.omitted:
-            yield detail or "[private output omitted]"
-        self.omitted = detail is None
+    if self.partial and self.partial.isascii():
+        self.describe_line(self.partial.decode("ascii"))
+    elif self.partial != b"":
+        self.end_invocation()
     self.partial = b""
-""", "self.describe_line(self.partial)", "self.partial")
+if final:
+    self.partial = b""
+""", 'self.describe_line(self.partial.decode("ascii"))', 'self.display.line(self.partial.decode("ascii"))',
+       ("self.partial.isascii()", "True"), ("4096", "65536"),
+       ("index == len(parts) - 1", "index == len(parts) - 1 and not final"))
 review(71, "dev_engine", "install_child", """
 with selectors.DefaultSelector() as selector:
     ...
+    progress = stop.command.display_progress.child(result["package"], stop.ordinal)
+    stop.command.install_entered = True
+    validate()
+    stop.check()
+    child = subprocess.Popen(command, cwd=cwd, env=env, stdin=subprocess.DEVNULL, pass_fds=pass_fds,
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
+    ...
     with child.stdout as output:
-        progress = ProgressMirror()
         def mirror(data):
             log.write(data)
             log.flush()
             stop.console(progress, data)
         try:
+            channel.close()
+            os.set_blocking(output.fileno(), False)
+            selector.register(output, selectors.EVENT_READ)
+            selector.register(reply.channel, selectors.EVENT_READ, lambda data: reply.feed(data, log))
+            started()
             ...
             stop.console(progress, b"", final=True)
         except ATTEMPT_ERRORS as failure:
             ...
         finally:
             ...
-""", "log.write(data)", "pass")
+            stop.command.display_progress.end_child()
+""", "log.write(data)", "pass",
+       ("log.flush()", "pass"),
+       ("def mirror(data):\n    log.write(data)\n    log.flush()\n    stop.console(progress, data)",
+        "def mirror(data):\n    stop.console(progress, data)\n    log.write(data)\n    log.flush()"),
+       ("reply.feed(data, log)", "mirror(data)"), ("subprocess.STDOUT", "subprocess.PIPE"),
+       ('stop.console(progress, b"", final=True)', "pass"))
 review(72, "kervlo", "error", r"""
 options = [arg for arg in sys.argv[1:] if arg.startswith("-") and arg != "--"]
 sensitive = any(len(arg) > 1024 or not arg.isprintable() or re.search(CREDENTIAL_DETAIL, arg)
@@ -2124,20 +2164,78 @@ except (OverflowError, OSError, ValueError):
     return f"{epoch} UTC epoch"
 """, "OverflowError", "TypeError")
 
-review(71, "dev_engine", "describe_line", r"""
-if not line or not line.isascii():
-    return None
-if re.fullmatch(rb"Plan: [0-9]{1,4} identities \| [0-9]{1,4} required \| [0-9]{1,4} reusable \| [0-9]{1,4} new", line):
-    return line.decode("ascii")
-if re.fullmatch(rb"reuse [a-z][a-z0-9-]* [^ ]+ [a-f0-9]{64}", line):
-    return "Reusing an existing build"
-if re.fullmatch(rb"build [a-z][a-z0-9-]*:[a-f0-9]{64} stage [a-z0-9-]+", line):
-    return "Starting build stage"
-progress = re.fullmatch(rb"\[([0-9]{1,7})/([0-9]{1,7})\] [ -~]+", line)
-if progress and 0 < int(progress[1]) <= int(progress[2]):
-    return f"Build step {int(progress[1])}/{int(progress[2])}"
-return None
-""", 'return f"Build step {int(progress[1])}/{int(progress[2])}"', 'return line.decode("ascii")')
+# The install ordinal must bind an in-plan dependency before its stage
+# marker can open an invocation. No path, suffix or identity may be echoed.
+review(71, "dev_progress", "ProgressMirror.describe_line", r"""
+if not line.isprintable():
+    self.end_invocation()
+    return
+if line.startswith("reuse "):
+    self.reset()
+    match = re.fullmatch(r"reuse ([a-z][a-z0-9-]*) ([^ ]+) [a-f0-9]{64}", line)
+    if match and match[1] in self.targets and match[2] == self.targets[match[1]]["version"]:
+        self.display.line("Reuse " + match[1], self.ordinal)
+    return
+if line.startswith("Plan:"):
+    self.reset()
+    self.total = None
+    plan = re.fullmatch(r"Plan: ([0-9]{1,4}) identities \| ([0-9]{1,4}) required \| "
+                        r"([0-9]{1,4}) reusable \| ([0-9]{1,4}) new", line)
+    if plan:
+        identities, required, reused, new = map(int, plan.groups())
+        if identities == len(self.targets) and 0 < required == reused + new <= identities:
+            self.total = new
+            if self.full:
+                self.display.line(f"Plan: {identities} identities | {required} required | "
+                                  f"{reused} reusable | {new} new", self.ordinal)
+    return
+if line.startswith("[") and "] new build " in line:
+    self.reset()
+    header = re.fullmatch(r"\[([1-9][0-9]{0,3})/([1-9][0-9]{0,3})\] new build "
+                          r"([a-z][a-z0-9-]*):([a-f0-9]{64}) \(([^ ]+)\)", line)
+    if (header and header[3] in self.targets and header[5] == self.targets[header[3]]["version"]
+            and self.index + 1 == int(header[1]) <= int(header[2]) == self.total):
+        self.index += 1
+        self.target, self.identity = header[3], header[4]
+        self.label = "" if self.target == "llvm" else "Build"
+        self.status(transition=True)
+    return
+if line.startswith("build "):
+    marker = re.fullmatch(r"build ([a-z][a-z0-9-]*):([a-f0-9]{64}) stage ([a-z0-9-]+)", line)
+    if not marker or (marker[1], marker[2]) != (self.target, self.identity):
+        self.reset()
+        return
+    build = self.targets[self.target]["config"]["build"]
+    llvm = self.target == "llvm" and build.get("profile") == "llvm-bootstrap"
+    stages = tuple(stage.name for stage in LLVM_STAGES) if llvm else ("build",)
+    index = stages.index(self.stage) + 1 if self.stage else 0
+    if index >= len(stages) or marker[3] != stages[index]:
+        self.reset()
+        return
+    self.stage = stages[index]
+    self.label = f"Stage {index + 1}/{len(stages)}" if llvm else "Build"
+    self.generator = build["system"] if build.get("generator") == "ninja" else None
+    self.invocation = False
+    self.count = self.shown = None
+    self.status(transition=True)
+    return
+if self.stage:
+    self.activity(line)
+if re.search(r"(?i)\bwarning(?:\s|:|$)", line):
+    message = "Warning: build diagnostic for " + (self.target or self.package)
+    if self.full:
+        self.display.line(message, self.ordinal)
+    else:
+        self.display.warning(message + "\n")
+""", 'self.activity(line)', 'self.display.line(line)',
+       ('"Reuse " + match[1]', 'line'), ('match[1] in self.targets', 'True'),
+       ('header[3] in self.targets', 'True'), ('self.target, self.identity = header[3], header[4]',
+                                             'self.target, self.identity = self.package, header[4]'),
+       ('(marker[1], marker[2]) != (self.target, self.identity)', 'False'),
+       ('marker[3] != stages[index]', 'False'),
+       ('build.get("profile") == "llvm-bootstrap"', 'True'),
+       ('build.get("generator") == "ninja"', 'self.target == "ninja"'),
+       ('self.count = self.shown = None', 'pass'))
 check(len(calls_to(function("kervlo", "arguments"), "CommandParser")) == 1, "PR-R72 parser dispatch")
 check(len(calls_to(function("dev_records", "display"), "policy_expiry")) == 1, "PR-R76 expiry rendering")
 
@@ -4724,13 +4822,20 @@ verify.set_defaults(level="acceptance", names=[])
 supplied = []
 class ExecutionOption(argparse.Action):
     def __call__(self, parser, namespace, values, option_string=None):
+        if self.dest == "progress" and namespace.progress not in (None, values):
+            parser.error("conflicting --progress values")
         supplied.append(self.dest)
         setattr(namespace, self.dest, True if self.nargs == 0 else values)
-verify.add_argument("--progress", choices=["full"], action=ExecutionOption)
 mode = verify.add_mutually_exclusive_group()
 mode.add_argument("--with-smoke", action="count", default=0,
                   help="require built-in Linux smoke before installation and retain both roots")
 mode.add_argument("--clean-on-success", action="store_true", help="remove the routine environment after success")
+for execution in (build, verify):
+    ...
+    execution.add_argument("--progress", metavar="{compact,full,raw}", type=progress_mode, action=ExecutionOption,
+                           help="choose compact status, full filtered history or raw live install output on stderr "
+                                "(default: raw when stdout and stderr are both TTYs, compact otherwise)")
+    ...
 ...
 args = parser.parse_args()
 if args.command == "dev":
@@ -4916,6 +5021,7 @@ with contextlib.ExitStack() as stack:
     with new_run(home, args.action, candidate) as pair, contextlib.ExitStack() as diagnostic_dirs:
         ...
         with command_state:
+            stack.enter_context(interpreter_warnings(forward=command_state.interpreter_warning))
             if candidate:
                 command_state.publication_authority = publication_authority
                 command_state.boundary = boundary
@@ -6232,7 +6338,7 @@ def contract(module, method, pattern, changes, *, extra=None):
     scope = modules[module]
     if owner:
         scope, = (n for n in scope.body if isinstance(n, ast.ClassDef) and n.name == owner)
-    original = nested(scope, method)
+    original = function(module, method) if "." in method else nested(scope, method)
 
     expected = ast.parse(pattern, feature_version=(3, 11)).body
 
@@ -6542,7 +6648,12 @@ with contextlib.ExitStack() as stack:
     ...
     with new_run(home, args.action, candidate) as pair, contextlib.ExitStack() as diagnostic_dirs:
         ...
+        display_plan = {**plan, **(request.auxiliary if request else {})}
+        command_state = Command(pair, args, stop, compare, started, discard_failed_output, display_plan)
+        stop.command = command_state
+        stop.progress = command_state.progress
         with command_state:
+            stack.enter_context(interpreter_warnings(forward=command_state.interpreter_warning))
             if candidate:
                 command_state.publication_authority = publication_authority
                 command_state.boundary = boundary
@@ -7858,18 +7969,70 @@ finally:
     ("self.compare()", "pass"), (lambda tree: replace_node(tree, next(n for n in tree.body if isinstance(n, ast.Try)).body[1], ast.Pass())),
     ("self.code = code", "self.code = 0"),
 ])
+
+
+def single_summary(tree):
+    # On integrated success omit the failure, routine policy and removal
+    # branches. Include both test levels and the ID. Wraps need a real TTY.
+    append = ast.parse("lines.append", mode="eval").body
+    sites = len(matches_in(tree, append))
+    return len(calls_to(tree, "print")) == 2 and sites - 3 + 1 + 1 == 16
+
+
 contract("dev_records", "display", """
 output = sys.stdout
 try:
-    ...
+    for (build, _, _), count in self.observations.items():
+        package = build[0] if build[0] in self.display_progress.plan else "a helper"
+        self.warning(f"Warning: optional interpreter unavailable for {package}\\n")
+        if count > 1:
+            self.warning(f"  {count - 1} additional observations\\n")
+    if self.publication_failure:
+        self.warning(publication_detail(self.publication_failure) + "\\n")
+    self.display_progress.finish()
     if output is None:
         raise OSError("standard output unavailable")
+    identifier = self.pair.logs.name
+    interactive = self.display_progress.stdout_tty
+    print(("Run " if interactive else "RUN_ID=") + identifier, file=output, flush=True)
+    lines = []
     ...
+    if self.integrated and self.smoke:
+        ...
+        groups = sum(self.smoke["groups"])
+        checks = sum(item["result"] == "PASS" for item in self.smoke["calls"])
+        lines.append(f"N06  {groups}/3 groups  {checks}/8 checks  LINUX SMOKE {self.smoke['status']}")
+    if report and not self.publication_failure:
+        ...
+        if tests:
+            ...
+            if "policy_result" in tests:
+                policy, full = tests["policy_result"], tests["full_acceptance"]
+                lines.append(f"Initial exclusions {tests['confirmed_exclusions']}/{policy['excluded']}")
+                lines.append(f"Policy {policy['status']} {policy['passed']}/{policy['required']}")
+                lines.append(f"Full {full['status']} {full.get('passed','-')}/{full.get('required','-')}")
+    if self.verify:
+        lines.append("Saved report " + stage(self.reader, self.reading)["status"])
+    if self.integrated and not self.code:
+        lines.append("Post-clean check  PENDING")
+    if visible(self.pair.logs, self.fd):
+        lines.append("Logs ~/kervlo-test-logs/<Run>")
+    if self.removed:
+        lines.append("Environment REMOVED")
+    elif visible(self.pair.environment, self.pair.env_fd):
+        lines.append("Environment ~/kervlo-test-runs/<Run>")
+    if interactive:
+        width = columns(output)
+        ...
+    self.display_progress.finish()
     print("\\n".join(lines), file=output, flush=True)
 except (Exception, KeyboardInterrupt):
     self.discard(output)
     ...
-""", [("self.discard(output)", "pass"), ("output is None", "False")])
+finally:
+    self.display_progress.sink.close()
+""", [("self.discard(output)", "pass"), ("output is None", "False")],
+         extra=single_summary)
 
 # Each expression must be a condition of an actual require call.
 guards = {
@@ -8152,6 +8315,10 @@ if self.signal is None:
         raise KeyboardInterrupt
 """, [("self.mirroring", "True")])
 contract("dev_engine", "report_warning", """
+if sys.argv[1:3] in (["dev", "build"], ["dev", "verify"]):
+    with contextlib.closing(Sink()) as sink:
+        sink.write(message)
+    return
 stream = sys.stderr
 if stream is None:
     return
@@ -8425,8 +8592,8 @@ initializer = nested(diagnostics, "__init__")
 check(contains(initializer, "os.environ.pop(FD_KEY, None)") and contains(initializer, "self.validate(fd)")
       and contains(initializer, "run.parent.parent / 'kervlo-test-logs' / run.name / 'diagnostics'"), "diagnostic handoff")
 sequence("kervlo", "arguments", "build.add_argument('names'", "build.add_argument('--all'",
-         "verify.set_defaults(level='acceptance', names=[])", "verify.add_argument('--progress'",
-         "for execution in (build, verify):", "'--jobs'", "'--link-jobs'", "'--diagnostics'",
+         "verify.set_defaults(level='acceptance', names=[])", "for execution in (build, verify):",
+         "'--jobs'", "'--link-jobs'", "'--diagnostics'", "execution.add_argument('--progress'",
          "('list', 'show', 'logs', 'clean', 'purge')", "type=run_id", "'--dry-run'", "'--yes'",
          "parser.parse_args()", "parser.exit()", "args.all and args.names", "name in seen")
 sequence("kervlo", "main", "args.action == 'runs'", "return history(", "engine_digests(ROOT)", "host_platform()",
@@ -8484,7 +8651,7 @@ sequence("dev_runs", "remove_tree", "signature(before)", "child_directory(fd, ch
          "os.rmdir(", "os.unlink(")
 sequence("dev_runs", "retain_home", "os.O_NOFOLLOW", "lock(fd, False)", "same_directory(root, fd)", "'.removal'")
 sequence("kervlo", "spawn", "pass_fds=worker_leases(store.home)", "drain_worker(")
-sequence("dev_records", "display", "output.isatty()", "'RUN_ID='", "file=output, flush=True")
+sequence("dev_records", "display", "self.display_progress.stdout_tty", "'RUN_ID='", "file=output, flush=True")
 print("Issue #29: developer dispatch, dual roots, reader, commit, output and removal guards")
 
 # Connect the PR #30 contracts to their callers and the final outcome.
@@ -8533,7 +8700,502 @@ sequence("dev_runs", "show", "recover(pair, plan, acquire=False)", "remainder(",
 sequence("dev_records", "cleanup", "automatic_clean(", "remainder(", "self.warn(", "self.append_warning(")
 sequence("dev_runs", "compatibility", "'tests' not in run", "'functional'", "'acceptance'", "full_request(",
          "wire(stored) != wire(registry_identity())")
-sequence("dev_records", "__init__", "all((s and s.isatty() for s in (sys.stdout, sys.stderr)))")
-sequence("dev_records", "progress", "time.monotonic()", "self.terminal and (not self.stop.full)",
-         "columns(sys.stderr)", "line[:width]", "stage_name != self.last_stage")
-sequence("dev_records", "display", "if not interactive:", "'RUN_ID='", "failure_lines(", "columns(output)")
+sequence("dev_records", "display", "'RUN_ID='", "failure_lines(", "columns(output)")
+
+# Issue #32 D01, D09. Check the one shared option independently of the
+# integrated duplicate check (PR-R42) and the old N06 byte checks (PR-R38).
+output_start = len(follow_up)
+contract("kervlo", "progress_mode", """
+if value not in ("compact", "full", "raw"):
+    raise argparse.ArgumentTypeError("expected compact, full or raw")
+return value
+""", [
+    ('("compact", "full", "raw")', '("compact", "full", "raw", "auto")'),
+    ('return value', 'return "raw" if value == "full" else value'),
+    ('raise argparse.ArgumentTypeError("expected compact, full or raw")', 'return value'),
+])
+
+
+def shared_progress(tree):
+    options = [node for node in ast.walk(tree) if isinstance(node, ast.Call)
+               and isinstance(node.func, ast.Attribute) and node.func.attr == "add_argument"
+               and any(isinstance(arg, ast.Constant) and arg.value == "--progress" for arg in node.args)]
+    if len(options) != 1:
+        return False
+    option, = options
+    kwargs = {kw.arg: kw.value for kw in option.keywords}
+    return (structure(option.func, ast.parse("execution.add_argument", mode="eval").body)
+            and len(option.args) == 1
+            and kwargs.keys() == {"metavar", "action", "type", "help"}
+            and structure(kwargs["action"], ast.parse("ExecutionOption", mode="eval").body)
+            and structure(kwargs["type"], ast.parse("progress_mode", mode="eval").body)
+            and any(isinstance(loop, ast.For) and structure(loop.iter, ast.parse("(build, verify)", mode="eval").body)
+                    and any(isinstance(stmt, ast.Expr) and stmt.value is option for stmt in loop.body)
+                    for loop in tree.body))
+
+
+contract("kervlo", "arguments", """
+...
+supplied = []
+class ExecutionOption(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        if self.dest == "progress" and namespace.progress not in (None, values):
+            parser.error("conflicting --progress values")
+        supplied.append(self.dest)
+        setattr(namespace, self.dest, True if self.nargs == 0 else values)
+...
+if sys.argv[1:3] == ["dev", "smoke"] and sys.argv[3:] not in ([], ["-h"], ["--help"]):
+    smoke.error("dev smoke accepts only -h or --help")
+args = parser.parse_args()
+if args.command == "dev":
+    ...
+    if args.action == "verify" and args.with_smoke and len(supplied) != len(set(supplied)):
+        verify.error("specify each execution option only once")
+    ...
+...
+""", [
+    ("namespace.progress not in (None, values)", "False"),
+    ("namespace.progress not in (None, values)", "namespace.progress is not None"),
+    ("supplied.append(self.dest)", "pass"),
+    ("progress_mode", "str"),
+    ("(build, verify)", "(verify,)"),
+    ('sys.argv[1:3] == ["dev", "smoke"]', "False"),
+], extra=shared_progress)
+
+# D10, D13. The combined pipe is the only source for live install
+# output. The private channel takes a separate path, even at EOF.
+contract("dev_engine", "pump", """
+for key, _ in selector.select(timeout):
+    try:
+        data = os.read(key.fd, CHUNK_SIZE)
+    except BlockingIOError:
+        continue
+    if key.data is not None:
+        try:
+            key.data(data)
+        except RUN_ERRORS:
+            selector.unregister(key.fd)
+            raise
+    elif data:
+        sink(data)
+    if not data:
+        selector.unregister(key.fd)
+""", [("key.data(data)", "sink(data)"), ("sink(data)", "pass")])
+contract("dev_engine", "InstallLog.write", """
+require(self.stream.write(data) == len(data), "short install log write")
+self.digest.update(data)
+""", [("self.stream.write(data)", "self.stream.write(data.strip())"),
+      ("self.digest.update(data)", "self.digest.update(data.strip())")])
+contract("dev_engine", "InstallLog.flush", """
+self.stream.flush()
+""", [("self.stream.flush()", "pass")])
+
+contract("dev_progress", "is_terminal", """
+try:
+    return stream.isatty() is True
+except STREAM_ERRORS:
+    return False
+""", [("stream.isatty() is True", "bool(stream.isatty())"), ("return False", "return True")])
+contract("dev_progress", "columns", """
+try:
+    return max(1, os.get_terminal_size(stream.fileno()).columns - 1)
+except STREAM_ERRORS:
+    return 79
+""", [("return 79", "raise")])
+sink_class, = (node for node in modules["dev_progress"].body if isinstance(node, ast.ClassDef) and node.name == "Sink")
+check(suite(normalized(sink_class), "LIMIT = 1 << 20\n...")
+      and structure(assignment("dev_engine", "CHUNK_SIZE"), ast.parse("64 * 1024", mode="eval").body)
+      and structure(assignment("dev_progress", "STREAM_ERRORS"), ast.parse(
+          "(AttributeError, OSError, OverflowError, RuntimeError, TypeError, ValueError)", mode="eval").body),
+      "D13 bounded reads, pending writes and stream exceptions")
+contract("dev_progress", "Sink.__init__", """
+self.pending = bytearray()
+self.fd = self.owned = self.socket = None
+self.block = 65536
+try:
+    fd = sys.stderr.fileno()
+    info = os.fstat(fd)
+    if stat.S_ISSOCK(info.st_mode):
+        ...
+    elif stat.S_ISREG(info.st_mode) or not os.get_blocking(fd):
+        self.fd = fd
+    elif stat.S_ISFIFO(info.st_mode) and sys.platform != "linux":
+        self.block = select.PIPE_BUF
+        self.fd = fd
+    elif stat.S_ISFIFO(info.st_mode) or os.isatty(fd):
+        path = f"/proc/self/fd/{fd}" if sys.platform == "linux" else os.ttyname(fd)
+        self.owned = os.open(path, os.O_WRONLY | os.O_NONBLOCK | os.O_NOCTTY)
+        if not os.path.samestat(info, os.fstat(self.owned)) or os.get_blocking(self.owned):
+            raise OSError("cannot isolate progress output")
+        self.fd = self.owned
+    if self.fd is not None:
+        self.ready = select.poll()
+        self.ready.register(self.fd, select.POLLOUT)
+except STREAM_ERRORS:
+    self.disable()
+""", [("sys.stderr", "sys.stdout"), ("self.disable()", "raise"), ("os.O_NONBLOCK", "0"),
+      ("select.PIPE_BUF", "65536"), ("os.get_blocking(self.owned)", "False")])
+contract("dev_progress", "Sink.disable", """
+self.fd = None
+self.pending.clear()
+with contextlib.suppress(OSError):
+    ...
+""", [("self.fd = None", "pass"), ("self.pending.clear()", "pass")])
+contract("dev_progress", "Sink.write", """
+if self.fd is None or not text:
+    return
+data = text.encode("utf-8", "replace")
+if len(self.pending) + len(data) > self.LIMIT:
+    self.drain()
+    if self.fd is None or len(self.pending) + len(data) > self.LIMIT:
+        self.disable()
+        return
+self.pending.extend(data)
+self.drain()
+""", [("self.disable()", "pass"), ("self.pending.extend(data)", "self.pending.extend(data[:1])")])
+contract("dev_progress", "Sink.drain", """
+if self.fd is None or not self.pending:
+    return
+deadline = time.monotonic() + (0.2 if final else 0.005)
+try:
+    while self.pending and time.monotonic() < deadline:
+        ready = self.ready.poll(10 if final else 0)
+        if not ready:
+            if final:
+                continue
+            return
+        if not ready[0][1] & select.POLLOUT:
+            raise OSError("progress output unavailable")
+        block = self.pending[:self.block]
+        try:
+            if self.socket is None:
+                written = os.write(self.fd, block)
+            else:
+                written = self.socket.send(block, socket.MSG_DONTWAIT)
+        except BlockingIOError:
+            if final:
+                continue
+            return
+        if written <= 0:
+            raise OSError("progress output closed")
+        del self.pending[:written]
+except STREAM_ERRORS:
+    self.disable()
+""", [
+    ("time.monotonic() < deadline", "True"), ("self.ready.poll(10 if final else 0)", "self.ready.poll()"),
+    ("socket.MSG_DONTWAIT", "0"), ("del self.pending[:written]", "self.pending.clear()"),
+    ("self.disable()", "raise"),
+])
+contract("dev_progress", "Sink.close", """
+try:
+    self.drain(final=True)
+finally:
+    self.disable()
+""", [("self.drain(final=True)", "pass")])
+
+# D02, D05, D07-D10. The decision is per command. Both filtered modes
+# construct a new recognizer for each child, independent of diagnostics.
+contract("dev_progress", "Progress.__init__", """
+self.started = started
+self.plan = plan
+self.stdout_tty = is_terminal(sys.stdout)
+self.terminal = self.stdout_tty and is_terminal(sys.stderr)
+self.mode = selection or ("raw" if self.terminal else "compact")
+self.sink = Sink()
+self.overwrite = False
+self.raw = None
+""", [
+    ("is_terminal(sys.stdout)", "is_terminal(sys.stderr)"),
+    ("self.stdout_tty and is_terminal(sys.stderr)", "self.stdout_tty or is_terminal(sys.stderr)"),
+    ('"raw" if self.terminal else "compact"', '"compact"'),
+    ('selection or ("raw" if self.terminal else "compact")', '"raw" if self.terminal else selection or "compact"'),
+])
+contract("dev_progress", "Progress.child", """
+if self.mode == "raw":
+    self.raw = RawMirror(self.sink)
+    return self.raw
+return ProgressMirror(self, package, ordinal)
+""", [
+    ('self.mode == "raw"', 'self.mode != "compact"'),
+    ('return ProgressMirror(self, package, ordinal)', 'return RawMirror(self.sink)'),
+    ('return self.raw', 'return ProgressMirror(self, package, ordinal)'),
+])
+contract("dev_progress", "Progress.line", r"""
+seconds = int(time.monotonic() - self.started)
+clock = f"{seconds // 3600:02}:{seconds // 60 % 60:02}:{seconds % 60:02}"
+prefix = f"[{ordinal[0]}/{ordinal[1]}] " if ordinal else ""
+line = f"{prefix}{text} | {clock}"
+if self.terminal and self.mode == "compact":
+    width = columns(sys.stderr)
+    if len(line) > width and short:
+        line = short + " " + clock if len(short) + len(clock) < width else short
+    self.sink.write("\r" + line[:width].ljust(width))
+    self.overwrite = True
+else:
+    self.sink.write(line + "\n")
+""", [
+    ("time.monotonic()", "time.time()"), ("seconds // 60 % 60", "seconds // 60"),
+    ('self.terminal and self.mode == "compact"', 'self.mode == "compact"'),
+    ('line[:width]', 'line'), (r'line + "\n"', r'line + "\r"'),
+])
+contract("dev_progress", "Progress.parent", """
+if self.mode != "full" and number is None and not text.startswith("Policy "):
+    return
+if text.startswith("Installing ") and self.mode == "raw":
+    return
+self.line(text, (number, total) if number else None, short=text.removeprefix("Installing "))
+""", [('self.mode != "full"', 'True'), ('self.mode == "raw"', 'False')])
+contract("dev_progress", "Progress.finish", """
+self.clear()
+self.sink.drain(final=True)
+if self.sink.pending:
+    self.sink.disable()
+""", [("self.clear()", "pass"), ("self.sink.drain(final=True)", "pass"), ("self.sink.disable()", "pass")])
+contract("dev_progress", "Progress.end_child", """
+if self.raw is not None:
+    self.raw.feed(b"", final=True)
+    self.raw = None
+self.clear()
+""", [('self.raw.feed(b"", final=True)', "pass")])
+contract("dev_progress", "Progress.clear", r"""
+if self.overwrite:
+    self.sink.write("\r" + " " * columns(sys.stderr) + "\r")
+    self.overwrite = False
+""", [("self.overwrite", "True")])
+contract("dev_progress", "Progress.warning", """
+self.clear()
+self.sink.write(message)
+""", [("self.clear()", "pass")])
+
+# D03-D06, D11. Keep the actual target and stage separate from the
+# enclosing installation ordinal, and never round incomplete work up to 100%.
+contract("dev_progress", "ProgressMirror.__init__", """
+self.display, self.package, self.ordinal = display, package, ordinal
+self.full = display.mode == "full"
+self.partial = b""
+self.targets = {}
+pending = [package]
+while pending:
+    name = pending.pop()
+    if name not in self.targets:
+        item = self.targets[name] = display.plan[name]
+        pending.extend(item["build"] + item["runtime"])
+self.index = 0
+self.total = None
+self.target = None
+self.reset()
+""", [('display.mode == "full"', 'False'), ('item["build"] + item["runtime"]', 'item["runtime"]')])
+contract("dev_progress", "ProgressMirror.reset", """
+if self.target:
+    self.display.clear()
+self.target = self.identity = self.stage = self.generator = None
+self.label = ""
+self.invocation = False
+self.count = self.shown = None
+self.refresh = 0
+""", [('self.count = self.shown = None', 'pass'), ('self.invocation = False', 'pass')])
+contract("dev_progress", "ProgressMirror.status", """
+now = time.monotonic()
+if not self.full and not transition:
+    if now < self.refresh or (not self.display.terminal and self.shown == self.count):
+        return
+target = self.target or self.package
+short = target
+text = "Installing " + target
+if self.label:
+    text += " | " + self.label
+    short += " " + self.label
+if self.count:
+    done, total = self.count
+    tenths = min(1000 if done == total else 999, (done * 1000 + total // 2) // total)
+    value = f"{done}/{total} ({tenths // 10}.{tenths % 10}%)"
+    text += " | Ninja " + value
+    short += " " + value
+if detail:
+    text += " | " + detail
+self.display.line(text, self.ordinal, short=short)
+self.shown = self.count
+self.refresh = now + (0.25 if self.display.terminal else 0 if transition else 30)
+""", [
+    ("not self.full", "True"), ("not transition", "True"), ("self.shown == self.count", "False"),
+    ("self.target or self.package", "self.package"), ("999", "1000"),
+    ("0.25", "0.01"), ("30", "1"),
+])
+contract("dev_progress", "ProgressMirror.end_invocation", """
+self.invocation = False
+self.count = None
+if self.shown and not self.full and self.display.terminal:
+    self.status(transition=True)
+""", [("self.count = None", "pass"), ("self.invocation = False", "pass")])
+contract("dev_progress", "ProgressMirror.activity", r"""
+cmake = line.startswith("-- Build files have been written to: ")
+meson = line.startswith("ninja: Entering directory ")
+if cmake or meson:
+    self.end_invocation()
+    if ((self.generator == "cmake" and line.startswith("-- Build files have been written to: /")
+         and line.endswith("/" + self.stage))
+            or (self.generator == "meson" and line.startswith("ninja: Entering directory `/")
+                and line.endswith("/build'"))):
+        self.invocation = True
+    self.generator = None
+    if self.full:
+        self.status("Configure" if cmake else "Compile")
+    return
+if line.startswith(("ninja:", "-- Install", "Installing ", "FAILED:", "-- Configuring ")):
+    self.end_invocation()
+if line.startswith("[") and self.invocation:
+    match = re.fullmatch(r"\[([1-9][0-9]{0,6})/([1-9][0-9]{0,6})\] (.+)", line)
+    if not match:
+        self.end_invocation()
+        return
+    done, total = int(match[1]), int(match[2])
+    if (done > total or (self.count and (done <= self.count[0] or total != self.count[1]))
+            or (not self.count and done != 1)):
+        self.end_invocation()
+        return
+    self.count = done, total
+    activity = match[3]
+    detail = "Compile" if activity.startswith(("Building ", "Compiling ")) else (
+        "Link" if activity.startswith("Linking ") else "")
+    self.status(detail if self.full else "")
+    if done == total or re.search(r"(?i)\b(?:ninja|cmake --build|performing (?:configure|build) step)\b",
+                                  activity):
+        self.end_invocation()
+elif self.full:
+    for prefix, label in (("-- Configuring ", "Configure"), ("checking ", "Configure"),
+                          ("Compiling ", "Compile"), ("Building C", "Compile"), ("Linking ", "Link")):
+        if line.startswith(prefix):
+            self.status(label)
+            break
+""", [
+    ('self.generator == "cmake"', 'True'), ('self.generator == "meson"', 'True'),
+    ('line.endswith("/" + self.stage)', 'True'), ('self.generator = None', 'pass'),
+    ('line.startswith("[") and self.invocation', 'line.startswith("[")'),
+    ('done > total', 'False'), ('done <= self.count[0]', 'False'), ('total != self.count[1]', 'False'),
+    ('done != 1', 'False'), ('detail if self.full else ""', 'activity'),
+    ('self.status(label)', 'self.status(line)'),
+])
+contract("dev_progress", "ProgressMirror.tick", """
+self.display.sink.drain()
+if not self.full and self.stage:
+    self.status()
+""", [("not self.full", "True")])
+
+# D12. Exercise the final ID route and the parent sanitization boundary.
+contract("dev_records", "Command.__init__", """
+...
+self.display_progress = Progress(started, getattr(args, "progress", None), plan)
+self.warning = self.display_progress.warning
+self.observations = {}
+""", [('getattr(args, "progress", None)', '"raw" if args.diagnostics else None')])
+contract("dev_records", "Command.progress", """
+self.display_progress.parent(safe(text), number, total)
+""", [("safe(text)", "text")])
+for before, after in [
+        ("self.display_progress.stdout_tty", "self.display_progress.terminal"),
+        ("self.pair.logs.name", '"20260101T000000Z-000000000000"'),
+        ('"RUN_ID="', '"RUN="'), ('"Post-clean check  PENDING"', '"PASS"'),
+        ('lines.append("Logs ~/kervlo-test-logs/<Run>")', 'lines.append("RUN_ID=" + identifier)'),
+        ('report = self.report or {}', 'lines.append("RUN_ID=" + identifier)'),
+        ('report = self.report or {}', 'print("RUN_ID=" + identifier, file=output)')]:
+    reject(function("dev_records", "display"), predicates["dev_records", "display"],
+           lambda tree: substitute(tree, before, after), "D12 " + before)
+    follow_up.append(("display", before))
+
+# The lookahead covers the longest incomplete human Run line (32
+# characters). The decoder, CR and ID fragments all survive split reads.
+contract("dev_progress", "RawMirror.__init__", """
+self.sink = sink
+self.decoder = codecs.getincrementaldecoder("utf-8")("replace")
+self.tail = ""
+self.cr = self.unfinished = False
+""", [('"replace"', '"strict"')])
+contract("dev_progress", "RawMirror.feed", r"""
+text = self.decoder.decode(data, final)
+if self.cr:
+    text = "\r" + text
+self.cr = not final and text.endswith("\r")
+if self.cr:
+    text = text[:-1]
+text = text.replace("\r\n", "\n").replace("\r", "\n")
+text = self.tail + "".join(c if c == "\n" or c.isprintable() else ascii(c)[1:-1] for c in text)
+text = text.replace("RUN_ID=", "RUN ID ")
+text = re.sub(r"Run (?=[0-9]{8}T[0-9]{6}Z-[a-f0-9]{12})", "ID: ", text)
+end = len(text) if final else max(text.rfind("\n") + 1, len(text) - 32)
+self.tail = text[end:]
+if end:
+    self.sink.write(text[:end])
+    self.unfinished = text[end - 1] != "\n"
+if final and self.unfinished:
+    self.sink.write("\n")
+    self.unfinished = False
+""", [
+    ('self.decoder.decode(data, final)', 'data.decode("utf-8", "replace")'),
+    ('c.isprintable()', 'True'), ('text.replace("RUN_ID=", "RUN ID ")', 'text'),
+    ('"ID: "', '"Run "'), ('len(text) - 32', 'len(text) - 4'), ('self.tail = text[end:]', 'self.tail = ""'),
+    ('self.sink.write(text[:end])', 'self.sink.write(text[:4096])'),
+    ('final and self.unfinished', 'False'),
+])
+
+# D14. Both build paths feed exactly the same execution options into the
+# fingerprint. Do not turn progress into another excluded option on read.
+contract("dev_engine", "run_engine", """
+require(Path(sys.executable).is_absolute(), "dev build requires the selected absolute Python path")
+options = {"jobs": args.jobs, "link_jobs": args.link_jobs, "diagnostics": args.diagnostics,
+           "requested_limits": dict(zip(("jobs", "link_jobs"), overrides)),
+           "llvm_extra_target": os.environ.get("KERVLO_LLVM_EXTRA_TARGET", "")}
+if request is None:
+    inputs = snapshot(root, recipes.index, plan)
+    recipes.index.recheck()
+else:
+    inputs = request.inputs
+planned_builds = [{"package": name, "version": item["version"]} for name, item in plan.items()]
+exclusions = [{"package": name, "reason": item["disabled"]} for name, item in excluded.items()]
+source_fingerprint = identity_hash(inputs)
+if request is None:
+    execution_fingerprint = execution_digest(source_fingerprint, args.names, planned_builds, exclusions, options)
+else:
+    selection = json.loads(json_line(request.selection()))
+    execution_fingerprint = execution_digest(source_fingerprint, args.names, planned_builds, exclusions, options,
+                                             selection)
+...
+""", [
+    ("args.diagnostics", "args.progress"),
+    ("identity_hash(inputs)", "identity_hash([inputs, args.progress])"),
+    ("execution_digest(source_fingerprint, args.names, planned_builds, exclusions, options)",
+     "execution_digest(source_fingerprint, args.names, planned_builds, exclusions, dict(options, progress=args.progress))"),
+    ("json_line(request.selection())", "json_line(dict(request.selection(), progress=args.progress))"),
+])
+contract("test_verdicts", "execution_digest", """
+require(type(version) is int and version in (1, 2), "unknown execution fingerprint")
+if version == 2:
+    require(type(options["diagnostics"]) is bool, "invalid diagnostics option")
+    options = {key: value for key, value in options.items() if key != "diagnostics"}
+inputs = {"source": source, "names": names, "plan": planned, "exclusions": exclusions, "options": options}
+if tests is not None:
+    inputs["selection"] = tests
+return identity_hash(inputs)
+""", [('key != "diagnostics"', 'key not in ("diagnostics", "progress")'),
+      ("identity_hash(inputs)", "identity_hash([inputs, sys.stderr.isatty()])")])
+
+# Check additional reads outside the matched suites as well. A correct
+# digest call is insufficient if the caller inserts the mode afterwards.
+def presentation_reads(tree):
+    return Counter(node.attr if isinstance(node, ast.Attribute) else node.value
+                   for node in ast.walk(tree)
+                   if (isinstance(node, ast.Attribute)
+                       and (node.attr == "display_progress" or node.attr == "progress"
+                            and isinstance(node.value, ast.Name) and node.value.id == "args"))
+                   or isinstance(node, ast.Constant) and node.value == "progress")
+
+
+for name, module in modules.items():
+    expected = {"dev_engine": {"display_progress": 3}, "dev_records": {"display_progress": 8, "progress": 1},
+                "kervlo": {"progress": 1}}.get(name, {})
+    check(presentation_reads(module) == expected, "D14 unexpected presentation access in " + name)
+reject(function("dev_engine", "run_engine"), lambda tree: not presentation_reads(tree),
+       lambda tree: substitute(tree, "command_state.initial = initial",
+                               'initial["mode"] = command_state.display_progress.mode'),
+       "D14 presentation in run metadata")
+print("Issue #32: output routing, filtering, stages, counters, summaries and identities,",
+      len(follow_up) - output_start, "additional mutations plus PR-R71 controls")
