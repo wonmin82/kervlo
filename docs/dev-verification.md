@@ -5,7 +5,7 @@ Implementation and static review are separate from runtime evidence. All runtime
 ## Approval gates
 
 - [ ] Review the new [#30](https://github.com/wonmin82/kervlo/pull/30) head independently. Verify both repositories and refs, full commit, tree, #26 and #28 ancestry, [#27 Option C and D01–D06](https://github.com/wonmin82/kervlo/issues/27#issuecomment-8224800847), and the complete base diff. Run the static matrix on that exact clean candidate. The product reads local Git only. The operator verifies the PR separately.
-- [ ] Obtain separate approval for disposable regressions 01–30 and PR-R01–PR-R54 below. Use small cases, identify any substitutes for costly operations and record the real boundaries tested. Compare both streams, codes, files, permissions, handles and surviving workers separately. Exercise reverse finish order, interrupted publication and recovery, primary and auxiliary users and all TTY combinations. Keep this work out of ordinary CI.
+- [ ] Obtain separate approval for disposable regressions 01–30 and PR-R01–PR-R57 below. Use small cases, identify any substitutes for costly operations and record the real boundaries tested. Compare both streams, codes, files, permissions, handles and surviving workers separately. Exercise reverse finish order, interrupted publication and recovery, primary and auxiliary users and all TTY combinations. Keep this work out of ordinary CI.
 - [ ] Obtain approval for one physical glibc Linux x86_64 or ARM64 machine, a dedicated non-root account, Python 3.11+ in the 3.x series and a valid existing `n07-linux-local` policy. Use the reviewed checkout. Confirm that any private capture files for stdout and stderr are separate and outside the checkout, both managed roots and temporary storage. Redirection inside the checkout changes the candidate before it can be checked.
 - [ ] Run **`./bin/kervlo dev verify --with-smoke` once**. Save the actual status immediately. The [status-preserving example](usage.md#quick-start-on-a-dedicated-linux-host) is an alternative. Do not run standalone smoke first, repeat the installation with another command or reuse any earlier smoke result. AC05, integrated AC19 and AC20 share this invocation.
 - [ ] Verify one checker with exit 0, three groups, eight checks and parent `LINUX SMOKE PASS`. Compare the commit, tree, archive SHA-256, verified copy and cleanup, host, Python and requested, effective and observed LLVM values. Require a verified first log segment and successful handoff before engine entry. A smoke or handoff failure starts zero installs.
@@ -340,7 +340,7 @@ Compare v1 `dev runs show` and `dev runs logs` on separately approved disposable
 </details>
 
 <details>
-<summary>PR #30 findings PR-R36–PR-R54</summary>
+<summary>PR #30 findings PR-R36–PR-R57</summary>
 
 Use separate approval for the comparisons below. N04 checks changed syntax trees against the live owners. N01 and N03 also protect execution identity and parser registration. A static result never establishes an actual signal, elapsed time, authorization renewal, screen height or deletion outcome.
 
@@ -365,6 +365,9 @@ Use separate approval for the comparisons below. N04 checks changed syntax trees
 | PR-R52 | Command.display | Keep default integrated success within 16 lines at 80 columns. Retain failure-only activity details. | NOT RUN |
 | PR-R53 | Process.run and process_valid | Compare ordinary return with a late descriptor, idle or supervision failure. Preserve the observed exit and refuse success. | NOT RUN |
 | PR-R54 | validate_result and saved_digest | Change only the summary fingerprint version or a saved execution input. Require indeterminate history and removal refusal, including single-original validation where applicable. | NOT RUN |
+| PR-R55 | validate_calls and checker | Contrast a legitimate stop followed by unstarted calls with a skipped tail lacking a stop. Require an explicit timeout before a skipped tail at the deadline. | NOT RUN |
+| PR-R56 | diagnostic_guide and failure_lines | Fail publication without a text summary. Offer only an independently verified closed log, never a changed or partial file. | NOT RUN |
+| PR-R57 | usage_matches and matches | Compare wrapped parser usage with a short invented prefix and a correct diagnostic. Enforce command-specific grammar and size bounds. | NOT RUN |
 
 </details>
 

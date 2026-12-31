@@ -1457,7 +1457,8 @@ if index == 1:
 if index == 3:
     require(facts["diagnostic"] is exact(proc["stderr"], expected), "missing-recipe stream mismatch")
 elif facts["diagnostic"]:
-    require(proc["stderr"]["length"] >= len(expected) + len(b"usage: kervlo dev\n"),
+    minimum = len(BUILD_USAGE) if index >= 7 else len(b"usage: kervlo [-h] {recipe,plan,a,dev} ...")
+    require(proc["stderr"]["length"] >= len(expected) + minimum + 1,
             "missing usage or diagnostic")
 ...
 """, 'exact(proc["stdout"], expected)', "True")
@@ -1683,7 +1684,37 @@ require(type(item["schema"]) is int and item["schema"] == 1 and item["run_id"] =
         and all(re.fullmatch("[a-f0-9]{64}", item[key]) for key in
                 ("execution_fingerprint", "source_fingerprint")), "ambiguous legacy original")
 """, '"verification_mode"', '"mode"')
-print("PR #30: PR-R36 through PR-R54 and independent smoke segment field controls")
+review(55, "dev_smoke", "validate_calls", """
+...
+stopped = False
+for index, item in enumerate(calls, 1):
+    ...
+    require((expected["result"] == "NOT_RUN") is stopped, "unexplained probe sequence")
+    if proc["reason"] or not proc["recovered"] or proc["status"] == "NOT_RUN":
+        stopped = True
+    ...
+...
+""", '(expected["result"] == "NOT_RUN") is stopped', "True")
+review(56, "dev_records", "diagnostic_guide", """
+if self.stop.published:
+    return self.guide
+guide = {}
+if self.integrated and self.first:
+    with contextlib.suppress(OSError, ValueError):
+        self.pair.validate(logs_only=True)
+        check_log(self.fd, self.prefix or self.first, exact=True)
+        guide["verify.log"] = "verified"
+        if "summary.txt" not in os.listdir(self.fd):
+            guide["summary.txt"] = "not created"
+return guide
+""", "check_log(self.fd, self.prefix or self.first, exact=True)", "pass")
+review(57, "dev_smoke", "usage_matches", r"""
+text = b" ".join(line.strip() for line in lines)
+if index >= 7:
+    return text == BUILD_USAGE
+return re.fullmatch(rb"usage: kervlo \[-h\] \{recipe,plan,(?:[a-z-]+,)+dev\} \.\.\.", text) is not None
+""", "text == BUILD_USAGE", "True")
+print("PR #30: PR-R36 through PR-R57 and independent smoke segment field controls")
 
 # These are different from the PR-R controls and from external source copies.
 freeze_controls = []
@@ -1819,7 +1850,7 @@ matched = bool(usage and lines[-1] == expected and err.endswith(b"\n")
                and usage[0].startswith(b"usage: kervlo ")
                and all(line.startswith(b" ") for line in usage[1:])
                and all(re.fullmatch(rb"[ -~]+", line) for line in usage)
-               and (b"--all" if index >= 7 else b"dev") in err[:-len(expected)-1])
+               and usage_matches(index, usage))
 return dict(diagnostic=matched)
 """, "lines[-1] == expected", "True")
 freeze_case(31, "dev_smoke", "validate_calls", """

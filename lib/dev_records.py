@@ -888,6 +888,20 @@ class Command:
                 require(visible(self.pair.logs, self.fd), "log path replaced")
                 self.append_warning(message)
 
+    def diagnostic_guide(self):
+        if self.stop.published:
+            return self.guide
+        # A closed prefix can guide inspection even if final publication failed.
+        guide = {}
+        if self.integrated and self.first:
+            with contextlib.suppress(OSError, ValueError):
+                self.pair.validate(logs_only=True)
+                check_log(self.fd, self.prefix or self.first, exact=True)
+                guide["verify.log"] = "verified"
+                if "summary.txt" not in os.listdir(self.fd):
+                    guide["summary.txt"] = "not created"
+        return guide
+
     def display(self):
         output = sys.stdout
         try:
@@ -905,7 +919,7 @@ class Command:
             if self.code:
                 run = {key: value for key, value in (self.initial or {}).items() if key != "host_diagnostics"}
                 for line in failure_lines(self.fd, run, report, self.phase, self.reason,
-                                          trusted=self.stop.published, guide=self.guide if self.stop.published else {}):
+                                          trusted=self.stop.published, guide=self.diagnostic_guide()):
                     self.warning(line + "\n")
             if self.integrated and self.smoke:
                 if self.code:

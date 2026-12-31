@@ -75,6 +75,18 @@ PLAN_ERRORS = ("JSON_INVALID", "FIELD_MISSING", "FIELD_TYPE", "PACKAGE_ORDER", "
                "TARGET_TYPE", "TARGET_INVALID", "OPTIONS_TYPE", "OPTIONS_MISSING")
 
 
+BUILD_USAGE = (b"usage: kervlo dev build [NAME ... | --all] (default: all enabled public and private) "
+               b"kervlo dev build [NAME ... | --all] [--functional | --acceptance] [options]")
+
+
+def usage_matches(index, lines):
+    # Width varies between argparse releases. Compare the grammar after wrapping.
+    text = b" ".join(line.strip() for line in lines)
+    if index >= 7:
+        return text == BUILD_USAGE
+    return re.fullmatch(rb"usage: kervlo \[-h\] \{recipe,plan,(?:[a-z-]+,)+dev\} \.\.\.", text) is not None
+
+
 def observe(index, process, arch, argv):
     out, err = process.out.data, process.err.data
     if index == 1:
@@ -129,7 +141,7 @@ def observe(index, process, arch, argv):
                    and usage[0].startswith(b"usage: kervlo ")
                    and all(line.startswith(b" ") for line in usage[1:])
                    and all(re.fullmatch(rb"[ -~]+", line) for line in usage)
-                   and (b"--all" if index >= 7 else b"dev") in err[:-len(expected)-1])
+                   and usage_matches(index, usage))
     return dict(diagnostic=matched)
 
 
@@ -206,7 +218,8 @@ def matches(index, facts, extra, proc, arch, version):
     if index == 3:
         require(facts["diagnostic"] is exact(proc["stderr"], expected), "missing-recipe stream mismatch")
     elif facts["diagnostic"]:
-        require(proc["stderr"]["length"] >= len(expected) + len(b"usage: kervlo dev\n"),
+        minimum = len(BUILD_USAGE) if index >= 7 else len(b"usage: kervlo [-h] {recipe,plan,a,dev} ...")
+        require(proc["stderr"]["length"] >= len(expected) + minimum + 1,
                 "missing usage or diagnostic")
     return facts["diagnostic"] and proc["stdout"]["length"] == 0
 
@@ -286,8 +299,7 @@ def validate_calls(calls, extra, arch, version):
     for index, item in enumerate(calls, 1):
         proc = item["process"]
         expected = row(index, proc, item["facts"], extra, arch, version)
-        if stopped:
-            require(expected["result"] == "NOT_RUN", "probe after stop")
+        require((expected["result"] == "NOT_RUN") is stopped, "unexplained probe sequence")
         if proc["reason"] or not proc["recovered"] or proc["status"] == "NOT_RUN":
             stopped = True
         require(identity_hash(item) == identity_hash(expected), "inconsistent smoke result")
@@ -317,7 +329,8 @@ def checker():
         except Exception:
             pass  # Only fixed observations and process facts leave this process.
         calls[index - 1] = row(index, process.result(), facts, extra, arch, sys.version.split()[0])
-        if not process.recovered or process.reason or time.monotonic() >= deadline:
+        # Process.run records a pre-spawn TIMEOUT if the shared budget expired.
+        if not process.recovered or process.reason:
             break
     groups = validate_calls(calls, extra, arch, sys.version.split()[0])
     code = 0 if all(groups) else 1
@@ -337,8 +350,7 @@ def accept_frame(proc, request, candidate):
     value = decode(data[HEADER.size:])
     calls = value["calls"]
     groups = validate_calls(calls, candidate.effective, candidate.host["arch"], sys.version.split()[0])
-    require(calls[0]["result"] != "NOT_RUN" and
-            all(item["result"] != "UNOBSERVED" for item in calls), "empty checker response")
+    require(all(item["result"] != "UNOBSERVED" for item in calls), "empty checker response")
     require(sum(item["process"]["elapsed_ms"] for item in calls) <= proc.elapsed, "invalid probe times")
     code = 0 if all(groups) else 1
     expected = dict(request=request, head=candidate.head, tree=candidate.tree, arch=candidate.host["arch"],
@@ -439,7 +451,7 @@ def call_groups(smoke):
         require(identity_hash(calls) == identity_hash(expected), "probes without frame")
         return [False] * 3
     groups = validate_calls(calls, smoke["effective"], smoke["host"]["arch"], smoke["python_version"])
-    require(calls[0]["result"] != "NOT_RUN" and all(item["result"] != "UNOBSERVED" for item in calls),
+    require(all(item["result"] != "UNOBSERVED" for item in calls),
             "unobserved checker response")
     return groups
 
