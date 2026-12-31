@@ -512,9 +512,13 @@ summary.txt present (legacy, identity unverified)
 
 A reader rejection also adds no failed installation or test by itself. Look for `See verify.log` when its original prefix verifies. If one report says acceptance and the other functional, expect `Affected unknown (incomplete or inconsistent saved evidence)`. Available failure examples remain visible. The history command does not rerun the reader.
 
+The count also depends on every planned row having a supported outcome. If a historical LLDB attach row loses its status, the total is unknown even if all other non-excluded cases passed. A separate observed failure can still appear among up to three examples. An explicit null status on an unresolved case gives `Affected unknown (unresolved results)`. Neither form counts as a pass or an additional failure. With a complete record and only LLDB attach failing, expect `Affected 1` and, for a verified split run, `See tests/llvm/lldb-attach.log`. A legacy file can show only `present (legacy, identity unverified)`.
+
 Completion uses exclusive rename on Linux or macOS. Missing platform support prevents commitment. Installation logs, event files and case logs are indexed from creation even on failure or interruption. A missing binding or changed mandatory log makes the command indeterminate. Raw status remains visible separately. Optional diagnostic loss does not invalidate a completed command. Installation-only and functional runs have no local acceptance reread. Historical fixture identities may lack enough detail to establish compatibility. Changes to probes, levels, grants, targets or tool requirements can prevent current rereading without changing the stored verdict.
 
 Channel setup precedes creation of each installation log. The auxiliary event file can already exist when channel setup fails. An opened package log can also outlive a failed spawn. Registration starts immediately after exclusive creation. Failure to confirm that handle prevents commitment and automatic cleanup. An existing file at the same path cannot complete registration later. Check the creation index and per-installation records separately. Later loss of either registered writer makes modern history indeterminate even on a failed or interrupted run.
+
+For both primary and auxiliary installations, Kervlo compares the opened log against the bytes written by the runner. A short, intact log from a failed or interrupted child is valid evidence. Different bytes, even on the same inode, leave the writer unconfirmed. Expect no completion record, no trusted log hint and no automatic cleanup. The command returns 1, or 130 for a handled interruption. Preserve both roots. History shows `INDETERMINATE` and neither clean nor purge can authorize removal from those incomplete records.
 
 Purge checks both roots before deleting the environment. Build evidence cannot include verification files. Test and auxiliary paths must correspond to the recorded selection and reached stages. A pre-engine failure without originals requires a verified completion explaining their absence, no started engine, matching role markers and an empty environment. Preserve ambiguous remains for inspection. Recovery rechecks surviving objects and reacquires existing exclusive store locks without creating replacements. Use `dev runs show ID` for the last verified phase and remaining paths. Stop other users, preview the same operation and give fresh approval. A missing or changed lock with surviving payload blocks retry. Never use purge to recover a failed clean. An optional cleanup warning may extend the original verified log prefix only while it is still intact.
 
@@ -525,6 +529,16 @@ For a pre-engine failure, the first check requires the empty internal `logs/` an
 ### File status and interrupted removal
 
 A `See` hint requires a verified file. For example, `logs/llvm.log not created` can follow channel setup failure even if an unrelated file appears later. A registered file can be `missing` or `changed or unsafe`. Incomplete bindings give `identity unverified`. A verified `summary.txt` remains useful after damage to a sibling file. Its entire length and digest must match. For `verify.log`, the original identity and committed prefix must match. A safe cleanup warning can follow that prefix.
+
+For example, after a committed reader rejection, losing just `run.json` leaves the command `INDETERMINATE`. A readable root still allows history lookup with exit 0. With the command and verification records bound and both outputs intact, the detail can include these lines.
+
+```text
+Evidence issue complete.json / run.json missing
+See verify.log
+See summary.txt
+```
+
+A truncated reader log instead gives `verify.log changed or unsafe` while an intact summary remains available. If only the summary changes, the reader log can still verify. A mismatch between `verify.json` and `complete.json` prevents both hints. Individual file checks cannot restore an overall verdict or authorize cleanup.
 
 If optional cleanup stops just after removing the isolated home, the committed command still returns 0. Look on stderr for the last verified phase and remaining environment. An intact log can receive the same warning. Preserve both locations when identity is uncertain.
 

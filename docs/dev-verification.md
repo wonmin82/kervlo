@@ -186,10 +186,23 @@ N04 checks the source paths and negative AST controls below. D, E and F are sepa
 | Finding | AC / scenarios | Static evidence | Disposable checks | Runtime |
 | --- | --- | --- | --- | --- |
 | PR-R21 | 08, 11 / 02, 08, 17 | exclusive_file → Command.track → log_index and check_scope | Contrast channel failure and exclusive-open refusal with first stat, wrapping and close failures after creation. Retain unknown ownership, reject commitment and removal. Check event-only auxiliary output. | NOT RUN |
-| PR-R22 | 06, 07, 12 / 04, 12–14 | history_level → saved_exclusions → failure_lines, including F | Compare v1 FAIL/1 with Affected 0 and reader PASS/0, a single LLDB failure, focused Git and a level mismatch with unknown total. | NOT RUN |
+| PR-R22 | 06, 07, 12 / 04, 12–14 | history_level → saved_exclusions and history_resolved → failure_lines, including F | Compare v1 FAIL/1 with Affected 0 and reader PASS/0, a single LLDB failure, focused Git and a level mismatch with unknown total. | NOT RUN |
 | PR-R23 | 12 / 05, 14 | verify_identity → check_label_paths and verify_evidence | Inject labels at array children and wrong roots in both reports. Contrast ordinary strings, old v2 omission, correct v2 lists and malformed membership or order. | NOT RUN |
 | PR-R24 | 10–12 / 07, 11, 18, 19 | remove_tree and Pair.validate → remainder, cleanup and append_warning, including E | Interrupt after home removal and before root removal. Fail receipt writing. Check the committed zero, stderr, safe append and refusal on replaced or truncated logs. | NOT RUN |
 | PR-R25 | 10–12 / 11, 16, 20 | removal_plan → clean_binding → logs_only_purge, recheck and remainder | Clean a disposable run, interrupt purge after receipt removal, inspect, preview and reapprove. Reject earlier proof loss, changed phase, survivors or environment reappearance. | NOT RUN |
-| PR-R26 | 07, 08, 12 / 02, 04, 08, 12, 18 | present → log_index, check_outputs and log_status, including D | Compare primary, auxiliary, LLDB and reader failures. Reject later namesakes, changed writers, summaries and log prefixes. Preserve valid suffixes and qualify legacy presence. | NOT RUN |
+| PR-R26 | 07, 08, 12 / 02, 04, 08, 12, 18 | present → log_index, validate_result → check_outputs and log_status, including D | Compare primary, auxiliary, LLDB and reader failures. Reject later namesakes, changed writers, summaries and log prefixes. Preserve valid suffixes and qualify legacy presence. | NOT RUN |
+
+</details>
+
+<details>
+<summary>PR #30 re-review findings PR-R27–PR-R29</summary>
+
+N04 checks call sites and branch structure. The following disposable observations remain pending. Record file identities, retained paths, completion state, stdout, stderr, command exit and history exit separately. Use the numbered scenarios above without repeating full builds.
+
+| Finding | AC / scenarios | Static evidence | Disposable checks | Runtime |
+| --- | --- | --- | --- | --- |
+| PR-R27 | 07, 08, 11 / 02, 08, 17 | attempt → Evidence.seal → log_index → Command.commit and check_scope. Probe G wraps the seal in a handler that ignores rejection. | Compare short valid primary and auxiliary logs with same-inode content changes, replacement and loss. Check blocked publication, 1 or interrupt 130, no trusted hint or removal, and retained roots. Contrast pre-creation refusal and event-only auxiliary records. | NOT RUN |
+| PR-R28 | 07, 12 / 04, 12–14 | saved_exclusions and history_resolved → observed_row, failures and failure_lines. Probe H drops actual failures. | Compare missing, malformed and explicit unresolved statuses with zero or more other failures. Expect unknown totals with available examples. Check complete v1 local zero, v2 LLDB one, mirror, Git and level mismatch. Keep legacy file limitations. | NOT RUN |
+| PR-R29 | 07, 12 / 05, 08, 12, 18 | validate_result → check_outputs before original reads → log_status. Probe I skips history checks. | After reader rejection remove run.json alone and with a truncated verify.log. Change only summary.txt, break the verification binding and compare an intact warning suffix. Expect lookup 0 for readable roots, independent file hints and no renewed cleanup authority. | NOT RUN |
 
 </details>
