@@ -500,6 +500,17 @@ See summary.txt
 
 An auxiliary failure points to `auxiliary-NAME/logs/NAME.log`. Signals, interruptions, a child that never started and a child without a confirmed return have separate descriptions. An unavailable phase is omitted. Missing, replaced or unsafe logs can prevent a positive location hint.
 
+A finished command can retain an installation row marked `RUNNING`. If the plan identifies the package, the child started and the runner recorded an error with no confirmed return, the initial diagnostics and history can show the following example.
+
+```text
+Affected unknown (unresolved results)
+install llvm no confirmed child return | output monitoring failed
+See logs/llvm.log
+See summary.txt
+```
+
+For an auxiliary Ninja installation the corresponding hint is `See auxiliary-ninja/logs/ninja.log`. The error precedes ordinary unattempted packages. The raw child return observed after a stop request does not establish the installation outcome. A live lock prevents this post-run diagnosis. If a retained log is damaged, history can still identify the runner error from bound originals while reporting the log as unverified or unsafe and the command as `INDETERMINATE`.
+
 For historical and current local acceptance, the affected count discounts only uniquely established initial exclusions from a full selection. Nine such exclusions and a single failed LLDB attach give `Affected 1`. A missing or contradictory basis gives `Affected unknown` with available failure details. History uses saved evidence without invoking the reader or current policy. In acceptance v2, only `summary.json` under `tests` can contain `confirmed_labels`. A present list must exactly match the sorted confirmed cases. Earlier v2 reports may lack the list. Even an empty or null field is invalid anywhere in v1. The restriction covers nested objects in arrays, including case and installation records. A string mentioning the key remains ordinary text.
 
 For example, a compatible historical v1 local run with 56 passes and nine verified initial denials retains command FAIL/1 and can pass independent review with exit 0. Its history can show the following lines.
@@ -513,6 +524,10 @@ summary.txt present (legacy, identity unverified)
 A reader rejection also adds no failed installation or test by itself. Look for `See verify.log` when its original prefix verifies. If one report says acceptance and the other functional, expect `Affected unknown (incomplete or inconsistent saved evidence)`. Available failure examples remain visible. The history command does not rerun the reader.
 
 The count also depends on every planned row having a supported outcome. If a historical LLDB attach row loses its status, the total is unknown even if all other non-excluded cases passed. A separate observed failure can still appear among up to three examples. An explicit null status on an unresolved case gives `Affected unknown (unresolved results)`. Neither form counts as a pass or an additional failure. With a complete record and only LLDB attach failing, expect `Affected 1` and, for a verified split run, `See tests/llvm/lldb-attach.log`. A legacy file can show only `present (legacy, identity unverified)`.
+
+A v1 acceptance journal may contain terminal events with boolean attempt flags alongside an unresolved placeholder without that flag. The placeholder must match its planned position, run and exact producer fields. History checks attempt consistency across the terminal events alone. With nine proven initial exclusions and one unresolved result, expect `Affected unknown (unresolved results)`. With no other failures, the summary is the fallback. A separate failed case remains visible. This history rule does not relax independent review.
+
+For example, suppose a v2 summary records 55 passes and one additional acceptance failure. Changing just the LLDB attach row to PASS contradicts those totals. Expect `Affected unknown (incomplete or inconsistent saved evidence)`, even if all remaining rows passed or were valid initial denials. History compares the raw counts for each planned level, including denials as NOT_RUN, before selecting examples. It cannot infer a particular failed case or log from an aggregate alone.
 
 Completion uses exclusive rename on Linux or macOS. Missing platform support prevents commitment. Installation logs, event files and case logs are indexed from creation even on failure or interruption. A missing binding or changed mandatory log makes the command indeterminate. Raw status remains visible separately. Optional diagnostic loss does not invalidate a completed command. Installation-only and functional runs have no local acceptance reread. Historical fixture identities may lack enough detail to establish compatibility. Changes to probes, levels, grants, targets or tool requirements can prevent current rereading without changing the stored verdict.
 

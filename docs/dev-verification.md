@@ -33,7 +33,7 @@ The tables refer to [issue #29](https://github.com/wonmin82/kervlo/issues/29). S
 | AD10 | stage, finish and commit | N04 | NOT RUN |
 | AD11 | Command.display | N04 and layout review | NOT RUN |
 | AD12 | progress and Interruption.console | N01/N04 | NOT RUN |
-| AD13 | display, failure_lines, installation_detail and describe_report | N04 | NOT RUN |
+| AD13 | display, failure_lines, stopped_children, installation_detail and describe_report | N04 | NOT RUN |
 | AD14 | commit, validate_stages and validate_result | N04 | NOT RUN |
 | AD15 | new_run and exclusive_file | N04 | NOT RUN |
 | AD16 | Combined candidate checklist | review | NOT RUN |
@@ -46,7 +46,7 @@ The tables refer to [issue #29](https://github.com/wonmin82/kervlo/issues/29). S
 | AD23 | history and apply | review | NOT RUN |
 | AD24 | local_report and check_installation | N04 | NOT RUN |
 | AD25 | history, show, log_status and compatibility | N04 | NOT RUN |
-| AD26 | Pair.inspect, history_level, saved_exclusions and report_local | N04 | NOT RUN |
+| AD26 | Pair.inspect, history_level, check_legacy_attempts, saved_exclusions and report_local | N04 | NOT RUN |
 | AD27 | arguments and main | N04 | NOT RUN |
 | AD28 | arguments and dependency_order | N03/N04 | NOT RUN |
 | AD29 | arguments and standard_plan | N04 | NOT RUN |
@@ -202,7 +202,20 @@ N04 checks call sites and branch structure. The following disposable observation
 | Finding | AC / scenarios | Static evidence | Disposable checks | Runtime |
 | --- | --- | --- | --- | --- |
 | PR-R27 | 07, 08, 11 / 02, 08, 17 | attempt → Evidence.seal → log_index → Command.commit and check_scope. Probe G wraps the seal in a handler that ignores rejection. | Compare short valid primary and auxiliary logs with same-inode content changes, replacement and loss. Check blocked publication, 1 or interrupt 130, no trusted hint or removal, and retained roots. Contrast pre-creation refusal and event-only auxiliary records. | NOT RUN |
-| PR-R28 | 07, 12 / 04, 12–14 | saved_exclusions and history_resolved → observed_row, failures and failure_lines. Probe H drops actual failures. | Compare missing, malformed and explicit unresolved statuses with zero or more other failures. Expect unknown totals with available examples. Check complete v1 local zero, v2 LLDB one, mirror, Git and level mismatch. Keep legacy file limitations. | NOT RUN |
+| PR-R28 | 07, 12 / 04, 12–14 | saved_exclusions, stopped_children and history_resolved → observed_row, failures and failure_lines. Probe H drops actual failures. | Compare missing, malformed and explicit unresolved statuses with zero or more other failures. Expect unknown totals with available examples. Check complete v1 local zero, v2 LLDB one, mirror, Git and level mismatch. Keep legacy file limitations. | NOT RUN |
 | PR-R29 | 07, 12 / 05, 08, 12, 18 | validate_result → check_outputs before original reads → log_status. Probe I skips history checks. | After reader rejection remove run.json alone and with a truncated verify.log. Change only summary.txt, break the verification binding and compare an intact warning suffix. Expect lookup 0 for readable roots, independent file hints and no renewed cleanup authority. | NOT RUN |
+
+</details>
+
+<details>
+<summary>PR #30 re-review findings PR-R30–PR-R32</summary>
+
+N04 follows the producer and checks both the original and mutated branches. In an approved disposable environment, compare initial stderr and stdout, raw records, file identity, command exit and read-only show and logs exits separately. Expect lookup exit 0 for a readable run even when its command failed. Keep the seven approval gates above pending until observed.
+
+| Finding | AC / scenarios | Static evidence | Disposable checks | Runtime |
+| --- | --- | --- | --- | --- |
+| PR-R30 | 07, 08 / 02, 06, 08, 12, 15 | install_child → stopped_children → observed_row, failures and log_status. J suppresses the diagnostic. | Compare primary and auxiliary runner stops alone, before plain NOT_RUN rows and after log damage. Expect an unknown total, no confirmed child return and only verified hints. Contrast live locks, no spawn, normal returns and user interruption. | NOT RUN |
+| PR-R31 | 12 / 12–14 | Journal.summary → history_case_status and check_legacy_attempts → saved_exclusions. K includes placeholders in terminal checks. | Compare v1 zero affected, mixed unresolved with and without a real failure, absent flags on all terminals, partial or mistyped flags and false placeholders. Retain proven exclusions and strict reader behavior. | NOT RUN |
+| PR-R32 | 07, 12 / 04, 12–14 | history_resolved → integer and check_counts → failure_lines. L skips raw level comparison. | Compare one failed LLDB attach with a status-only change, incorrect passed total, redistributed level counts, missing or non-integer fields and another real failure. Check full, mirror, focused and functional plans. Never infer an example from totals. | NOT RUN |
 
 </details>
