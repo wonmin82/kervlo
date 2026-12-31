@@ -7,7 +7,7 @@ import secrets
 import time
 from pathlib import Path
 
-from build_diagnostics import child_directory, exclusive_file, file_info, redact, regular_file, save_file
+from build_diagnostics import child_directory, exclusive_file, file_info, redact, regular_file
 from engine import freeze
 from host_tools import equipment_file
 from store import NAME, UID, identity_hash, require, same_directory, unique_pairs
@@ -344,10 +344,12 @@ class Journal:
         guard(len(data) <= LIMITS["log"], "case log exceeded limit")
         self.validate_directories()
         fd = self.directories[package]
-        save_file(fd, key + ".log", data)
-        info = os.stat(key + ".log", dir_fd=fd, follow_symlinks=False)
+        with exclusive_file(fd, key + ".log", tracker=self.tracker, relative=f"tests/{package}/{key}.log") as stream:
+            guard(stream.write(data) == len(data), "short case log")
+            stream.flush()
+            file_info(fd, key + ".log", stream)
+            info = os.fstat(stream.fileno())
         self.logs[package, key] = info, data
-        self.created[f"tests/{package}/{key}.log"] = [info.st_dev, info.st_ino]
 
     def check_log(self, package, key):
         self.validate_directories()
@@ -674,9 +676,8 @@ def run_tests(run, run_fd, plan, policy, installed, primary, verify, install_aux
             journal.work_fd = os.dup(work)
             handles.callback(os.close, journal.work_fd)
         try:
-            with exclusive_file(fd, "events.jsonl") as events:
-                journal.created = stop.command.created
-                stop.command.track("tests/events.jsonl", events)
+            with exclusive_file(fd, "events.jsonl", tracker=stop.command, relative="tests/events.jsonl") as events:
+                journal.tracker = stop.command
                 journal.events = events
                 journal.stamp = os.fstat(events.fileno())
                 for name in plan.targets:

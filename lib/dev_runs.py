@@ -490,15 +490,9 @@ def check_scope(pair, fd, entries, logs, *, retry=False, recovery=None):
     homes = ["home", *sorted("auxiliary-" + n + "/home" for n in auxiliary)] if not logs else []
     if logs or pair.legacy:
         if not pair.legacy and complete is None:
-            # A failed completion can leave a closed verify.log. Require
-            # the original verification record to authenticate its prefix.
-            if "verify.json" in entries or "verify.log" in entries:
-                require(pair.marker["kind"] == "verify" and "verify.json" in entries
-                        and "verify.log" in entries, "unbound verification files")
-                candidate = record(fd, "verify.json")
-                require(candidate["kind"] == "verify" and candidate["generation"] == pair.marker["generation"]
-                        and candidate["run_id"] == root.name, "wrong verification files")
-                check_log(fd, candidate["log"])
+            # Only the identity tail can outlive a verified completion during purge.
+            require(deleting_logs and "complete.json" in recovery["scopes"][LOGS]["entries"]
+                    and entries.keys() <= {ROLE, "run.json", "summary.json"}, "unbound evidence writers")
         files.update(("run.json", "summary.json", "summary.txt", "results.jsonl"))
         files.update(installation_logs(run, summary, complete["created"] if complete else {}))
         if tests:

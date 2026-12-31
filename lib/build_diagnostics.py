@@ -73,11 +73,35 @@ def file_info(fd, name, stream):
 
 
 @contextlib.contextmanager
-def exclusive_file(fd, name):
+def exclusive_file(fd, name, *, tracker=None, relative=None):
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_APPEND
-    with os.fdopen(os.open(name, flags, 0o600, dir_fd=fd), "wb") as stream:
-        file_info(fd, name, stream)
-        yield stream
+    raw = os.open(name, flags, 0o600, dir_fd=fd)
+    try:
+        if tracker is not None:
+            duplicate = relative in tracker.created
+            tracker.created[relative] = None
+            require(not duplicate, "duplicate evidence writer")
+        # Keep a single owner even if wrapping or inspecting the writer fails.
+        stream = os.fdopen(raw, "wb", closefd=False)
+        try:
+            file_info(fd, name, stream)
+            if tracker is not None:
+                tracker.track(relative, stream)
+            yield stream
+        finally:
+            try:
+                stream.close()
+            except (Exception, KeyboardInterrupt):
+                if tracker is not None:
+                    tracker.created[relative] = None
+                raise
+    finally:
+        try:
+            os.close(raw)
+        except (Exception, KeyboardInterrupt):
+            if tracker is not None:
+                tracker.created[relative] = None
+            raise
 
 
 @contextlib.contextmanager

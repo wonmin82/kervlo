@@ -430,9 +430,9 @@ def attempt(command, env, cwd, run, run_fd, logs_fd, validate, storage, events, 
         validate()
         storage.validate()
         compare()
-        with delivery(nodes, fingerprint) as (parent, child), exclusive_file(logs_fd, name) as stream:
-            relative = log_path if receipt_phase == "primary_receipt" else "auxiliary-" + result["package"] + "/" + log_path
-            stop.command.track(relative, stream)
+        relative = log_path if receipt_phase == "primary_receipt" else "auxiliary-" + result["package"] + "/" + log_path
+        with delivery(nodes, fingerprint) as (parent, child), exclusive_file(
+                logs_fd, name, tracker=stop.command, relative=relative) as stream:
             result.update(command=command, log=log_path)
             log = InstallLog(stream)
             stop.progress("Installing " + result["package"], *stop.ordinal)
@@ -809,8 +809,7 @@ def run_engine(root, home, host, args, overrides, recipes, plan, excluded, host_
                     pair.diagnostics_fd = diagnostics_fd
                     if host_diagnostics["warnings"]:
                         command_state.warn("Host diagnostics incomplete")
-                    with exclusive_file(run_fd, "results.jsonl") as events:
-                        command_state.track("results.jsonl", events)
+                    with exclusive_file(run_fd, "results.jsonl", tracker=command_state, relative="results.jsonl") as events:
                         evidence.append("results.jsonl", events, b"")
                         for result in results[:len(plan)]:
                             stop.check()
@@ -932,8 +931,8 @@ def extended(root, home, host, run, run_fd, validate, storage, compare, request,
         command = [sys.executable, "-E", "-s", "-S", "-B", str(root / "lib/kervlo.py"), "install", name, *flags]
         env = test_environment(home, local.home)
         stop.ordinal = (len(prepared), len(request.tests.tools))
-        with exclusive_file(fd, "results.jsonl") as events:
-            stop.command.track("auxiliary-" + name + "/results.jsonl", events)
+        with exclusive_file(fd, "results.jsonl", tracker=stop.command,
+                            relative="auxiliary-" + name + "/results.jsonl") as events:
             result["events"] = "results.jsonl"
             pins.append("results.jsonl", events, b"")
             error = attempt(command, env, Path.cwd(), run, fd, child_fd, check_auxiliary, local, events,

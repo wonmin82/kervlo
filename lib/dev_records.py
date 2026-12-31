@@ -96,6 +96,8 @@ def log_index(fd, created):
     """Bind the original writer identities, including incomplete stages."""
     stamps = {}
     for relative, expected in created.items():
+        require(type(expected) is list and len(expected) == 2 and all(type(n) is int for n in expected),
+                "unconfirmed evidence writer")
         require(re.fullmatch(r"(?:(?:auxiliary-[a-z0-9-]+/)?(?:results\.jsonl|logs/[a-z0-9-]+\.log)"
                              r"|tests/(?:events\.jsonl|[a-z0-9-]+/[a-z0-9-]+\.log))", relative),
                 "unexpected log index path")
@@ -400,7 +402,7 @@ class Command:
         return self
 
     def track(self, path, stream):
-        self.created[path] = None  # Failed registration must prevent completion.
+        require(self.created[path] is None, "writer registration conflict")
         self.created[path] = inode(os.fstat(stream.fileno()))
 
     def progress(self, text, number=None, total=None):
