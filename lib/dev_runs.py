@@ -103,7 +103,7 @@ class Pair:
                     seal = inode(stamp) + [stamp.st_ctime_ns]
                     require(self.seals.setdefault(role, seal) == seal, "role marker replaced")
                     require(wire(record(fd, ROLE)) == wire(dict(self.marker, role=role))
-                            and inode(os.fstat(fd)) == self.marker[role], "run identity changed")
+                            and wire(inode(os.fstat(fd))) == wire(self.marker[role]), "run identity changed")
 
     def inspect(self):
         if lookup(self.logs):
@@ -111,7 +111,9 @@ class Pair:
             self.marker = record(self.fd, ROLE)
             require(self.marker["role"] == "logs" and type(self.marker["schema"]) is int and self.marker["schema"] == 1
                     and self.marker["run_id"] == self.logs.name and self.marker["kind"] in ("build", "verify")
-                    and re.fullmatch("[0-9a-f]{32}", self.marker["generation"]), "invalid log marker")
+                    and re.fullmatch("[0-9a-f]{32}", self.marker["generation"])
+                    and all(type(root) is list and len(root) == 2 and all(type(n) is int for n in root)
+                            for root in (self.marker["environment"], self.marker["logs"])), "invalid log marker")
         if lookup(self.environment):
             self.env_fd = self.hold(self.environment, self.parents[self.environment.parent])
         if self.fd is None:
@@ -125,8 +127,9 @@ class Pair:
     def cleaned(self):
         if self.legacy or not lookup(self.logs / "clean.json"):
             return False
-        require(self.env_fd is None and record(self.fd, "clean.json") == dict(self.marker, removed=True),
-                "contradictory removal record")
+        proof = record(self.fd, "clean.json")
+        require(self.env_fd is None and not lookup(self.environment) and proof.get("removed") is True
+                and wire(proof) == wire(dict(self.marker, removed=True)), "contradictory removal record")
         return True
 
 
@@ -176,6 +179,11 @@ def compatibility(run, kind):
 def remainder(pair, operation):
     try:
         plan = read_plan(pair) if lookup(pair.recovery) else None
+        pair.validate()
+        cleaned = pair.cleaned()
+        if plan:
+            require(plan["operation"] == operation, "wrong recovery operation")
+            recheck(pair, plan)
         phase = plan["phase"] if plan else "before removal"
         paths = [pair.environment]
         if operation == "purge" and not pair.legacy:
@@ -184,9 +192,15 @@ def remainder(pair, operation):
         for path in paths:
             info = lookup(path)
             scope = plan["scopes"].get(path.parent.name) if plan else None
-            if info and scope:
-                require(inode(info) == scope["root"], "replaced root")
-            details.append(f"{path} {'remaining' if info else 'absent'}")
+            held = pair.fd if path == pair.logs else pair.env_fd
+            if info:
+                require(held is not None and os.path.samestat(info, os.fstat(held)), "unverified root")
+                if plan:
+                    require(scope and inode(info) == scope["root"], "replaced root")
+                details.append(f"{path} remaining")
+            else:
+                require(held is None and (scope or cleaned), "unexplained absence")
+                details.append(f"{path} absent")
         return safe(f"{phase} | " + " | ".join(details) + f" | inspect before dev runs {operation} {pair.logs.name}")
     except (KeyError, TypeError, OSError, ValueError, AttributeError):
         return "Unverified removal state. Preserve both paths and inspect dev runs show " + pair.logs.name
@@ -207,8 +221,13 @@ def show(pair, operation):
     fd = pair.env_fd if pair.legacy else pair.fd
     state = "INDETERMINATE"
     retention = "present" if pair.env_fd is not None else "unexplained absence"
-    if pair.cleaned():
-        retention = "REMOVED"
+    try:
+        cleaned = pair.cleaned()
+        if cleaned:
+            retention = "REMOVED"
+    except (ValueError, TypeError, KeyError, OSError, AttributeError):
+        cleaned = None
+        retention = "UNKNOWN (clean.json invalid or inconsistent)"
     kind = "legacy" if pair.legacy else pair.marker["kind"]
     try:
         lock(fd, False)
@@ -222,7 +241,7 @@ def show(pair, operation):
             plan = read_plan(pair)
             recover(pair, plan, acquire=False)
             recovery = remainder(pair, plan["operation"])
-            if not pair.cleaned():
+            if cleaned is False:
                 retention = "partial removal" if pair.env_fd is not None else "absent during recovery"
         except (OSError, ValueError, TypeError, KeyError, AttributeError) as error:
             recovery = "unverified recovery record " + damage(error)
@@ -637,6 +656,7 @@ def recheck(pair, plan, *, partial=True):
     require(plan["run_id"] == pair.logs.name and wire(plan["marker"]) == wire(pair.marker) and plan["legacy"] is pair.legacy,
             "wrong removal identity")
     pair.validate()
+    pair.cleaned()  # Any present proof must remain valid through approval.
     require(plan["phase"] == "environment" or (plan["operation"] == "purge" and
             (pair.legacy or pair.env_fd is None)),
             "contradictory recovery phase")
@@ -698,14 +718,14 @@ def apply(pair, plan, checkpoint, resume=False, verify=None):
             if pair.legacy:
                 break
             if fd is not None:
-                require(same_directory(path, fd) and record(fd, ROLE) == pair.marker, "log identity changed")
+                pair.validate()
+                require(same_directory(path, fd) and wire(record(fd, ROLE)) == wire(pair.marker), "log identity changed")
             require(not lookup(pair.environment), "environment remains")
             if plan["operation"] == "clean":
                 if not lookup(pair.logs / "clean.json"):
                     write_record(pair.fd, "clean.json", dict(pair.marker, removed=True))
                 require(pair.cleaned(), "cannot prove removal")
                 break
-            pair.anchors.pop(pair.environment, None)
             recheck(pair, plan, partial=resume)
             plan["phase"] = "logs"
             persist(pair, plan)
@@ -725,6 +745,8 @@ def apply(pair, plan, checkpoint, resume=False, verify=None):
                     pair.legacy, after_homes)
         if path == pair.environment:
             pair.env_fd = None
+            pair.anchors.pop(pair.environment / "home", None)
+            pair.anchors.pop(pair.environment, None)
     require(read_plan(pair) == plan, "removal record replaced")
     os.unlink(pair.recovery.name, dir_fd=parent)
 
@@ -740,10 +762,11 @@ def manual(pair, args):
     resume = lookup(pair.recovery) is not None
     pair.inspect()
     require(not pair.legacy or args.operation == "purge", "legacy clean cannot preserve evidence")
-    if not resume and pair.cleaned() and args.operation == "clean":
+    cleaned = pair.cleaned()
+    if not resume and cleaned and args.operation == "clean":
         return 0
     if not resume:
-        require(pair.env_fd is not None or pair.cleaned(), "unexplained environment absence")
+        require(pair.env_fd is not None or cleaned, "unexplained environment absence")
     if pair.fd is not None:
         lock(pair.fd, True)
     if pair.env_fd is not None:

@@ -505,6 +505,7 @@ class Command:
             message = "Optional cleanup incomplete. " + remainder(self.pair, "clean")
             self.warn(message)
             with contextlib.suppress(Exception, KeyboardInterrupt):
+                self.pair.validate()
                 require(visible(self.pair.logs, self.fd), "log path replaced")
                 self.append_warning(message)
 
