@@ -19,7 +19,7 @@ from build_diagnostics import FD_KEY, diagnostic_result, exclusive_file, file_in
 from dev_records import Command, inode, installation_detail, record, revision, safe
 from dev_runs import new_run, signature
 from local_report import digest
-from test_verdicts import INSTALL_STATES as STATES, registry_identity, standard_plan
+from test_verdicts import INSTALL_STATES as STATES, check_planning, registry_identity, standard_plan
 from host_tools import SYSTEM_PATH
 from source import AUDIT_METER, audit_checkpoint
 from test_install import CHANNEL, compare_inputs, delivery, failed_counts, read_installation, receipt, snapshot
@@ -869,6 +869,8 @@ def run_engine(root, home, host, args, overrides, recipes, plan, excluded, host_
                         initial["planning"] = dict(checked=request.policy.permissions.planned_at, start=start)
                         initial["started_at"] = datetime.datetime.fromtimestamp(
                             start, datetime.timezone.utc).isoformat(timespec="milliseconds")
+                        if args.action == "build":
+                            check_planning(initial)
                     run_fingerprint = identity_hash(initial)
                 command_state.initial = initial
                 if args.action == "verify":

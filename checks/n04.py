@@ -2424,7 +2424,7 @@ except (OSError, RuntimeError):
 
 handoff = Path("docs/dev-verification.md").read_text(encoding="utf-8")
 latest = max(map(int, re.findall(r"^\| PR-R([0-9]+) \|", handoff, re.M)))
-check(latest >= 113 and f"PR-R01–PR-R{latest} below" in handoff.split("###", 1)[0],
+check(latest >= 114 and f"PR-R01–PR-R{latest} below" in handoff.split("###", 1)[0],
       "PR-R85 approval coverage")
 
 review(86, "test_verdicts", "observed_row", """
@@ -2544,11 +2544,13 @@ self.exit(2)
 """, "re.search(CREDENTIAL_DETAIL, message)", "False")
 credential_detail = ast.literal_eval(assignment("dev_records", "CREDENTIAL_DETAIL"))
 for detail in ("unrecognized arguments: --password demo123", "engine: Bearer demo123", "Basic DEMO",
-               "--header demo", "passphrase demo", "API_KEY demo", "client-secret demo", "auth demo"):
+               "--header demo", "passphrase demo", "API_KEY demo", "client-secret demo", "auth demo",
+               "tests/git/token-demo123.log", "logs/authorization-demo.log", "auxiliary-bearer-demo/results.jsonl"):
     check(re.search(credential_detail, detail), "PR-R89 exposed credential argument")
 for detail in ("unrecognized arguments: --al", "unrecognized arguments: --fun", "unrecognized arguments: --ac",
                "--all cannot be combined with names", "argument --acceptance: not allowed with argument --functional",
-               "standard plan or authorization mismatch", "installation failed"):
+               "standard plan or authorization mismatch", "installation failed", "tests/git/https.log",
+               "logs/llvm.log", "auxiliary-ninja/logs/ninja.log"):
     check(not re.search(credential_detail, detail), "PR-R89 lost ordinary diagnostic")
 
 review(90, "dev_candidate", "catalog_bytes", """
@@ -3606,6 +3608,38 @@ else:
 ...
 """, '65 if full else len({(entry[0], entry[3]) for entry in run["tests"]["cases"]})', 'total')
 
+review(5, "test_install", "check_loaded_engine", """
+require(loaded and all(engine.get(name) == stamp for name, stamp in loaded.items()),
+        "loaded child engine changed")
+""", "engine.get(name) == stamp", "True")
+review(89, "dev_records", "log_label", """
+if len(name) > 256 or not name.isprintable() or re.search(CREDENTIAL_DETAIL, name):
+    return None
+return safe(name)
+""", "re.search(CREDENTIAL_DETAIL, name)", "False")
+review(89, "dev_runs", "show", """
+...
+if operation != "list":
+    ...
+    if operation == "logs":
+        files.update(guide or {})
+        files.update(history_logs(summary))
+    for name in sorted(files):
+        print(log_label(name) or "Log name withheld", log_status(fd, name, guide))
+    ...
+""", "log_label(name)", "safe(name)")
+review(114, "test_verdicts", "check_planning", """
+observation = run["planning"]
+plan = run["tests"]
+require(isinstance(observation, dict) and observation.keys() == {"checked", "start"}
+        and (report is None or identity_hash(observation) == identity_hash(report["planning"])),
+        "Invalid planning observation")
+checked, start = observation["checked"], observation["start"]
+require(type(checked) is float and type(start) is float and math.isfinite(checked) and math.isfinite(start)
+        and 0 < checked <= start < plan["expires"], "Invalid planning time")
+...
+""", '0 < checked <= start < plan["expires"]', '0 < checked <= start <= plan["expires"]')
+
 # These are different from the PR-R controls and from external source copies.
 freeze_controls = []
 
@@ -3913,7 +3947,7 @@ check(len(freeze_controls) == 22, "missing integrated source controls")
 check(suite(modules["kervlo"], """
 ...
 LOADED = {}
-if sys.argv[1:3] in (["dev", "build"], ["dev", "verify"], ["dev", "smoke"]):
+if sys.argv[1:2] == ["dev"] or (sys.argv[1:2] == ["install"] and "KERVLO_DEV_SOCKET" in os.environ):
     ...
     sys.meta_path.insert(sys.meta_path.index(machinery.PathFinder), EngineFinder)
 ...
@@ -4129,7 +4163,11 @@ for name in dict.fromkeys((first, "summary.txt")):
     status = log_status(fd, name, guide)
     if status == "not created":
         continue
-    yield ("See " + safe(name)) if status == "verified" else (safe(name) + " " + status)
+    label = log_label(name)
+    if label is None:
+        yield "Log name withheld (" + status + ")"
+    else:
+        yield ("See " + label) if status == "verified" else (label + " " + status)
 """), "PR-R26 require positive verification for hints")
 sequence("dev_runs", "apply", "remove_tree(", "pair if path == pair.environment and (not pair.legacy) else None",
          "pair.env_fd = None", "pair.anchors.pop(pair.environment, None)", "checkpoint()")
@@ -4217,7 +4255,8 @@ sequence("test_install", "compare_inputs", "index.source_inputs(())", "engine_di
 for kind, expressions in {
     "Request": ("compare_inputs(root, self.inputs, candidate=self.candidate)",),
     "Child": ("if self.inputs is None:", "snapshot(self.root, Catalog(self.root), self.nodes)",
-              "identity_hash(current) == self.digest", "self.inputs = current", "compare_inputs(self.root, self.inputs)"),
+              "identity_hash(current) == self.digest", "self.inputs = current", "compare_inputs(self.root, self.inputs)",
+              "check_loaded_engine(self.loaded, self.inputs['engine'])"),
 }.items():
     cls, = (n for n in modules["test_install"].body if isinstance(n, ast.ClassDef) and n.name == kind)
     method, = (n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "compare")
@@ -4260,7 +4299,7 @@ sequence("store", "opened_directory", "os.O_DIRECTORY | os.O_NOFOLLOW", "os.path
 sequence("test_probes_terminal", "tmux", "target.confirm_server()", "rt.pty(")
 check(ast.unparse(function("test_probes_terminal", "confirm_server")).count("self.rejected =") == 1,
       "do not reject before the read-only ownership verdict")
-sequence("test_install", "child_channel", "child.compare()", "yield child", "child.incomplete(progress)")
+sequence("test_install", "child_channel", "Child(channel, root, single, loaded)", "child.compare()", "yield child", "child.incomplete(progress)")
 sequence("kervlo", "check_inputs", "self.test_child.compare()", "self.test_child.integrity_failed = True", "raise")
 sequence("dev_engine", "attempt", "failed_counts(", "if result['integrity_failed']:", "add_runner_error(")
 sequence("test_runtime", "_pty", "self.authorize()", "os.write(master, reply)")
@@ -5400,6 +5439,8 @@ with contextlib.ExitStack() as stack:
                     initial["planning"] = dict(checked=request.policy.permissions.planned_at, start=start)
                     initial["started_at"] = datetime.datetime.fromtimestamp(
                         start, datetime.timezone.utc).isoformat(timespec="milliseconds")
+                    if args.action == "build":
+                        check_planning(initial)
                 run_fingerprint = identity_hash(initial)
             ...
             command_state.validate = validate_run

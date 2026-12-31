@@ -1240,11 +1240,12 @@ def full_request(names):
     return not names or set(names) == PACKAGES
 
 
-def check_planning(run, report):
+def check_planning(run, report=None):
     observation = run["planning"]
     plan = run["tests"]
     require(isinstance(observation, dict) and observation.keys() == {"checked", "start"}
-            and identity_hash(observation) == identity_hash(report["planning"]), "Invalid planning observation")
+            and (report is None or identity_hash(observation) == identity_hash(report["planning"])),
+            "Invalid planning observation")
     checked, start = observation["checked"], observation["start"]
     require(type(checked) is float and type(start) is float and math.isfinite(checked) and math.isfinite(start)
             and 0 < checked <= start < plan["expires"], "Invalid planning time")

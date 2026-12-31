@@ -484,7 +484,7 @@ A separate `complete.json` binds each command to its originals. Verify also reco
 
 ### Reading developer outcomes
 
-Verify checks the current policy after doctor, validates the ordered local plan before assigning an ID and checks the frozen grants again before launching the first install. A plan rejection leaves no ID. Stable uncommitted sources are allowed for development. A change to the loaded reader or pinned inputs requires a fresh run.
+Verify checks the current policy after doctor, validates the ordered local plan before assigning an ID and checks the frozen grants again before launching the first install. A plan rejection leaves no ID. Stable uncommitted sources are allowed for development. Developer commands and their installation children compile engine modules from source. Children check the compiled inputs against their bound engine snapshot. An invalid acceptance start, including host expiry during preparation, stops before publishing the plan or starting an installation. A change to the loaded reader or pinned inputs requires a fresh run.
 
 | Observation | Record or exit |
 | --- | --- |
@@ -592,7 +592,7 @@ For a pre-engine failure, the first check requires the empty internal `logs/` an
 
 ### File status and interrupted removal
 
-A `See` hint requires a verified file. For example, `logs/llvm.log not created` can follow channel setup failure even if an unrelated file appears later. A registered file can be `missing` or `changed or unsafe`. Incomplete bindings give `identity unverified`. A verified `summary.txt` remains useful after damage to a sibling file. Its entire length and digest must match. For `verify.log`, the original identity and committed prefix must match. A safe cleanup warning can follow that prefix.
+A `See` hint requires a verified file. Credential-like identifiers are withheld from log names as well as failure details. File status checks still use the original names. For example, `logs/llvm.log not created` can follow channel setup failure even if an unrelated file appears later. A registered file can be `missing` or `changed or unsafe`. Incomplete bindings give `identity unverified`. A verified `summary.txt` remains useful after damage to a sibling file. Its entire length and digest must match. For `verify.log`, the original identity and committed prefix must match. A safe cleanup warning can follow that prefix.
 
 For example, after a committed reader rejection, losing just `run.json` leaves the command `INDETERMINATE`. A readable root still allows history lookup with exit 0. With the command and verification records bound and both outputs intact, the reader log keeps priority for inspection. The detail can include these lines.
 

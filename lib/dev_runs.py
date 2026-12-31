@@ -13,8 +13,8 @@ import stat
 import sys
 
 from build_diagnostics import CONFIG_FILES, MAX_DEPTH, child_directory, exclusive_file, regular_file
-from dev_records import (check_log, failure_lines, inode, installation_logs, log_status, publication_detail, publish_once, record, history_logs, safe,
-                         validate_result, wire, write_record)
+from dev_records import (check_log, failure_lines, inode, history_logs, installation_logs, log_label, log_status,
+                         publication_detail, publish_once, record, safe, validate_result, wire, write_record)
 from dev_smoke import probe_detail
 from local_report import read_json
 from removal import cleanup_plan, retained
@@ -483,7 +483,7 @@ def show(pair, operation):
             files.update(guide or {})
             files.update(history_logs(summary))
         for name in sorted(files):
-            print(safe(name), log_status(fd, name, guide))
+            print(log_label(name) or "Log name withheld", log_status(fd, name, guide))
         info = lookup(root / "logs")
         print("logs", "directory" if info is not None and stat.S_ISDIR(info.st_mode) else "missing or unsafe")
 

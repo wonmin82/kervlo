@@ -593,8 +593,16 @@ def installation_detail(row, reason):
 # These short CLI and history details can contain a separate credential
 # argument. Omit the whole detail instead of guessing where the value ends.
 CREDENTIAL_DETAIL = (r"(?i)(?:bearer|pass[-_ ]?(?:word|phrase|wd)|credential|secret|token|cookie"
-                     r"|(?:api|access|private)[-_ ]?key|--(?:auth|header|user)|authorization\s*[:=]"
+                     r"|(?:api|access|private)[-_ ]?key|--(?:auth|header|user)|authorization(?:\s*[:=]|(?=[-_.\/]))"
                      r"|(?<![a-z0-9])(?:basic|auth|passwd|pwd)(?![a-z0-9]))")
+
+
+def log_label(name):
+    # Identifiers in damaged rows and even the writer index are not trusted
+    # for display. Keep the actual path for the independent identity check.
+    if len(name) > 256 or not name.isprintable() or re.search(CREDENTIAL_DETAIL, name):
+        return None
+    return safe(name)
 
 
 def failure_detail(text):
@@ -683,7 +691,11 @@ def failure_lines(fd, run, report, phase, reason, *, trusted, guide, bound=False
         status = log_status(fd, name, guide)
         if status == "not created":
             continue
-        yield ("See " + safe(name)) if status == "verified" else (safe(name) + " " + status)
+        label = log_label(name)
+        if label is None:
+            yield "Log name withheld (" + status + ")"
+        else:
+            yield ("See " + label) if status == "verified" else (label + " " + status)
 
 
 def policy_expiry(epoch):

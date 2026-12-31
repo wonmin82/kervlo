@@ -156,10 +156,16 @@ def receive(stream, limit=4096):
         raise ValueError("missing or invalid dev build message") from None
 
 
+def check_loaded_engine(loaded, engine):
+    require(loaded and all(engine.get(name) == stamp for name, stamp in loaded.items()),
+            "loaded child engine changed")
+
+
 class Child:
     """An inherited socket supplies constraints only. Never select a path or command from it."""
 
-    def __init__(self, channel, root, name):
+    def __init__(self, channel, root, name, loaded):
+        self.loaded = loaded
         self.channel = channel
         self.root = root
         self.name = name
@@ -182,6 +188,7 @@ class Child:
                 self.inputs = current
             else:
                 compare_inputs(self.root, self.inputs)
+            check_loaded_engine(self.loaded, self.inputs["engine"])
         except (OSError, ValueError, RuntimeError):
             self.integrity_failed = True
             raise
@@ -220,7 +227,7 @@ def failed_counts(stream, result):
 
 
 @contextlib.contextmanager
-def child_channel(root, single, progress):
+def child_channel(root, single, progress, loaded):
     raw = os.environ.pop(CHANNEL, None)
     if raw is None:
         yield None
@@ -231,7 +238,7 @@ def child_channel(root, single, progress):
         require(channel.family == socket.AF_UNIX and channel.type == socket.SOCK_STREAM
                 and not channel.getsockname() and not channel.getpeername(), "expected local socket pair")
         channel.settimeout(2)
-        child = Child(channel, root, single)
+        child = Child(channel, root, single, loaded)
         try:
             child.compare()
             with interpreter_warnings(forward=child.warning):

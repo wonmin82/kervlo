@@ -24,7 +24,7 @@ from pathlib import Path
 # Record the exact bytes compiled for developer runs, even with stale bytecode
 # caches. Other commands keep the normal importer.
 LOADED = {}
-if sys.argv[1:3] in (["dev", "build"], ["dev", "verify"], ["dev", "smoke"]):
+if sys.argv[1:2] == ["dev"] or (sys.argv[1:2] == ["install"] and "KERVLO_DEV_SOCKET" in os.environ):
     import hashlib
     import importlib.machinery as machinery
 
@@ -39,6 +39,8 @@ if sys.argv[1:3] in (["dev", "build"], ["dev", "verify"], ["dev", "smoke"]):
         def find_spec(fullname, path, target=None):
             if path is None:
                 spec = machinery.PathFinder.find_spec(fullname, [str(Path(__file__).parent)])
+                if spec and isinstance(spec.loader, machinery.SourcelessFileLoader):
+                    raise ImportError("developer module has no source")
                 if spec and isinstance(spec.loader, machinery.SourceFileLoader):
                     spec.loader = EngineLoader(fullname, spec.origin)
                     return spec
@@ -2026,7 +2028,7 @@ def install_packages(args, home, host, overrides):
             check_build_python()
         try:
             child_target = roots[0] if command == "install" and single else None
-            with child_channel(ROOT, child_target, progress) as child:
+            with child_channel(ROOT, child_target, progress, LOADED) as child:
                 return update_packages(args, home, host, recipes, roots, overrides, failure, progress, child)
         except (KeyboardInterrupt, *DIAGNOSTIC_ERRORS) as error:
             progress.report_failure(error)

@@ -1161,4 +1161,9 @@ sequence("dev_records.before_completion", "self.publication_authority", "signal.
 sequence("dev_candidate.extract", "archive.open", "blob", "target.flush", "os.fchmod", "os.link", "self.check_source")
 requires("dev_records.check_text", "before.st_size == left <= 16 << 20", "after.st_ctime_ns == before.st_ctime_ns")
 sequence("dev_runs.legacy_pair", "legacy_identity", "check_run_binding")
+check(contains(modules["kervlo"], 'sys.argv[1:2] == ["dev"] or (sys.argv[1:2] == ["install"] and "KERVLO_DEV_SOCKET" in os.environ)')
+      and contains(function("kervlo.install_packages"), "child_channel(ROOT, child_target, progress, LOADED)"),
+      "developer parent and installation child must use the same source loader")
+requires("test_install.check_loaded_engine", "loaded and all(engine.get(name) == stamp for name, stamp in loaded.items())")
+sequence("dev_engine.run_engine", "check_planning", "verify_plan", "command_state.raw_writer")
 print("PR #30 measured imports, preflight and final authority continuity")
