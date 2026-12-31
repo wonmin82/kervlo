@@ -21,7 +21,7 @@ from removal import cleanup_plan, retained
 from store import (GENERATION, MARKER, UID, Store, directory, identity_hash, lookup, opened_directory,
                    require, same_directory)
 from test_verdicts import (CASES, LOCAL_ID, LOCAL_MIRROR_ID, check_report_activity, check_run_binding,
-                           copied_inputs, full_request, registry_identity)
+                           copied_inputs, full_request, implicit_receipt, registry_identity)
 
 
 LOGS = "kervlo-test-logs"
@@ -714,6 +714,10 @@ def check_scope(pair, fd, entries, logs, *, retry=False, recovery=None):
             and ("tests" in run) == ("tests" in summary), "unproven run ownership")
     if pair.legacy:
         legacy_pair(run, summary, root.name)
+        # A missing status cannot be distinguished from a stripped modern
+        # field. A validated prior approval still binds unchanged survivors.
+        require(retry and recovery is not None or not any(implicit_receipt(run, row) for row in summary["results"]),
+                "implicit historical receipts are read-only")
         require([item["package"] for item in run["planned_builds"]] ==
                 [item["package"] for item in summary["results"] if item["status"] != "SKIPPED"],
                 "inconsistent legacy evidence")
@@ -875,8 +879,8 @@ def lock_remainders(pair, entries):
 
 
 def defer_retirement_interrupts(stack):
-    # Enter only for the last identity file. Restoring the caller's mask
-    # delivers pending signals after rmdir (and the final journal unlink).
+    # Delay delivery across the last identity unlink and rmdir, or across
+    # the clean receipt write. The final stack also protects journal unlink.
     previous = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT, signal.SIGTERM})
     stack.callback(signal.pthread_sigmask, signal.SIG_SETMASK, previous)
 
@@ -1153,6 +1157,7 @@ def apply(pair, plan, checkpoint, resume=False, verify=None):
             if plan["operation"] == "clean":
                 retained_evidence(pair, plan)
                 if not lookup(pair.logs / "clean.json"):
+                    defer_retirement_interrupts(pair.stack)
                     write_record(pair.fd, "clean.json", dict(pair.marker, removed=True))
                 require(pair.cleaned(), "cannot prove removal")
                 break

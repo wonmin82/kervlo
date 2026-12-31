@@ -624,11 +624,18 @@ def check_child_result(row, interrupted, system):
             "invalid incomplete installation")
 
 
+def implicit_receipt(run, row):
+    # The single-root installation-only writer predates receipt_status.
+    # Its successful receipt still contains the complete build and counts.
+    return ({"generation", "kind", "entrypoint", "tests", "execution_version"}.isdisjoint(run)
+            and "receipt_status" not in row and row["status"] == "PASS" and "build" in row)
+
+
 def check_child_receipt(run, row, *, auxiliary=False):
     """Check any claimed receipt independently of the eventual command verdict."""
     plan = run.get("tests", {})
     name, version = row["package"], row["version"]
-    accepted = row.get("receipt_status") == "PASS"
+    accepted = row.get("receipt_status") == "PASS" or implicit_receipt(run, row)
     if not accepted:
         require({"build", "prefix", "installed_provenance", "tool_inputs_digest"}.isdisjoint(row),
                 "installation without a receipt")
@@ -685,6 +692,34 @@ def check_command_outcome(report, installations_failed):
     require(report["status"] == status and report["reason"] == reason, "contradictory command outcome")
 
 
+def check_dispatch(run, report):
+    """Only an uninterrupted primary loop can start another installation."""
+    stopped = False
+    old = any(implicit_receipt(run, row) for row in report["results"])
+    for row in report["results"]:
+        error = row.get("runner_error")
+        require(error is None or type(error) is str, "invalid child error")
+        if old:
+            require("receipt_status" not in row, "mixed historical receipts")
+        if row["status"] == "SKIPPED":
+            require(not error and "log" not in row and "command" not in row, "activity on a skipped target")
+            continue
+        if stopped:
+            require(not row["child_started"] and not error and "log" not in row and "command" not in row,
+                    "installation after a stop")
+        if error:
+            # Closing the event writer may supply a later command error.
+            require(report["runner_error"], "missing installation runner error")
+        if row.get("integrity_failed") is True or row.get("cleanup_confirmed") is False or "counts_error" in row:
+            require(error, "missing failed child diagnostic")
+        if row["status"] == "PASS" and not (row.get("receipt_status") == "PASS" or implicit_receipt(run, row)):
+            require(error or report["interruption"], "missing receipt failure")
+        if row.get("receipt_status") == "INTERRUPTED":
+            require(error or report["interruption"], "missing receipt interruption")
+        stopped = stopped or bool(error) or row["status"] in ("NOT_RUN", "RUNNING", "INTERRUPTED") or (
+            row.get("receipt_status") == "INTERRUPTED")
+
+
 def check_install_totals(run, report):
     rows = report["results"]
     counts = dict.fromkeys(INSTALL_STATES, 0)
@@ -703,6 +738,7 @@ def check_install_totals(run, report):
             and integer(report["attempted"], sum(row["child_started"] for row in rows))
             and report["failed_logs"] == [row["log"] for row in rows if row["status"] == "FAIL"],
             "inconsistent installation totals")
+    check_dispatch(run, report)
     check_command_outcome(report, counts["PASS"] != report["planned"])
 
 
@@ -966,7 +1002,8 @@ def check_report_activity(run, report):
     auxiliary = report.get("tests", {}).get("auxiliary_installs", {})
     require(report["reason"] is None and report["runner_error"] is None and all(
         row.get("runner_error") is None and (row["status"] == "SKIPPED" or
-        (row["status"] == "PASS" and row["cleanup_confirmed"] is True and row["receipt_status"] == "PASS"))
+        (row["status"] == "PASS" and row["cleanup_confirmed"] is True
+         and (row.get("receipt_status") == "PASS" or implicit_receipt(run, row))))
         for row in [*report["results"], *auxiliary.values()]), "inconsistent successful installations")
     if "tests" not in run:
         history_level(run, report)

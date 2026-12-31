@@ -2279,6 +2279,7 @@ for path, fd in ((pair.environment, pair.env_fd), (pair.logs, pair.fd)):
         if plan["operation"] == "clean":
             retained_evidence(pair, plan)
             if not lookup(pair.logs / "clean.json"):
+                defer_retirement_interrupts(pair.stack)
                 write_record(pair.fd, "clean.json", dict(pair.marker, removed=True))
             require(pair.cleaned(), "cannot prove removal")
             break
@@ -2415,7 +2416,7 @@ except (OSError, RuntimeError):
 
 handoff = Path("docs/dev-verification.md").read_text(encoding="utf-8")
 latest = max(map(int, re.findall(r"^\| PR-R([0-9]+) \|", handoff, re.M)))
-check(latest >= 109 and f"PR-R01–PR-R{latest} below" in handoff.split("###", 1)[0],
+check(latest >= 111 and f"PR-R01–PR-R{latest} below" in handoff.split("###", 1)[0],
       "PR-R85 approval coverage")
 
 review(86, "test_verdicts", "observed_row", """
@@ -3256,6 +3257,53 @@ for row in tests["cases"]:
                 "unproven audit failure")
     ...
 """, '"unexpected post-test audit interruption" in errors', "True")
+
+review(103, "test_verdicts", "check_dispatch", """
+...
+for row in report["results"]:
+    ...
+    if stopped:
+        require(not row["child_started"] and not error and "log" not in row and "command" not in row,
+                "installation after a stop")
+    if error:
+        require(report["runner_error"], "missing installation runner error")
+    if row.get("integrity_failed") is True or row.get("cleanup_confirmed") is False or "counts_error" in row:
+        require(error, "missing failed child diagnostic")
+    ...
+    stopped = stopped or bool(error) or row["status"] in ("NOT_RUN", "RUNNING", "INTERRUPTED") or (
+        row.get("receipt_status") == "INTERRUPTED")
+""", "bool(error)", "False")
+review(110, "test_verdicts", "implicit_receipt", """
+return ({"generation", "kind", "entrypoint", "tests", "execution_version"}.isdisjoint(run)
+        and "receipt_status" not in row and row["status"] == "PASS" and "build" in row)
+""", '"receipt_status" not in row', 'not row.get("receipt_status")')
+review(110, "dev_runs", "check_scope", """
+...
+if pair.legacy:
+    legacy_pair(run, summary, root.name)
+    require(retry and recovery is not None or not any(implicit_receipt(run, row) for row in summary["results"]),
+            "implicit historical receipts are read-only")
+    ...
+else:
+    ...
+...
+""", "retry and recovery is not None", "True")
+review(111, "dev_runs", "apply", """
+...
+for path, fd in ((pair.environment, pair.env_fd), (pair.logs, pair.fd)):
+    if path == pair.logs:
+        ...
+        if plan["operation"] == "clean":
+            retained_evidence(pair, plan)
+            if not lookup(pair.logs / "clean.json"):
+                defer_retirement_interrupts(pair.stack)
+                write_record(pair.fd, "clean.json", dict(pair.marker, removed=True))
+            require(pair.cleaned(), "cannot prove removal")
+            break
+        ...
+    ...
+...
+""", "defer_retirement_interrupts(pair.stack)", "pass")
 
 # These are different from the PR-R controls and from external source copies.
 freeze_controls = []
