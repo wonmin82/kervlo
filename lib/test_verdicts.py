@@ -353,14 +353,58 @@ def legacy_selection_stop(report, row, item):
     return False
 
 
+def legacy_execution(run, row, planned, explicit, installs, versions):
+    """Only a bound terminal can contradict a stop earlier in the serial plan."""
+    try:
+        status = history_case_status(run, row, *planned)
+        if status in (None, "NOT_RUN") or (explicit and row.get("attempted") is not True):
+            return False
+        item = installs[row["package"]]
+        check_saved_installation(row, item)
+        require(matches(VERSION, item["version"]) and item["version"] == versions[row["package"]]
+                and matches(ID, item["build"][2]) and isinstance(item["prefix"], str) and item["prefix"],
+                "invalid legacy execution receipt")
+        if status == "PASS":
+            return (row["phase"] == "execution" and row["reason"] is None
+                    and row["post_audit"] == "PASS" and row["cleanup"] is True
+                    and row["first_denial"] is None)
+        return (explicit and row["phase"] in ("prerequisites", "execution")
+                and row["post_audit"] in ("PASS", "FAIL", "INTERRUPTED")
+                and isinstance(row["reason"], str) and bool(row["reason"]))
+    except (KeyError, IndexError, TypeError, ValueError):
+        # The full history check still reports damage independently.
+        return False
+
+
+def check_legacy_stop_timing(report, row, later):
+    reason = row["reason"]
+    if reason in ("interrupted before case", "runner stopped"):
+        require(not later, "execution after global stop")
+    if reason == "runner stopped":
+        # The journal keeps the first error. Reconciliation and final validation
+        # run after dispatch and can append errors to an earlier genuine stop.
+        first = report["tests"]["runner_errors"][0]
+        require(first not in ("test event stream changed", "unconfirmed cleanup", "invalid test evidence",
+                              "incomplete event stream", "tool evidence mismatch", "cannot reconcile test evidence",
+                              "missing or unverified terminal record", "test event publication failed")
+                and not re.fullmatch("final (?:run evidence|installation store|source inputs|auxiliary store)"
+                                     " validation failed: [a-zA-Z_][a-zA-Z0-9_]*", first),
+                "journal error after dispatch")
+
+
 def legacy_exclusions(run, report, excluded, saved, installs):
     rows = report["tests"]["cases"]
     # Any recorded flag rules out the older flagless format, even on a damaged row.
     explicit = any("attempted" in row for row in rows)
     versions = {item["package"]: item.get("version") for item in run["planned_builds"]}
     confirmed, uncertain = set(), set()
-    for label, row in zip(saved, rows, strict=True):
+    # The plan and rows are already paired in producer order. Only the
+    # evidence scan runs backwards. Examples still use the original order.
+    later = False
+    for label, row in zip(reversed(saved), reversed(rows), strict=True):
         if label not in excluded or "status" not in row or row["status"] != "NOT_RUN":
+            if excluded and not later:
+                later = legacy_execution(run, row, saved[label], explicit, installs, versions)
             continue
         try:
             require(not explicit or row.get("attempted") is False, "unproven legacy attempt")
@@ -371,6 +415,7 @@ def legacy_exclusions(run, report, excluded, saved, installs):
             require(matches(VERSION, item["version"]) and item["version"] == versions[row["package"]],
                     "invalid legacy installation version")
             if legacy_selection_stop(report, row, item):
+                check_legacy_stop_timing(report, row, later)
                 continue
             check_exclusion(run, label, row, {label: saved_contract(*saved[label])})
             require(matches(ID, item["build"][2]) and isinstance(item["prefix"], str) and item["prefix"],

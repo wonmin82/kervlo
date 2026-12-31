@@ -1045,13 +1045,28 @@ if (trusted or bound) and report:
 findings = list(failures(report, confirmed or set(), uncertain, stopped)) if report else []
 ...
 """, "resolved = None", "confirmed, resolved = set(), None")
+# S must fail on the traversal itself before the candidate checks below.
+review(35, "test_verdicts", "legacy_exclusions", """
+...
+later = False
+for label, row in zip(reversed(saved), reversed(rows), strict=True):
+    if label not in excluded or "status" not in row or row["status"] != "NOT_RUN":
+        if excluded and not later:
+            later = legacy_execution(run, row, saved[label], explicit, installs, versions)
+        continue
+    ...
+return confirmed, uncertain
+""", "zip(reversed(saved), reversed(rows), strict=True)", "zip(saved, rows, strict=True)")
 review(33, "test_verdicts", "legacy_exclusions", """
 rows = report["tests"]["cases"]
 explicit = any("attempted" in row for row in rows)
 versions = {item["package"]: item.get("version") for item in run["planned_builds"]}
 confirmed, uncertain = set(), set()
-for label, row in zip(saved, rows, strict=True):
+later = False
+for label, row in zip(reversed(saved), reversed(rows), strict=True):
     if label not in excluded or "status" not in row or row["status"] != "NOT_RUN":
+        if excluded and not later:
+            later = legacy_execution(run, row, saved[label], explicit, installs, versions)
         continue
     try:
         require(not explicit or row.get("attempted") is False, "unproven legacy attempt")
@@ -1062,6 +1077,7 @@ for label, row in zip(saved, rows, strict=True):
         require(matches(VERSION, item["version"]) and item["version"] == versions[row["package"]],
                 "invalid legacy installation version")
         if legacy_selection_stop(report, row, item):
+            check_legacy_stop_timing(report, row, later)
             continue
         check_exclusion(run, label, row, {label: saved_contract(*saved[label])})
         require(matches(ID, item["build"][2]) and isinstance(item["prefix"], str) and item["prefix"],
@@ -1103,6 +1119,53 @@ reason = row["reason"]
 ...
 return False
 """, "return False", 'return isinstance(reason, str) and bool(reason) and reason != "missing or changed authorization: case"')
+# Execution requires a validated terminal at the saved position. Malformed
+# rows cannot cancel a later observation or invalidate another candidate.
+check(suite(normalized(function("test_verdicts", "legacy_execution")), """
+try:
+    status = history_case_status(run, row, *planned)
+    if status in (None, "NOT_RUN") or (explicit and row.get("attempted") is not True):
+        return False
+    item = installs[row["package"]]
+    check_saved_installation(row, item)
+    require(matches(VERSION, item["version"]) and item["version"] == versions[row["package"]]
+            and matches(ID, item["build"][2]) and isinstance(item["prefix"], str) and item["prefix"],
+            "invalid legacy execution receipt")
+    if status == "PASS":
+        return (row["phase"] == "execution" and row["reason"] is None
+                and row["post_audit"] == "PASS" and row["cleanup"] is True
+                and row["first_denial"] is None)
+    return (explicit and row["phase"] in ("prerequisites", "execution")
+            and row["post_audit"] in ("PASS", "FAIL", "INTERRUPTED")
+            and isinstance(row["reason"], str) and bool(row["reason"]))
+except (KeyError, IndexError, TypeError, ValueError):
+    return False
+"""), "PR-R35 test_verdicts.legacy_execution")
+# Q ignores later execution, R accepts a post-dispatch error, and T
+# incorrectly treats a package failure as a global stop.
+review(35, "test_verdicts", "check_legacy_stop_timing", """
+reason = row["reason"]
+if reason in ("interrupted before case", "runner stopped"):
+    require(not later, "execution after global stop")
+...
+""", "not later", "True")
+review(35, "test_verdicts", "check_legacy_stop_timing", """
+...
+if reason == "runner stopped":
+    first = report["tests"]["runner_errors"][0]
+    require(first not in ("test event stream changed", "unconfirmed cleanup", "invalid test evidence",
+                          "incomplete event stream", "tool evidence mismatch", "cannot reconcile test evidence",
+                          "missing or unverified terminal record", "test event publication failed")
+            and not re.fullmatch("final (?:run evidence|installation store|source inputs|auxiliary store)"
+                                 " validation failed: [a-zA-Z_][a-zA-Z0-9_]*", first),
+            "journal error after dispatch")
+""", 'not re.fullmatch("final (?:run evidence|installation store|source inputs|auxiliary store) validation failed: [a-zA-Z_][a-zA-Z0-9_]*", first)', "True")
+review(35, "test_verdicts", "check_legacy_stop_timing", """
+reason = row["reason"]
+if reason in ("interrupted before case", "runner stopped"):
+    require(not later, "execution after global stop")
+...
+""", 'reason in ("interrupted before case", "runner stopped")', "True")
 check(suite(normalized(function("test_verdicts", "saved_exclusions")), """
 level = history_level(run, report)
 builds = [*run["planned_builds"], *run["policy_exclusions"]]
@@ -1288,7 +1351,7 @@ return {"schema": 2 if plan.level == "acceptance" else 1, "level": plan.level, "
         "tools": self.tools, "runner_error": self.error, "runner_errors": list(self.errors),
         "passed": passed, "planned": len(cases), "success": not self.error and passed == len(cases) > 0}
 """), "PR-R31/R32 journal placeholder and per-level raw totals")
-print("PR #30: PR-R30 through PR-R34, including probes J through P")
+print("PR #30: PR-R30 through PR-R35, including probes J through T")
 
 
 def sequence(module, name, *tokens):
