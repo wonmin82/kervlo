@@ -25,6 +25,8 @@ def supervise(value=None):
 
 
 def idle():
+    # Recovery relies on exited children remaining waitable until we reap them.
+    require(signal.getsignal(signal.SIGCHLD) == signal.SIG_DFL, "unexpected child reaper")
     require(len(os.listdir("/proc/self/task")) == 1 and not has_children() and not child_ids(),
             "verification requires a single thread and no existing children")
 

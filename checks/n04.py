@@ -284,6 +284,7 @@ if args.action == "verify":
 with contextlib.ExitStack() as stack:
     ...
     compare()
+    stop.check()
     with new_run(home, args.action, candidate) as pair, contextlib.ExitStack() as diagnostic_dirs:
         ...
 ...
@@ -1714,7 +1715,28 @@ if index >= 7:
     return text == BUILD_USAGE
 return re.fullmatch(rb"usage: kervlo \[-h\] \{recipe,plan,(?:[a-z-]+,)+dev\} \.\.\.", text) is not None
 """, "text == BUILD_USAGE", "True")
-print("PR #30: PR-R36 through PR-R57 and independent smoke segment field controls")
+review(58, "dev_engine", "run_engine", """
+...
+with contextlib.ExitStack() as stack:
+    ...
+    compare()
+    stop.check()
+    with new_run(home, args.action, candidate) as pair, contextlib.ExitStack() as diagnostic_dirs:
+        ...
+""", "new_run(home, args.action, candidate)", "None")
+review(59, "dev_process", "idle", """
+require(signal.getsignal(signal.SIGCHLD) == signal.SIG_DFL, "unexpected child reaper")
+require(len(os.listdir("/proc/self/task")) == 1 and not has_children() and not child_ids(),
+        "verification requires a single thread and no existing children")
+""", "signal.getsignal(signal.SIGCHLD) == signal.SIG_DFL", "True")
+review(59, "dev_process", "run", """
+...
+self.recovered = False
+idle()
+previous = supervise()
+...
+""", "previous = supervise()", "previous = 0")
+print("PR #30: PR-R36 through PR-R59 and independent smoke segment field controls")
 
 # These are different from the PR-R controls and from external source copies.
 freeze_controls = []

@@ -755,6 +755,7 @@ def run_engine(root, home, host, args, overrides, recipes, plan, excluded, host_
             candidate.remaining = candidate.deadline - time.monotonic()
             candidate.deadline = None
         compare()
+        stop.check()
         with new_run(home, args.action, candidate) as pair, contextlib.ExitStack() as diagnostic_dirs:
             run, run_fd, logs_fd, validate = pair.logs, pair.fd, pair.logs_fd, pair.validate
             environment = pair.environment
