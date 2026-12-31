@@ -199,7 +199,7 @@ for path, fd in ((pair.environment, pair.env_fd), (pair.logs, pair.fd)):
     pair.remaining[path] = entries
     if path == pair.environment and acquire:
         lock_remainders(pair, entries)
-    check_scope(pair, fd, entries, path == pair.logs, retry=True)
+    check_scope(pair, fd, entries, path == pair.logs, retry=True, recovery=plan)
 recheck(pair, plan)
 """, "lock_remainders(pair, entries)", "pass")
 review(1, "dev_runs", "lock_remainders", """
@@ -3460,7 +3460,7 @@ print("Issue #29: developer dispatch, dual roots, reader, commit, output and rem
 sequence("dev_runs", "manual", "lock(pair.env_fd, True)", "read_plan(pair)", "recover(pair, plan, acquire=True)",
          "if args.dry_run:", "if not args.yes:", "apply(pair, plan,")
 sequence("dev_runs", "check_store", "stack.enter_context(store.locked(True))", "store.active()", "cleanup_plan(store)")
-sequence("dev_runs", "removal_plan", "inventory(fd", "check_scope(", "identity_hash([operation, pair.marker, scopes])")
+sequence("dev_runs", "removal_plan", "inventory(fd", "check_scope(", "plan_binding(plan)")
 sequence("dev_runs", "apply", "recheck(", "inventory(fd", "checkpoint()", "persist(", "recheck(",
          "inventory(fd", "== inventory_names[path]", "verify()", "remove_tree(")
 sequence("dev_runs", "remove_tree", "item == 'lock'", "return 6", "signature(before)", "os.unlink(")
