@@ -1758,7 +1758,7 @@ class CommandParser(argparse.ArgumentParser):
                 or len(message) > 1024 or not message.isprintable() or "RUN_ID=" in message
                 or re.search(CREDENTIAL_DETAIL, message)
                 or (message.startswith("unrecognized arguments: ") and not re.fullmatch(
-                    r"unrecognized arguments: --?[A-Za-z][A-Za-z-]{0,47}", message))):
+                    r"unrecognized arguments: --(?:al|fun|ac)", message))):
             message = "invalid arguments (unsafe or oversized detail omitted)"
         report_warning(self.format_usage() + f"{self.prog}: error: {safe(redact(message))}\n")
         self.exit(2)

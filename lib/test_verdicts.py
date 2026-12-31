@@ -462,7 +462,7 @@ def check_legacy_attempts(run, rows):
     plan = run["tests"]
     terminal = [row for row, entry, level in zip(rows, plan["cases"], plan["levels"], strict=True)
                 if history_case_status(run, row, entry, level) is not None]
-    if any("attempted" in row for row in terminal):
+    if "generation" in run or any("attempted" in row for row in terminal):
         require(all(type(row.get("attempted")) is bool and
                     (row["status"] != "PASS" or row["attempted"] is True) and
                     (row["status"] != "NOT_RUN" or row["attempted"] is False) for row in terminal),
@@ -1021,6 +1021,20 @@ def stopped_tool(plan, report, tests, auxiliary):
                                   installation=dict(build_id=None, missing="no verified successful installation"))]
 
 
+def early_errors(report, cases, error):
+    """The original journal retained only its first failure."""
+    if error is None:
+        return []
+    errors = [error]
+    if (error == "missing final installation audit" and report["runner_error"] != error
+            and any(row.get("runner_error") or row["status"] == "NOT_RUN" for row in report["results"])
+            and any(row["installation"].get("audit") == "recheck incomplete" for row in cases)):
+        errors.append("stopped during installation")
+    if error != "unconfirmed case cleanup" and any(row.get("cleanup") is False for row in cases):
+        errors.append("unconfirmed case cleanup")
+    return errors
+
+
 def historical_view(run, report):
     """Adapt early single-root v1 for display only, without changing either original."""
     plan, tests = run.get("tests", {}), report.get("tests", {})
@@ -1045,9 +1059,15 @@ def historical_view(run, report):
         auxiliary = {name: result(item) for name, item in auxiliary.items()}
         error = tests["runner_error"]
         tests = UnmeteredReceipts(tests, cases=cases, auxiliary_installs=auxiliary,
-                                   runner_errors=[] if error is None else [error])
+                                   runner_errors=early_errors(report, cases, error))
     else:
         tests = dict(tests)
+        # The first metered writer could fail final validation after
+        # copying an empty error list. It still set both scalar errors.
+        if (tests["runner_errors"] == [] and tests["runner_error"] and tests["success"] is False
+                and report["runner_error"] == tests["runner_error"] and report["status"] != "PASS"
+                and all("available" not in tool for tool in tools)):
+            tests["runner_errors"] = [tests["runner_error"]]
     if tools and all("available" not in tool for tool in tools):
         converted = []
         for tool in tools:
@@ -1065,6 +1085,20 @@ def historical_view(run, report):
     if all("available" not in tool for tool in tools):
         stopped_tool(plan, report, tests, auxiliary)
     return dict(report, results=rows, tests=tests)
+
+
+def check_attachment_prefix(report, attached, meter, available):
+    """Each returning audit immediately attaches one primary in plan order."""
+    completed = meter.get("completed", 0)
+    require(type(completed) is int and 0 <= meter.get("attempts", 0) - completed <= 1,
+            "invalid attachment prefix")
+    order = [row["package"] for row in report["results"] if row["package"] in attached]
+    installed = set(order[:completed])
+    require(available.keys() & attached <= installed, "tool outside attachment prefix")
+    for row in report["tests"]["cases"]:
+        if row["package"] in attached:
+            require(("audit" not in row["installation"]) == (row["package"] in installed),
+                    "contradictory attachment history")
 
 
 def check_partial_audits(plan, report, auxiliary, available):
@@ -1113,6 +1147,7 @@ def check_partial_audits(plan, report, auxiliary, available):
                 after += weight
     require(not auxiliary or used & attached & set(plan["targets"]), "missing auxiliary consumer")
     bounds["attachment"] = len(used & attached), len(attached)
+    check_attachment_prefix(report, attached, meters.get("attachment", {}), available)
     bounds["auxiliary"] = len(used & auxiliary.keys()), sum(
         item.get("receipt_status") == "PASS" for item in auxiliary.values())
     # Entering an auxiliary audit is observable even without a return.

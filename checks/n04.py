@@ -1085,7 +1085,7 @@ yield from deferred
 """, "deferred.append(finding)", "yield finding")
 review(31, "test_verdicts", "check_legacy_attempts", """
 ...
-if any("attempted" in row for row in terminal):
+if "generation" in run or any("attempted" in row for row in terminal):
     require(all(type(row.get("attempted")) is bool and
                 (row["status"] != "PASS" or row["attempted"] is True) and
                 (row["status"] != "NOT_RUN" or row["attempted"] is False) for row in terminal),
@@ -1601,7 +1601,7 @@ for row in rows(tests.get("cases")):
 """, 'rows(tests.get("cases"))', 'tests["cases"]')
 review(46, "test_verdicts", "check_legacy_attempts", """
 ...
-if any("attempted" in row for row in terminal):
+if "generation" in run or any("attempted" in row for row in terminal):
     require(all(type(row.get("attempted")) is bool and
                 (row["status"] != "PASS" or row["attempted"] is True) and
                 (row["status"] != "NOT_RUN" or row["attempted"] is False) for row in terminal),
@@ -2111,7 +2111,7 @@ elif (sensitive or (unknown and not message.startswith("unrecognized arguments: 
         or len(message) > 1024 or not message.isprintable() or "RUN_ID=" in message
         or re.search(CREDENTIAL_DETAIL, message)
         or (message.startswith("unrecognized arguments: ") and not re.fullmatch(
-            r"unrecognized arguments: --?[A-Za-z][A-Za-z-]{0,47}", message))):
+            r"unrecognized arguments: --(?:al|fun|ac)", message))):
     message = "invalid arguments (unsafe or oversized detail omitted)"
 report_warning(self.format_usage() + f"{self.prog}: error: {safe(redact(message))}\n")
 self.exit(2)
@@ -2577,7 +2577,7 @@ elif (sensitive or (unknown and not message.startswith("unrecognized arguments: 
         or len(message) > 1024 or not message.isprintable() or "RUN_ID=" in message
         or re.search(CREDENTIAL_DETAIL, message)
         or (message.startswith("unrecognized arguments: ") and not re.fullmatch(
-            r"unrecognized arguments: --?[A-Za-z][A-Za-z-]{0,47}", message))):
+            r"unrecognized arguments: --(?:al|fun|ac)", message))):
     message = "invalid arguments (unsafe or oversized detail omitted)"
 report_warning(self.format_usage() + f"{self.prog}: error: {safe(redact(message))}\n")
 self.exit(2)
@@ -4235,7 +4235,7 @@ elif (sensitive or (unknown and not message.startswith("unrecognized arguments: 
         or len(message) > 1024 or not message.isprintable() or "RUN_ID=" in message
         or re.search(CREDENTIAL_DETAIL, message)
         or (message.startswith("unrecognized arguments: ") and not re.fullmatch(
-            r"unrecognized arguments: --?[A-Za-z][A-Za-z-]{0,47}", message))):
+            r"unrecognized arguments: --(?:al|fun|ac)", message))):
     message = "invalid arguments (unsafe or oversized detail omitted)"
 ...
 """, "sys.argv[1:]", "[]")
@@ -4293,7 +4293,7 @@ elif (sensitive or (unknown and not message.startswith("unrecognized arguments: 
         or len(message) > 1024 or not message.isprintable() or "RUN_ID=" in message
         or re.search(CREDENTIAL_DETAIL, message)
         or (message.startswith("unrecognized arguments: ") and not re.fullmatch(
-            r"unrecognized arguments: --?[A-Za-z][A-Za-z-]{0,47}", message))):
+            r"unrecognized arguments: --(?:al|fun|ac)", message))):
     message = "invalid arguments (unsafe or oversized detail omitted)"
 ...
 """, 'arg.partition("=")[0] not in self._option_string_actions', 'False')
@@ -4337,6 +4337,10 @@ if "runner_errors" not in tests:
     ...
 else:
     tests = dict(tests)
+    if (tests["runner_errors"] == [] and tests["runner_error"] and tests["success"] is False
+            and report["runner_error"] == tests["runner_error"] and report["status"] != "PASS"
+            and all("available" not in tool for tool in tools)):
+        tests["runner_errors"] = [tests["runner_error"]]
 if tools and all("available" not in tool for tool in tools):
     converted = []
     for tool in tools:
@@ -4399,9 +4403,10 @@ if "runner_errors" not in tests:
     cases = [early_terminal(row) for row in tests["cases"]]
     ...
     tests = UnmeteredReceipts(tests, cases=cases, auxiliary_installs=auxiliary,
-                               runner_errors=[] if error is None else [error])
+                               runner_errors=early_errors(report, cases, error))
 else:
     tests = dict(tests)
+    ...
 ...
 """, "early_terminal(row)", "row")
 review(117, "test_verdicts", "stopped_tool", """
@@ -4416,6 +4421,9 @@ require(name == plan["tools"][len(tools)] and (report["interruption"] or any(
 ...
 """, 'row["phase"] == "selection"', "True")
 review(118, "dev_runs", "check_diagnostic_entries", """
+if "diagnostics/host.json" in entries:
+    require(not legacy, "unverified legacy host diagnostics")
+    check_host_entries(record(fd, "complete.json"), entries)
 packages = {path for path in entries if path.startswith("diagnostics/") and path != "diagnostics/host.json"}
 if not packages:
     return
@@ -4436,7 +4444,7 @@ for path, fd in ((pair.environment, pair.env_fd), (pair.logs, pair.fd)):
     ...
     early = check_scope(pair, fd, entries, logs)
     if operation == "purge" and (logs or pair.legacy):
-        check_diagnostic_entries(fd, entries)
+        check_diagnostic_entries(fd, entries, pair.legacy)
     scope = dict(root=inode(os.fstat(fd)), entries=entries, modes=modes)
     ...
 ...
@@ -4448,6 +4456,53 @@ def observe(relative, opened):
     require(entries.setdefault(relative, stamp) == stamp, "changed diagnostic entry")
 ...
 """, 'entries.setdefault(relative, stamp) == stamp', "True")
+
+review(46, "test_verdicts", "check_legacy_attempts", """
+...
+if "generation" in run or any("attempted" in row for row in terminal):
+    ...
+""", '"generation" in run', "False")
+review(117, "test_verdicts", "early_errors", """
+if error is None:
+    return []
+errors = [error]
+if (error == "missing final installation audit" and report["runner_error"] != error
+        and any(row.get("runner_error") or row["status"] == "NOT_RUN" for row in report["results"])
+        and any(row["installation"].get("audit") == "recheck incomplete" for row in cases)):
+    errors.append("stopped during installation")
+if error != "unconfirmed case cleanup" and any(row.get("cleanup") is False for row in cases):
+    errors.append("unconfirmed case cleanup")
+return errors
+""", 'row.get("cleanup") is False', "True")
+review(103, "test_verdicts", "check_attachment_prefix", """
+completed = meter.get("completed", 0)
+require(type(completed) is int and 0 <= meter.get("attempts", 0) - completed <= 1, "invalid attachment prefix")
+order = [row["package"] for row in report["results"] if row["package"] in attached]
+installed = set(order[:completed])
+require(available.keys() & attached <= installed, "tool outside attachment prefix")
+for row in report["tests"]["cases"]:
+    if row["package"] in attached:
+        require(("audit" not in row["installation"]) == (row["package"] in installed),
+                "contradictory attachment history")
+""", "order[:completed]", "order")
+review(103, "test_verdicts", "check_partial_audits", """
+...
+bounds["attachment"] = len(used & attached), len(attached)
+check_attachment_prefix(report, attached, meters.get("attachment", {}), available)
+...
+""", 'check_attachment_prefix(report, attached, meters.get("attachment", {}), available)', "pass")
+review(118, "dev_runs", "check_diagnostic_entries", """
+if "diagnostics/host.json" in entries:
+    require(not legacy, "unverified legacy host diagnostics")
+    check_host_entries(record(fd, "complete.json"), entries)
+...
+""", 'check_host_entries(record(fd, "complete.json"), entries)', "pass")
+unknown_pattern, = [node.value for node in ast.walk(function("kervlo", "error"))
+                    if isinstance(node, ast.Constant) and isinstance(node.value, str)
+                    and node.value.startswith("unrecognized arguments: --")]
+for option in ("--al", "--fun", "--ac", "-pGreenRiver", "-uLocal", "--secret", "--ac\n"):
+    check(bool(re.fullmatch(unknown_pattern, "unrecognized arguments: " + option))
+          == (option in {"--al", "--fun", "--ac"}), "PR-R89 unknown argument boundary")
 
 # These are different from the PR-R controls and from external source copies.
 freeze_controls = []

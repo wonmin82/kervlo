@@ -972,8 +972,11 @@ def remove_tree(parent, name, expected, entries, checkpoint, legacy=False, after
         require(name not in os.listdir(parent), "removal incomplete")
 
 
-def check_diagnostic_entries(fd, entries):
+def check_diagnostic_entries(fd, entries, legacy):
     """Bind surviving optional evidence before its first inclusion in a purge."""
+    if "diagnostics/host.json" in entries:
+        require(not legacy, "unverified legacy host diagnostics")
+        check_host_entries(record(fd, "complete.json"), entries)
     packages = {path for path in entries if path.startswith("diagnostics/") and path != "diagnostics/host.json"}
     if not packages:
         return
@@ -1002,7 +1005,7 @@ def removal_plan(pair, operation):
         entries = inventory(fd, logs=logs, capture=modes)
         early = check_scope(pair, fd, entries, logs)
         if operation == "purge" and (logs or pair.legacy):
-            check_diagnostic_entries(fd, entries)
+            check_diagnostic_entries(fd, entries, pair.legacy)
         scope = dict(root=inode(os.fstat(fd)), entries=entries, modes=modes)
         if not pair.legacy and pair.marker["schema"] == 2:
             complete = record(pair.fd, "complete.json")
