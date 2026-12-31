@@ -1759,7 +1759,43 @@ usage_names = ["recipe", "plan", *ast.literal_eval(public_commands), "dev"]
 check(ast.literal_eval(assignment("dev_smoke", "ROOT_USAGE")) ==
       ("usage: kervlo [-h] {" + ",".join(usage_names) + "} ...").encode(),
       "PR-R60 usage must name the actual root commands in order")
-print("PR #30: PR-R36 through PR-R60 and independent smoke segment field controls")
+review(61, "dev_runs", "read_plan", """
+...
+with regular_file(parent, pair.recovery.name, expected) as stream:
+    stamp = signature(os.fstat(stream.fileno()))
+    require(pair.seals.setdefault(pair.recovery, stamp) == stamp, "removal record replaced")
+    plan = read_json(pair.recovery.name, 512 << 20, "removal plan", fd=parent)
+    require(signature(os.fstat(stream.fileno())) == stamp, "removal record changed")
+return plan
+""", "pair.seals.setdefault(pair.recovery, stamp) == stamp", "True")
+review(61, "dev_runs", "persist", """
+...
+if plan["phase"] == "environment":
+    publish_once(parent, temp, pair.recovery.name)
+else:
+    require(signature(os.stat(pair.recovery.name, dir_fd=parent, follow_symlinks=False))
+            == pair.seals[pair.recovery], "removal record changed before transition")
+    os.replace(temp, pair.recovery.name, src_dir_fd=parent, dst_dir_fd=parent)
+    del pair.seals[pair.recovery]
+require(read_plan(pair, written) == plan, "recovery record changed")
+""", "pair.seals[pair.recovery]", "None")
+review(61, "dev_runs", "apply", """
+def after_homes():
+    require(read_plan(pair) == plan, "removal plan changed before log deletion")
+    if plan["phase"] == "environment":
+        plan["phase"] = "logs"
+        plan["binding"] = plan_binding(plan)
+        persist(pair, plan)
+...
+for path, fd in ((pair.environment, pair.env_fd), (pair.logs, pair.fd)):
+    if path == pair.logs:
+        ...
+        recheck(pair, plan, partial=resume)
+        after_homes()
+    ...
+...
+""", "after_homes()", "pass")
+print("PR #30: PR-R36 through PR-R61 and independent smoke segment field controls")
 
 # These are different from the PR-R controls and from external source copies.
 freeze_controls = []

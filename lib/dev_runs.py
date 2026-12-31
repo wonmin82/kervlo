@@ -855,10 +855,14 @@ def plan_binding(plan):
     return identity_hash(fields)
 
 
-def read_plan(pair):
+def read_plan(pair, expected=None):
     parent = pair.parents[pair.environment.parent]
-    with regular_file(parent, pair.recovery.name):
-        return read_json(pair.recovery.name, 512 << 20, "removal plan", fd=parent)
+    with regular_file(parent, pair.recovery.name, expected) as stream:
+        stamp = signature(os.fstat(stream.fileno()))
+        require(pair.seals.setdefault(pair.recovery, stamp) == stamp, "removal record replaced")
+        plan = read_json(pair.recovery.name, 512 << 20, "removal plan", fd=parent)
+        require(signature(os.fstat(stream.fileno())) == stamp, "removal record changed")
+    return plan
 
 
 def persist(pair, plan):
@@ -869,12 +873,18 @@ def persist(pair, plan):
         stream.write(payload)
         stream.flush()
         os.fsync(stream.fileno())
-    require(read_json(temp, 512 << 20, "removal plan", fd=parent) == plan, "invalid removal plan")
+        written = os.fstat(stream.fileno())
+    require(read_json(temp, 512 << 20, "removal plan", fd=parent) == plan and
+            signature(os.stat(temp, dir_fd=parent, follow_symlinks=False)) == signature(written),
+            "invalid removal plan")
     if plan["phase"] == "environment":
         publish_once(parent, temp, pair.recovery.name)
     else:
+        require(signature(os.stat(pair.recovery.name, dir_fd=parent, follow_symlinks=False))
+                == pair.seals[pair.recovery], "removal record changed before transition")
         os.replace(temp, pair.recovery.name, src_dir_fd=parent, dst_dir_fd=parent)
-    require(read_plan(pair) == plan, "recovery record changed")
+        del pair.seals[pair.recovery]
+    require(read_plan(pair, written) == plan, "recovery record changed")
 
 
 def recheck(pair, plan, *, partial=True):
@@ -945,7 +955,7 @@ def recover(pair, plan, *, acquire):
 
 def apply(pair, plan, checkpoint, resume=False, verify=None):
     def after_homes():
-        require(read_plan(pair) == plan, "legacy removal changed")
+        require(read_plan(pair) == plan, "removal plan changed before log deletion")
         if plan["phase"] == "environment":
             plan["phase"] = "logs"
             plan["binding"] = plan_binding(plan)
@@ -977,9 +987,7 @@ def apply(pair, plan, checkpoint, resume=False, verify=None):
                 require(pair.cleaned(), "cannot prove removal")
                 break
             recheck(pair, plan, partial=resume)
-            plan["phase"] = "logs"
-            plan["binding"] = plan_binding(plan)
-            persist(pair, plan)
+            after_homes()
         if fd is None:
             continue
         checkpoint()
