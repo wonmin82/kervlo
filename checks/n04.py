@@ -254,9 +254,11 @@ review(4, "dev_engine", "run_engine", """
 def authorize():
     first = args.action == "verify" and not results[0]["child_started"]
     if first:
+        if candidate:
+            candidate.check_engine()
         compare()
     current, now = request.policy.check()
-    if first:
+    if first or candidate:
         policy = request.policy
         require(now < selection["expires"] and current.expires == policy.expires
                 and current.grants == policy.grants and current.equipment == policy.equipment
@@ -282,7 +284,7 @@ if args.action == "verify":
 with contextlib.ExitStack() as stack:
     ...
     compare()
-    with new_run(home, args.action) as pair, contextlib.ExitStack() as diagnostic_dirs:
+    with new_run(home, args.action, candidate) as pair, contextlib.ExitStack() as diagnostic_dirs:
         ...
 ...
 """, 'request.policy.now() < selection["expires"]', "True")
@@ -437,6 +439,8 @@ except (KeyError, TypeError, OSError, ValueError, AttributeError):
 review(15, "dev_runs", "check_scope", """
 ...
 deleting_logs = recovery is not None and recovery["phase"] == "logs" and recovery["operation"] == "purge"
+if logs and deleting_logs and "initial" in recovery["scopes"][LOGS]:
+    ...
 if logs and deleting_logs and "early" in recovery["scopes"][LOGS]:
     check_early_tail(pair, entries, recovery)
     return
@@ -445,6 +449,12 @@ if not pair.legacy and lookup(pair.logs / "complete.json"):
     complete = record(pair.fd, "complete.json")
     if not deleting_logs or not logs or not complete["originals"]:
         originals = validate_result(pair.fd, pair.marker, complete)
+        if pair.marker["schema"] == 2:
+            require(complete["smoke"]["recovered"] is True and complete["smoke"]["cleaned"] is True
+                    and complete["installs"]["recovered"] is True, "worker or copy recovery unconfirmed")
+            if set(originals) == {"run.json"}:
+                check_initial_only(pair, complete, originals["run.json"], entries, logs, retry)
+                return
         if not originals:
             require(complete["engine"]["status"] == "NOT_RUN" and complete["code"] in (1, 130)
                     and not complete["created"] and (pair.env_fd is not None or recovery is not None or pair.cleaned())
@@ -1208,8 +1218,15 @@ require(item["status"] == "PASS" and name == row["package"] and version == item[
 
 check(suite(normalized(function("dev_records", "finish")), """
 ...
-self.commit(code)
-if code == 0 and self.verify and self.args.clean_on_success:
+try:
+    self.commit(code)
+except (Exception, KeyboardInterrupt) as failure:
+    if (not self.integrated or code or self.stop.published or self.phase != "completion"
+            or "verify.json" in os.listdir(self.fd)):
+        raise
+    ...
+    self.commit(code)
+if code == 0 and self.verify and not self.integrated and self.args.clean_on_success:
     self.cleanup()
 """) and suite(normalized(function("dev_records", "__exit__")), """
 try:
@@ -1352,6 +1369,326 @@ return {"schema": 2 if plan.level == "acceptance" else 1, "level": plan.level, "
         "passed": passed, "planned": len(cases), "success": not self.error and passed == len(cases) > 0}
 """), "PR-R31/R32 journal placeholder and per-level raw totals")
 print("PR #30: PR-R30 through PR-R35, including probes J through T")
+
+
+# Issue #29 v1.4. Bind controls to the real branch and statement owner.
+# These are different from the PR-R controls and from external source copies.
+freeze_controls = []
+
+
+def freeze_case(number, module, method, pattern, before, after):
+    tree = deepcopy(function(module, method))
+    label = f"R{number:02d} {module}.{method}"
+    check(suite(normalized(tree), pattern), label)
+    substitute(tree, before, after)
+    changed, = ast.parse(ast.unparse(tree), feature_version=(3, 11)).body
+    check(not suite(normalized(changed), pattern), label + " accepted mutation")
+    freeze_controls.append(label)
+
+
+freeze_case(34, "kervlo", "arguments", """
+...
+smoke = actions.add_parser("smoke", allow_abbrev=False, help="check a clean local Linux candidate offline")
+smoke.set_defaults(names=[])
+verify = actions.add_parser("verify", allow_abbrev=False, help="verify the full standard local Linux plan")
+verify.set_defaults(level="acceptance", names=[])
+verify.add_argument("--progress", choices=["full"])
+mode = verify.add_mutually_exclusive_group()
+mode.add_argument("--with-smoke", action="count", default=0,
+                  help="require built-in Linux smoke before installation and retain both roots")
+mode.add_argument("--clean-on-success", action="store_true", help="remove the routine environment after success")
+...
+args = parser.parse_args()
+if args.command == "dev":
+    ...
+    if args.action == "verify" and args.with_smoke > 1:
+        verify.error("specify --with-smoke only once")
+    ...
+...
+""", "args.with_smoke > 1", "False")
+freeze_case(30, "kervlo", "main", """
+...
+if command == "dev" and args.action == "build":
+    require(not os.path.isfile(os.environ.get("HOME", "")), "invalid build home")
+if command == "dev" and (args.action == "smoke" or getattr(args, "with_smoke", False)):
+    args.candidate = Candidate(ROOT, args, stop.check)
+    if args.action == "smoke":
+        result = standalone(args.candidate)
+        stop.check()
+        return result
+...
+""", 'not os.path.isfile(os.environ.get("HOME", ""))', "True")
+freeze_case(29, "dev_candidate", "recheck", """
+require(self.object_store() == self.objects, "Git object store changed")
+require(self.tree_id() == self.tree and self.inventory() == self.items, "pinned tree changed")
+self.check_source(self.root, checkout=True)
+self.check_engine()
+...
+""", "self.tree_id() == self.tree", "True")
+freeze_case(29, "dev_candidate", "recheck", r"""
+...
+require(self.git("rev-parse", "--verify", "HEAD^{commit}") == self.head.encode() + b"\n",
+        "HEAD changed during verification")
+self.check_time()
+""", r'self.git("rev-parse", "--verify", "HEAD^{commit}") == self.head.encode() + b"\n"', "True")
+freeze_case(29, "dev_candidate", "inventory", """
+...
+items = listing(self.git("ls-tree", "-r", "-z", "-l", self.head), len(self.head))
+index = self.git("ls-files", "--stage", "-v", "-z")
+...
+require(index == expected, "index differs from pinned tree or hides entries")
+return items
+""", "index == expected", "True")
+freeze_case(29, "dev_candidate", "extract", """
+...
+with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+    names = archive.namelist()
+    require(archive.comment == self.head.encode() and len(names) == len(expected)
+            and set(names) == expected, "ZIP identity or inventory mismatch")
+    ...
+    for item in archive.infolist():
+        ...
+        with archive.open(item) as source, (root / name).open("xb") as target:
+            data = source.read(size + 1)
+            require(len(data) == size and not source.read(1), "ZIP size mismatch")
+            blob(data, oid)
+            ...
+self.check_source(root)
+""", "blob(data, oid)", "pass")
+freeze_case(40, "dev_smoke", "observe", """
+...
+if index == 2:
+    ...
+    llvm = packages[-1]
+    extra = llvm["options"]["extra_target"]
+    require(type(extra) is str and extra in TARGETS, "invalid LLVM option")
+    ...
+...
+""", 'llvm["options"]["extra_target"]', 'llvm["options"].get("extra_target", "")')
+freeze_case(40, "dev_smoke", "matches", """
+...
+if index == 2:
+    ...
+    return all(facts[k] for k in flags) and facts["extra_target"] == extra
+...
+""", 'facts["extra_target"] == extra', "True")
+freeze_case(32, "dev_smoke", "observe", r"""
+...
+expected = diagnostic(index, arch, argv).encode()
+lines = err.splitlines()
+return dict(diagnostic=bool(lines and lines[-1] == expected and err.endswith(b"\n")
+                            and (len(lines) == 1 if index == 3 else
+                                 sum(b": error:" in line for line in lines) == 1)))
+""", "lines[-1] == expected", "True")
+freeze_case(31, "dev_smoke", "validate_calls", """
+require(type(calls) is list and len(calls) == 8, "incomplete smoke checks")
+for index, item in enumerate(calls, 1):
+    expected = row(index, item["process"], item["facts"], extra)
+    require(identity_hash(item) == identity_hash(expected), "inconsistent smoke result")
+return [all(item["result"] == "PASS" for item in calls if item["group"] == group) for group in (1, 2, 3)]
+""", "len(calls) == 8", "True")
+freeze_case(31, "dev_smoke", "accept_frame", """
+...
+require(proc.control.eof and magic == b"N061" and HEADER.size + size == len(data) <= FRAME, "invalid frame")
+value = decode(data[HEADER.size:])
+calls = value["calls"]
+groups = validate_calls(calls, candidate.effective)
+code = 0 if all(groups) else 1
+...
+require(identity_hash(value) == identity_hash(expected) and proc.returncode == code, "checker disagreement")
+return calls
+""", "proc.returncode == code", "True")
+freeze_case(41, "dev_smoke", "row", """
+...
+return dict(index=index, group=group, argv=argv, expected=expected, timeout_ms=60000,
+            process=process, facts=facts, result=result)
+""", "return dict(index=index, group=group, argv=argv, expected=expected, timeout_ms=60000,"
+     "process=process, facts=facts, result=result)", 'return dict(excerpt="x" * 4097)')
+freeze_case(42, "dev_process", "drain", """
+while True:
+    ...
+    if child.poll() is not None:
+        if has_children():
+            self.reason = "RESIDUAL"
+            return
+        if not selector.get_map():
+            self.reason = None
+            return
+    ...
+""", "has_children()", "False")
+freeze_case(42, "dev_process", "recover", """
+for sig in (signal.SIGTERM, signal.SIGKILL):
+    end = time.monotonic() + 5
+    ...
+    while has_children():
+        ...
+        for pid in child_ids():
+            require(pid > 1, "unknown child")
+            state = os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+            ...
+        ...
+    ...
+return False
+""", "os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)", "None")
+freeze_case(22, "dev_engine", "run_engine", """
+...
+with contextlib.ExitStack() as stack:
+    ...
+    with new_run(home, args.action, candidate) as pair, contextlib.ExitStack() as diagnostic_dirs:
+        ...
+        with command_state:
+            if candidate:
+                command_state.boundary = boundary
+                command_state.begin_smoke(candidate)
+                boundary()
+            ...
+        return command_state.code
+""", "command_state.begin_smoke(candidate)", "pass")
+freeze_case(37, "dev_records", "begin_smoke", """
+self.phase = "smoke"
+self.smoke = execute(candidate)
+validate_smoke(self.smoke)
+self.smoke_hash = fingerprint(dict(self.pair.marker, smoke=self.smoke))
+if self.smoke["status"] == "PASS":
+    self.phase = "handoff"
+else:
+    self.reason = "N06 " + self.smoke["failure"]
+self.validate()
+self.first = self.create_log(smoke_segment(self.smoke, self.smoke_hash))
+require(self.phase == "handoff", "Linux smoke failed")
+""", 'self.phase == "handoff"', "True")
+freeze_case(37, "dev_records", "create_log", """
+require(0 < len(data) <= 16 << 20, "invalid verification log length")
+with exclusive_file(self.fd, "verify.log") as stream:
+    require(stream.write(data) == len(data), "short verification log")
+    stream.flush()
+    file_info(self.fd, "verify.log", stream)
+    stamp = inode(os.fstat(stream.fileno()))
+prefix = dict(digest(data), inode=stamp)
+check_log(self.fd, prefix, exact=True)
+return prefix
+""", "check_log(self.fd, prefix, exact=True)", "pass")
+freeze_case(37, "dev_records", "close_log", """
+...
+if not self.integrated:
+    self.prefix = self.create_log(data)
+    return
+self.confirm_first()
+first = smoke_segment(self.smoke, self.smoke_hash)
+require(len(first) + len(data) <= 16 << 20, "verification log too large")
+...
+with os.fdopen(os.open("verify.log", flags, dir_fd=self.fd), "ab") as stream:
+    ...
+    self.confirm_first()
+    require(stream.write(data) == len(data), "short log suffix")
+    stream.flush()
+self.prefix = dict(digest(first + data), inode=self.first["inode"])
+check_log(self.fd, self.first)
+check_log(self.fd, self.prefix, exact=True)
+""", "digest(first + data)", "digest(data)")
+freeze_case(28, "dev_smoke", "fingerprint", """
+return identity_hash({key: value[key] for key in ("verification_mode", "run_id", "generation", "smoke")})
+""", '("verification_mode", "run_id", "generation", "smoke")', '("verification_mode", "smoke")')
+freeze_case(25, "test_verdicts", "verify_identity", """
+...
+fields = {"verification_mode", "smoke_sha256"}
+if fields.intersection(run) or fields.intersection(report):
+    require(version == 2 and run["kind"] == "verify"
+            and run["verification_mode"] == report["verification_mode"] == "with_smoke"
+            and matches(ID, run["smoke_sha256"]) and run["smoke_sha256"] == report["smoke_sha256"],
+            "Mixed integrated verification inputs")
+...
+""", 'run["smoke_sha256"] == report["smoke_sha256"]', "True")
+freeze_case(39, "dev_records", "validate_stages", """
+...
+if code == 0:
+    require(completion["reason"] is None and engine == stage(0, True)
+            and (kind == "build" or reader == stage(0, True)), "incomplete success")
+else:
+    ...
+    if engine["status"] == "NOT_RUN":
+        ...
+    elif engine["code"] == 0:
+        require((kind == "verify" and phase == "reader" and (reader["code"] != 0 or code == 130))
+                or (phase == "completion" and (kind == "build" or reader == stage(0, True) or
+                                               code == 130 and reader == stage(None, False))),
+                "invalid post-engine failure")
+    else:
+        ...
+""", 'phase == "completion"', "True")
+freeze_case(38, "dev_runs", "check_initial_only", """
+activity = complete["installs"]
+require(complete["summary_attempted"] is False and activity["recovered"] is True
+        and complete["engine"] == dict(status="NO_RETURN", code=None)
+        and complete["reader"] == dict(status="NOT_RUN", code=None)
+        and complete["failed_phase"] == "engine" and complete["code"] in (1, 130),
+        "unproven single original")
+...
+""", 'complete["summary_attempted"] is False', "True")
+check(len(freeze_controls) == 22, "missing integrated source controls")
+check(suite(modules["kervlo"], """
+...
+LOADED = {}
+if sys.argv[1:3] in (["dev", "build"], ["dev", "verify"], ["dev", "smoke"]):
+    ...
+    sys.meta_path.insert(sys.meta_path.index(machinery.PathFinder), EngineFinder)
+...
+"""), "R30 load measured sources for all developer execution modes")
+check(suite(normalized(function("dev_smoke", "checker")), """
+...
+for index, (_, argv, _) in enumerate(PROBES, 1):
+    env = dict(ENV, HOME=str(home), KERVLO_PYTHON=sys.executable)
+    if index == 2:
+        env["KERVLO_LLVM_EXTRA_TARGET"] = extra
+    ...
+    try:
+        process.run([str(root / "bin/kervlo"), *argv], root, env,
+                    min(time.monotonic() + 60, deadline), lambda: None)
+        facts = observe(index, process, arch, argv)
+    except Exception:
+        ...
+    ...
+...
+"""), "R30 fixed launcher and LLVM environment")
+check(suite(normalized(function("dev_engine", "run_engine")), """
+...
+candidate = getattr(args, "candidate", None)
+def boundary():
+    if candidate:
+        candidate.recheck()
+        if command_state.first and not command_state.prefix:
+            command_state.confirm_first()
+        require(args.prepared_target == candidate.effective and options["llvm_extra_target"] == candidate.request,
+                "LLVM inputs changed")
+        compare()
+        standard_plan(dict(tests=selection, host=host, requested_names=args.names, policy_exclusions=exclusions), plan)
+        authorize()
+        ...
+        idle()
+        stop.check()
+...
+"""), "R22 revalidate original source, plan, permissions and worker state")
+check(suite(normalized(function("dev_records", "finish")), """
+if self.phase in ("smoke", "handoff"):
+    self.reason = self.reason or ("handoff failed" if self.phase == "handoff" else "smoke unavailable")
+elif error is not None:
+    ...
+elif self.engine is not None and self.engine != 0:
+    ...
+elif self.verify:
+    try:
+        self.review()
+    except (Exception, KeyboardInterrupt) as failure:
+        ...
+...
+"""), "R39 preserve early failures and keep the reader behind the engine")
+check(all(sum(isinstance(node, ast.Call) and ast.unparse(node.func) == call for node in ast.walk(function(module, method))) == 1
+          for module, method, call in (("dev_engine", "run_engine", "new_run"),
+                                       ("dev_engine", "run_engine", "command_state.begin_smoke"),
+                                       ("dev_engine", "run_engine", "extended"),
+                                       ("dev_records", "review", "report_local"),
+                                       ("dev_smoke", "inspect_copy", "proc.run"))), "R22 single invocation boundaries")
+print("Issue #29 v1.4:", len(freeze_controls), "paired AST controls")
 
 
 def sequence(module, name, *tokens):
@@ -2663,17 +3000,23 @@ with contextlib.ExitStack() as stack:
     for signum in (signal.SIGINT, signal.SIGTERM):
         stack.callback(stop.restore, signum, signal.signal(signum, stop.receive))
     ...
-    with new_run(home, args.action) as pair, contextlib.ExitStack() as diagnostic_dirs:
+    with new_run(home, args.action, candidate) as pair, contextlib.ExitStack() as diagnostic_dirs:
         ...
         with command_state:
+            if candidate:
+                command_state.boundary = boundary
+                command_state.begin_smoke(candidate)
+                boundary()
             ...
             initial = {"schema": 1, "run_id": run.name, "started_at": timestamp(), "host": host,
-                       "python": sys.executable, "source_fingerprint": source_fingerprint, "source_revision": revision(root),
+                       "python": sys.executable, "source_fingerprint": source_fingerprint, "source_revision": candidate.revision if candidate else revision(root),
                        "entrypoint": str(root / "lib/kervlo.py"), "kind": args.action,
                        "generation": pair.generation, "registry": registry_identity(),
                        "execution_fingerprint": execution_fingerprint, "options": options,
                        "requested_names": args.names, "planned_builds": planned_builds, "policy_exclusions": exclusions,
                        "available_bytes": available}
+            if candidate:
+                initial.update(verification_mode=pair.marker["verification_mode"], smoke_sha256=command_state.smoke_hash)
             if request is not None:
                 initial["tests"] = selection
                 if request.tests.level == "acceptance":
@@ -2683,10 +3026,23 @@ with contextlib.ExitStack() as stack:
                         start, datetime.timezone.utc).isoformat(timespec="milliseconds")
                 run_fingerprint = identity_hash(initial)
             ...
+            command_state.validate = validate_run
+            if candidate:
+                validate_run()
+                boundary()
+                command_state.confirm_first()
+                command_state.handoff = True
+            command_state.phase = "publication"
+            with exclusive_file(run_fd, "run.json") as stream:
+                evidence.append("run.json", stream, json_line(initial))
+            stamp = digest(json_line(initial))
+            record(run_fd, "run.json", stamp)
+            command_state.originals["run.json"] = stamp
+            command_state.phase = "engine"
+            command_state.engine_started = True
+            if candidate:
+                boundary()
             try:
-                ...
-                with exclusive_file(run_fd, "run.json") as stream:
-                    evidence.append("run.json", stream, json_line(initial))
                 ...
                 with exclusive_file(run_fd, "results.jsonl", tracker=command_state, relative="results.jsonl") as events:
                     ...
@@ -2695,7 +3051,8 @@ with contextlib.ExitStack() as stack:
                         command = [sys.executable, "-E", "-s", "-S", "-B", str(root / "lib/kervlo.py"), "install", name, *flags]
                         runner_error = attempt(command, env, cwd, run, run_fd, logs_fd, validate_run, storage, events,
                                                result, plan[name], stop, compare, diagnostics_fd, diagnostic_warning,
-                                               evidence, request, authorize if request else None,
+                                               evidence, request, boundary if candidate and not command_state.children
+                                               else authorize if request else None,
                                                audits=audits, receipt_phase="primary_receipt",
                                                nodes=request.nodes if request else tuple(plan), fingerprint=source_fingerprint)
                         if runner_error or stop.signal is not None:
@@ -2705,6 +3062,8 @@ with contextlib.ExitStack() as stack:
                 ...
             except RUN_ERRORS as error:
                 runner_error = str(error)
+            if candidate:
+                idle()
             if request is not None:
                 tests = extended(root, home, host, run, run_fd, validate_run, storage, compare, request, results,
                                  plan, flags, stop, runner_error, diagnostic_dirs, auxiliary_evidence, journals, audits, pair)
@@ -3875,13 +4234,14 @@ else:
     ('report["reason"] is None', "True"), ("identity_hash(tests[key]) == identity_hash(value)", "True"),
 ])
 contract("dev_engine", "finalize_run", """
+stop.command.summary_attempted = True
 for retry in (False, True):
     signum = stop.signal
     ...
     try:
-        publish_reports(run_fd, files, validate, stop.check if signum is None else lambda: None)
+        publish_reports(run_fd, files, validate, stop.check if signum is None else lambda: None, retain=stop.command.integrated)
     except KeyboardInterrupt:
-        if retry or stop.signal is None:
+        if stop.command.integrated or retry or stop.signal is None:
             raise
         continue
     break
@@ -3910,9 +4270,17 @@ try:
     self.pair.validate()
     validate_result(self.fd, marker, record(self.fd, private, expected), exact=True, guide=self.guide)
     ...
+    if code == 0 and self.integrated:
+        self.boundary()
+        self.validate()
+        self.pair.validate()
+        validate_result(self.fd, marker, record(self.fd, private, expected), exact=True)
+        current = os.stat(private, dir_fd=self.fd, follow_symlinks=False)
+        require(os.path.samestat(stamp, current) and stamp.st_ctime_ns == current.st_ctime_ns,
+                "completion replaced during final checks")
     if code != 130:
         self.stop.check()
-    publish_once(self.fd, private, "complete.json", self.stop.check if code != 130 else None)
+    publish_once(self.fd, private, "complete.json", self.before_completion if code != 130 else None)
     self.stop.published = True
     self.code = code
 finally:
@@ -3920,7 +4288,7 @@ finally:
 ...
 """, [
     ("self.stop.published = True", "pass"), ("self.stop.check()", "pass"),
-    ("self.compare()", "pass"), (lambda tree: substitute(next(n for n in tree.body if isinstance(n, ast.Try)), "self.validate()", "pass")),
+    ("self.compare()", "pass"), (lambda tree: replace_node(tree, next(n for n in tree.body if isinstance(n, ast.Try)).body[1], ast.Pass())),
     ("self.code = code", "self.code = 0"),
 ])
 contract("dev_records", "display", """
@@ -4223,6 +4591,9 @@ contract("kervlo", "cli", """
 stop = Interruption()
 result = None
 try:
+    if sys.argv[1:3] == ["dev", "smoke"]:
+        signal.signal(signal.SIGINT, stop.receive)
+        signal.signal(signal.SIGTERM, stop.receive)
     with interpreter_warnings():
         result = main(stop)
         stream = sys.stderr
@@ -4457,7 +4828,7 @@ sequence("kervlo", "arguments", "build.add_argument('names'", "build.add_argumen
 sequence("kervlo", "main", "args.action == 'runs'", "return history(", "engine_digests(ROOT)", "host_platform()",
          "retain_home(home)", "store_snapshot(", "args.action == 'verify'", "doctor(host, [], overrides)", "Policy.load()",
          "prepare(", "return run_engine(", "dependency_order(", "return run_engine(")
-sequence("dev_engine", "run_engine", "standard_plan(", "with new_run(home, args.action)", "with command_state:",
+sequence("dev_engine", "run_engine", "standard_plan(", "with new_run(home, args.action, candidate)", "with command_state:",
          "run_fingerprint = identity_hash(initial)", "verify_plan(initial, dict(", "test_environment(home, environment / 'home')",
          "evidence.append('run.json'", "attempt(", "extended(", "command_state.engine = finalize_run(", "return command_state.code")
 sequence("test_verdicts", "standard_plan", "plan['policy'] == LOCAL_ID", "plan['targets'] == list(packages)",
@@ -4476,6 +4847,9 @@ self.progress("Reading saved evidence", 1, 1)
 self.stop.check()
 self.compare()
 self.validate()
+if self.integrated:
+    self.confirm_first()
+    self.boundary()
 self.reading = True
 review = report_local(self.fd, invocation=(self.pair.logs.name, self.pair.generation, self.originals),
                            emit=self.notes.append)
@@ -4485,8 +4859,8 @@ require(review.status == stage(self.reader, True)["status"] and (review.reason i
         "invalid reader response")
 """, [("self.compare()", "pass"), ("self.originals", "{}"), ("review.code", "0")])
 sequence("dev_records", "finish", "self.engine != 0", "elif self.verify:", "self.review()", "self.close_log()",
-         "self.commit(code)", "code == 0 and self.verify and self.args.clean_on_success", "self.cleanup()")
-sequence("dev_records", "close_log", "exclusive_file(", "stream.write(data)", "stream.flush()", "file_info(",
+         "self.commit(code)", "code == 0 and self.verify and (not self.integrated) and self.args.clean_on_success", "self.cleanup()")
+sequence("dev_records", "create_log", "exclusive_file(", "stream.write(data)", "stream.flush()", "file_info(",
          "inode(os.fstat(", "digest(data)", "check_log(")
 sequence("dev_records", "check_log", "inode(info) == prefix['inode']", "digest(stream.read(length))")
 sequence("dev_records", "validate_result", "completion['verification']", "check_outputs(fd, completion, exact, guide)",
