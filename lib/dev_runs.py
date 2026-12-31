@@ -11,7 +11,7 @@ import stat
 import sys
 
 from build_diagnostics import CONFIG_FILES, MAX_DEPTH, child_directory, exclusive_file, regular_file
-from dev_records import (check_log, failure_lines, inode, present, publish_once, record, required_logs, safe,
+from dev_records import (check_log, failure_lines, inode, installation_logs, present, publish_once, record, required_logs, safe,
                          validate_result, wire, write_record)
 from local_report import read_json
 from removal import cleanup_plan, retained
@@ -440,8 +440,7 @@ def check_scope(pair, fd, entries, logs, *, retry=False):
             directories.add(prefix + "/home")
         if logs or pair.legacy:
             directories.add(prefix + "/logs")
-            if row.get("log") == "logs/" + name + ".log":
-                files.update((prefix + "/results.jsonl", prefix + "/" + row["log"]))
+
     if not logs:
         for row in summary["results"]:
             if row.get("prefix"):
@@ -467,12 +466,7 @@ def check_scope(pair, fd, entries, logs, *, retry=False):
                         and candidate["run_id"] == root.name, "wrong verification files")
                 check_log(fd, candidate["log"])
         files.update(("run.json", "summary.json", "summary.txt", "results.jsonl"))
-        packages = {item["package"] for item in run["planned_builds"]}
-        for row in summary["results"]:
-            name = row["package"]
-            if "log" in row:
-                require(name in packages and row["log"] == "logs/" + name + ".log", "wrong installation log")
-                files.add(row["log"])
+        files.update(installation_logs(run, summary, complete["created"] if complete else {}))
         if tests:
             directories.update("tests/" + name for name in plan["targets"])
             files.add("tests/events.jsonl")

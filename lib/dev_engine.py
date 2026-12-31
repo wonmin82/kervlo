@@ -430,11 +430,11 @@ def attempt(command, env, cwd, run, run_fd, logs_fd, validate, storage, events, 
         validate()
         storage.validate()
         compare()
-        with exclusive_file(logs_fd, name) as stream, delivery(nodes, fingerprint) as (parent, child):
+        with delivery(nodes, fingerprint) as (parent, child), exclusive_file(logs_fd, name) as stream:
             relative = log_path if receipt_phase == "primary_receipt" else "auxiliary-" + result["package"] + "/" + log_path
             stop.command.track(relative, stream)
-            log = InstallLog(stream)
             result.update(command=command, log=log_path)
+            log = InstallLog(stream)
             stop.progress("Installing " + result["package"], *stop.ordinal)
             log.write(json_line({"package": result["package"], "version": result["version"], "command": command}))
             log.flush()
@@ -929,6 +929,7 @@ def extended(root, home, host, run, run_fd, validate, storage, compare, request,
         stop.ordinal = (len(prepared), len(request.tests.tools))
         with exclusive_file(fd, "results.jsonl") as events:
             stop.command.track("auxiliary-" + name + "/results.jsonl", events)
+            result["events"] = "results.jsonl"
             pins.append("results.jsonl", events, b"")
             error = attempt(command, env, Path.cwd(), run, fd, child_fd, check_auxiliary, local, events,
                             result, item, stop, compare, pair.diagnostics_fd, None, pins, request, authorize,

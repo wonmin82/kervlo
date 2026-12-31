@@ -113,6 +113,35 @@ def log_index(fd, created):
     return identity_hash(stamps)
 
 
+def installation_logs(run, report, created):
+    """Derive eligible install files from producer rows, never from arbitrary index keys."""
+    packages = {item["package"] for item in run["planned_builds"]}
+    plan = run.get("tests", {})
+    auxiliary = report.get("tests", {}).get("auxiliary_installs", {})
+    require(set(auxiliary) <= set(plan.get("auxiliary", ())) & set(plan.get("tools", ())),
+            "unexpected auxiliary installation")
+    paths = set()
+    for row in report["results"]:
+        name = row["package"]
+        if "log" in row or row["child_started"]:
+            require(name in packages and re.fullmatch("[a-z][a-z0-9-]*", name)
+                    and row["log"] == f"logs/{name}.log", "wrong installation log")
+            paths.add(row["log"])
+    for name, row in auxiliary.items():
+        require(name not in packages and re.fullmatch("[a-z][a-z0-9-]*", name) and row["package"] == name,
+                "wrong auxiliary identity")
+        prefix = f"auxiliary-{name}/"
+        event = prefix + "results.jsonl"
+        # Earlier split runs registered the event writer only in the creation index.
+        if event in created or "log" in row:
+            require(row.get("events", "results.jsonl") == "results.jsonl", "wrong auxiliary event")
+            paths.add(event)
+        if "log" in row or row["child_started"]:
+            require(row["log"] == f"logs/{name}.log" and event in paths, "wrong auxiliary log")
+            paths.add(prefix + row["log"])
+    return paths
+
+
 def required_logs(report):
     paths = set()
     if report:
@@ -129,7 +158,9 @@ def required_logs(report):
                 paths.add("tests/{package}/{id}.log".format(**case))
         for name, row in tests.get("auxiliary_installs", {}).items():
             if row["child_started"] or "log" in row:
-                paths.update("auxiliary-" + name + "/" + suffix for suffix in ("results.jsonl", "logs/" + name + ".log"))
+                paths.add(f"auxiliary-{name}/logs/{name}.log")
+            if "events" in row or "log" in row or row["child_started"]:
+                paths.add(f"auxiliary-{name}/results.jsonl")
     return paths
 
 
@@ -224,6 +255,10 @@ def validate_result(fd, marker, completion, *, exact=False):
     else:
         require(completion["summary_text"] is None and "summary.txt" not in os.listdir(fd), "unexpected summary.txt")
     created = completion["created"]
+    require(type(created) is dict, "invalid log index")
+    if "summary.json" in raw:
+        installed = {path for path in created if path.startswith(("logs/", "auxiliary-"))}
+        require(installed == installation_logs(run, summary, created), "inconsistent installation log index")
     require(type(created) is dict and required_logs(raw.get("summary.json")) <= created.keys()
             and all(type(v) is list and all(type(n) is int for n in v) for v in created.values())
             and log_index(fd, created) == completion["log_index"], "mandatory log evidence changed")
@@ -327,6 +362,7 @@ class Command:
         return self
 
     def track(self, path, stream):
+        self.created[path] = None  # Failed registration must prevent completion.
         self.created[path] = inode(os.fstat(stream.fileno()))
 
     def progress(self, text, number=None, total=None):
