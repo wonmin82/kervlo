@@ -61,7 +61,9 @@ The optional `install-cli` command creates a symlink from `~/.local/bin/kervlo` 
 | `list` | Print recipe pins, unavailable recipes, installed build IDs and active builds | No |
 | `doctor [NAME ...] [-j N] [--link-jobs N]` | Inspect prerequisites and preview CPU-based job limits for the catalog or the named dependency graphs | No |
 | `check` | Read upstream release metadata and report newer candidates or failed lookups | No |
-| `dev verify [--progress=full] [--clean-on-success]` | Run and reread the full standard local plan | Test run only |
+| `dev smoke` | Check the clean local Linux candidate offline | Private temporary files only |
+| `dev verify [--progress=full] [--clean-on-success]` | Run and reread the routine full standard local plan | Test run only |
+| `dev verify --with-smoke [--progress=full]` | Gate one full standard local run and one read on built-in smoke | Retain both test roots |
 | `dev runs list / show ID / logs ID / clean ID / purge ID` | Inspect results or remove an approved run scope | Only clean and purge |
 | `dev build [NAME ... or --all] [--functional or --acceptance] [-j N] [--link-jobs N] [--diagnostics]` | Test ordinary installing in a new private HOME and retain results | Test run only |
 | `install NAME [NAME ...] [-j N] [--link-jobs N] [--diagnostics]` | Build or reuse the reviewed pins in one plan, then activate the requested public packages in one profile switch | Yes |
@@ -442,7 +444,19 @@ Each new native build rereads CPU limits just before the worker starts. The cons
 
 ## Native build tests
 
-The old `build-test` command has been removed. Keep existing policy filenames and legacy results. Use `dev build` for focused work and other policies. Use `dev verify` for one full standard local acceptance run and its independent check. Both support `-j N`, `--jobs N`, `--link-jobs N` and `--diagnostics`. Only these inherited long resource and diagnostic options accept unique prefixes such as `--jo 2`, `--link-j=1` and `--diag`. Use exact spellings for selection, progress, cleanup and confirmation. Only verify accepts `--progress=full` for detailed stderr and `--clean-on-success` for automatic environment removal.
+The old `build-test` command has been removed. Keep existing policy filenames and legacy results. Use `dev build` for focused work and other policies. Use `dev verify` for one full standard local acceptance run and its independent check. Both support `-j N`, `--jobs N`, `--link-jobs N` and `--diagnostics`. Only these inherited long resource and diagnostic options accept unique prefixes such as `--jo 2`, `--link-j=1` and `--diag`. Use exact spellings for selection, progress, cleanup and confirmation. Both verification modes accept `--progress=full` for detailed stderr. Only routine verification accepts `--clean-on-success` for automatic environment removal after verified success.
+
+Developer completion candidates are `build`, `smoke`, `verify` and `runs`. Under `runs`, offer `list`, `show`, `logs`, `clean` and `purge`. Under `verify`, offer either `--with-smoke` or `--clean-on-success` once, never both. Reject shortened switches such as `--with` and `--pr`. The standalone command takes no arguments except help. Use `dev smoke` only for an independent check on approved physical glibc Linux x86_64 or ARM64 as an ordinary user. It needs Python 3.11+ in the 3.x series, local Git, standard tools and private temporary space. It skips doctor, compiler setup, policy, networking, installation and permanent ID allocation. It cannot substitute for integrated smoke.
+
+For either smoke entry, start with the complete, clean checkout. Remove no data automatically. Check for ignored files as well as staged or unstaged edits, hidden index flags, missing objects and extra paths. Use only unset, empty, `X86` or `AArch64` for `KERVLO_LLVM_EXTRA_TARGET`. Native and empty requests give an empty effective target. An x86_64 host requesting AArch64 must see AArch64 in the actual plan. Integrated runs retain the original request for N07. Job limits and diagnostics apply only to N07.
+
+Integrated management records use schema 2, kind `verify`, mode `with_smoke`, the same ID, generation and candidate, and distinct directory roles. Routine management remains schema 1. After copy and process cleanup and candidate checks, the parent freezes smoke version 1. It hashes exactly `verification_mode`, `run_id`, `generation` and `smoke` using compact sorted ASCII-escaped JSON in UTF-8 without a newline. Both schema 1 originals carry the mode and lowercase SHA-256 before the full run fingerprint is computed. Test schema 2 and execution identity rules remain unchanged. The offline reader checks both fields together or their complete absence in both originals. Only command history can verify the smoke result and completion.
+
+Each N06 call records fixed arguments, expected exit, actual return or signal, timing, bounded observations and separate original stream lengths, SHA-256 and EOF flags. Partial collection differs from empty EOF and missing observations. The implementation uses reason codes only, with no free-form excerpt or raw N06 logs. A missing checker frame can leave individual starts `UNOBSERVED`. An entered stage without a return is `NO_RETURN`. N07 installation, audit and case evidence remains available.
+
+A valid first segment of `verify.log` gates publication of `run.json`. The engine starts when that original is verified, potentially with zero installation children. The final record binds the first segment and full committed prefix. Only exclusive publication of a verified `complete.json` commits the result. A failure after a successful read can still prevent completion. Later damage blocks acceptance and removal. Never infer historical success from the first segment or two raw files alone.
+
+Preserve incomplete runs. With zero originals, manual removal requires a committed smoke or handoff stop, no engine or reader, no installs, proven cleanup and expected empty paths. With just `run.json`, retain by default. Only a committed failure or interruption with proven engine entry, no return, no reader, verified workers and inventory, and proof that summary publication never began can qualify for separate manual approval. With both originals, apply all normal checks. A summary alone, partial publication, subsequent loss, uncertain ownership or conflicting recovery record blocks removal. Older tools cannot manage integrated evidence.
 
 A single validated invoking HOME determines both directories. Keep the same HOME for subsequent lookup. The UTC ID and generation tie private role records together.
 
@@ -610,13 +624,18 @@ python3 -I -S -B tools/kervlo_policy.py local --hours 24 --install
 
 For a draft only, replace `--install` with `--output "$HOME/build-test.local.json"`. Keep drafts and completed equipment files outside the checkout. Use `--locale` or `--term` to select an installed non-C UTF-8 locale or terminal entry. The tool neither provisions services nor changes OS security settings.
 
-Package builds can require network access. The operator must approve a dedicated non-root account on physical glibc Linux x86-64 or ARM64. Kervlo checks observable prerequisites and the existing standard local policy. It cannot attest physical hardware. It never renews or issues a policy during execution. Use the [candidate procedure](dev-verification.md) for official evidence. Development runs can include uncommitted changes.
+Package builds can require network access. The operator must approve a dedicated non-root account on physical glibc Linux x86-64 or ARM64. Kervlo checks observable prerequisites and the existing standard local policy. It cannot attest physical hardware. It never renews or issues a policy during execution. Use the [candidate procedure](dev-verification.md) for official evidence. Routine verification permits uncommitted changes. For official verification use `./bin/kervlo dev verify --with-smoke` once and save the exit immediately. Alternatively, use this wrapper **instead of** the one-line call. Keep the streams separate in private locations outside the checkout, both managed roots and the temporary copy.
 
 ```bash
-verify_status=0
-./bin/kervlo dev verify || verify_status=$?
-printf 'dev verify exit %d\n' "$verify_status"
+(
+    verify_status=0
+    ./bin/kervlo dev verify --with-smoke || verify_status=$?
+    (printf 'Integrated verification exit %d\n' "$verify_status" >&2) || :
+    exit "$verify_status"
+)
 ```
+
+The caller must preserve the subshell status immediately as well. Never mask a nonzero exit. Follow [AD57](dev-verification.md#accepting-evidence-under-ad57-b) for a missing shell observation and the pending post-clean check. Keep operator observations outside the command records.
 
 Use the full ID printed by this invocation. Set `RUN="$HOME/kervlo-test-logs/$id"`. Confirm the engine and saved-report codes in `verify.json`, the matching completion and the actual shell result. All three codes must be zero. Require 26 successful installs, 27 functional passes, and 29 approved additional passes including LLDB launch and attach. The additional phase still has 38 planned cases. Preserve each pass with `attempted=true` and each expected denial with `NOT_RUN`, `attempted=false` and its original reason.
 
@@ -661,7 +680,7 @@ sys.exit(0 if report["status"] == "PASS" and tests["schema"] == 2
 PY
 ```
 
-`report-local` reviews full Linux local and mirror runs only. It checks the recorded plan, fingerprints, receipts, tool references, attempts, audits, cleanup and totals against the registry. For v2 it validates full installation provenance, the original Python and install command, options and relative log name. Primary and auxiliary installation records must identify Python 3.11 or later in the 3.x series. The Python path in each record must match the run and its install command by lexical comparison. The reader can use a different Python version.
+`report-local` reviews full Linux local and mirror runs only. It checks the recorded plan, fingerprints, receipts, tool references, attempts, audits, cleanup and totals against the registry. For v2 it validates full installation provenance, the original Python and install command, options and relative log name. Primary and auxiliary installation records must identify Python 3.11 or later in the 3.x series. The Python path in each record must match the run and its install command by lexical comparison. For general offline diagnosis the reader can use a different Python version. For official evidence use the original absolute Python and matching candidate as shown by `dev runs show ID`.
 
 Only successful v2 receipts for managed tools required by the selected fixtures carry `tool_inputs_digest`. Its SHA-256 must match the recorded tool sources and patches. Other installation rows and all historical v1 receipts must omit the key, even when its value would be null. These checks do not open or execute recorded paths. You can review copies of the two JSON files together without the original host, current policy or an unexpired grant today. Keep the original paths inside the records. The hashes check consistency and cannot authenticate a pair of deliberately rewritten files.
 

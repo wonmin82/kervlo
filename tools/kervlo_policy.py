@@ -5,6 +5,11 @@ Use local --hours 24 for the self-contained cases, including LLDB launch
 and attach to a dedicated child. Add --install only on an authorized host.
 Without --install the tool writes a draft. It never modifies /etc, changes
 OS permissions for debugging, launches Kervlo or provisions test services.
+
+For official verification, use dev verify --with-smoke once with an approved
+existing local policy. After authorized environment cleanup, run report-local
+on the same two originals with the original Python. This offline reader checks
+the pair, including any smoke binding. Review command completion separately.
 """
 import argparse
 from datetime import datetime, timezone

@@ -4,13 +4,29 @@ Implementation and static review are separate from runtime evidence. All runtime
 
 ## Approval gates
 
-- [ ] Obtain separate approval for isolated fault tests. Use a disposable account and storage, capture both streams and exit codes independently, and compare files, permissions and directory identities before and after each action. Use the matrix below. Prioritize cases 07, 08, 17 and 18 at each publication boundary, then 09–11, 16, 19 and 20 with concurrent primary and auxiliary users, then 06, 15 and 21 with reversed finish order and mixed redirections. Check the absent-ID case and count rendered rows at 80 columns. Use targeted fixtures for failures. These are not 21 full builds.
-- [ ] After review, record the actual implementing PR URL, full head SHA and tree. Compare the GitHub head and tree with local Git and confirm inclusion of #26 and #28. Require `git merge-base --is-ancestor b1267439c9a27062407e8a9c036a11ee28b4b3ba "$HEAD_SHA"` and compare `git rev-parse "$HEAD_SHA^{tree}"` with the pin. Review #26, #27 Option C and D01–D06, and the CLI diff. Refresh the static matrix on a clean checkout of the pin. Neither the reviewed #28 head nor its merge is the candidate.
-- [ ] Copy the [#15 runner](https://github.com/wonmin82/kervlo/issues/15) outside the checkout. Replace its old commit constant, branch expectation, archive selection and rejection argument vectors. Use `git --no-replace-objects archive --format=zip "$HEAD_SHA"`. Compare the archive comment, complete file set, executable modes and blob IDs from extracted bytes against `git --no-replace-objects ls-tree -r "$HEAD_SHA"`. Reject extra, missing or substituted sources. Confirm the worktree for N07 matches the same tree. Keep external provenance for an archive without Git metadata.
-- [ ] Obtain physical execution approval. On one physical glibc Linux x86-64 or ARM64 host with a dedicated non-root account run the three updated N06 checks together. Require `recipe validate --all` exit 0, 26 roots and four targets. Require `plan llvm --json` exit 0, schema 1 for this host, unique package list equal to the order, cmake, ninja, zlib and zstd preceding the final llvm and llvm-bootstrap stages 1, 2 and 3. Require `plan n06-no-such-recipe --json` exit 1, empty stdout and the missing TOML diagnostic. Append each of `--al`, `--fun`, `--ac`, `--all` and `--functional --acceptance` separately to `dev build n06-no-such-recipe`. Require five exits of 2 and empty stdout. Match the exact rejected abbreviated option, name versus all conflict or mutually exclusive level diagnostic. A generic unknown command fails N06. Check retired command rejection separately under AC01, including help and full acceptance. Stop unless the runner reports 3/3, `LINUX SMOKE PASS` and exit 0.
-- [ ] On that revision, with explicit approval for the dedicated physical glibc Linux account and effective `n07-linux-local` policy, run `./bin/kervlo dev verify` once with default retention and without `--clean-on-success`. Capture the shell status immediately. Do not repeat the suite. Record architecture, Python, full ID, summary and log and environment locations. Require 26/26 installations, 27/27 functional, 29/29 required additional of 38 including LLDB launch and attach. Each pass must have attempted=true. Compare original reasons for all nine NOT_RUN rows with attempted=false against the [exact local exclusions](usage.md#acceptance-verdicts-and-automation). Require tests.schema=2, policy PASS 56/56, full INCOMPLETE 56/65 and tests.success=false. Check both originals, verify.log prefix, verify.json and complete.json together. Engine, independent reader and actual command exits must each be 0.
-- [ ] Set `LOG_DIR="$HOME/kervlo-test-logs/$id"`. Save lengths and SHA-256 with `wc -c "$LOG_DIR/run.json" "$LOG_DIR/summary.json"` and `sha256sum "$LOG_DIR/run.json" "$LOG_DIR/summary.json"`. Obtain explicit approval to clean only this disposable environment. Use `./bin/kervlo dev runs clean "$id"`. Confirm environment absence, retained logs and unchanged hashes and lengths. Require `python3 -I -S -B tools/kervlo_policy.py report-local "$LOG_DIR"` exit 0 on the same pair. Never purge this evidence.
-- [ ] Report candidate, archive comparison, static and isolated results, N06, N07, first read and post-clean read on the implementation PR. Link from #29 and #9 after approval. Identify shared #27 coverage, outstanding failures and unobserved scope. Follow [§10.2](https://github.com/wonmin82/kervlo/issues/9#issuecomment-8127432127) on every head change. Refresh the archive, N06 and affected evidence. Never combine revisions. Mirror and 65/65 native runs are outside this gate.
+- [ ] Review the new [#30](https://github.com/wonmin82/kervlo/pull/30) head independently. Verify both repositories and refs, full commit, tree, #26 and #28 ancestry, [#27 Option C and D01–D06](https://github.com/wonmin82/kervlo/issues/27#issuecomment-8224800847), and the complete base diff. Run the static matrix on that exact clean candidate. The product reads local Git only. The operator verifies the PR separately.
+- [ ] Obtain separate approval for disposable regressions 01–30 and PR-R01–PR-R35 below. Use small cases, identify any substitutes for costly operations and record the real boundaries tested. Compare both streams, codes, files, permissions, handles and surviving workers separately. Exercise reverse finish order, interrupted publication and recovery, primary and auxiliary users and all TTY combinations. Keep this work out of ordinary CI.
+- [ ] Obtain approval for one physical glibc Linux x86_64 or ARM64 machine, a dedicated non-root account, Python 3.11+ in the 3.x series and a valid existing `n07-linux-local` policy. Use the reviewed checkout. Confirm that any private capture files for stdout and stderr are separate and outside the checkout, both managed roots and temporary storage. Redirection inside the checkout changes the candidate before it can be checked.
+- [ ] Run **`./bin/kervlo dev verify --with-smoke` once**. Save the actual status immediately. The [status-preserving example](usage.md#quick-start-on-a-dedicated-linux-host) is an alternative. Do not run standalone smoke first, repeat the installation with another command or reuse any earlier smoke result. AC05, integrated AC19 and AC20 share this invocation.
+- [ ] Verify one checker with exit 0, three groups, eight checks and parent `LINUX SMOKE PASS`. Compare the commit, tree, archive SHA-256, verified copy and cleanup, host, Python and requested, effective and observed LLVM values. Require a verified first log segment and successful handoff before engine entry. A smoke or handoff failure starts zero installs.
+- [ ] Require one N07, 26/26 installations, functional 27/27, additional 29/29 required of 38 including LLDB launch and attach, and 9/9 [exact initial denials](usage.md#acceptance-verdicts-and-automation). Each pass has `attempted=true`. Each allowed denial retains its original reason, `NOT_RUN` and `attempted=false`. No required failure can become an exclusion. Expect tests schema 2, policy PASS 56/56, full INCOMPLETE 56/65 and `tests.success=false`. Require engine 0, one independent automatic read with exit 0 and committed command 0.
+
+### Accepting evidence under AD57 B
+
+1. Before cleanup, establish actual termination from session and host evidence, absence of surviving workers, released locks and resource recovery. Identify this invocation’s **only** full ID and generation. Use `dev runs show ID` and `dev runs logs ID` to check the same candidate, marker roles, both originals, both bound log ranges, final and completion records. Require integrity and all mandatory successes. A recent folder, matching SHA, disconnected SSH session or successful lookup proves none of these alone.
+2. Record **DIRECT** for an observed shell exit of 0. Only if that observation alone is missing, record **COMPLETION_RECORD**, `observed_exit=UNOBSERVED`, why the observation is missing and how all other conditions were established. An observed 1, 2, 130, any other nonzero result, abnormal termination or conflicting evidence disqualifies this substitution. Suspend or withdraw acceptance if contrary evidence emerges. Preserve actual codes in automation. Never apply this rule to a stage, disposable regression, cleanup or reread.
+3. Both routes remain **PENDING**. Record the length and SHA-256 of each original in the reported log directory. Obtain separate approval and run `./bin/kervlo dev runs clean "$id"` for this exact environment only. Observe exit 0. Verify the complete log marker plus `removed=true` in `clean.json`, absence of the environment including any link and unchanged lengths and hashes. Never purge this evidence.
+4. From the same candidate with the original absolute Python, use the quoted `report-local` command from `show`. Require actual exit 0 on those two unchanged originals. Reconfirm the reviewed PR matches. Record operator decisions, post-clean checks and limitations outside immutable command files. Only now can the run qualify for #27 and #29. Mirror, 65/65 coverage, macOS parity and release readiness remain separate.
+
+After an actual failed or interrupted command, failed initial read or failed completion, resolve the cause and start with a fresh ID. On a verified, unchanged successful run, resume only the affected lookup, transcription, approved cleanup or reread. Repeat just the reread if its status was lost. A new PR head needs new integrated evidence. At Epic integration and again for main, follow [§10.2](https://github.com/wonmin82/kervlo/issues/9#issuecomment-8127432127), verify provenance and required checks and refresh N06 and affected results. An identical tree alone grants no waiver. Never relabel evidence from another commit. Defer #17 until Epic #9 reaches main and closes out.
+
+### What the checker measures
+
+The parent compares the complete tracked tree to the index and actual checkout, including ignored extras and hidden changes. It pins HEAD even in a detached or linked worktree. It checks the Git ZIP comment, paths, modes, sizes, blobs and extracted bytes, then checks the copy again before removal. Missing objects, drift or overlapping roots stop verification. No remote, credentials, PR number or manual revision is required. An approved host still needs the normal build inputs and any network access needed by N07.
+
+The checker runs the copied launcher with a private regular file as HOME. The negative name must be absent from the catalog. The first group requires `recipe validate --all` exit 0 with 26 roots and four targets. The second requires `plan llvm --json` exit 0, static schema 1, this Linux architecture, only llvm as root, unique ordered packages, cmake, ninja, zlib and zstd before the final llvm, and all three llvm-bootstrap stages. Compare the explicit string `options.extra_target` to the effective request and prepared plan. Require `plan n06-no-such-recipe --json` exit 1 with that package’s missing TOML diagnosis. In group three, append each of `--al`, `--fun`, `--ac`, `--all` and `--functional --acceptance` separately to `dev build n06-no-such-recipe`. Each must return 2 for that exact abbreviation or conflict. All six errors require empty stdout.
+
+The 600-second monotonic budget includes candidate inspection through the frozen N06 result, excluding ordinary preflight and N07. Git and CLI calls get at most 60 seconds each. Independent limits are 16 MiB stdout, 1 MiB stderr and 256 KiB for one framed result including its header. A surviving descendant fails the attempt even after successful recovery. Only proven children qualify for TERM and then KILL, with five seconds per step. Uncertain ownership blocks cleanup and installation.
 
 ## Traceability
 
@@ -25,7 +41,7 @@ The tables refer to [issue #29](https://github.com/wonmin82/kervlo/issues/29). S
 | AD02 | main, doctor, toolchain and Policy | N04 | NOT RUN |
 | AD03 | standard_plan and full_request | N04 | NOT RUN |
 | AD04 | EngineLoader, revision, snapshot and execution_digest | N01 | NOT RUN |
-| AD05 | Candidate procedure above | review | NOT RUN |
+| AD05 | Candidate, begin_smoke and boundary | N04 | NOT RUN |
 | AD06 | policy_bytes and Policy.load | N04 | NOT RUN |
 | AD07 | prepare, standard_plan and selection_scope | N04 | NOT RUN |
 | AD08 | main and run_engine | N03/N04 | NOT RUN |
@@ -52,12 +68,27 @@ The tables refer to [issue #29](https://github.com/wonmin82/kervlo/issues/29). S
 | AD29 | arguments and standard_plan | N04 | NOT RUN |
 | AD30 | run_id and history | N04 | NOT RUN |
 | AD31 | arguments and parser.exit | N04 | NOT RUN |
-| AD32 | Command.cleanup | N04 | NOT RUN |
+| AD32 | arguments, finish and Command.cleanup | N04 | NOT RUN |
 | AD33 | arguments, child_channel and FailureDiagnostics | N01/N03/N04 and grep | NOT RUN |
 | AD34 | arguments, job_overrides and install_flags | N03/N04 | NOT RUN |
 | AD35 | validate_result and show | N04 | NOT RUN |
 | AD36 | Command.cleanup and manual | N04 | NOT RUN |
 | AD37 | manual and apply | N04 | NOT RUN |
+| AD38 | arguments, Candidate and execute | N04 and source review | NOT RUN |
+| AD39 | standalone and the early main branch | N04 and source review | NOT RUN |
+| AD40 | begin_smoke and run_engine | N04 and source review | NOT RUN |
+| AD41 | Candidate.__init__ and operator review | source and guide review | NOT RUN |
+| AD42 | inventory, check_source, archive and extract | N04 and source review | NOT RUN |
+| AD43 | PROBES, observe and matches | N04 and source review | NOT RUN |
+| AD44 | Process.run, recover and boundary | N04 and source review | NOT RUN |
+| AD45 | process_valid, validate_stages and finish | N04 and source review | NOT RUN |
+| AD46 | new_run, integrated_evidence and verify_identity | N04 and source review | NOT RUN |
+| AD47 | display and show_verification | N04 and source review | NOT RUN |
+| AD48 | Disposable matrix and shared acceptance gates | source and guide review | NOT RUN |
+| AD49 | Retry and integration procedure | source and guide review | NOT RUN |
+| AD50 | Candidate.git and private archive view | N04 and source review | NOT RUN |
+| AD51 | Capture.facts, row and validate_calls | N04 and source review | NOT RUN |
+| AD57 | Two-step evidence adoption and retry rules | operator guide review | NOT RUN |
 
 </details>
 
@@ -86,6 +117,29 @@ The tables refer to [issue #29](https://github.com/wonmin82/kervlo/issues/29). S
 | R18 | Pair.inspect, check_scope and remove_tree | review | NOT RUN |
 | R19 | safe, progress and display | N04 | NOT RUN |
 | R20 | show, history_level, run_engine and verify_plan | N01/N04 | NOT RUN |
+| R21 | Candidate.__init__, git and review gate | N04 and source review | NOT RUN |
+| R22 | boundary, begin_smoke and install_child | N04 and source review | NOT RUN |
+| R23 | stage, process_valid and validate_stages | N04 and source review | NOT RUN |
+| R24 | Status-preserving caller and ID extraction | source and guide review | NOT RUN |
+| R25 | Pair.inspect, integrated_evidence and verify_identity | N04 and source review | NOT RUN |
+| R26 | Pair.validate, cleaned, recheck and manual | N04 and source review | NOT RUN |
+| R27 | Approval gates and unchanged static workflow | source and guide review | NOT RUN |
+| R28 | fingerprint, run_engine and tests.run_fingerprint | N04 and source review | NOT RUN |
+| R29 | inventory, check_source, extract and recheck | N04 and source review | NOT RUN |
+| R30 | main, checker and HOME guard | N04 and source review | NOT RUN |
+| R31 | Process.drain, accept_frame and validate_calls | N04 and source review | NOT RUN |
+| R32 | observe, process_valid and execute | N04 and source review | NOT RUN |
+| R33 | prepare, effective target and boundary | N04 and source review | NOT RUN |
+| R34 | arguments, main and display | N04 and source review | NOT RUN |
+| R35 | CLI option tables and operator guides | source and guide review | NOT RUN |
+| R36 | AD57 operator procedure | source and guide review | NOT RUN |
+| R37 | create_log, confirm_first, close_log and check_log | N04 and source review | NOT RUN |
+| R38 | check_initial_only, check_scope and recovery | N04 and source review | NOT RUN |
+| R39 | finish, before_completion, commit and validate_stages | N04 and source review | NOT RUN |
+| R40 | observe and matches | N04 and source review | NOT RUN |
+| R41 | row, Capture.facts and validate_calls | N04 and source review | NOT RUN |
+| R42 | idle, recover, drain and workspace | N04 and source review | NOT RUN |
+| R43 | show_verification and quoted paths | N04 and source review | NOT RUN |
 
 </details>
 
@@ -106,11 +160,19 @@ The tables refer to [issue #29](https://github.com/wonmin82/kervlo/issues/29). S
 | AC10 | Command.cleanup, remove_tree and apply | N04 | NOT RUN |
 | AC11 | manual, check_store, recover, check_early_tail, clean_binding and recheck | N04 | NOT RUN |
 | AC12 | Pair.inspect, Pair.cleaned, failure_lines, show and local_report | N04 | NOT RUN |
+| AC13 | arguments and main | N04 and source review | NOT RUN |
+| AC14 | Candidate and archive validation | N04 and source review | NOT RUN |
+| AC15 | PROBES, observe, validate_calls and prepare | N04 and source review | NOT RUN |
+| AC16 | Process, boundary, create_log and install_child | N04 and source review | NOT RUN |
+| AC17 | integrated_evidence, verify_identity and check_scope | N04 and source review | NOT RUN |
+| AC18 | display, safe and typed stream observations | N04 and source review | NOT RUN |
+| AC19 | standalone, run_engine and review | N04 and source review | NOT RUN |
+| AC20 | AD57, clean proof and operator reread | source and guide review | NOT RUN |
 
 </details>
 
 <details>
-<summary>Disposable regression checks 01–21</summary>
+<summary>Disposable regression checks 01–30</summary>
 
 | Case | AC | Exercise and expected observation | Runtime |
 | --- | --- | --- | --- |
@@ -135,6 +197,15 @@ The tables refer to [issue #29](https://github.com/wonmin82/kervlo/issues/29). S
 | 19 | 10, 11 | Noninteractive automatic and manual cleanup plus a new store user after confirmation. Apply proper approval and exclusion. | NOT RUN |
 | 20 | 11, 12 | Interrupt legacy purge during auxiliary removal. Resume only with proof and renewed approval. | NOT RUN |
 | 21 | 07, 09 | Redirect each stream separately with ANSI, CR and spoofed IDs. Preserve file bytes and sanitize displays. | NOT RUN |
+| 22 | 13, 19 | Help, completion, exact flags, both orders, duplicates and PR spellings. Routine verify skips N06. Real standalone smoke has no managed or policy effects. | NOT RUN |
+| 23 | 14 | Local and detached success, missing Git or objects, wrong root, hidden changes, index tricks, replacement refs, automatic fetching and redirected output inside versus outside the checkout. | NOT RUN |
+| 24 | 14 | ZIP comment, inventory, modes, blobs, substitutions, collisions, links, traversal and post-extraction changes, including docs missed by other digests. | NOT RUN |
+| 25 | 15, 19 | Eight calls and wrong answers, unexpected acceptance of `--ac` without policy or install effects, generic diagnostics, polluted stdout, LLVM order and every target variant including an ignored AArch64 request. | NOT RUN |
+| 26 | 15, 16, 18 | Inconsistent checker 0, malformed frames, hangs, saturated pipes, exact limits, partial hashes, cleanup, first-log write/flush/close/recheck faults and sensitive fragments in every output path. | NOT RUN |
+| 27 | 08, 14, 16, 17, 19 | Same-tree HEAD replacement, source, grants, denials or LLVM drift, first and final publication boundaries, child counts, damaged first segment, post-reader failure or interruption and late damage. No fallback or automatic retry. | NOT RUN |
+| 28 | 11, 17 | Mixed mode, generation swaps, one-sided damage, key ordering and fingerprint stability. Exercise old tools, zero/one/two originals, initial absence versus later loss, incomplete returns, partial publication and post-clean evidence. | NOT RUN |
+| 29 | 17, 18, 20 | TTY combinations, width, ID spoofing, expiry, paths, closed diagnostic pipe and exits 0/1/2/130. Test both AD57 paths, SSH loss, ambiguous IDs, late contradictions, unobserved reread and Python path quoting without environment variables. | NOT RUN |
+| 30 | 16, 17, 19 | Reversed completion, parent and child interruption, races, recovery, closed-pipe descendants, lost checker, escaped group and PID reuse. No unrelated signals, unverified deletion or installation on lookup. | NOT RUN |
 
 </details>
 
@@ -267,3 +338,24 @@ Compare v1 `dev runs show` and `dev runs logs` on separately approved disposable
 | F | J–P and legacy_execution | Compare same and different packages across gaps, attempted failures, flagless passes, partial or mistyped flags, missing status and unresolved placeholders. Repeat the PR-R30–34 checks including raw v2 counts, other levels, mirror, partial requests and live locks. | NOT RUN |
 
 </details>
+
+## Independent source comparisons
+
+The internal N04 controls compare the real owner and a changed AST in memory. For the independent series, use Python 3.11 with `-I -S -B` on separate source copies outside the checkout. Keep the checker identical. Parse each changed file with the CI grammar, require exactly the intended AST substitution and a distinct resulting AST, and require N04 exit 1 with the expected finding, module and function. Unchanged controls must return 0 before and after. Exclude syntax errors, duplicates, tool failures and unrelated diagnostics. No product imports or fixtures are involved.
+
+The retained 67 sites use the exact module, function and before/after operands of the 67 top-level `review` calls at the reviewed baseline, in source order. The numbers below index that list, independently of execution order. Q–T are included in the 67. The separate extension uses the 22 `freeze_case` calls in source order.
+
+| Series | Sites | Findings and boundaries |
+| --- | --- | --- |
+| Retained | 1–17 | PR-R01–PR-R14, including two sites each for retry locks, typed evidence and reader propagation |
+| Retained | 18–31 | A–C and eleven PR-R15–PR-R20 sites for recovery, auxiliary logs, denials, legacy labels, clean proof and diagnostics |
+| Retained | 32–41 | D–F and seven PR-R21–PR-R26 sites for writer identity, home retirement, counts, layout, labels, warnings and receipts |
+| Retained | 42–49 | G–I and five PR-R27–PR-R29 sites for seal failures, row filtering, output checks, pending writers, digests, counts, case status and missing originals |
+| Retained | 50–57, 66–67 | J–L and seven PR-R30–PR-R32 sites for stopped children, v1 attempts, raw counts, ordering, unresolved returns and running history |
+| Retained | 58, 60–62 | M–P, PR-R33–PR-R34 for proven labels, explicit attempts, supported interruption and the denial fallback |
+| Retained | 63, 64, 59, 65 | Q–T, PR-R35 for later execution, final validation errors, reverse traversal and package scope |
+| Extension | 1–6 | R34, R30 and R29 for exact entry, policy isolation, tree, HEAD, index and ZIP |
+| Extension | 7–14 | R40, R32, R31, R41 and R42 for LLVM, diagnostics, complete calls, frame agreement, excerpt suppression and residual children |
+| Extension | 15–22 | R22, R37, R28, R25, R39 and R38 for smoke entry, first log, committed prefix, execution binding, mixed hashes, completion and single-original recovery |
+
+All case numbers refer to the [Developer CLI contract](https://github.com/wonmin82/kervlo/issues/29). Epic #9 v1.6 has its own acceptance numbers. PR-R identifiers name implementation findings. The source comparisons provide no native evidence.
