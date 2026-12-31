@@ -590,7 +590,12 @@ for rows, role in ((report.get("results", []), "install"),
         ...
         if role != "test":
             reason = installation_detail(row, reason)
-        finding = failure_detail(f"{role} {target} {reason}"), path
+        label = failure_detail(f"{role} {target}")
+        if role == "test" and reason == "missing or changed authorization: case":
+            detail = "missing or changed authorization: case"
+        else:
+            detail = failure_detail(str(reason))
+        finding = (label + " " + detail)[:240], path
         ...
 yield from deferred
 """, "reason = installation_detail(row, reason)", "pass")
@@ -858,7 +863,12 @@ for rows, role in ((report.get("results", []), "install"),
                 and row.get("cleanup", True) is True and (role == "test" or not receipt_problem(row))):
             continue
         ...
-        finding = failure_detail(f"{role} {target} {reason}"), path
+        label = failure_detail(f"{role} {target}")
+        if role == "test" and reason == "missing or changed authorization: case":
+            detail = "missing or changed authorization: case"
+        else:
+            detail = failure_detail(str(reason))
+        finding = (label + " " + detail)[:240], path
         ...
 yield from deferred
 """, "observed_row(item, role, stopped)", 'observed_row(item, role, stopped) and item["status"] != "FAIL"')
@@ -1058,7 +1068,12 @@ for rows, role in ((report.get("results", []), "install"),
             reason = row["runner_error"]
         if role != "test":
             reason = installation_detail(row, reason)
-        finding = failure_detail(f"{role} {target} {reason}"), path
+        label = failure_detail(f"{role} {target}")
+        if role == "test" and reason == "missing or changed authorization: case":
+            detail = "missing or changed authorization: case"
+        else:
+            detail = failure_detail(str(reason))
+        finding = (label + " " + detail)[:240], path
         if row["status"] == "NOT_RUN" and not row.get("runner_error"):
             deferred.append(finding)
         else:
@@ -3559,6 +3574,7 @@ for row, entry in zip(report["tests"]["cases"], plan["cases"], strict=True):
         continue
     ...
     label = row["package"] + "/" + row["id"]
+    check_denial_reason(row, report["tests"])
     loss = row["first_denial"]
     if label in plan["denials"]:
         require(row["status"] == "NOT_RUN" and row["phase"] == "selection"
@@ -3796,7 +3812,10 @@ review(94, "test_verdicts", "check_saved_counts", """
 if auxiliary:
     recipes = row["inputs"]["recipes"]
     require(type(recipes) is dict and row["package"] in recipes, "missing auxiliary catalog")
-    limit = len(recipes)
+    nodes = run["tests"]["auxiliary"]
+    require(type(nodes) is list and row["package"] in nodes and len(nodes) == len(set(nodes))
+            and set(nodes) <= recipes.keys(), "invalid auxiliary plan")
+    limit = len(nodes)
 else:
     limit = len(run["planned_builds"])
 check_build_counts(row["new_builds"], row["completed_builds"], limit)
@@ -3921,7 +3940,7 @@ for row in [*report["results"], *ordered]:
 """, 'row["package"] not in auxiliary', "True")
 review(103, "test_verdicts", "check_case_transitions", """
 ...
-halted = False
+halted = preparation_stopped(report)
 for row in tests["cases"]:
     ...
     if halted:
@@ -3948,6 +3967,156 @@ for row, entry in zip(report["tests"]["cases"], plan["cases"], strict=True):
     elif row["phase"] == "selection" and not legacy_selection_stop(report, row, primary[row["package"]]):
         ...
 """, 'loss["phase"] == "use"', "True")
+
+# A one-node Ninja plan allows one build even with all 26 recipes pinned.
+# The selection stores the same dependency closure used at child exit.
+review(94, "test_install", "selection", """
+return {**self.policy.selection(self.tests), "auxiliary": list(self.auxiliary),
+        "levels": [case["level"] for _, _, case, _, _ in self.tests.cases],
+        "provisioning": {name: "auxiliary" if name in self.auxiliary else "primary"
+                         for name in self.tests.tools}}
+""", "list(self.auxiliary)", 'list(self.inputs["recipes"])')
+review(94, "test_verdicts", "check_saved_counts", """
+if auxiliary:
+    ...
+    nodes = run["tests"]["auxiliary"]
+    ...
+    limit = len(nodes)
+else:
+    limit = len(run["planned_builds"])
+check_build_counts(row["new_builds"], row["completed_builds"], limit)
+""", "limit = len(nodes)", "limit = len(recipes)")
+review(94, "test_verdicts", "check_dispatch", """
+...
+for row in [*report["results"], *ordered]:
+    ...
+    if row["status"] == "PASS" and not (row.get("receipt_status") == "PASS" or implicit_receipt(run, row)):
+        require(error or row.get("receipt_status") == "INTERRUPTED", "missing receipt failure")
+    if row.get("receipt_status") == "INTERRUPTED":
+        require(error or report["interruption"], "missing receipt interruption")
+    ...
+""", 'error or row.get("receipt_status") == "INTERRUPTED"', 'error or report["interruption"]')
+review(94, "test_verdicts", "check_child_receipt", """
+...
+if not accepted:
+    ...
+    if row["status"] == "PASS":
+        require(("receipt_status" not in row or row["receipt_status"] in ("FAIL", "INTERRUPTED"))
+                and "cleanup_confirmed" not in row, "unverified receipt cleanup")
+    else:
+        require("receipt_status" not in row, "unexpected installation receipt")
+    ...
+    return
+...
+""", '"receipt_status" not in row or row["receipt_status"] in ("FAIL", "INTERRUPTED")',
+     'row.get("receipt_status") in (None, "FAIL", "INTERRUPTED")')
+
+# Compare the last primary result with the first dispatch of tools and cases.
+review(103, "test_runner", "dispatch", """
+if runner_error:
+    journal.fail("stopped during installation")
+...
+if not journal.error and stop.signal is None:
+    try:
+        tools = prepare_tools(plan, primary, installed, install_aux, permissions, validate, stop)
+    except KeyboardInterrupt:
+        ...
+    except Exception as error:
+        ...
+...
+""", "not journal.error and stop.signal is None", "stop.signal is None")
+review(103, "test_verdicts", "preparation_stopped", """
+tests = report["tests"]
+primary_stop = any(item.get("runner_error") or item["status"] in ("NOT_RUN", "RUNNING", "INTERRUPTED")
+                   or item.get("receipt_status") == "INTERRUPTED" for item in report["results"])
+if primary_stop:
+    require(not tests["tools"] and "attachment" not in tests.get("integrity_audits", {})
+            and all(ref["build_id"] is None or ref.get("audit") == "recheck incomplete"
+                    for ref in (row["installation"] for row in tests["cases"])),
+            "activity after installation stop")
+    return True
+if "stopped during installation" in tests["runner_errors"]:
+    require(not tests["tools"], "tools after attachment stop")
+    return True
+...
+""", 'report["results"]', 'report["results"][:-1]')
+review(103, "test_verdicts", "preparation_stopped", """
+...
+halted = False
+for tool in tests["tools"]:
+    require(not halted, "tool after preparation stop")
+    item = tests["auxiliary_installs"].get(tool["name"], {})
+    ...
+    halted = bool(item.get("runner_error") or item.get("receipt_status") == "INTERRUPTED"
+                  or item.get("status") in ("RUNNING", "INTERRUPTED") or "failure" in tool
+                  or tool["reason"] == "tool preparation interrupted"
+                  or tool["reason"].startswith("tool preparation error: "))
+return halted
+""", 'item.get("status") in ("RUNNING", "INTERRUPTED")', 'item.get("status") != "PASS"')
+review(103, "test_verdicts", "check_case_transitions", """
+...
+halted = preparation_stopped(report)
+for row in tests["cases"]:
+    ...
+    if halted:
+        require(phase == "selection" and row["reason"] in ("runner stopped", "interrupted before case"),
+                "case after failed audit or cleanup")
+    ...
+""", "preparation_stopped(report)", "False")
+review(97, "test_verdicts", "check_denial_reason", """
+reason, loss = row["reason"], row["first_denial"]
+if (reason in ("dedicated host permission lost", "equipment changed", "authorization expired",
+               "expired authorization or test budget")
+        or isinstance(reason, str) and reason.startswith("missing or changed authorization: ")):
+    require(type(loss) is dict and type(loss["reason"]) is str and (reason == loss["reason"] or (
+        reason == "missing or changed authorization: [redacted]"
+        and loss["reason"].startswith("missing or changed authorization: "))), "missing denial observation")
+if loss is None and row["phase"] == "authorization":
+    require(reason == "interrupted" or tests["runner_errors"], "unexplained authorization stop")
+""", "type(loss) is dict", "True")
+review(97, "test_verdicts", "check_denial_observations", """
+...
+for row, entry in zip(report["tests"]["cases"], plan["cases"], strict=True):
+    ...
+    check_denial_reason(row, report["tests"])
+    loss = row["first_denial"]
+    if label in plan["denials"]:
+        ...
+    elif loss is not None:
+        require(type(loss) is dict and loss.keys() == {"phase", "policy", "checked", "reason", "initial", "current"}
+                and loss["phase"] in ("installation", "preparation", "authorization", "use")
+                and loss["policy"] == plan["policy"] and type(loss["checked"]) is float
+                and math.isfinite(loss["checked"]) and loss["checked"] >= run["planning"]["checked"]
+                and type(loss["reason"]) is str and loss["reason"]
+                and loss["initial"] == {grant[0]: grant[1] for grant in entry[4]}
+                and type(loss["current"]) is dict, "invalid later denial")
+        ...
+    elif row["phase"] == "selection" and not legacy_selection_stop(report, row, primary[row["package"]]):
+        ...
+""", 'loss["checked"] >= run["planning"]["checked"]', 'loss["checked"] > 0')
+
+# Both focused targets must survive a fixed public denial. An appended
+# credential must use the ordinary filter even on the same test.
+for target in ("git/https", "git/ssh"):
+    check(not re.search(credential_detail, "test " + target), "lost focused Git diagnostic")
+check(re.search(credential_detail, "missing or changed authorization: case extra"), "unfiltered extended denial")
+review(89, "dev_records", "failures", """
+...
+for rows, role in ((report.get("results", []), "install"),
+                   (list(auxiliary.values()) if isinstance(auxiliary, dict) else [], "auxiliary"),
+                   (tests.get("cases", []), "test")):
+    ...
+    for row in usable:
+        ...
+        label = failure_detail(f"{role} {target}")
+        if role == "test" and reason == "missing or changed authorization: case":
+            detail = "missing or changed authorization: case"
+        else:
+            detail = failure_detail(str(reason))
+        finding = (label + " " + detail)[:240], path
+        ...
+yield from deferred
+""", 'reason == "missing or changed authorization: case"', 'reason.startswith("missing or changed authorization:")')
 
 # These are different from the PR-R controls and from external source copies.
 freeze_controls = []

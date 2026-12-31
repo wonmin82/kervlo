@@ -173,7 +173,10 @@ def check_saved_counts(run, row, auxiliary):
     if auxiliary:
         recipes = row["inputs"]["recipes"]
         require(type(recipes) is dict and row["package"] in recipes, "missing auxiliary catalog")
-        limit = len(recipes)
+        nodes = run["tests"]["auxiliary"]
+        require(type(nodes) is list and row["package"] in nodes and len(nodes) == len(set(nodes))
+                and set(nodes) <= recipes.keys(), "invalid auxiliary plan")
+        limit = len(nodes)
     else:
         limit = len(run["planned_builds"])
     check_build_counts(row["new_builds"], row["completed_builds"], limit)
@@ -781,7 +784,7 @@ def check_child_receipt(run, row, *, auxiliary=False):
         require({"build", "prefix", "installed_provenance", "tool_inputs_digest"}.isdisjoint(row),
                 "installation without a receipt")
         if row["status"] == "PASS":
-            require(row.get("receipt_status") in (None, "FAIL", "INTERRUPTED")
+            require(("receipt_status" not in row or row["receipt_status"] in ("FAIL", "INTERRUPTED"))
                     and "cleanup_confirmed" not in row, "unverified receipt cleanup")
         else:
             require("receipt_status" not in row, "unexpected installation receipt")
@@ -881,7 +884,7 @@ def check_dispatch(run, report):
         if row.get("receipt_status") == "FAIL":
             require(error is not None, "missing receipt error")
         if row["status"] == "PASS" and not (row.get("receipt_status") == "PASS" or implicit_receipt(run, row)):
-            require(error or report["interruption"], "missing receipt failure")
+            require(error or row.get("receipt_status") == "INTERRUPTED", "missing receipt failure")
         if row.get("receipt_status") == "INTERRUPTED":
             require(error or report["interruption"], "missing receipt interruption")
         stopped = stopped or bool(error) or row["status"] in ("NOT_RUN", "RUNNING", "INTERRUPTED") or (
@@ -1065,13 +1068,41 @@ def check_tool_receipt(tool, auxiliary):
                 and {"source", "patches"}.isdisjoint(tool), "unavailable tool has installation inputs")
 
 
+def preparation_stopped(report):
+    """Propagate stops across the primary, attachment, tool and case loops."""
+    tests = report["tests"]
+    primary_stop = any(item.get("runner_error") or item["status"] in ("NOT_RUN", "RUNNING", "INTERRUPTED")
+                       or item.get("receipt_status") == "INTERRUPTED" for item in report["results"])
+    if primary_stop:
+        require(not tests["tools"] and "attachment" not in tests.get("integrity_audits", {})
+                and all(ref["build_id"] is None or ref.get("audit") == "recheck incomplete"
+                        for ref in (row["installation"] for row in tests["cases"])),
+                "activity after installation stop")
+        return True
+    # A command error can also arise during attachment or *after* all
+    # tests. Only the former prevents preparation and case execution.
+    if "stopped during installation" in tests["runner_errors"]:
+        require(not tests["tools"], "tools after attachment stop")
+        return True
+    halted = False
+    for tool in tests["tools"]:
+        require(not halted, "tool after preparation stop")
+        item = tests["auxiliary_installs"].get(tool["name"], {})
+        require(type(tool["reason"]) is str, "missing tool preparation outcome")
+        halted = bool(item.get("runner_error") or item.get("receipt_status") == "INTERRUPTED"
+                      or item.get("status") in ("RUNNING", "INTERRUPTED") or "failure" in tool
+                      or tool["reason"] == "tool preparation interrupted"
+                      or tool["reason"].startswith("tool preparation error: "))
+    return halted
+
+
 def check_case_transitions(report, available, helpers):
     """Validate case states and references even when the whole run stopped."""
     tests = report["tests"]
     errors = tests["runner_errors"]
     primary = {row["package"]: row for row in report["results"]}
     references = {}
-    halted = False
+    halted = preparation_stopped(report)
     for row in tests["cases"]:
         name, ref, status = row["package"], row["installation"], row["status"]
         item = primary[name]
@@ -1126,6 +1157,20 @@ def check_case_transitions(report, available, helpers):
             require(reference == expected and (phase == "selection" or tool in available), "wrong case tool")
 
 
+def check_denial_reason(row, tests):
+    # Selection retains the public diagnostic. Denied raised during
+    # authorization or use passes through the runner's header redaction.
+    reason, loss = row["reason"], row["first_denial"]
+    if (reason in ("dedicated host permission lost", "equipment changed", "authorization expired",
+                   "expired authorization or test budget")
+            or isinstance(reason, str) and reason.startswith("missing or changed authorization: ")):
+        require(type(loss) is dict and type(loss["reason"]) is str and (reason == loss["reason"] or (
+            reason == "missing or changed authorization: [redacted]"
+            and loss["reason"].startswith("missing or changed authorization: "))), "missing denial observation")
+    if loss is None and row["phase"] == "authorization":
+        require(reason == "interrupted" or tests["runner_errors"], "unexplained authorization stop")
+
+
 def check_denial_observations(run, report):
     """A terminal always retains the first loss, even if another failure took precedence."""
     plan = run["tests"]
@@ -1147,6 +1192,7 @@ def check_denial_observations(run, report):
         if row["status"] == "INTERRUPTED":
             stopped = "interrupted before case"
         label = row["package"] + "/" + row["id"]
+        check_denial_reason(row, report["tests"])
         loss = row["first_denial"]
         if label in plan["denials"]:
             require(row["status"] == "NOT_RUN" and row["phase"] == "selection"
@@ -1159,7 +1205,7 @@ def check_denial_observations(run, report):
             require(type(loss) is dict and loss.keys() == {"phase", "policy", "checked", "reason", "initial", "current"}
                     and loss["phase"] in ("installation", "preparation", "authorization", "use")
                     and loss["policy"] == plan["policy"] and type(loss["checked"]) is float
-                    and math.isfinite(loss["checked"]) and loss["checked"] > 0
+                    and math.isfinite(loss["checked"]) and loss["checked"] >= run["planning"]["checked"]
                     and type(loss["reason"]) is str and loss["reason"]
                     and loss["initial"] == {grant[0]: grant[1] for grant in entry[4]}
                     and type(loss["current"]) is dict, "invalid later denial")

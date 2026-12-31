@@ -659,7 +659,14 @@ def failures(report, confirmed, uncertain, stopped, *, include_skips):
                 reason = row["runner_error"]
             if role != "test":
                 reason = installation_detail(row, reason)
-            finding = failure_detail(f"{role} {target} {reason}"), path
+            # Keep the independently filtered target even when the reason
+            # resembles a credential. Only this exact public denial is fixed.
+            label = failure_detail(f"{role} {target}")
+            if role == "test" and reason == "missing or changed authorization: case":
+                detail = "missing or changed authorization: case"
+            else:
+                detail = failure_detail(str(reason))
+            finding = (label + " " + detail)[:240], path
             if row["status"] == "NOT_RUN" and not row.get("runner_error"):
                 deferred.append(finding)
             else:
