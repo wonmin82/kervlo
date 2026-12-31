@@ -538,6 +538,18 @@ A separate failure such as `llvm/lldb-launch` still appears first, with the actu
 
 The older format can omit `attempted` on every terminal event. Once flags are present, each terminal needs a boolean and a denial requires `false`. Partial omissions, a value such as `0` or a NOT_RUN with `true` leave the total unknown. A disputed initial denial produces `Some initial denials could not be verified`. It establishes neither an exclusion nor an observed failure. Other independently proven denials stay out of the examples.
 
+In v1 acceptance history, both the case reason and the first denial must read exactly `missing or changed authorization: case` for an initial exclusion. Even one trailing space on the `git/https` case leaves that denial unverified. If the other eight exclusions are intact and there are no separate failures, expect the following diagnostic with a retained summary.
+
+```text
+Affected unknown (incomplete or inconsistent saved evidence)
+Some initial denials could not be verified
+summary.txt present (legacy, identity unverified)
+```
+
+The disputed case stays in the raw NOT_RUN count. Its log may appear in the inventory. If LLDB attach also failed, the first failure hint points to `tests/llvm/lldb-attach.log` and reports its availability.
+
+A case can have an initial denial and still stop earlier in selection. History checks `interrupted before case` against the recorded interruption, `runner stopped` against the test journal and command error, and `target installation failed` against the same package's failed installation and missing installation reference. A reason alone cannot establish any of these causes.
+
 For example, suppose a v2 summary records 55 passes and one additional acceptance failure. Changing just the LLDB attach row to PASS contradicts those totals. Expect `Affected unknown (incomplete or inconsistent saved evidence)`, even if all remaining rows passed or were valid initial denials. History compares the raw counts for each planned level, including denials as NOT_RUN, before selecting examples. It cannot infer a particular failed case or log from an aggregate alone.
 
 Completion uses exclusive rename on Linux or macOS. Missing platform support prevents commitment. Installation logs, event files and case logs are indexed from creation even on failure or interruption. A missing binding or changed mandatory log makes the command indeterminate. Raw status remains visible separately. Optional diagnostic loss does not invalidate a completed command. Installation-only and functional runs have no local acceptance reread. Historical fixture identities may lack enough detail to establish compatibility. Changes to probes, levels, grants, targets or tool requirements can prevent current rereading without changing the stored verdict.

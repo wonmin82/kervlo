@@ -46,7 +46,7 @@ The tables refer to [issue #29](https://github.com/wonmin82/kervlo/issues/29). S
 | AD23 | history and apply | review | NOT RUN |
 | AD24 | local_report and check_installation | N04 | NOT RUN |
 | AD25 | history, show, log_status and compatibility | N04 | NOT RUN |
-| AD26 | Pair.inspect, history_level, check_legacy_attempts, saved_exclusions and report_local | N04 | NOT RUN |
+| AD26 | Pair.inspect, history_level, check_legacy_attempts, saved_exclusions, legacy_selection_stop and report_local | N04 | NOT RUN |
 | AD27 | arguments and main | N04 | NOT RUN |
 | AD28 | arguments and dependency_order | N03/N04 | NOT RUN |
 | AD29 | arguments and standard_plan | N04 | NOT RUN |
@@ -233,5 +233,21 @@ PR-R33 covers the remaining PR-R31 case. N04 traces the saved identities, scope 
 | D | K and check_legacy_attempts | Compare a producer placeholder with a terminal changed to null, each with and without another failure. Only the placeholder yields unresolved results. | NOT RUN |
 | E | N, saved_contract and check_saved_installation | Compare all flags absent, partial absence, wrong types and NOT_RUN with true. Damage an unrelated terminal and then a denial itself. Keep the other proven exclusions and distinguish disputed evidence from failures. | NOT RUN |
 | F | J, L, stopped_children and check_counts | Contrast a stopped child with a live lock. Check v2 LLDB attach alone gives one affected and stale counts give unknown without inventing an example. | NOT RUN |
+
+</details>
+
+<details>
+<summary>PR #30 re-review finding PR-R34 · AC12 · scenarios 12–14</summary>
+
+N04 traces the v1 selection from `saved_exclusions` through `legacy_exclusions` and `legacy_selection_stop` to the exact denial check and example filter. Probe O accepts an arbitrary different reason. Probe P loses a supported interruption. On separately approved disposable copies, compare both history commands, the first hint, the general inventory and lookup exit independently of the saved verdict.
+
+| Case | Static evidence | Pending observation | Runtime |
+| --- | --- | --- | --- |
+| A | check_exclusion and check_saved_installation | Keep 56 passes, nine verified denials, command FAIL/1, Affected 0 and compatible reader PASS/0. | NOT RUN |
+| B | O and failure_lines | Append one ASCII space only to the git/https reason. Expect eight proven denials, one disputed denial, unknown total, the verification warning, no examples and summary.txt first. | NOT RUN |
+| C | Exact reason and journal checks | Change only the first denial, change both to the same wrong text, omit a key or use null, empty or mistyped values. Try runner stopped without evidence. Preserve the other denials. | NOT RUN |
+| D | failures and log_status | Combine B with a real LLDB attach failure and matching raw totals. Expect its case and log first, with legacy presence or missing status. | NOT RUN |
+| E | P and per-case stop checks | Compare actual interruption, journal stop and failed target installation with an unrelated error, wrong package and wrong phase. Keep supported causes visible and prioritize real failures before unattempted cases. | NOT RUN |
+| F | J–N and history_resolved | Repeat PR-R33 A–F, including missing status, genuine placeholders, flag consistency and v2 count drift. Contrast installation-only, functional, mirror, partial, live and reader-failure records. | NOT RUN |
 
 </details>
