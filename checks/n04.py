@@ -1073,12 +1073,8 @@ for label, row in zip(saved, rows, strict=True):
         confirmed.add(label)
 return confirmed, uncertain
 """, 'row.get("attempted") is False', "True")
-# O restores the arbitrary-reason bypass. P drops a corroborated interruption.
-review(34, "test_verdicts", "legacy_selection_stop", """
-reason = row["reason"]
-...
-return False
-""", "return False", 'return isinstance(reason, str) and bool(reason) and reason != "missing or changed authorization: case"')
+# Check the supported branches before mutating the unique fallback. Probe P
+# replaces the interruption return with a second False, which must fail here.
 review(34, "test_verdicts", "legacy_selection_stop", """
 reason = row["reason"]
 if reason == "interrupted before case":
@@ -1099,8 +1095,14 @@ if reason == "target installation failed":
             and item["child_started"] is True and item["completion"] == "normal_exit"
             and type(item["exit_code"]) is int and item["exit_code"] != 0
             and row["installation"] == {"build_id": None, "missing": "no verified successful installation"})
-return False
+...
 """, 'return report["status"] == "INTERRUPTED" and report["interruption"] in ("SIGINT", "SIGTERM")', "return False")
+# O restores the arbitrary-reason bypass.
+review(34, "test_verdicts", "legacy_selection_stop", """
+reason = row["reason"]
+...
+return False
+""", "return False", 'return isinstance(reason, str) and bool(reason) and reason != "missing or changed authorization: case"')
 check(suite(normalized(function("test_verdicts", "saved_exclusions")), """
 level = history_level(run, report)
 builds = [*run["planned_builds"], *run["policy_exclusions"]]
