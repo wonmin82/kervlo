@@ -303,9 +303,10 @@ created = completion["created"]
 ...
 require(type(created) is dict and required_logs(raw.get("summary.json")) <= created.keys()
         and all(type(v) is list and all(type(n) is int for n in v) for v in created.values())
-        and log_index(fd, created) == completion["log_index"], "mandatory log evidence changed")
+        and log_index(fd, created, guide) == completion["log_index"], "mandatory log evidence changed")
+...
 return raw
-""", 'log_index(fd, created) == completion["log_index"]', "True")
+""", 'log_index(fd, created, guide) == completion["log_index"]', "True")
 review(9, "local_report", "report_local", """
 try:
     return read_report(directory, invocation=invocation, emit=emit)
@@ -324,9 +325,11 @@ if args.profile == "report-local":
 """, "return review.code", "return 0")
 review(10, "dev_records", "failures", """
 ...
-for rows, role in ((report["results"], "install"), (tests.get("auxiliary_installs", {}).values(), "auxiliary"),
+for rows, role in ((report.get("results", []), "install"),
+                   (list(auxiliary.values()) if isinstance(auxiliary, dict) else [], "auxiliary"),
                    (tests.get("cases", []), "test")):
-    for row in sorted(rows, key=lambda item: item.get("status") == "NOT_RUN" and not item.get("runner_error")):
+    ...
+    for row in sorted(usable, key=lambda item: item.get("status") == "NOT_RUN" and not item.get("runner_error")):
         ...
         if role == "test":
             target += "/" + row["id"]
@@ -342,7 +345,7 @@ review(11, "dev_runs", "show", """
 try:
     if not pair.legacy and state == "INDETERMINATE":
         ...
-        originals = validate_result(fd, pair.marker, complete)
+        originals = validate_result(fd, pair.marker, complete, guide=guide)
         ...
         state = complete["status"]
     else:
@@ -396,7 +399,8 @@ if trusted and report:
         ...
 findings = list(failures(report, confirmed or set())) if report else []
 ...
-yield "Affected unknown" if confirmed is None else f"Affected {len(findings)}"
+for detail, path in findings[:3]:
+    yield detail
 ...
 """, "confirmed or set()", "set()")
 review(19, "dev_runs", "remainder", """
@@ -418,7 +422,7 @@ try:
                 require(scope and inode(info) == scope["root"], "replaced root")
             ...
         else:
-            require(held is None and (scope or cleaned), "unexplained absence")
+            require(held is None and (scope or cleaned or (plan and logs_only_purge(pair, plan))), "unexplained absence")
             ...
     ...
 except (KeyError, TypeError, OSError, ValueError, AttributeError):
@@ -527,9 +531,11 @@ return True
      'self.env_fd is None and not lookup(self.environment) and proof == dict(self.marker, removed=True)')
 review(20, "dev_records", "failures", """
 ...
-for rows, role in ((report["results"], "install"), (tests.get("auxiliary_installs", {}).values(), "auxiliary"),
+for rows, role in ((report.get("results", []), "install"),
+                   (list(auxiliary.values()) if isinstance(auxiliary, dict) else [], "auxiliary"),
                    (tests.get("cases", []), "test")):
-    for row in sorted(rows, key=lambda item: item.get("status") == "NOT_RUN" and not item.get("runner_error")):
+    ...
+    for row in sorted(usable, key=lambda item: item.get("status") == "NOT_RUN" and not item.get("runner_error")):
         ...
         if role != "test":
             reason = installation_detail(row, reason)
@@ -589,6 +595,153 @@ return f"{prefix}{child_outcome(row)} | {reason}"
 print("PR #30: PR-R15 through PR-R20, including probes A through C")
 
 
+# Independent probes D, E and F exercise identity, anchor release and the displayed count.
+review(26, "dev_records", "present", """
+...
+with contextlib.ExitStack() as handles:
+    ...
+    with regular_file(fd, parts[-1]) as stream:
+        file_info(fd, parts[-1], stream)
+        info = os.fstat(stream.fileno())
+        require(expected is UNBOUND or inode(info) == expected, "replaced evidence file")
+        return inode(info) + [info.st_ctime_ns, info.st_size]
+""", "inode(info) == expected", "True")
+review(24, "dev_runs", "remove_tree", """
+def descend(fd, prefix, only=None):
+    ...
+    for child in sorted(os.listdir(fd), key=priority):
+        ...
+        checkpoint()
+        ...
+        if stat.S_ISDIR(before.st_mode):
+            ...
+            home = env_pair is not None and key == "home"
+            ...
+            os.rmdir(child, dir_fd=fd)
+            if home:
+                require(child not in os.listdir(fd), "home removal incomplete")
+                env_pair.anchors.pop(env_pair.environment / "home", None)
+                env_pair.home_removed = True
+        else:
+            os.unlink(child, dir_fd=fd)
+...
+""", 'env_pair.anchors.pop(env_pair.environment / "home", None)', "pass")
+review(22, "dev_records", "failure_lines", """
+...
+if confirmed is None:
+    yield "Affected unknown (incomplete or inconsistent saved evidence)"
+else:
+    yield f"Affected {len(findings)}"
+for detail, path in findings[:3]:
+    yield detail
+...
+""", 'yield f"Affected {len(findings)}"', 'yield "Affected 1"')
+
+review(21, "build_diagnostics", "exclusive_file", """
+...
+raw = os.open(name, flags, 0o600, dir_fd=fd)
+try:
+    if tracker is not None:
+        duplicate = relative in tracker.created
+        tracker.created[relative] = None
+        require(not duplicate, "duplicate evidence writer")
+    stream = os.fdopen(raw, "wb", closefd=False)
+    try:
+        file_info(fd, name, stream)
+        if tracker is not None:
+            tracker.track(relative, stream)
+        yield stream
+    finally:
+        try:
+            stream.close()
+        except (Exception, KeyboardInterrupt):
+            if tracker is not None:
+                tracker.created[relative] = None
+            raise
+finally:
+    try:
+        os.close(raw)
+    except (Exception, KeyboardInterrupt):
+        if tracker is not None:
+            tracker.created[relative] = None
+        raise
+""", 'if tracker is not None:\n    duplicate = relative in tracker.created\n    tracker.created[relative] = None\n'
+     '    require(not duplicate, "duplicate evidence writer")', "pass")
+review(22, "test_verdicts", "history_level", """
+...
+require(integer(run["schema"], 1) and integer(report["schema"], 1)
+        and ("tests" in run) == ("tests" in report), "inconsistent report layout")
+level = "install"
+if "tests" in run:
+    plan, tests = run["tests"], report["tests"]
+    require(type(plan) is dict and type(tests) is dict and plan["level"] == tests["level"]
+            and plan["level"] in ("functional", "acceptance"), "inconsistent test level")
+    level = plan["level"]
+    if level == "acceptance":
+        return level
+    ...
+...
+return level
+""", 'plan["level"] == tests["level"]', "True")
+review(23, "test_verdicts", "check_label_paths", """
+require(depth <= 64, "excessive evidence depth")
+if isinstance(value, dict):
+    for key, item in value.items():
+        if key == "confirmed_labels":
+            require(allow_summary and depth == 1 and type(item) is list
+                    and all(type(label) is str for label in item) and item == sorted(set(item)),
+                    "misplaced or invalid confirmed labels")
+        check_label_paths(item, allow_summary=allow_summary and depth == 0 and key == "tests", depth=depth + 1)
+elif isinstance(value, (list, tuple)):
+    for child in value:
+        check_label_paths(child, depth=depth + 1)
+""", "check_label_paths(child, depth=depth + 1)", "pass")
+review(24, "dev_records", "cleanup", """
+...
+try:
+    verify()
+    automatic_clean(self.pair, self.stop.check, verify)
+    self.removed = True
+except (Exception, KeyboardInterrupt):
+    message = "Optional cleanup incomplete. " + remainder(self.pair, "clean")
+    self.warn(message)
+    with contextlib.suppress(Exception, KeyboardInterrupt):
+        self.pair.validate(logs_only=True)
+        require(visible(self.pair.logs, self.fd), "log path replaced")
+        self.append_warning(message)
+""", "self.pair.validate(logs_only=True)", "self.pair.validate()")
+review(25, "dev_runs", "logs_only_purge", """
+if pair.legacy or RUNS in plan["scopes"]:
+    return False
+require(plan["schema"] == 3 and plan["operation"] == "purge" and set(plan["scopes"]) == {LOGS}
+        and pair.env_fd is None and not lookup(pair.environment), "wrong logs-only scope")
+scope = plan["scopes"][LOGS]
+require(scope["clean"] == clean_binding(pair, scope["entries"])
+        and (pair.cleaned() or plan["phase"] == "logs"), "unproven prior clean")
+return True
+""", 'scope["clean"] == clean_binding(pair, scope["entries"])', "True")
+review(26, "dev_records", "check_outputs", """
+for name, key in (("verify.log", "log"), ("summary.txt", "summary_text")):
+    ...
+    try:
+        if name == "verify.log":
+            check_log(fd, completion[key], exact=exact)
+        else:
+            check_text(fd, completion[key])
+        guide[name] = "verified"
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+        guide[name] = damage_status(error)
+""", "check_log(fd, completion[key], exact=exact)", "os.stat(name, dir_fd=fd)")
+review(26, "dev_records", "check_text", """
+check_digest(expected, "summary.txt")
+with regular_file(fd, "summary.txt") as text:
+    file_info(fd, "summary.txt", text)
+    require(dict(length=os.fstat(text.fileno()).st_size,
+                 sha256=hashlib.file_digest(text, "sha256").hexdigest()) == expected, "summary.txt changed")
+""", 'hashlib.file_digest(text, "sha256").hexdigest()', 'expected["sha256"]')
+print("PR #30: PR-R21 through PR-R26, including probes D through F")
+
+
 def sequence(module, name, *tokens):
     text = ast.unparse(function(module, name))
     for token in tokens:
@@ -597,6 +750,78 @@ def sequence(module, name, *tokens):
         text = text[position + len(token):]
 
 
+# Follow the checked values through their production and consumption sites.
+check(suite(normalized(function("dev_records", "track")), """
+require(self.created[path] is None, "writer registration conflict")
+self.created[path] = inode(os.fstat(stream.fileno()))
+"""), "PR-R21 confirm only the pending handle")
+check(suite(normalized(function("dev_records", "log_index")), """
+...
+for relative, expected in created.items():
+    require(type(expected) is list and len(expected) == 2 and all(type(n) is int for n in expected),
+            "unconfirmed evidence writer")
+    try:
+        stamps[relative] = present(fd, relative, expected)
+    except (OSError, ValueError) as error:
+        if guide is None:
+            raise
+        guide[relative] = damage_status(error)
+require(len(stamps) == len(created), "missing or unsafe evidence")
+return identity_hash(stamps)
+"""), "PR-R21/R26 incomplete or unbound writer index")
+check(suite(normalized(function("test_verdicts", "saved_exclusions")), """
+level = history_level(run, report)
+...
+if level != "acceptance":
+    return set()
+...
+verify_identity(run, report)
+...
+return labels
+"""), "PR-R22 history level before classification")
+check(suite(normalized(function("test_verdicts", "verify_identity")), """
+...
+check_label_paths(run)
+check_label_paths(report, allow_summary=version == 2)
+...
+"""), "PR-R23 check both evidence documents")
+check(suite(normalized(function("dev_records", "append_warning")), """
+stamp = check_log(self.fd, self.prefix, exact=True)
+...
+with os.fdopen(os.open("verify.log", flags, dir_fd=self.fd), "ab") as stream:
+    file_info(self.fd, "verify.log", stream)
+    current = os.fstat(stream.fileno())
+    self.pair.validate(logs_only=True)
+    require(os.path.samestat(stamp, current) and current.st_size == stamp.st_size
+            and current.st_ctime_ns == stamp.st_ctime_ns, "log replaced")
+    stream.write(("Warning: " + message + "\\n").encode())
+"""), "PR-R24 independent warning destination")
+check(suite(normalized(function("dev_runs", "recheck")), """
+...
+require(plan["scopes"].keys() <= {RUNS, LOGS} and (RUNS in plan["scopes"] or logs_only_purge(pair, plan)),
+        "unknown recovery scope")
+...
+for path, fd in ((pair.environment, pair.env_fd), (pair.logs, pair.fd)):
+    if fd is None:
+        require(not lookup(path), "unexpected run entry")
+    elif path.parent.name in plan["scopes"]:
+        ...
+        require(inode(os.fstat(fd)) == scope["root"] and all(wire(scope["entries"].get(k)) == wire(v)
+                for k, v in current.items()), "unverified removal remainder")
+"""), "PR-R25 verify inventory and prior cleanup")
+check(suite(normalized(function("dev_records", "failure_lines")), """
+...
+first = "verify.log" if phase == "reader" else findings[0][1] if findings else "summary.txt"
+for name in dict.fromkeys((first, "summary.txt")):
+    status = log_status(fd, name, guide)
+    yield ("See " + safe(name)) if status == "verified" else (safe(name) + " " + status)
+"""), "PR-R26 require positive verification for hints")
+sequence("dev_runs", "apply", "remove_tree(", "pair if path == pair.environment and (not pair.legacy) else None",
+         "pair.env_fd = None", "pair.anchors.pop(pair.environment, None)", "checkpoint()")
+sequence("dev_runs", "removal_plan", "if logs and pair.env_fd is None:", "pair.cleaned()", "clean_binding(", "plan_binding(")
+sequence("dev_records", "validate_result", "check_outputs(", "eligible", "installation_logs(", "created.keys() <= eligible",
+         "log_index(", "guide.update(dict.fromkeys(created, 'verified'))", "guide['complete.json'] = 'verified'")
+sequence("dev_records", "log_status", "if guide is None:", "present(fd, name, UNBOUND)", "return guide.get(")
 sequence("test_runner", "selection", "'policy_source': 'system' if self.path == SYSTEM_POLICY else 'user'")
 sequence("kervlo_policy", "main", "add_mutually_exclusive_group()", "'--install'", "'--output'",
          "if args.install:", "install_policy(raw)", "else:", "os.open(out, flags,")
@@ -741,7 +966,7 @@ sequence("test_runtime", "close", "for label, cleanup in reversed(self.callbacks
          "failures.append(cleanup_failure('descendants', error))", "guard(not failures,")
 sequence("test_runner", "run_tests", "for name in plan.targets", "os.dup(package_fd)", "journal.directories[name] = held",
          "journals.append(journal)", "dispatch(")
-sequence("test_runner", "log", "self.validate_directories()", "self.directories[package]", "save_file(")
+sequence("test_runner", "log", "self.validate_directories()", "self.directories[package]", "exclusive_file(", "stream.write(data)", "file_info(")
 sequence("test_runner", "check_log", "self.validate_directories()", "self.directories[package]", "regular_file(")
 sequence("kervlo", "build", "inspect_build(", "self.store.publish(")
 sequence("kervlo", "verify_builds", "store.record(", "inspect_build(")
@@ -1250,7 +1475,7 @@ def forwarded(tree):
 try:
     ...
     try:
-        with exclusive_file(fd, "events.jsonl") as events:
+        with exclusive_file(fd, "events.jsonl", tracker=stop.command, relative="tests/events.jsonl") as events:
             ...
             dispatch(journal, plan, policy, installed, primary, verify, install_aux, validate, stop, runner_error)
     except (Exception, KeyboardInterrupt):
@@ -1745,9 +1970,9 @@ contract("dev_engine", "attempt", """
 ...
 try:
     ...
-    with delivery(nodes, fingerprint) as (parent, child), exclusive_file(logs_fd, name) as stream:
-        relative = log_path if receipt_phase == "primary_receipt" else "auxiliary-" + result["package"] + "/" + log_path
-        stop.command.track(relative, stream)
+    relative = log_path if receipt_phase == "primary_receipt" else "auxiliary-" + result["package"] + "/" + log_path
+    with delivery(nodes, fingerprint) as (parent, child), exclusive_file(
+            logs_fd, name, tracker=stop.command, relative=relative) as stream:
         result.update(command=command, log=log_path)
         log = InstallLog(stream)
         ...
@@ -1850,7 +2075,7 @@ with contextlib.ExitStack() as stack:
                 with exclusive_file(run_fd, "run.json") as stream:
                     evidence.append("run.json", stream, json_line(initial))
                 ...
-                with exclusive_file(run_fd, "results.jsonl") as events:
+                with exclusive_file(run_fd, "results.jsonl", tracker=command_state, relative="results.jsonl") as events:
                     ...
                     for result in results[:len(plan)]:
                         ...
@@ -1896,8 +2121,8 @@ def install_aux(name, authorize, outcome):
     ...
     command = [sys.executable, "-E", "-s", "-S", "-B", str(root / "lib/kervlo.py"), "install", name, *flags]
     ...
-    with exclusive_file(fd, "results.jsonl") as events:
-        stop.command.track("auxiliary-" + name + "/results.jsonl", events)
+    with exclusive_file(fd, "results.jsonl", tracker=stop.command,
+                        relative="auxiliary-" + name + "/results.jsonl") as events:
         result["events"] = "results.jsonl"
         pins.append("results.jsonl", events, b"")
         error = attempt(command, env, Path.cwd(), run, fd, child_fd, check_auxiliary, local, events,
@@ -3070,7 +3295,7 @@ try:
         self.compare()
         self.validate()
     self.pair.validate()
-    validate_result(self.fd, marker, record(self.fd, private, expected), exact=True)
+    validate_result(self.fd, marker, record(self.fd, private, expected), exact=True, guide=self.guide)
     ...
     if code != 130:
         self.stop.check()
@@ -3625,7 +3850,7 @@ sequence("dev_engine", "run_engine", "standard_plan(", "with new_run(home, args.
 sequence("test_verdicts", "standard_plan", "plan['policy'] == LOCAL_ID", "plan['targets'] == list(packages)",
          "selection_scope(run)", "list(scope.planned) == ordered", "plan['denials'][label] == dict(")
 sequence("test_runner", "run_tests", "child_directory(run_fd, 'tests'", "child_directory(environment_fd, 'tests'",
-         "journal.work_fd = os.dup(work)", "exclusive_file(fd, 'events.jsonl')")
+         "journal.work_fd = os.dup(work)", "exclusive_file(fd, 'events.jsonl', tracker=stop.command, relative='tests/events.jsonl')")
 sequence("dev_engine", "extended", "workspace = pair.environment / path.name", "local = TestStorePaths(workspace / 'home')",
          "test_environment(home, local.home)", "return audited(local.home", "pair.environment, pair.env_fd")
 sequence("kervlo_policy", "main", "args.profile == 'report-local'", "report_local(args.run_directory)")
@@ -3651,8 +3876,8 @@ sequence("dev_records", "finish", "self.engine != 0", "elif self.verify:", "self
 sequence("dev_records", "close_log", "exclusive_file(", "stream.write(data)", "stream.flush()", "file_info(",
          "inode(os.fstat(", "digest(data)", "check_log(")
 sequence("dev_records", "check_log", "inode(info) == prefix['inode']", "digest(stream.read(length))")
-sequence("dev_records", "validate_result", "completion['verification']", "check_log(", "record(fd, name, stamp)",
-         "validate_stages(kind, completion, raw)", "log_index(fd, created) == completion['log_index']")
+sequence("dev_records", "validate_result", "completion['verification']", "record(fd, name, stamp)",
+         "validate_stages(kind, completion, raw)", "check_outputs(fd, completion, exact, guide)", "log_index(fd, created, guide) == completion['log_index']")
 sequence("dev_records", "validate_stages", "engine == stage(0, True)", "reader == stage(0, True)")
 sequence("dev_records", "cleanup", "self.compare()", "self.completion", "validate_result(", "self.stop.check()",
          "automatic_clean(", "self.removed = True", "self.append_warning(")
@@ -3670,10 +3895,11 @@ sequence("dev_records", "display", "output.isatty()", "'RUN_ID='", "file=output,
 print("Issue #29: developer dispatch, dual roots, reader, commit, output and removal guards")
 
 # Connect the PR #30 contracts to their callers and the final outcome.
-for method, statement in (("attempt", "stop.command.track(relative, stream)"),
-                          ("extended", 'result["events"] = "results.jsonl"')):
+for method, statement, change in (
+        ("attempt", "exclusive_file(logs_fd, name, tracker=stop.command, relative=relative)", "exclusive_file(logs_fd, name)"),
+        ("extended", 'result["events"] = "results.jsonl"', "pass")):
     reject(function("dev_engine", method), predicates["dev_engine", method],
-           lambda tree: substitute(tree, statement, "pass"), "PR-R16 " + method)
+           lambda tree: substitute(tree, statement, change), "PR-R16 " + method)
 sequence("dev_runs", "manual", "lock(pair.env_fd, True)", "read_plan(pair)", "recover(pair, plan, acquire=True)",
          "if args.dry_run:", "if not args.yes:", "apply(pair, plan,")
 sequence("dev_runs", "check_store", "stack.enter_context(store.locked(True))", "store.active()", "cleanup_plan(store)")
@@ -3687,20 +3913,20 @@ sequence("local_report", "check_digest", "type(value.get('length')) is int", "va
          "len(value['sha256']) == 64", "for c in value['sha256']")
 sequence("dev_records", "commit", "self.validate()", "log_index(self.fd, self.created)", "if self.verify:",
          "validate_result(", "self.stop.check()", "publish_once(", "self.stop.published = True", "self.code = code")
-sequence("dev_engine", "attempt", "stop.command.track(relative, stream)", "install_child(", "evidence.seal(")
-sequence("dev_engine", "extended", "stop.command.track(", "pins.append(", "attempt(")
-sequence("test_runner", "run_tests", "journal.created = stop.command.created", "stop.command.track(", "dispatch(")
-sequence("test_runner", "log", "save_file(", "self.logs[package, key]", "self.created[")
+sequence("dev_engine", "attempt", "tracker=stop.command, relative=relative", "install_child(", "evidence.seal(")
+sequence("dev_engine", "extended", "tracker=stop.command", "pins.append(", "attempt(")
+sequence("test_runner", "run_tests", "tracker=stop.command", "journal.tracker = stop.command", "dispatch(")
+sequence("test_runner", "log", "exclusive_file(", "tracker=self.tracker", "file_info(", "self.logs[package, key]")
 check(contains(modules["kervlo_policy"].body[-1], "sys.exit(main())"), "reader exit must reach the process")
 sequence("dev_records", "validate_result", "installation_logs(run, summary, created)", "required_logs(", "log_index(")
 sequence("dev_runs", "check_scope", "files.update(installation_logs(", "complete['created']", "for path, stamp")
 sequence("dev_runs", "apply", "plan_binding(plan)", "persist(", "check_early_tail(", "remove_tree(")
 sequence("dev_records", "display", "failure_lines(self.fd, run, report,", "trusted=self.stop.published")
 sequence("dev_runs", "show", "failure_lines(fd, run, summary,", "trusted=state in")
-sequence("dev_records", "failure_lines", "failures(report, confirmed or set())", "phase == 'reader'", "'verify.log'",
-         "findings[:3]", "findings[0][1]", "present(fd, name, expected)")
+sequence("dev_records", "failure_lines", "failures(report, confirmed or set())", "findings[:3]",
+         "'verify.log'", "phase == 'reader'", "findings[0][1]", "log_status(fd, name, guide)")
 sequence("dev_runs", "show", "recover(pair, plan, acquire=False)", "remainder(", "validate_result(",
-         "compatibility(", "failure_lines(", "required_logs(", "present(fd, name, created.get(name, UNBOUND))")
+         "compatibility(", "failure_lines(", "required_logs(", "log_status(fd, name, guide)")
 sequence("dev_records", "cleanup", "automatic_clean(", "remainder(", "self.warn(", "self.append_warning(")
 sequence("dev_runs", "compatibility", "'tests' not in run", "'functional'", "'acceptance'", "full_request(",
          "wire(stored) != wire(registry_identity())")
