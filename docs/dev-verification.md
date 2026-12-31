@@ -251,3 +251,19 @@ N04 traces the v1 selection from `saved_exclusions` through `legacy_exclusions` 
 | F | J–N and history_resolved | Repeat PR-R33 A–F, including missing status, genuine placeholders, flag consistency and v2 count drift. Contrast installation-only, functional, mirror, partial, live and reader-failure records. | NOT RUN |
 
 </details>
+
+<details>
+<summary>PR #30 re-review finding PR-R35 · AC12 · scenarios 12–14</summary>
+
+Compare v1 `dev runs show` and `dev runs logs` on separately approved disposable copies. Record saved command status, raw counts, examples, first hint, inventory and lookup exit independently. All runtime comparisons below are pending.
+
+| Case | Static coverage | Expected behavior to verify | Execution |
+| --- | --- | --- | --- |
+| A | Exact denial checks | Deliver SIGINT or SIGTERM during publication after 56 passes and nine intact denials. Expect INTERRUPTED/130, Affected 0 and lookup exit 0. | NOT RUN |
+| B | Q, later execution | With the late signal, dispute only the FTP reason before an archive pass. Keep eight denials, one unverified and the raw NOT_RUN count. Expect an unknown total, the denial warning, no examples and the summary first. | NOT RUN |
+| C | R, first journal error | Contrast a later pass and a final-only error at run evidence, installation store, source inputs or auxiliary store with a genuine earlier runner error followed by validation failure or a signal. Only the last history supports the stop. | NOT RUN |
+| D | S, reverse traversal | Keep a corroborated interruption or runner stop after earlier passes with only unattempted cases left. Include the last position and a control without corroboration. | NOT RUN |
+| E | T, package scope | Keep the failed installation when another package passes later. Add an independent LLDB attach failure to B with consistent totals. Expect the LLDB path first, legacy presence or absence, at most three examples and an unknown total. | NOT RUN |
+| F | J–P and legacy_execution | Compare same and different packages across gaps, attempted failures, flagless passes, partial or mistyped flags, missing status and unresolved placeholders. Repeat the PR-R30–34 checks including raw v2 counts, other levels, mirror, partial requests and live locks. | NOT RUN |
+
+</details>
