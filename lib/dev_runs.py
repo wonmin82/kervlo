@@ -11,9 +11,9 @@ import stat
 import sys
 
 from build_diagnostics import CONFIG_FILES, MAX_DEPTH, child_directory, exclusive_file, regular_file
-from dev_records import (check_log, failure_lines, inode, installation_logs, present, publish_once, record, required_logs, safe,
+from dev_records import (check_log, failure_lines, inode, installation_logs, log_status, publish_once, record, required_logs, safe,
                          validate_result, wire, write_record)
-from local_report import UNBOUND, read_json
+from local_report import read_json
 from removal import cleanup_plan, retained
 from store import (GENERATION, MARKER, UID, Store, directory, identity_hash, lookup, opened_directory,
                    require, same_directory)
@@ -245,6 +245,7 @@ def show(pair, operation):
     run, summary = {}, {}
     detail = recovery = None
     complete = {}
+    guide = None if pair.legacy else {}
     if lookup(pair.recovery):
         try:
             plan = read_plan(pair)
@@ -259,7 +260,7 @@ def show(pair, operation):
     try:
         if not pair.legacy and state == "INDETERMINATE":
             complete = record(fd, "complete.json")
-            originals = validate_result(fd, pair.marker, complete)
+            originals = validate_result(fd, pair.marker, complete, guide=guide)
             run = originals.get("run.json", {})
             summary = originals.get("summary.json", {})
             state = complete["status"]
@@ -295,33 +296,27 @@ def show(pair, operation):
             print(safe(f"Policy {tests.get('policy_result')} Full {tests.get('full_acceptance')}"))
         try:
             print("Registry", compatibility(run, kind))
-            if (summary and summary.get("status") != "PASS") or complete.get("code"):
+        except (ValueError, KeyError, TypeError, AttributeError, IndexError) as error:
+            print("Registry unknown", damage(error))
+        files = {"run.json", "summary.json", "summary.txt", "results.jsonl"}
+        if not pair.legacy:
+            files.add("complete.json")
+        if kind == "verify":
+            files.update(("verify.log", "verify.json"))
+        try:
+            if (summary and summary.get("status") != "PASS") or complete.get("code") or detail:
                 for line in failure_lines(fd, run, summary, complete.get("failed_phase"), complete.get("reason"),
-                                          trusted=state in ("PASS", "FAIL", "INTERRUPTED"),
-                                          created=complete.get("created", {})):
+                                          trusted=state in ("PASS", "FAIL", "INTERRUPTED"), guide=guide):
                     print(line)
             if operation == "logs":
-                created = complete.get("created", {})
-                paths = required_logs(summary) | set(created)
-                for name in sorted(paths - {"results.jsonl"}):
-                    found = present(fd, name, created.get(name, UNBOUND))
-                    print(safe(name), "present" if found else "missing, replaced or unsafe")
-        except (ValueError, KeyError, TypeError, AttributeError) as error:
+                files.update(required_logs(summary))
+                files.update(guide or {})
+        except (ValueError, KeyError, TypeError, AttributeError, IndexError) as error:
             print("Incomplete details", damage(error))
-        files = ["run.json", "summary.json", "summary.txt", "results.jsonl", "logs"]
-        if not pair.legacy:
-            files.append("complete.json")
-        if kind == "verify":
-            files.extend(("verify.log", "verify.json"))
-        for name in files:
-            if name == "logs":
-                info = lookup(root / name)
-                found = info is not None and stat.S_ISDIR(info.st_mode)
-            else:
-                index = complete.get("created", {})
-                expected = index.get(name, UNBOUND) if isinstance(index, dict) else None
-                found = present(fd, name, expected)
-            print(name, "present" if found else "missing or unsafe")
+        for name in sorted(files):
+            print(safe(name), log_status(fd, name, guide))
+        info = lookup(root / "logs")
+        print("logs", "directory" if info is not None and stat.S_ISDIR(info.st_mode) else "missing or unsafe")
 
 
 def history(home, args):
@@ -443,6 +438,7 @@ def check_scope(pair, fd, entries, logs, *, retry=False, recovery=None):
                         and set(os.listdir(pair.fd)) == files_for_early(pair, pair.cleaned())
                         and empty_child(pair.fd, "logs"), "unproven early failure")
                 return identity_hash(complete)
+    require(pair.legacy or complete is not None or deleting_logs, "missing completion proof")
     run = record(evidence, "run.json")
     summary = record(evidence, "summary.json")
     require(run["run_id"] == summary["run_id"] == root.name and summary["status"] in ("PASS", "FAIL", "INTERRUPTED")

@@ -92,27 +92,76 @@ def scope(run):
                 execution=run.get("execution_fingerprint"))
 
 
-def log_index(fd, created):
+def present(fd, relative, expected):
+    """Inspect a fixed producer path. Only legacy callers may request an unbound observation."""
+    require(re.fullmatch(r"(?:(?:auxiliary-[a-z][a-z0-9-]*/)?(?:results\.jsonl|logs/[a-z][a-z0-9-]*\.log)"
+                         r"|tests/(?:events\.jsonl|[a-z][a-z0-9-]*/[a-z0-9-]+\.log))", relative)
+            or (expected is UNBOUND and relative in ("run.json", "summary.json", "summary.txt")),
+            "unexpected evidence path")
+    parts = relative.split("/")
+    with contextlib.ExitStack() as handles:
+        for part in parts[:-1]:
+            fd = handles.enter_context(child_directory(fd, part, private=True))
+        with regular_file(fd, parts[-1]) as stream:
+            file_info(fd, parts[-1], stream)
+            info = os.fstat(stream.fileno())
+            require(expected is UNBOUND or inode(info) == expected, "replaced evidence file")
+            return inode(info) + [info.st_ctime_ns, info.st_size]
+
+
+def log_index(fd, created, guide=None):
     """Bind the original writer identities, including incomplete stages."""
     stamps = {}
     for relative, expected in created.items():
         require(type(expected) is list and len(expected) == 2 and all(type(n) is int for n in expected),
                 "unconfirmed evidence writer")
-        require(re.fullmatch(r"(?:(?:auxiliary-[a-z0-9-]+/)?(?:results\.jsonl|logs/[a-z0-9-]+\.log)"
-                             r"|tests/(?:events\.jsonl|[a-z0-9-]+/[a-z0-9-]+\.log))", relative),
-                "unexpected log index path")
-        parts = relative.split("/")
-        parent = fd
-        with contextlib.ExitStack() as stack:
-            require(all(part not in ("", ".", "..") for part in parts), "invalid log path")
-            for part in parts[:-1]:
-                parent = stack.enter_context(child_directory(parent, part, private=True))
-            with regular_file(parent, parts[-1]) as stream:
-                file_info(parent, parts[-1], stream)
-                info = os.fstat(stream.fileno())
-                require(inode(info) == expected, "replaced log " + relative)
-                stamps[relative] = inode(info) + [info.st_ctime_ns, info.st_size]
+        try:
+            stamps[relative] = present(fd, relative, expected)
+        except (OSError, ValueError) as error:
+            if guide is None:
+                raise
+            guide[relative] = damage_status(error)
+    require(len(stamps) == len(created), "missing or unsafe evidence")
     return identity_hash(stamps)
+
+
+def damage_status(error):
+    return "missing" if isinstance(error, FileNotFoundError) else "changed or unsafe"
+
+
+def check_text(fd, expected):
+    check_digest(expected, "summary.txt")
+    with regular_file(fd, "summary.txt") as text:
+        file_info(fd, "summary.txt", text)
+        require(dict(length=os.fstat(text.fileno()).st_size,
+                     sha256=hashlib.file_digest(text, "sha256").hexdigest()) == expected, "summary.txt changed")
+
+
+def check_outputs(fd, completion, exact, guide):
+    """Keep independent results even when a sibling file was lost."""
+    for name, key in (("verify.log", "log"), ("summary.txt", "summary_text")):
+        if completion[key] is None:
+            require(name not in os.listdir(fd), "unexpected " + name)
+            guide[name] = "not created"
+            continue
+        try:
+            if name == "verify.log":
+                check_log(fd, completion[key], exact=exact)
+            else:
+                check_text(fd, completion[key])
+            guide[name] = "verified"
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+            guide[name] = damage_status(error)
+
+
+def log_status(fd, name, guide):
+    if guide is None:
+        try:
+            present(fd, name, UNBOUND)
+            return "present (legacy, identity unverified)"
+        except (ValueError, OSError) as error:
+            return damage_status(error)
+    return guide.get(name, "not created" if guide.get("complete.json") == "verified" else "identity unverified")
 
 
 def installation_logs(run, report, created):
@@ -198,8 +247,9 @@ def validate_stages(kind, completion, raw):
                     "invalid engine failure")
 
 
-def validate_result(fd, marker, completion, *, exact=False):
+def validate_result(fd, marker, completion, *, exact=False, guide=None):
     """Validate stored bindings without invoking the policy engine or current registry."""
+    guide = {} if guide is None else guide
     kind = marker["kind"]
     for key in ("schema", "generation", "kind", "run_id"):
         require(wire(completion[key]) == wire(marker[key]), "wrong completion identity")
@@ -211,7 +261,8 @@ def validate_result(fd, marker, completion, *, exact=False):
         final = record(fd, "verify.json", completion["verification"])
         require(wire(final) == wire({k: v for k, v in completion.items() if k != "verification"}),
                 "verify.json mismatch")
-        check_log(fd, final["log"], exact=exact)
+        require(final["log"] is not None, "missing verification log identity")
+        guide["verify.json"] = "verified"
     else:
         require("verification" not in completion and completion["log"] is None, "mixed command records")
     originals = completion["originals"]
@@ -248,22 +299,36 @@ def validate_result(fd, marker, completion, *, exact=False):
                 require(wire(run["tests"][key]) == wire(summary["tests"][key]), "summary.json tests mismatch")
             if selected["test_schema"] == 2:
                 require(summary["tests"]["run_fingerprint"] == identity_hash(run), "summary.json run mismatch")
-        check_digest(completion["summary_text"], "summary.txt")
-        with regular_file(fd, "summary.txt") as text:
-            file_info(fd, "summary.txt", text)
-            require(dict(length=os.fstat(text.fileno()).st_size,
-                         sha256=hashlib.file_digest(text, "sha256").hexdigest()) == completion["summary_text"],
-                    "summary.txt changed")
+        require(completion["summary_text"] is not None, "missing summary identity")
     else:
-        require(completion["summary_text"] is None and "summary.txt" not in os.listdir(fd), "unexpected summary.txt")
+        require(completion["summary_text"] is None, "unexpected summary.txt")
+    guide.update(dict.fromkeys(raw, "verified"))
+    check_outputs(fd, completion, exact, guide)
     created = completion["created"]
     require(type(created) is dict, "invalid log index")
     if "summary.json" in raw:
+        plan = run.get("tests", {})
+        planned = {(pkg, key) for pkg, key, *_ in plan.get("cases", [])}
+        eligible = {"results.jsonl"}
+        if plan:
+            eligible.add("tests/events.jsonl")
+            for row in summary["tests"]["cases"]:
+                require((row["package"], row["id"]) in planned, "unplanned case log")
+                path = "tests/{package}/{id}.log".format(**row)
+                require(row.get("log", path) == path, "wrong case log")
+                eligible.add(path)
         installed = {path for path in created if path.startswith(("logs/", "auxiliary-"))}
         require(installed == installation_logs(run, summary, created), "inconsistent installation log index")
+        require(created.keys() <= eligible | installed, "unplanned evidence writer")
+        guide.update(dict.fromkeys(created, "identity unverified"))
     require(type(created) is dict and required_logs(raw.get("summary.json")) <= created.keys()
             and all(type(v) is list and all(type(n) is int for n in v) for v in created.values())
-            and log_index(fd, created) == completion["log_index"], "mandatory log evidence changed")
+            and log_index(fd, created, guide) == completion["log_index"], "mandatory log evidence changed")
+    if "summary.json" in raw:
+        guide.update(dict.fromkeys(created, "verified"))
+    for name in ("verify.log", "summary.txt"):
+        require(guide[name] in ("verified", "not created"), name + " " + guide[name])
+    guide["complete.json"] = "verified"
     return raw
 
 
@@ -279,23 +344,6 @@ def publish_once(fd, private, name, checkpoint=None):
         checkpoint()
     if rename(fd, os.fsencode(private), fd, os.fsencode(name), flag) != 0:
         raise OSError(ctypes.get_errno(), "exclusive publication failed")
-
-
-def present(fd, relative, expected=UNBOUND):
-    if relative not in {"run.json", "summary.json", "summary.txt", "verify.json", "verify.log", "complete.json"}:
-        if not re.fullmatch(r"(?:(?:auxiliary-[a-z][a-z0-9-]*/)?(?:results\.jsonl|logs/[a-z][a-z0-9-]*\.log)"
-                            r"|tests/(?:events\.jsonl|[a-z][a-z0-9-]*/[a-z0-9-]+\.log))", relative):
-            return False
-    parts = relative.split("/")
-    try:
-        with contextlib.ExitStack() as handles:
-            for part in parts[:-1]:
-                fd = handles.enter_context(child_directory(fd, part, private=True))
-            with regular_file(fd, parts[-1]) as stream:
-                file_info(fd, parts[-1], stream)
-                return expected is UNBOUND or wire(inode(os.fstat(stream.fileno()))) == wire(expected)
-    except (ValueError, OSError):
-        return False
 
 
 def child_outcome(row):
@@ -354,7 +402,7 @@ def failures(report, confirmed):
             yield safe(redact(f"{role} {target} {reason}"))[:240], path
 
 
-def failure_lines(fd, run, report, phase, reason, *, trusted, created):
+def failure_lines(fd, run, report, phase, reason, *, trusted, guide):
     confirmed = None
     if trusted and report:
         try:
@@ -373,8 +421,8 @@ def failure_lines(fd, run, report, phase, reason, *, trusted, created):
         yield detail
     first = "verify.log" if phase == "reader" else findings[0][1] if findings else "summary.txt"
     for name in dict.fromkeys((first, "summary.txt")):
-        expected = created.get(name, UNBOUND) if isinstance(created, dict) else None
-        yield ("See " if present(fd, name, expected) else "Missing or unsafe ") + safe(name)
+        status = log_status(fd, name, guide)
+        yield ("See " + safe(name)) if status == "verified" else (safe(name) + " " + status)
 
 
 def columns(stream):
@@ -399,6 +447,7 @@ class Command:
         self.reading = False
         self.originals = {}
         self.created = {}
+        self.guide = {}
         self.text_identity = None
         self.notes = ["Host and policy checked"]
         self.code = 1
@@ -489,7 +538,7 @@ class Command:
                 self.compare()
                 self.validate()
             self.pair.validate()
-            validate_result(self.fd, marker, record(self.fd, private, expected), exact=True)
+            validate_result(self.fd, marker, record(self.fd, private, expected), exact=True, guide=self.guide)
             current = os.stat(private, dir_fd=self.fd, follow_symlinks=False)
             require(os.path.samestat(stamp, current) and stamp.st_ctime_ns == current.st_ctime_ns,
                     "completion changed")
@@ -577,7 +626,7 @@ class Command:
             if self.code:
                 run = {key: value for key, value in (self.initial or {}).items() if key != "host_diagnostics"}
                 for line in failure_lines(self.fd, run, report, self.phase, self.reason,
-                                          trusted=self.stop.published, created=self.created):
+                                          trusted=self.stop.published, guide=self.guide if self.stop.published else {}):
                     self.warning(line + "\n")
             if report:
                 host = report["host"]

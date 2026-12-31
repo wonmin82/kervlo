@@ -266,7 +266,7 @@ def history_level(run, report):
         if level == "acceptance":
             return level  # verify_identity checks both acceptance versions.
         require(integer(plan["schema"], 1) and integer(tests["schema"], 1)
-                and [entry[:2] for entry in plan["cases"]] == [[row["package"], row["id"]] for row in tests["cases"]]
+                and [list(entry[:2]) for entry in plan["cases"]] == [[row["package"], row["id"]] for row in tests["cases"]]
                 and integer(tests["planned"], len(plan["cases"])), "inconsistent functional history")
     require(run.get("kind", "build") == "build" and run["run_id"] == report["run_id"]
             and matches(ID, run["source_fingerprint"]), "inconsistent build history")
