@@ -539,8 +539,12 @@ verify_identity(run, report)
 ...
 full = not names or len(names) == 26
 excluded = exclusions(plan["policy"]) if full else set()
+rejected = False
 if failed_selection(report):
     excluded = set()
+    rejected = run.get("kind", "build") == "build"
+    if rejected:
+        check_rejected_plan(run, report)
 ...
 if excluded:
     ...
@@ -2420,7 +2424,7 @@ except (OSError, RuntimeError):
 
 handoff = Path("docs/dev-verification.md").read_text(encoding="utf-8")
 latest = max(map(int, re.findall(r"^\| PR-R([0-9]+) \|", handoff, re.M)))
-check(latest >= 112 and f"PR-R01–PR-R{latest} below" in handoff.split("###", 1)[0],
+check(latest >= 113 and f"PR-R01–PR-R{latest} below" in handoff.split("###", 1)[0],
       "PR-R85 approval coverage")
 
 review(86, "test_verdicts", "observed_row", """
@@ -3037,6 +3041,8 @@ names = run["requested_names"]
 if historical:
     full = not names or len(names) == 26
     total = len(run["tests"]["cases"])
+    if not valid:
+        total = 65 if full else len({(entry[0], entry[3]) for entry in run["tests"]["cases"]})
     required = total - len(excluded)
 else:
     full = full_request(names)
@@ -3518,6 +3524,7 @@ review(97, "test_verdicts", "check_denial_observations", """
 for row, entry in zip(report["tests"]["cases"], plan["cases"], strict=True):
     if row["status"] is None:
         continue
+    ...
     label = row["package"] + "/" + row["id"]
     loss = row["first_denial"]
     if label in plan["denials"]:
@@ -3530,6 +3537,74 @@ for row, entry in zip(report["tests"]["cases"], plan["cases"], strict=True):
     elif loss is not None:
         ...
 """, "matches_planning(run, label, loss)", "True")
+
+review(97, "test_verdicts", "check_denial_observations", """
+...
+stopped = None
+for row, entry in zip(report["tests"]["cases"], plan["cases"], strict=True):
+    if row["status"] is None:
+        continue
+    reason = row["reason"]
+    if stopped:
+        require(row["phase"] == "selection" and reason in (stopped, "interrupted before case"),
+                "case dispatched after a global stop")
+    if reason in ("interrupted before case", "runner stopped", "target installation failed"):
+        require(row["phase"] == "selection" and legacy_selection_stop(report, row, primary[row["package"]]),
+                "unproven selection stop")
+        if reason != "target installation failed":
+            check_legacy_stop_timing(report, row, False)
+            stopped = reason
+    if row["status"] == "INTERRUPTED":
+        stopped = "interrupted before case"
+    ...
+""", "stopped = reason", "stopped = None")
+review(113, "test_verdicts", "check_rejected_plan", """
+...
+if run["requested_names"]:
+    require(not skipped, "disabled explicit target")
+    expected = [name for name in packages if name in enabled]
+else:
+    expected = packages
+require(targets and not plan["exclusions"] and targets == expected, "wrong rejected selection")
+for item, row in zip(skipped, report["results"][len(packages):], strict=True):
+    require(row["status"] == "SKIPPED" and row["child_started"] is False
+            and row["package"] == item["package"] and row["reason"] == item["reason"]
+            and type(item["reason"]) is str and item["reason"], "wrong skipped package")
+groups = {"functional": [], "acceptance": []}
+for entry, level in zip(plan["cases"], plan["levels"], strict=True):
+    require(level in groups and not (level == "functional" and groups["acceptance"]),
+            "wrong rejected phase order")
+    if not groups[level] or groups[level][-1] != entry[0]:
+        groups[level].append(entry[0])
+require(all(group == targets for group in groups.values()), "incomplete rejected selection")
+""", 'row["reason"] == item["reason"]', "True")
+review(113, "test_verdicts", "saved_exclusions", """
+...
+rejected = False
+if failed_selection(report):
+    excluded = set()
+    rejected = run.get("kind", "build") == "build"
+    if rejected:
+        check_rejected_plan(run, report)
+if full and not rejected:
+    require(len(targets) == 26 and [item["package"] for item in run["planned_builds"]] == list(targets)
+            and not run["policy_exclusions"] and len(plan["cases"]) == 65
+            and list(plan["levels"]) == ["functional"] * 27 + ["acceptance"] * 38,
+            "incomplete saved full plan")
+...
+""", "full and not rejected", "full")
+review(113, "test_verdicts", "verdicts", """
+...
+if historical:
+    full = not names or len(names) == 26
+    total = len(run["tests"]["cases"])
+    if not valid:
+        total = 65 if full else len({(entry[0], entry[3]) for entry in run["tests"]["cases"]})
+    required = total - len(excluded)
+else:
+    ...
+...
+""", '65 if full else len({(entry[0], entry[3]) for entry in run["tests"]["cases"]})', 'total')
 
 # These are different from the PR-R controls and from external source copies.
 freeze_controls = []
@@ -3968,8 +4043,12 @@ return (tests["schema"] == 2 and report["status"] in ("FAIL", "INTERRUPTED")
 review(107, "test_verdicts", "saved_exclusions", """
 ...
 excluded = exclusions(plan["policy"]) if full else set()
+rejected = False
 if failed_selection(report):
     excluded = set()
+    rejected = run.get("kind", "build") == "build"
+    if rejected:
+        check_rejected_plan(run, report)
 ...
 """, "failed_selection(report)", "False")
 sequence("dev_engine", "report_model", "['confirmed_exclusions'] = 0", "excluded = set()", "verify_plan(",
@@ -6461,6 +6540,8 @@ names = run["requested_names"]
 if historical:
     full = not names or len(names) == 26
     total = len(run["tests"]["cases"])
+    if not valid:
+        total = 65 if full else len({(entry[0], entry[3]) for entry in run["tests"]["cases"]})
     required = total - len(excluded)
 else:
     full = full_request(names)

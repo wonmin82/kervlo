@@ -486,6 +486,33 @@ def failed_selection(report):
             and integer(tests["confirmed_exclusions"], 0) and "confirmed_labels" not in tests)
 
 
+def check_rejected_plan(run, report):
+    """A rejected build selection has no exemptions, but still owns its actual plan."""
+    plan = run["tests"]
+    targets = plan["targets"]
+    packages = [item["package"] for item in run["planned_builds"]]
+    skipped = run["policy_exclusions"]
+    enabled = set(targets)
+    if run["requested_names"]:
+        require(not skipped, "disabled explicit target")
+        expected = [name for name in packages if name in enabled]
+    else:
+        expected = packages
+    require(targets and not plan["exclusions"] and targets == expected, "wrong rejected selection")
+    for item, row in zip(skipped, report["results"][len(packages):], strict=True):
+        require(row["status"] == "SKIPPED" and row["child_started"] is False
+                and row["package"] == item["package"] and row["reason"] == item["reason"]
+                and type(item["reason"]) is str and item["reason"], "wrong skipped package")
+    # Both phases cover each enabled target in dependency order.
+    groups = {"functional": [], "acceptance": []}
+    for entry, level in zip(plan["cases"], plan["levels"], strict=True):
+        require(level in groups and not (level == "functional" and groups["acceptance"]),
+                "wrong rejected phase order")
+        if not groups[level] or groups[level][-1] != entry[0]:
+            groups[level].append(entry[0])
+    require(all(group == targets for group in groups.values()), "incomplete rejected selection")
+
+
 def saved_exclusions(run, report):
     """Bind the saved selection before assessing individual initial denials."""
     level = history_level(run, report)
@@ -503,9 +530,13 @@ def saved_exclusions(run, report):
             and len(targets) == len(set(targets)), "ambiguous saved selection")
     full = not names or len(names) == 26
     excluded = exclusions(plan["policy"]) if full else set()
+    rejected = False
     if failed_selection(report):
         excluded = set()
-    if full:
+        rejected = run.get("kind", "build") == "build"
+        if rejected:
+            check_rejected_plan(run, report)
+    if full and not rejected:
         require(len(targets) == 26 and [item["package"] for item in run["planned_builds"]] == list(targets)
                 and not run["policy_exclusions"] and len(plan["cases"]) == 65
                 and list(plan["levels"]) == ["functional"] * 27 + ["acceptance"] * 38,
@@ -953,9 +984,22 @@ def check_denial_observations(run, report):
     """A terminal always retains the first loss, even if another failure took precedence."""
     plan = run["tests"]
     primary = {item["package"]: item for item in report["results"]}
+    stopped = None
     for row, entry in zip(report["tests"]["cases"], plan["cases"], strict=True):
         if row["status"] is None:
             continue
+        reason = row["reason"]
+        if stopped:
+            require(row["phase"] == "selection" and reason in (stopped, "interrupted before case"),
+                    "case dispatched after a global stop")
+        if reason in ("interrupted before case", "runner stopped", "target installation failed"):
+            require(row["phase"] == "selection" and legacy_selection_stop(report, row, primary[row["package"]]),
+                    "unproven selection stop")
+            if reason != "target installation failed":
+                check_legacy_stop_timing(report, row, False)
+                stopped = reason
+        if row["status"] == "INTERRUPTED":
+            stopped = "interrupted before case"
         label = row["package"] + "/" + row["id"]
         loss = row["first_denial"]
         if label in plan["denials"]:
@@ -1384,6 +1428,10 @@ def verdicts(run, passed, excluded, valid, *, historical=False):
         # The saved scope and row order were validated by saved_exclusions.
         full = not names or len(names) == 26
         total = len(run["tests"]["cases"])
+        if not valid:
+            # A rejected plan still reports the frozen policy denominator,
+            # even when disabled packages or extra declarations change the rows.
+            total = 65 if full else len({(entry[0], entry[3]) for entry in run["tests"]["cases"]})
         required = total - len(excluded)
     else:
         full = full_request(names)
