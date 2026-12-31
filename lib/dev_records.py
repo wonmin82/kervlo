@@ -140,11 +140,15 @@ def check_text(fd, expected):
 def check_outputs(fd, completion, exact, guide):
     """Keep independent results even when a sibling file was lost."""
     for name, key in (("verify.log", "log"), ("summary.txt", "summary_text")):
-        if completion[key] is None:
-            require(name not in os.listdir(fd), "unexpected " + name)
-            guide[name] = "not created"
-            continue
+        required = completion["kind"] == "verify" if name == "verify.log" else "summary.json" in completion["originals"]
         try:
+            if key not in completion or (required and completion[key] is None):
+                guide[name] = "identity unverified"
+                continue
+            if not required:
+                require(completion[key] is None and name not in os.listdir(fd), "unexpected " + name)
+                guide[name] = "not created"
+                continue
             if name == "verify.log":
                 check_log(fd, completion[key], exact=exact)
             else:
@@ -261,7 +265,6 @@ def validate_result(fd, marker, completion, *, exact=False, guide=None):
         final = record(fd, "verify.json", completion["verification"])
         require(wire(final) == wire({k: v for k, v in completion.items() if k != "verification"}),
                 "verify.json mismatch")
-        require(final["log"] is not None, "missing verification log identity")
         guide["verify.json"] = "verified"
     else:
         require("verification" not in completion and completion["log"] is None, "mixed command records")
@@ -269,12 +272,24 @@ def validate_result(fd, marker, completion, *, exact=False, guide=None):
     require(type(originals) is dict and set(originals) <= {"run.json", "summary.json"}, "unknown original")
     require(completion["absent"] == {name: completion["reason"] for name in ("run.json", "summary.json")
                                      if name not in originals}, "unexplained absence")
+    # Output bindings belong to the validated command record. Check them
+    # before accessing either original, even for a read-only history request.
+    check_outputs(fd, completion, exact, guide)
     for name in completion["absent"]:
         require(name not in os.listdir(fd), "unexpected original")
-    raw = {name: record(fd, name, stamp) for name, stamp in originals.items()}
-    for item in raw.values():
-        require(all(wire(item[key]) == wire(marker[key]) for key in ("schema", "kind", "generation", "run_id")),
-                "mixed originals")
+        guide[name] = "not created"
+    raw = {}
+    for name, stamp in originals.items():
+        try:
+            item = record(fd, name, stamp)
+            require(all(wire(item[key]) == wire(marker[key]) for key in ("schema", "kind", "generation", "run_id")),
+                    "mixed originals")
+            raw[name] = item
+            guide[name] = "verified"
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            guide[name] = damage_status(error)
+    for name in originals:
+        require(name in raw, name + " " + guide[name])
     validate_stages(kind, completion, raw)
     if "run.json" in raw:
         run = raw["run.json"]
@@ -299,11 +314,6 @@ def validate_result(fd, marker, completion, *, exact=False, guide=None):
                 require(wire(run["tests"][key]) == wire(summary["tests"][key]), "summary.json tests mismatch")
             if selected["test_schema"] == 2:
                 require(summary["tests"]["run_fingerprint"] == identity_hash(run), "summary.json run mismatch")
-        require(completion["summary_text"] is not None, "missing summary identity")
-    else:
-        require(completion["summary_text"] is None, "unexpected summary.txt")
-    guide.update(dict.fromkeys(raw, "verified"))
-    check_outputs(fd, completion, exact, guide)
     created = completion["created"]
     require(type(created) is dict, "invalid log index")
     if "summary.json" in raw:
