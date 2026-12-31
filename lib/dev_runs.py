@@ -13,7 +13,7 @@ import sys
 from build_diagnostics import CONFIG_FILES, MAX_DEPTH, child_directory, exclusive_file, regular_file
 from dev_records import (check_log, failure_lines, inode, installation_logs, present, publish_once, record, required_logs, safe,
                          validate_result, wire, write_record)
-from local_report import read_json
+from local_report import UNBOUND, read_json
 from removal import cleanup_plan, retained
 from store import (GENERATION, MARKER, UID, Store, directory, identity_hash, lookup, opened_directory,
                    require, same_directory)
@@ -176,14 +176,17 @@ def compatibility(run, kind):
     return "matching local acceptance contracts"
 
 
-def remainder(pair, operation):
+def remainder(pair, operation, *, recovered=None):
     try:
-        plan = read_plan(pair) if lookup(pair.recovery) else None
+        plan = recovered
+        if plan is None and lookup(pair.recovery):
+            plan = read_plan(pair)
         pair.validate()
         cleaned = pair.cleaned()
         if plan:
             require(plan["operation"] == operation, "wrong recovery operation")
-            recheck(pair, plan)
+            if recovered is None:
+                recheck(pair, plan)
         phase = plan["phase"] if plan else "before removal"
         paths = [pair.environment]
         if operation == "purge" and not pair.legacy:
@@ -240,12 +243,12 @@ def show(pair, operation):
         try:
             plan = read_plan(pair)
             recover(pair, plan, acquire=False)
-            recovery = remainder(pair, plan["operation"])
+            recovery = remainder(pair, plan["operation"], recovered=plan)
             if plan["phase"] == "logs" and pair.logs in pair.remaining:
                 recovery += f" | partial removal, {len(pair.remaining[pair.logs])} entries left"
             if cleaned is False:
                 retention = "partial removal" if pair.env_fd is not None else "absent during recovery"
-        except (OSError, ValueError, TypeError, KeyError, AttributeError) as error:
+        except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError) as error:
             recovery = "unverified recovery record " + damage(error)
     try:
         if not pair.legacy and state == "INDETERMINATE":
@@ -290,12 +293,15 @@ def show(pair, operation):
             print("Registry", compatibility(run, kind))
             if summary and (summary.get("status") != "PASS" or complete.get("code")):
                 for line in failure_lines(fd, run, summary, complete.get("failed_phase"), complete.get("reason"),
-                                          trusted=state in ("PASS", "FAIL", "INTERRUPTED")):
+                                          trusted=state in ("PASS", "FAIL", "INTERRUPTED"),
+                                          created=complete.get("created", {})):
                     print(line)
             if operation == "logs":
-                paths = required_logs(summary) | set(complete.get("created", {}))
-                for name in sorted(paths):
-                    print(safe(name), "present" if present(fd, name) else "missing or unsafe")
+                created = complete.get("created", {})
+                paths = required_logs(summary) | set(created)
+                for name in sorted(paths - {"results.jsonl"}):
+                    found = present(fd, name, created.get(name, UNBOUND))
+                    print(safe(name), "present" if found else "missing, replaced or unsafe")
         except (ValueError, KeyError, TypeError, AttributeError) as error:
             print("Incomplete details", damage(error))
         files = ["run.json", "summary.json", "summary.txt", "results.jsonl", "logs"]
@@ -308,7 +314,9 @@ def show(pair, operation):
                 info = lookup(root / name)
                 found = info is not None and stat.S_ISDIR(info.st_mode)
             else:
-                found = present(fd, name)
+                index = complete.get("created", {})
+                expected = index.get(name, UNBOUND) if isinstance(index, dict) else None
+                found = present(fd, name, expected)
             print(name, "present" if found else "missing or unsafe")
 
 
@@ -328,7 +336,7 @@ def history(home, args):
                 outside(home)
                 try:
                     return manual(pair, args)
-                except (KeyError, TypeError, AttributeError, EOFError) as error:
+                except (KeyError, TypeError, AttributeError, IndexError, EOFError) as error:
                     raise ValueError("invalid removal evidence or missing approval") from error
             try:
                 pair.inspect()

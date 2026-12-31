@@ -279,7 +279,7 @@ def publish_once(fd, private, name, checkpoint=None):
         raise OSError(ctypes.get_errno(), "exclusive publication failed")
 
 
-def present(fd, relative):
+def present(fd, relative, expected=UNBOUND):
     if relative not in {"run.json", "summary.json", "summary.txt", "verify.json", "verify.log", "complete.json"}:
         if not re.fullmatch(r"(?:(?:auxiliary-[a-z][a-z0-9-]*/)?(?:results\.jsonl|logs/[a-z][a-z0-9-]*\.log)"
                             r"|tests/(?:events\.jsonl|[a-z][a-z0-9-]*/[a-z0-9-]+\.log))", relative):
@@ -289,8 +289,9 @@ def present(fd, relative):
         with contextlib.ExitStack() as handles:
             for part in parts[:-1]:
                 fd = handles.enter_context(child_directory(fd, part, private=True))
-            with regular_file(fd, parts[-1]):
-                return True
+            with regular_file(fd, parts[-1]) as stream:
+                file_info(fd, parts[-1], stream)
+                return expected is UNBOUND or wire(inode(os.fstat(stream.fileno()))) == wire(expected)
     except (ValueError, OSError):
         return False
 
@@ -345,7 +346,7 @@ def failures(report, confirmed):
             yield safe(redact(f"{role} {target} {reason}"))[:240], path
 
 
-def failure_lines(fd, run, report, phase, reason, *, trusted):
+def failure_lines(fd, run, report, phase, reason, *, trusted, created):
     confirmed = None
     if trusted and report:
         try:
@@ -356,12 +357,13 @@ def failure_lines(fd, run, report, phase, reason, *, trusted):
     if phase == "reader":
         findings.insert(0, ("reader " + safe(redact(str(reason)))[:200], "verify.log"))
     if not findings:
-        findings.append((safe(f"{phase} {reason}"), "summary.txt"))
+        findings.append((safe(redact(f"{phase} {reason}"))[:240], "summary.txt"))
     yield "Affected unknown" if confirmed is None else f"Affected {len(findings)}"
     for detail, path in findings[:3]:
         yield detail
     for name in dict.fromkeys((findings[0][1], "summary.txt")):
-        yield ("See " if present(fd, name) else "Missing or unsafe ") + safe(name)
+        expected = created.get(name, UNBOUND) if isinstance(created, dict) else None
+        yield ("See " if present(fd, name, expected) else "Missing or unsafe ") + safe(name)
 
 
 def columns(stream):
@@ -562,7 +564,8 @@ class Command:
             if self.code:
                 self.warning(safe(f"{self.phase}: {self.reason}") + "\n")
                 run = {key: value for key, value in (self.initial or {}).items() if key != "host_diagnostics"}
-                for line in failure_lines(self.fd, run, report, self.phase, self.reason, trusted=self.stop.published):
+                for line in failure_lines(self.fd, run, report, self.phase, self.reason,
+                                          trusted=self.stop.published, created=self.created):
                     self.warning(line + "\n")
             if report:
                 host = report["host"]

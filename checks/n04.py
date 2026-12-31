@@ -406,7 +406,8 @@ try:
     cleaned = pair.cleaned()
     if plan:
         require(plan["operation"] == operation, "wrong recovery operation")
-        recheck(pair, plan)
+        if recovered is None:
+            recheck(pair, plan)
     ...
     for path in paths:
         ...
@@ -3697,9 +3698,9 @@ sequence("dev_runs", "apply", "plan_binding(plan)", "persist(", "check_early_tai
 sequence("dev_records", "display", "failure_lines(self.fd, run, report,", "trusted=self.stop.published")
 sequence("dev_runs", "show", "failure_lines(fd, run, summary,", "trusted=state in")
 sequence("dev_records", "failure_lines", "failures(report, confirmed or set())", "phase == 'reader'", "'verify.log'",
-         "findings[:3]", "findings[0][1]", "present(fd, name)")
+         "findings[:3]", "findings[0][1]", "present(fd, name, expected)")
 sequence("dev_runs", "show", "recover(pair, plan, acquire=False)", "remainder(", "validate_result(",
-         "compatibility(", "failure_lines(", "required_logs(", "present(fd, name)")
+         "compatibility(", "failure_lines(", "required_logs(", "present(fd, name, created.get(name, UNBOUND))")
 sequence("dev_records", "cleanup", "automatic_clean(", "remainder(", "self.warn(", "self.append_warning(")
 sequence("dev_runs", "compatibility", "'tests' not in run", "'functional'", "'acceptance'", "full_request(",
          "wire(stored) != wire(registry_identity())")
