@@ -2390,7 +2390,7 @@ except (OSError, RuntimeError):
 
 handoff = Path("docs/dev-verification.md").read_text(encoding="utf-8")
 latest = max(map(int, re.findall(r"^\| PR-R([0-9]+) \|", handoff, re.M)))
-check(latest >= 87 and f"PR-R01–PR-R{latest} below" in handoff.split("###", 1)[0],
+check(latest >= 88 and f"PR-R01–PR-R{latest} below" in handoff.split("###", 1)[0],
       "PR-R85 approval coverage")
 
 review(86, "test_verdicts", "observed_row", """
@@ -2427,6 +2427,67 @@ while b"\n" in self.pending:
     warn_interpreter(build, script, interpreter)
 ...
 """, "log.flush()", "pass")
+
+review(88, "dev_candidate", "check_catalog", """
+expected = {path for path in self.items if path.startswith("packages/")}
+actual = {"packages/" + name for group in entries.values() for name in group}
+require(root == self.root and actual == expected, "candidate packages inventory changed, files preserved")
+""", "actual == expected", "expected <= actual")
+review(88, "dev_candidate", "catalog_bytes", """
+_, oid, size = self.items[relative.as_posix()]
+with io.BytesIO() as verified:
+    blob(stream, size, oid, self.check_time, verified)
+    return verified.getvalue()
+""", "blob(stream, size, oid, self.check_time, verified)", "pass")
+review(88, "planner", "__init__", """
+...
+for path in sorted((root / "packages").iterdir()):
+    self.entries.setdefault(path.stem.casefold(), []).append(path.name)
+self.candidate = candidate
+if candidate is not None:
+    candidate.check_catalog(root, self.entries)
+self.inputs = {}
+...
+""", "candidate.check_catalog(root, self.entries)", "pass")
+review(88, "planner", "read_input", """
+if candidate is not None:
+    require(root == candidate.root and relative.as_posix() in candidate.items, "unlisted candidate input")
+...
+with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+    ...
+    raw = stream.read() if candidate is None else candidate.catalog_bytes(relative, stream)
+    final = safe_entry(path)
+    ...
+return raw
+""", "candidate.catalog_bytes(relative, stream)", "stream.read()")
+review(88, "planner", "read", """
+if path not in self.inputs:
+    try:
+        self.inputs[path] = read_input(self.root, path, candidate=self.candidate)
+    except (OSError, ValueError, RuntimeError):
+        if self.candidate is None:
+            raise
+        raise ValueError("candidate catalog input changed or unavailable") from None
+return self.inputs[path]
+""", "self.candidate is None", "True")
+review(88, "kervlo", "doctor", """
+...
+package_plans = {}
+if names:
+    ...
+else:
+    recipes = catalog(host, index=Catalog(ROOT, candidate=candidate))
+    ...
+...
+""", "Catalog(ROOT, candidate=candidate)", "Catalog(ROOT)")
+review(88, "test_install", "prepare", """
+candidate = getattr(args, "candidate", None)
+index = Catalog(root, candidate=candidate)
+...
+request = Request(policy, tests, resources, auxiliary, nodes, snapshot(root, index, nodes), audit, candidate)
+request.compare(root)
+return primary, excluded, request
+""", "Catalog(root, candidate=candidate)", "Catalog(root)")
 
 # These are different from the PR-R controls and from external source copies.
 freeze_controls = []
@@ -2892,7 +2953,7 @@ sequence("kervlo", "arguments", "commands.add_parser('dev', allow_abbrev=False",
          "'--all'", "add_mutually_exclusive_group", "('functional', 'acceptance')", "'--' + level",
          "actions.add_parser('verify', allow_abbrev=False", "'--clean-on-success'", "operations.add_parser(operation, allow_abbrev=False",
          "parser.parse_args()", "args.all and args.names")
-sequence("kervlo", "main", "arguments()", "host_platform()", "doctor(host, [], overrides)", "Policy.load()", "prepare(", "run_engine(")
+sequence("kervlo", "main", "arguments()", "host_platform()", "doctor(host, [], overrides, candidate=getattr(args, 'candidate', None))", "Policy.load()", "prepare(", "run_engine(")
 sequence("dev_engine", "run_engine", "if request is None:", "snapshot(root, recipes.index, plan)",
          "recipes.index.recheck()", "source_fingerprint = identity_hash(inputs)", "new_run(",
          "if request is not None:", "initial['tests'] = selection", "if request is not None:", "tests = extended(")
@@ -2953,7 +3014,7 @@ sequence("dev_engine", "run_engine", "journal.inspect_files()", "extended(", "va
 sequence("test_install", "compare_inputs", "index.source_inputs(())", "engine_digests(root)",
          "sha256(index.read(Path(path))).hexdigest() == digest")
 for kind, expressions in {
-    "Request": ("compare_inputs(root, self.inputs)",),
+    "Request": ("compare_inputs(root, self.inputs, candidate=self.candidate)",),
     "Child": ("if self.inputs is None:", "snapshot(self.root, Catalog(self.root), self.nodes)",
               "identity_hash(current) == self.digest", "self.inputs = current", "compare_inputs(self.root, self.inputs)"),
 }.items():
@@ -3627,9 +3688,9 @@ for method, parameters in (
 
 
 request, = (n for n in modules["test_install"].body if isinstance(n, ast.ClassDef) and n.name == "Request")
-check(suite(normalized(nested(request, "compare")), "compare_inputs(root, self.inputs)"), "wrong input callback")
+check(suite(normalized(nested(request, "compare")), "compare_inputs(root, self.inputs, candidate=self.candidate)"), "wrong input callback")
 check(suite(normalized(nested(modules["test_install"], "compare_inputs")), """
-index = Catalog(root)
+index = Catalog(root, candidate=candidate)
 recipes, _ = index.source_inputs(())
 require(recipes == inputs["recipes"] and engine_digests(root) == inputs["engine"], "dev build inputs changed")
 for path, digest in inputs["patches"].items():
@@ -5958,7 +6019,7 @@ sequence("kervlo", "arguments", "build.add_argument('names'", "build.add_argumen
          "('list', 'show', 'logs', 'clean', 'purge')", "type=run_id", "'--dry-run'", "'--yes'",
          "parser.parse_args()", "parser.exit()", "args.all and args.names", "name in seen")
 sequence("kervlo", "main", "args.action == 'runs'", "return history(", "engine_digests(ROOT)", "host_platform()",
-         "retain_home(home)", "store_snapshot(", "args.action == 'verify'", "doctor(host, [], overrides)", "Policy.load()",
+         "retain_home(home)", "store_snapshot(", "args.action == 'verify'", "doctor(host, [], overrides, candidate=getattr(args, 'candidate', None))", "Policy.load()",
          "prepare(", "return run_engine(", "dependency_order(", "return run_engine(")
 sequence("dev_engine", "run_engine", "standard_plan(", "with new_run(home, args.action, candidate)", "with command_state:",
          "run_fingerprint = identity_hash(initial)", "verify_plan(initial, dict(", "test_environment(home, environment / 'home')",

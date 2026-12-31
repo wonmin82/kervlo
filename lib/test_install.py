@@ -32,6 +32,7 @@ class Request:
     nodes: tuple
     inputs: dict
     audit: object
+    candidate: object
 
     def selection(self):
         return {**self.policy.selection(self.tests), "auxiliary": list(self.auxiliary),
@@ -40,12 +41,12 @@ class Request:
                                  for name in self.tests.tools}}
 
     def compare(self, root):
-        compare_inputs(root, self.inputs)
+        compare_inputs(root, self.inputs, candidate=self.candidate)
 
 
-def compare_inputs(root, inputs):
+def compare_inputs(root, inputs, *, candidate=None):
     """Rehash the full index, engine and pinned patches without repeating TOML validation."""
-    index = Catalog(root)
+    index = Catalog(root, candidate=candidate)
     recipes, _ = index.source_inputs(())
     require(recipes == inputs["recipes"] and engine_digests(root) == inputs["engine"],
             "dev build inputs changed")
@@ -54,7 +55,8 @@ def compare_inputs(root, inputs):
 
 
 def prepare(root, host, args, policy, extra_target, audit):
-    index = Catalog(root)
+    candidate = getattr(args, "candidate", None)
+    index = Catalog(root, candidate=candidate)
     target = ("macos" if host["os"] == "Darwin" else "linux", host["arch"])
     roots = args.names or index.names()
     graph = resolve(index, target, roots, validate=not args.names, extra_target=extra_target)
@@ -83,7 +85,7 @@ def prepare(root, host, args, policy, extra_target, audit):
     if getattr(args, "with_smoke", False):
         args.prepared_target = graph.primary["llvm"].options["extra_target"]
         require(args.prepared_target == args.candidate.effective, "prepared LLVM target changed")
-    request = Request(policy, tests, resources, auxiliary, nodes, snapshot(root, index, nodes), audit)
+    request = Request(policy, tests, resources, auxiliary, nodes, snapshot(root, index, nodes), audit, candidate)
     request.compare(root)
     return primary, excluded, request
 

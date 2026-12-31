@@ -24,7 +24,9 @@ def safe_entry(path, directory=False):
     return info
 
 
-def read_input(root, relative):
+def read_input(root, relative, *, candidate=None):
+    if candidate is not None:
+        require(root == candidate.root and relative.as_posix() in candidate.items, "unlisted candidate input")
     path = root
     for part in relative.parts[:-1]:
         path /= part
@@ -34,7 +36,7 @@ def read_input(root, relative):
     with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
         opened = os.fstat(stream.fileno())
         require(os.path.samestat(before, opened) and path.resolve(strict=True) == path, f"replaced {relative}")
-        raw = stream.read()
+        raw = stream.read() if candidate is None else candidate.catalog_bytes(relative, stream)
         final = safe_entry(path)
         require(os.path.samestat(opened, final) and before.st_ctime_ns == final.st_ctime_ns
                 and len(raw) == before.st_size and path.resolve(strict=True) == path, f"changed {relative}")
@@ -44,7 +46,7 @@ def read_input(root, relative):
 class Catalog:
     """List names once. Read only the selected closure, including separate test inputs."""
 
-    def __init__(self, root, *, example=False):
+    def __init__(self, root, *, example=False, candidate=None):
         self.registry = EXAMPLE if example else FIXTURES
         require(root.resolve(strict=True) == root, "noncanonical catalog root")
         self.root = root
@@ -53,6 +55,9 @@ class Catalog:
         self.entries = {}
         for path in sorted((root / "packages").iterdir()):
             self.entries.setdefault(path.stem.casefold(), []).append(path.name)
+        self.candidate = candidate
+        if candidate is not None:
+            candidate.check_catalog(root, self.entries)
         self.inputs = {}
         self.recipes = {}
         self.failures = {}
@@ -64,7 +69,12 @@ class Catalog:
 
     def read(self, path):
         if path not in self.inputs:
-            self.inputs[path] = read_input(self.root, path)
+            try:
+                self.inputs[path] = read_input(self.root, path, candidate=self.candidate)
+            except (OSError, ValueError, RuntimeError):
+                if self.candidate is None:
+                    raise
+                raise ValueError("candidate catalog input changed or unavailable") from None
         return self.inputs[path]
 
     def raw_recipe(self, name):
@@ -106,7 +116,7 @@ class Catalog:
         return self.plans[key]
 
     def recheck(self, nodes=None):
-        current = Catalog(self.root, example=self.registry is EXAMPLE)
+        current = Catalog(self.root, example=self.registry is EXAMPLE, candidate=self.candidate)
         require(current.entries == self.entries, "catalog inventory changed")
         if nodes is not None:
             selected = tuple(nodes)

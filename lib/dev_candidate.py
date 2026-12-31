@@ -216,6 +216,19 @@ class Candidate:
         scan(root)
         require(seen == expected, "candidate files missing")
 
+    def check_catalog(self, root, entries):
+        # Doctor and planning both enumerate packages before the next Git check.
+        # No newly discovered name may become a root or enter a resolver error.
+        expected = {path for path in self.items if path.startswith("packages/")}
+        actual = {"packages/" + name for group in entries.values() for name in group}
+        require(root == self.root and actual == expected, "candidate packages inventory changed, files preserved")
+
+    def catalog_bytes(self, relative, stream):
+        _, oid, size = self.items[relative.as_posix()]
+        with io.BytesIO() as verified:
+            blob(stream, size, oid, self.check_time, verified)
+            return verified.getvalue()
+
     def engine_snapshot(self):
         # Only scan the engine after the checkout passes the complete Git inventory.
         # A later replacement must not introduce an unfiltered diagnostic.

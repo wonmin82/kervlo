@@ -362,7 +362,7 @@ check("actual[key] = location" in ast.unparse(loops[0]) and "validate_case" not 
       and "validate_case(package, case, registry)" in ast.unparse(loops[1]), "R02 duplicate ids first")
 includes("recipe", "structure", "key not in seen", "positions[i]", "seen.get(key)")
 includes("recipe", "compose", "array_sources((('', data), *layers))")
-includes("planner", "recheck", "Catalog(self.root, example=self.registry is EXAMPLE)",
+includes("planner", "recheck", "Catalog(self.root, example=self.registry is EXAMPLE, candidate=self.candidate)",
          "current.source_inputs(selected) == self.source_inputs(selected)")
 includes("planner", "source_inputs", "sha256(self.raw_recipe(name)).hexdigest()")
 check("self.load(name)[1]" not in Path("lib/planner.py").read_text(), "R04 unrelated patch reads")

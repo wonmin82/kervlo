@@ -1499,7 +1499,7 @@ def requirements(name, package, host, plan):
     return paths, rust
 
 
-def doctor(host, names, overrides):
+def doctor(host, names, overrides, *, candidate=None):
     """Report prerequisites for the catalog, or for the named packages and their dependencies only.
 
     A root whose plan is invalid fails without blocking independent roots. A failed check marks every root
@@ -1560,7 +1560,7 @@ def doctor(host, names, overrides):
         for graph in root_graphs.values():
             selected.update(graph)
     else:
-        recipes = catalog(host)
+        recipes = catalog(host, index=Catalog(ROOT, candidate=candidate))
         roots = []
         for item_name, item in recipes.items():
             if "disabled" in item:
@@ -1944,7 +1944,8 @@ def main(stop):
             require(host["os"] == "Linux" and host["arch"] in ("arm64", "x86_64"),
                     "verify requires Linux and the standard local policy")
             with open(os.devnull, "w") as sink, contextlib.redirect_stdout(sink), contextlib.redirect_stderr(sink):
-                require(doctor(host, [], overrides) == 0, "host preflight failed, inspect kervlo doctor")
+                require(doctor(host, [], overrides, candidate=getattr(args, "candidate", None)) == 0,
+                        "host preflight failed, inspect kervlo doctor")
 
         stop.check()
         policy = Policy.load() if args.level else None
