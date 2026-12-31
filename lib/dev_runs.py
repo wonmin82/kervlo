@@ -45,8 +45,10 @@ def worker_leases(home):
 
 def retain_home(home):
     """Hold a shared run lock through ordinary commands, even before a store exists."""
+    require(all(root.parent.name != LOGS or not ID.fullmatch(root.name) for root in (home, *home.parents)),
+            "evidence cannot serve as an install home")
+    require(home.parent.name != RUNS or not ID.fullmatch(home.name), "run root cannot serve as an install home")
     for root in home.parents:
-        require(root.parent.name != LOGS or not ID.fullmatch(root.name), "evidence cannot serve as an install home")
         if root.parent.name == RUNS and ID.fullmatch(root.name):
             fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
             lock(fd, False)

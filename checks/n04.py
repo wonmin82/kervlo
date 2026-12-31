@@ -1807,7 +1807,17 @@ if self.verify and (self.prefix or self.first):
         ...
 return guide
 """, "self.verify", "self.integrated")
-print("PR #30: PR-R36 through PR-R62 and independent smoke segment field controls")
+review(63, "dev_runs", "retain_home", """
+require(all(root.parent.name != LOGS or not ID.fullmatch(root.name) for root in (home, *home.parents)),
+        "evidence cannot serve as an install home")
+require(home.parent.name != RUNS or not ID.fullmatch(home.name), "run root cannot serve as an install home")
+for root in home.parents:
+    if root.parent.name == RUNS and ID.fullmatch(root.name):
+        ...
+        lock(fd, False)
+        ...
+""", "(home, *home.parents)", "home.parents")
+print("PR #30: PR-R36 through PR-R63 and independent smoke segment field controls")
 
 # These are different from the PR-R controls and from external source copies.
 freeze_controls = []
