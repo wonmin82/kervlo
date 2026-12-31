@@ -37,11 +37,31 @@ def valid_path(name):
             and "\\" not in name and name.isprintable(), "unsafe candidate path")
 
 
-def blob(data, expected):
+def blob(source, size, expected, checkpoint, target=None):
+    """Hash the Git header and the exact body, optionally staging a private copy."""
     algorithm = "sha1" if len(expected) == 40 else "sha256"
-    digest = hashlib.new(algorithm, f"blob {len(data)}\0".encode())
-    digest.update(data)
-    require(digest.hexdigest() == expected, "candidate blob mismatch")
+    digest = hashlib.new(algorithm, f"blob {size}\0".encode())
+    left = size
+    while left:
+        checkpoint()
+        block = source.read(min(left, 65536))
+        require(0 < len(block) <= left, "short or oversized candidate blob")
+        digest.update(block)
+        if target is not None:
+            require(target.write(block) == len(block), "short ZIP write")
+        left -= len(block)
+    checkpoint()
+    require(not source.read(1) and digest.hexdigest() == expected, "candidate blob mismatch")
+
+
+def unexpected_path(name):
+    # Only a bounded checkout-relative path may reach the operator.
+    if (not re.fullmatch(r"[A-Za-z0-9_.+ /-]{1,160}", name)
+            or any(part in ("", ".", "..") for part in name.split("/"))
+            or re.search(r"(?i)secret|credential|token|password|passwd|private|auth|key|cookie|\.env|\.netrc"
+                         r"|run_id|github_pat|gh[pousr]_|[a-z0-9_+-]{24}", name)):
+        return "[path withheld]"
+    return name
 
 
 def listing(output, width):
@@ -63,13 +83,14 @@ def parents(items):
 
 
 class Candidate:
-    def __init__(self, root, args, checkpoint):
+    def __init__(self, root, args, checkpoint, warning):
         uname = os.uname()
         arch = {"aarch64": "arm64"}.get(uname.machine, uname.machine)
         require(uname.sysname == "Linux" and arch in ("x86_64", "arm64")
                 and (os.confstr("CS_GNU_LIBC_VERSION") or "").startswith("glibc ")
                 and Path(sys.executable).is_absolute(), "smoke requires glibc Linux x86_64 or ARM64")
         self.root, self.args, self.checkpoint = root, args, checkpoint
+        self.warning = warning
         self.host = dict(os="Linux", arch=arch)
         self.request = os.environ.get("KERVLO_LLVM_EXTRA_TARGET", "")
         require(self.request in ("", "X86", "AArch64"), "invalid KERVLO_LLVM_EXTRA_TARGET")
@@ -158,7 +179,10 @@ class Candidate:
                 if checkout and path == root and entry.name == ".git":
                     continue
                 name = entry.relative_to(root).as_posix()
-                require(name in expected and name not in seen, "unexpected candidate entry")
+                if name not in expected or name in seen:
+                    if checkout:
+                        self.warning(f"Checkout entry outside the pinned inventory: {unexpected_path(name)}\n")
+                    raise ValueError("unexpected candidate entry, files preserved")
                 seen.add(name)
                 before = entry.lstat()
                 require(before.st_uid in (0, os.getuid()) and not before.st_mode & 0o6022, "unsafe candidate permissions")
@@ -172,7 +196,7 @@ class Candidate:
                         and not (mode == "100644" and before.st_mode & 0o111), "file mode or size changed")
                 with os.fdopen(os.open(entry, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
                     require(os.path.samestat(before, os.fstat(stream.fileno())), "candidate file replaced")
-                    blob(stream.read(size + 1), oid)
+                    blob(stream, size, oid, self.check_time)
                     after = entry.lstat()
                     require(os.path.samestat(before, after) and before.st_ctime_ns == after.st_ctime_ns,
                             "candidate file changed")
@@ -236,6 +260,7 @@ class Candidate:
             require(archive.comment == self.head.encode() and len(names) == len(expected)
                     and set(names) == expected, "ZIP identity or inventory mismatch")
             for name in sorted(directories):
+                self.check_time()
                 (root / name).mkdir()
             for item in archive.infolist():
                 self.check_time()
@@ -249,10 +274,17 @@ class Candidate:
                 wanted, oid, size = self.items[name]
                 require((not mode or stat.S_ISREG(mode)) and bool(mode & 0o111) == (wanted == "100755")
                         and item.file_size == size, "ZIP file mode or size mismatch")
-                with archive.open(item) as source, (root / name).open("xb") as target:
-                    data = source.read(size + 1)
-                    require(len(data) == size and not source.read(1), "ZIP size mismatch")
-                    blob(data, oid)
-                    require(target.write(data) == size, "short ZIP write")
+                with tempfile.NamedTemporaryFile(dir=root.parent) as target:
+                    with archive.open(item) as source:
+                        blob(source, size, oid, self.check_time, target)
+                    target.flush()
                     os.fchmod(target.fileno(), 0o700 if wanted == "100755" else 0o600)
+                    staged = os.fstat(target.fileno())
+                    require(staged.st_nlink == 1 and staged.st_size == size
+                            and os.path.samestat(staged, os.lstat(target.name)), "ZIP staging file changed")
+                    self.check_time()
+                    # Link exclusively. The temporary name disappears before the final inventory scan.
+                    os.link(target.name, root / name, follow_symlinks=False)
+                published = (root / name).lstat()
+                require(os.path.samestat(staged, published) and published.st_nlink == 1, "ZIP entry replaced")
         self.check_source(root)

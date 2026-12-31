@@ -1913,7 +1913,7 @@ def main(stop):
         # A rejected selector must never reach account or system policy lookup.
         require(not os.path.isfile(os.environ.get("HOME", "")), "invalid build home")
     if command == "dev" and (args.action == "smoke" or getattr(args, "with_smoke", False)):
-        args.candidate = Candidate(ROOT, args, stop.check)
+        args.candidate = Candidate(ROOT, args, stop.check, report_warning)
         stop.check()
         if args.action == "smoke":
             result = standalone(args.candidate)

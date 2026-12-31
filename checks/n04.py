@@ -2067,6 +2067,49 @@ return None
 check(len(calls_to(function("kervlo", "arguments"), "CommandParser")) == 1, "PR-R72 parser dispatch")
 check(len(calls_to(function("dev_records", "display"), "policy_expiry")) == 1, "PR-R76 expiry rendering")
 
+review(73, "dev_candidate", "blob", r"""
+algorithm = "sha1" if len(expected) == 40 else "sha256"
+digest = hashlib.new(algorithm, f"blob {size}\0".encode())
+left = size
+while left:
+    checkpoint()
+    block = source.read(min(left, 65536))
+    require(0 < len(block) <= left, "short or oversized candidate blob")
+    digest.update(block)
+    if target is not None:
+        require(target.write(block) == len(block), "short ZIP write")
+    left -= len(block)
+checkpoint()
+require(not source.read(1) and digest.hexdigest() == expected, "candidate blob mismatch")
+""", "digest.hexdigest() == expected", "True")
+review(73, "dev_candidate", "check_source", """
+...
+def scan(path):
+    for entry in path.iterdir():
+        ...
+        with os.fdopen(os.open(entry, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+            require(os.path.samestat(before, os.fstat(stream.fileno())), "candidate file replaced")
+            blob(stream, size, oid, self.check_time)
+            after = entry.lstat()
+            require(os.path.samestat(before, after) and before.st_ctime_ns == after.st_ctime_ns,
+                    "candidate file changed")
+scan(root)
+require(seen == expected, "candidate files missing")
+""", "blob(stream, size, oid, self.check_time)", "pass")
+review(75, "dev_candidate", "check_source", r"""
+...
+def scan(path):
+    for entry in path.iterdir():
+        ...
+        name = entry.relative_to(root).as_posix()
+        if name not in expected or name in seen:
+            if checkout:
+                self.warning(f"Checkout entry outside the pinned inventory: {unexpected_path(name)}\n")
+            raise ValueError("unexpected candidate entry, files preserved")
+        ...
+...
+""", "unexpected_path(name)", "name")
+
 # These are different from the PR-R controls and from external source copies.
 freeze_controls = []
 
@@ -2111,7 +2154,7 @@ freeze_case(30, "kervlo", "main", """
 if command == "dev" and args.action == "build":
     require(not os.path.isfile(os.environ.get("HOME", "")), "invalid build home")
 if command == "dev" and (args.action == "smoke" or getattr(args, "with_smoke", False)):
-    args.candidate = Candidate(ROOT, args, stop.check)
+    args.candidate = Candidate(ROOT, args, stop.check, report_warning)
     stop.check()
     if args.action == "smoke":
         result = standalone(args.candidate)
@@ -2153,13 +2196,20 @@ with zipfile.ZipFile(io.BytesIO(raw)) as archive:
     ...
     for item in archive.infolist():
         ...
-        with archive.open(item) as source, (root / name).open("xb") as target:
-            data = source.read(size + 1)
-            require(len(data) == size and not source.read(1), "ZIP size mismatch")
-            blob(data, oid)
-            ...
+        with tempfile.NamedTemporaryFile(dir=root.parent) as target:
+            with archive.open(item) as source:
+                blob(source, size, oid, self.check_time, target)
+            target.flush()
+            os.fchmod(target.fileno(), 0o700 if wanted == "100755" else 0o600)
+            staged = os.fstat(target.fileno())
+            require(staged.st_nlink == 1 and staged.st_size == size
+                    and os.path.samestat(staged, os.lstat(target.name)), "ZIP staging file changed")
+            self.check_time()
+            os.link(target.name, root / name, follow_symlinks=False)
+        published = (root / name).lstat()
+        require(os.path.samestat(staged, published) and published.st_nlink == 1, "ZIP entry replaced")
 self.check_source(root)
-""", "blob(data, oid)", "pass")
+""", "blob(source, size, oid, self.check_time, target)", "pass")
 freeze_case(40, "dev_smoke", "observe", """
 ...
 if index == 2:
