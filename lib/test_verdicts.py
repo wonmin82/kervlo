@@ -204,15 +204,20 @@ def matches_planning(run, label, denial):
     return identity_hash(denial) == identity_hash(expected)
 
 
-def check_exclusion(run, label, row):
+def check_exclusion(run, label, row, saved=None):
     plan = run["tests"]
-    fixture = CASES[label]
+    if saved is None:
+        fixture = CASES[label]
+        level, scopes = FIXTURES[fixture].minimum, case_scopes(label)
+    else:
+        fixture, level, scopes = saved[label]
+        require(not row.get("runner_error") and (plan["schema"] == 1 or row["log"] == f"tests/{label}.log"),
+                "contradictory saved exclusion")
     require(row["package"] + "/" + row["id"] == label and row["fixture"] == fixture
-            and row["level"] == FIXTURES[fixture].minimum and integer(row["schema"], 1)
+            and row["level"] == level and integer(row["schema"], 1)
             and row["event"] == "terminal" and row["run_id"] == run["run_id"] and row["cleanup"] is True
             and (plan["schema"] == 1 or row.get("attempted") is False), "Invalid exclusion record")
     denial = row["first_denial"]
-    scopes = case_scopes(label)
     require(isinstance(denial, dict) and row["status"] == "NOT_RUN" and row["phase"] == "selection"
             and row["post_audit"] == "NOT_RUN"
             and row["reason"] == denial["reason"] == "missing or changed authorization: case"
@@ -223,7 +228,7 @@ def check_exclusion(run, label, row):
             f"summary.tests.{label}: unexpected exclusion")
 
 
-def confirmed_labels(run, rows, excluded):
+def confirmed_labels(run, rows, excluded, saved=None):
     """Count unique, confirmed exclusions even if other evidence fails."""
     candidates = {}
     for row in rows:
@@ -237,11 +242,72 @@ def confirmed_labels(run, rows, excluded):
         if row is None:
             continue
         try:
-            check_exclusion(run, label, row)
+            check_exclusion(run, label, row, saved)
         except (KeyError, TypeError, ValueError):
             continue
         confirmed.add(label)
     return confirmed
+
+
+def saved_exclusions(run, report):
+    """Identify historic omissions for display only, using the recorded selection."""
+    tests = report.get("tests", {})
+    if not tests or tests.get("level") != "acceptance":
+        return set()
+    verify_identity(run, report)
+    plan = run["tests"]
+    names, targets = run["requested_names"], plan["targets"]
+    require(type(names) is list and len(names) == len(set(names)) and (not names or set(names) == set(targets))
+            and len(targets) == len(set(targets)), "ambiguous saved selection")
+    full = not names or len(names) == 26
+    excluded = exclusions(plan["policy"]) if full else set()
+    if full:
+        require(len(targets) == 26 and [item["package"] for item in run["planned_builds"]] == list(targets)
+                and not run["policy_exclusions"] and len(plan["cases"]) == 65
+                and list(plan["levels"]) == ["functional"] * 27 + ["acceptance"] * 38,
+                "incomplete saved full plan")
+    if excluded:
+        require(run["host"]["os"] == "Linux" and run["host"]["arch"] in ("x86_64", "arm64")
+                and plan["policy_source"] in ("user", "system") and type(plan["uid"]) is int and plan["uid"] > 0
+                and type(plan["expires"]) is int and not plan["exclusions"], "unknown saved policy")
+        if plan["schema"] == 2:
+            require(plan["denials"].keys() == excluded, "inconsistent initial exclusions")
+    saved = {}
+    for entry, level in zip(plan["cases"], plan["levels"], strict=True):
+        package, key, probe, fixture, grants = entry
+        label = package + "/" + key
+        require(package in targets and label not in saved, "duplicate or unexpected selection")
+        scopes = [grant[0] for grant in grants]
+        if label in excluded:
+            require(isinstance(fixture, str) and fixture and isinstance(probe, str) and probe
+                    and level == "acceptance" and "case" in scopes and len(set(scopes)) == len(scopes)
+                    and identity_hash(grants) == identity_hash([[scope, "", False, 0] for scope in scopes]),
+                    "unproven initial exclusion")
+        saved[label] = fixture, level, scopes
+    rows = tests["cases"]
+    require(excluded <= saved.keys() and {label.split("/")[0] for label in saved} == set(targets)
+            and [row["package"] + "/" + row["id"] for row in rows] == list(saved)
+            and integer(tests["planned"], len(saved)), "ambiguous case history")
+    if plan["schema"] == 1 and any("attempted" in row for row in rows):
+        require(all(type(row.get("attempted")) is bool and
+                    (row["status"] != "NOT_RUN" or row["attempted"] is False) for row in rows),
+                "ambiguous historical attempts")
+    labels = confirmed_labels(run, rows, excluded, saved)
+    if labels:
+        installs = {item["package"]: item for item in report["results"]}
+        require(len(installs) == len(report["results"]), "ambiguous installation history")
+        for row in rows:
+            if row["package"] + "/" + row["id"] in labels:
+                item = installs[row["package"]]
+                name, version, build_id = item["build"]
+                require(item["status"] == "PASS" and name == row["package"] and version == item["version"]
+                        and row["installation"] == dict(build_id=build_id, version=version, prefix=item["prefix"]),
+                        "wrong exclusion installation")
+    if plan["schema"] == 2:
+        require(integer(tests["confirmed_exclusions"], len(labels))
+                and ("confirmed_labels" not in tests or tests["confirmed_labels"] == sorted(labels)),
+                "unverified exclusion summary")
+    return labels
 
 
 def terminal_results(run, plan, tests, planned, helpers, builds, receipts, local, denied):

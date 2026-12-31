@@ -289,7 +289,8 @@ def show(pair, operation):
         try:
             print("Registry", compatibility(run, kind))
             if summary and (summary.get("status") != "PASS" or complete.get("code")):
-                for line in failure_lines(fd, summary, complete.get("failed_phase"), complete.get("reason")):
+                for line in failure_lines(fd, run, summary, complete.get("failed_phase"), complete.get("reason"),
+                                          trusted=state in ("PASS", "FAIL", "INTERRUPTED")):
                     print(line)
             if operation == "logs":
                 paths = required_logs(summary) | set(complete.get("created", {}))

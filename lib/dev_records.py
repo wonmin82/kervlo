@@ -13,7 +13,7 @@ import time
 from build_diagnostics import redact, child_directory, exclusive_file, file_info, regular_file, save_file
 from local_report import UNBOUND, check_digest, digest, read_json, report_local
 from store import identity_hash, lookup, require
-from test_verdicts import LOCAL_ID
+from test_verdicts import LOCAL_ID, saved_exclusions
 
 
 def safe(value):
@@ -293,14 +293,13 @@ def present(fd, relative):
         return False
 
 
-def failures(report):
+def failures(report, confirmed):
     tests = report.get("tests", {})
-    confirmed = set(tests.get("confirmed_labels", ()))
     for rows, role in ((report["results"], "install"), (tests.get("auxiliary_installs", {}).values(), "auxiliary"),
                        (tests.get("cases", []), "test")):
-        for row in rows:
+        for row in sorted(rows, key=lambda item: item.get("status") == "NOT_RUN" and not item.get("runner_error")):
             package = row["package"]
-            if row["status"] in ("PASS", "SKIPPED") and not row.get("runner_error"):
+            if row["status"] in ("PASS", "SKIPPED") and not row.get("runner_error") and row.get("cleanup", True) is True:
                 continue
             target = package
             path = "logs/" + package + ".log"
@@ -315,13 +314,19 @@ def failures(report):
             yield safe(redact(f"{role} {target} {reason}"))[:240], path
 
 
-def failure_lines(fd, report, phase, reason):
-    findings = list(failures(report)) if report else []
+def failure_lines(fd, run, report, phase, reason, *, trusted):
+    confirmed = None
+    if trusted and report:
+        try:
+            confirmed = saved_exclusions(run, report)
+        except (AttributeError, KeyError, IndexError, TypeError, ValueError, OverflowError, OSError):
+            pass  # Keep every finding visible when a precise count is unavailable.
+    findings = list(failures(report, confirmed or set())) if report else []
     if phase == "reader":
         findings.insert(0, ("reader " + safe(reason), "verify.log"))
     if not findings:
         findings.append((safe(f"{phase} {reason}"), "summary.txt"))
-    yield f"Affected {len(findings)}"
+    yield "Affected unknown" if confirmed is None else f"Affected {len(findings)}"
     for detail, path in findings[:3]:
         yield detail
     for name in dict.fromkeys((findings[0][1], "summary.txt")):
@@ -525,7 +530,8 @@ class Command:
             report = self.report or {}
             if self.code:
                 self.warning(safe(f"{self.phase}: {self.reason}") + "\n")
-                for line in failure_lines(self.fd, report, self.phase, self.reason):
+                run = {key: value for key, value in (self.initial or {}).items() if key != "host_diagnostics"}
+                for line in failure_lines(self.fd, run, report, self.phase, self.reason, trusted=self.stop.published):
                     self.warning(line + "\n")
             if report:
                 host = report["host"]

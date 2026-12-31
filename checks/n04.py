@@ -326,7 +326,7 @@ review(10, "dev_records", "failures", """
 ...
 for rows, role in ((report["results"], "install"), (tests.get("auxiliary_installs", {}).values(), "auxiliary"),
                    (tests.get("cases", []), "test")):
-    for row in rows:
+    for row in sorted(rows, key=lambda item: item.get("status") == "NOT_RUN" and not item.get("runner_error")):
         ...
         if role == "test":
             target += "/" + row["id"]
@@ -3118,14 +3118,14 @@ for label, row in candidates.items():
     if row is None:
         continue
     try:
-        check_exclusion(run, label, row)
+        check_exclusion(run, label, row, saved)
     except (KeyError, TypeError, ValueError):
         continue
     confirmed.add(label)
 return confirmed
 """, [
     ("label in excluded", "True"), ("None if label in candidates else row", "row"),
-    ("check_exclusion(run, label, row)", "pass"), ("return confirmed", "return excluded"),
+    ("check_exclusion(run, label, row, saved)", "pass"), ("return confirmed", "return excluded"),
 ])
 contract("dev_engine", "publish_reports", """
 ...
@@ -3482,7 +3482,7 @@ sequence("dev_engine", "extended", "stop.command.track(", "pins.append(", "attem
 sequence("test_runner", "run_tests", "journal.created = stop.command.created", "stop.command.track(", "dispatch(")
 sequence("test_runner", "log", "save_file(", "self.logs[package, key]", "self.created[")
 check(contains(modules["kervlo_policy"].body[-1], "sys.exit(main())"), "reader exit must reach the process")
-sequence("dev_records", "failure_lines", "failures(report)", "phase == 'reader'", "'verify.log'",
+sequence("dev_records", "failure_lines", "failures(report, confirmed or set())", "phase == 'reader'", "'verify.log'",
          "findings[:3]", "findings[0][1]", "present(fd, name)")
 sequence("dev_runs", "show", "recover(pair, plan, acquire=False)", "remainder(", "validate_result(",
          "compatibility(", "failure_lines(", "required_logs(", "present(fd, name)")
