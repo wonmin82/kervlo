@@ -752,7 +752,11 @@ def check_partial_audits(plan, report, auxiliary, available):
     """Only credit audits required by the observed prefix of a stopped journal."""
     tests = report["tests"]
     if plan["schema"] == 1 and "integrity_audits" not in tests:
-        return  # Early journals omitted the meters.
+        # Receipt status and explicit attempts both postdate audit metering.
+        require("generation" not in report and not any("receipt_status" in row for row in
+                [*report["results"], *auxiliary.values()]) and not any("attempted" in row for row in tests["cases"]),
+                "missing historical audits")
+        return
     meters = tests["integrity_audits"]
     require(type(meters) is dict, "invalid audit history")
     bounds = {}
@@ -766,6 +770,11 @@ def check_partial_audits(plan, report, auxiliary, available):
     used = set(available)
     before = after = possible_before = possible_after = 0
     for row in tests["cases"]:
+        # Journal.refs records attachment even for a case stopped in
+        # selection. A retained receipt alone carries an incomplete audit.
+        reference = row["installation"]
+        if reference["build_id"] is not None and "audit" not in reference:
+            used.add(row["package"])
         if row["status"] is None:
             possible_before += 1 + len(plan["tools"])
             possible_after += 1 + len(plan["tools"])
@@ -781,6 +790,7 @@ def check_partial_audits(plan, report, auxiliary, available):
             possible_after += weight
             if row["post_audit"] == "PASS":
                 after += weight
+    require(not auxiliary or used & attached & set(plan["targets"]), "missing auxiliary consumer")
     bounds["attachment"] = len(used & attached), len(attached)
     bounds["auxiliary"] = len(used & auxiliary.keys()), sum(
         item.get("receipt_status") == "PASS" for item in auxiliary.values())
@@ -789,14 +799,89 @@ def check_partial_audits(plan, report, auxiliary, available):
     require(meters.keys() <= bounds.keys(), "unexpected audit phase")
     for phase, (minimum, maximum) in bounds.items():
         if phase not in meters:
-            require(minimum == 0, "missing completed audits")
+            require(minimum == 0 and (not phase.endswith("_receipt") or maximum == 0), "missing completed audits")
             continue
         meter = meters[phase]
+        if phase.endswith("_receipt"):
+            require(meter["attempts"] == maximum and meter["completed"] == minimum, "wrong receipt audits")
         require(all(type(meter[key]) is int and meter[key] >= 0
                     for key in ("attempts", "completed", "elapsed_ns", "hashed_bytes"))
                 and 0 < meter["attempts"] <= maximum and minimum <= meter["completed"] <= meter["attempts"]
                 and ("interrupted_at" not in meter or meter["completed"] < meter["attempts"]),
                 "inconsistent partial audit history")
+
+
+def saved_reference(item):
+    return dict(build_id=item["build"][2], version=item["version"], prefix=item["prefix"])
+
+
+def check_tool_receipt(tool, auxiliary):
+    # An audit can stop after the receipt but before the tool is available.
+    item = auxiliary.get(tool["name"])
+    if "receipt" in tool:
+        require(item is not None and item.get("receipt_status") == "PASS"
+                and tool["receipt"] == saved_reference(item), "wrong auxiliary receipt")
+    if "interrupted_at" in tool:
+        require(item is not None and not tool["available"] and (
+            tool["interrupted_at"] == "receipt" and item.get("receipt_status") == "INTERRUPTED"
+            or tool["interrupted_at"] == "audit" and "receipt" in tool), "wrong auxiliary interruption")
+    if tool.get("failure") == "auxiliary installation audit failed":
+        require("receipt" in tool, "missing audited receipt")
+    if tool.get("failure") == "auxiliary worker cleanup unconfirmed":
+        require(item is not None and item.get("cleanup_confirmed") is False, "wrong auxiliary cleanup")
+    if not tool["available"]:
+        require(tool["installation"] == {"build_id": None, "missing": "no verified successful installation"}
+                and {"source", "patches"}.isdisjoint(tool), "unavailable tool has installation inputs")
+
+
+def check_case_transitions(report, available, helpers):
+    """Validate case states and references even when the whole run stopped."""
+    tests = report["tests"]
+    errors = tests["runner_errors"]
+    primary = {row["package"]: row for row in report["results"]}
+    references = {}
+    for row in tests["cases"]:
+        name, ref, status = row["package"], row["installation"], row["status"]
+        item = primary[name]
+        require(type(ref) is dict and ref == references.setdefault(name, ref), "inconsistent journal references")
+        if item.get("receipt_status") == "PASS":
+            expected = saved_reference(item)
+            require(ref == expected or (ref == dict(expected, audit="recheck incomplete")
+                    and (errors or report["interruption"])), "wrong retained receipt")
+        else:
+            missing = ("installation passed without a verified receipt" if item["status"] == "PASS"
+                       else "no verified successful installation")
+            require(ref == dict(build_id=None, missing=missing), "unexpected case installation")
+        if status is None:
+            continue
+        phase, post = row["phase"], row["post_audit"]
+        require(phase in ("selection", "integrity", "authorization", "setup", "prerequisites", "execution")
+                and post in ("NOT_RUN", "PASS", "FAIL", "INTERRUPTED")
+                and (status == "PASS" or type(row["reason"]) is str and row["reason"]),
+                "invalid terminal outcome")
+        if tests["schema"] == 2:
+            require(row["log"] == "tests/{package}/{id}.log".format(**row), "wrong historical log")
+        if post == "NOT_RUN":
+            require(status == "NOT_RUN" and phase not in ("prerequisites", "execution")
+                    and row["cleanup"] is True, "unexpected inactive case")
+        else:
+            require(phase in ("setup", "prerequisites", "execution"), "unexpected post-test audit")
+        if post == "INTERRUPTED":
+            require(status == "INTERRUPTED" and report["interruption"] or
+                    status == "FAIL" and "unexpected post-test audit interruption" in errors,
+                    "unproven audit interruption")
+        if post == "FAIL":
+            require(status in ("FAIL", "INTERRUPTED") and "post-test integrity check failed" in errors,
+                    "unproven audit failure")
+        require(status != "INTERRUPTED" or report["interruption"], "unexpected case interruption")
+        require(row["cleanup"] or "unconfirmed case cleanup" in errors, "missing cleanup failure")
+        if phase != "selection":
+            require(ref["build_id"] is not None and "audit" not in ref, "unattached case")
+        require(type(row["tools"]) is dict, "invalid case tools")
+        for tool, reference in row["tools"].items():
+            require(tool in helpers, "unknown case tool")
+            expected = available.get(tool, {"build_id": None, "missing": "no verified successful installation"})
+            require(reference == expected and (phase == "selection" or tool in available), "wrong case tool")
 
 
 def check_saved_receipts(run, report):
@@ -824,10 +909,11 @@ def check_saved_receipts(run, report):
         name = tool["name"]
         require(type(tool["available"]) is bool and (tool["available"] or not success),
                 "inconsistent tool availability")
+        check_tool_receipt(tool, auxiliary)
         if not tool["available"]:
             continue
         item = installed[name]
-        reference = dict(build_id=item["build"][2], version=item["version"], prefix=item["prefix"])
+        reference = saved_reference(item)
         require(tool["installation"] == reference and tool.get("failure") is None, "invalid historical tool")
         if plan["schema"] == 2:
             check_tool_inputs(tool, item)
@@ -836,6 +922,7 @@ def check_saved_receipts(run, report):
                     and "interrupted_at" not in tool and (tool["receipt"] == reference
                     if name in auxiliary else "receipt" not in tool), "invalid tool provenance")
         available[name] = reference
+    check_case_transitions(report, available, helpers)
     referenced = set()
     for row in tests["cases"]:
         if not success and row["status"] != "PASS":
@@ -845,8 +932,6 @@ def check_saved_receipts(run, report):
                 and all(ref == available[name] for name, ref in row["tools"].items()),
                 "contradictory historical references")
         referenced.update(row["tools"])
-        if plan["schema"] == 2:
-            require(row["log"] == "tests/{package}/{id}.log".format(**row), "wrong historical log")
     require(not success or referenced == helpers, "missing historical tool references")
     if not success or plan["schema"] == 1:
         check_partial_audits(plan, report, auxiliary, available)

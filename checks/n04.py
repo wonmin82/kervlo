@@ -3106,6 +3106,7 @@ for tool in tools:
         check_tool_inputs(tool, item)
         ...
     available[name] = reference
+check_case_transitions(report, available, helpers)
 referenced = set()
 for row in tests["cases"]:
     if not success and row["status"] != "PASS":
@@ -3168,9 +3169,11 @@ review(103, "test_verdicts", "check_partial_audits", """
 ...
 for phase, (minimum, maximum) in bounds.items():
     if phase not in meters:
-        require(minimum == 0, "missing completed audits")
+        require(minimum == 0 and (not phase.endswith("_receipt") or maximum == 0), "missing completed audits")
         continue
     meter = meters[phase]
+    if phase.endswith("_receipt"):
+        require(meter["attempts"] == maximum and meter["completed"] == minimum, "wrong receipt audits")
     require(all(type(meter[key]) is int and meter[key] >= 0
                 for key in ("attempts", "completed", "elapsed_ns", "hashed_bytes"))
             and 0 < meter["attempts"] <= maximum and minimum <= meter["completed"] <= meter["attempts"]
@@ -3208,6 +3211,51 @@ finally:
     ...
 ...
 """, 'self.report = originals["summary.json"]', "pass")
+
+review(103, "test_verdicts", "check_tool_receipt", """
+item = auxiliary.get(tool["name"])
+if "receipt" in tool:
+    require(item is not None and item.get("receipt_status") == "PASS"
+            and tool["receipt"] == saved_reference(item), "wrong auxiliary receipt")
+...
+""", 'tool["receipt"] == saved_reference(item)', "True")
+review(103, "test_verdicts", "check_partial_audits", """
+tests = report["tests"]
+if plan["schema"] == 1 and "integrity_audits" not in tests:
+    require("generation" not in report and not any("receipt_status" in row for row in
+            [*report["results"], *auxiliary.values()]) and not any("attempted" in row for row in tests["cases"]),
+            "missing historical audits")
+    return
+...
+""", 'not any("receipt_status" in row for row in [*report["results"], *auxiliary.values()])', "True")
+review(103, "test_verdicts", "check_partial_audits", """
+...
+for row in tests["cases"]:
+    reference = row["installation"]
+    if reference["build_id"] is not None and "audit" not in reference:
+        used.add(row["package"])
+    if row["status"] is None:
+        ...
+    if row["phase"] == "selection":
+        continue
+    ...
+require(not auxiliary or used & attached & set(plan["targets"]), "missing auxiliary consumer")
+bounds["attachment"] = len(used & attached), len(attached)
+...
+""", "len(used & attached)", "0")
+review(103, "test_verdicts", "check_case_transitions", """
+...
+for row in tests["cases"]:
+    ...
+    if post == "INTERRUPTED":
+        require(status == "INTERRUPTED" and report["interruption"] or
+                status == "FAIL" and "unexpected post-test audit interruption" in errors,
+                "unproven audit interruption")
+    if post == "FAIL":
+        require(status in ("FAIL", "INTERRUPTED") and "post-test integrity check failed" in errors,
+                "unproven audit failure")
+    ...
+""", '"unexpected post-test audit interruption" in errors', "True")
 
 # These are different from the PR-R controls and from external source copies.
 freeze_controls = []
@@ -3627,7 +3675,8 @@ sequence("test_runner", "run_case", "status = 'PASS'", "post_audit = 'PASS'", "p
 sequence("test_verdicts", "history_resolved", "check_install_totals(run, report)", "check_saved_receipts(run, report)",
          "check_counts(")
 sequence("test_verdicts", "check_saved_receipts", "installations(", "check_audits(", "historical=True",
-         "tool['installation'] == reference", "check_tool_inputs(tool, item)",
+         "check_tool_receipt(tool, auxiliary)", "if not tool['available']:", "tool['installation'] == reference",
+         "check_tool_inputs(tool, item)", "check_case_transitions(report, available, helpers)",
          "check_saved_installation(row, installed[row['package']])")
 sequence("test_verdicts", "check_saved_installation", "row['installation'] == dict(build_id=build_id",
          "version=version", "prefix=item['prefix']")
