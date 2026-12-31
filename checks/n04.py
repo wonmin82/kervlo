@@ -314,9 +314,10 @@ if sys.platform == "darwin":
     rename, flag = libc.renameatx_np, 4
 else:
     rename, flag = libc.renameat2, 1
+source, target = os.fsencode(private), os.fsencode(name)
 if checkpoint:
     checkpoint()
-if rename(fd, os.fsencode(private), fd, os.fsencode(name), flag) != 0:
+if rename(fd, source, fd, target, flag) != 0:
     raise OSError(ctypes.get_errno(), "exclusive publication failed")
 """, "rename, flag = libc.renameat2, 1", "rename, flag = libc.renameat2, 0")
 review(8, "dev_records", "validate_result", """
@@ -644,6 +645,7 @@ except (ValueError, TypeError, KeyError, OSError, AttributeError):
 ...
 """, "cleaned = None", "raise")
 review(20, "dev_records", "installation_detail", """
+reason = failure_detail(str(reason))
 if receipt_problem(row):
     reason = "receipt " + row["receipt_status"] + ("" if reason == "PASS" else f" | {reason}")
 diagnostics = row.get("diagnostics")
@@ -2097,7 +2099,9 @@ with selectors.DefaultSelector() as selector:
             ...
 """, "log.write(data)", "pass")
 review(72, "kervlo", "error", r"""
-if (len(message) > 1024 or not message.isprintable() or "RUN_ID=" in message
+sensitive = any(len(arg) > 1024 or not arg.isprintable() or re.search(CREDENTIAL_DETAIL, arg)
+                for arg in sys.argv[1:] if arg.startswith("-"))
+if (sensitive or len(message) > 1024 or not message.isprintable() or "RUN_ID=" in message
         or re.search(CREDENTIAL_DETAIL, message)
         or (message.startswith("unrecognized arguments: ") and not re.fullmatch(
             r"unrecognized arguments: --?[A-Za-z][A-Za-z-]{0,47}", message))):
@@ -2445,7 +2449,7 @@ except (OSError, RuntimeError):
 
 handoff = Path("docs/dev-verification.md").read_text(encoding="utf-8")
 latest = max(map(int, re.findall(r"^\| PR-R([0-9]+) \|", handoff, re.M)))
-check(latest >= 115 and f"PR-R01–PR-R{latest} below" in handoff.split("###", 1)[0],
+check(latest >= 116 and f"PR-R01–PR-R{latest} below" in handoff.split("###", 1)[0],
       "PR-R85 approval coverage")
 
 review(86, "test_verdicts", "observed_row", """
@@ -2555,7 +2559,9 @@ if not text.isprintable() or re.search(CREDENTIAL_DETAIL, text):
 return safe(redact(text))[:240]
 """, "re.search(CREDENTIAL_DETAIL, text)", "False")
 review(89, "kervlo", "error", r"""
-if (len(message) > 1024 or not message.isprintable() or "RUN_ID=" in message
+sensitive = any(len(arg) > 1024 or not arg.isprintable() or re.search(CREDENTIAL_DETAIL, arg)
+                for arg in sys.argv[1:] if arg.startswith("-"))
+if (sensitive or len(message) > 1024 or not message.isprintable() or "RUN_ID=" in message
         or re.search(CREDENTIAL_DETAIL, message)
         or (message.startswith("unrecognized arguments: ") and not re.fullmatch(
             r"unrecognized arguments: --?[A-Za-z][A-Za-z-]{0,47}", message))):
@@ -3272,8 +3278,14 @@ try:
     if "summary.json" in originals:
         self.report = originals["summary.json"]
     ...
-    self.stop.published = True
-    self.code = code
+    previous = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT, signal.SIGTERM})
+    try:
+        checkpoint = (lambda: self.before_completion(code)) if code != 130 else None
+        publish_once(self.fd, private, "complete.json", checkpoint)
+        self.stop.published = True
+        self.code = code
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, previous)
 finally:
     ...
 ...
@@ -3491,8 +3503,7 @@ require(contracts.keys() == denied, "missing planning denial")
 review(103, "test_verdicts", "check_saved_receipts", """
 ...
 success = report["status"] == "PASS"
-if plan["schema"] == 2:
-    check_denial_observations(run, report)
+check_denial_observations(run, report)
 if plan["schema"] == 2 and "evidence_error" not in tests:
     check_complete_denials(run, report)
     success = True
@@ -3560,8 +3571,7 @@ with zipfile.ZipFile(io.BytesIO(raw)) as archive:
 review(97, "test_verdicts", "check_saved_receipts", """
 ...
 success = report["status"] == "PASS"
-if plan["schema"] == 2:
-    check_denial_observations(run, report)
+check_denial_observations(run, report)
 if plan["schema"] == 2 and "evidence_error" not in tests:
     check_complete_denials(run, report)
     success = True
@@ -3576,7 +3586,12 @@ for row, entry in zip(report["tests"]["cases"], plan["cases"], strict=True):
     label = row["package"] + "/" + row["id"]
     check_denial_reason(row, report["tests"])
     loss = row["first_denial"]
-    if label in plan["denials"]:
+    if legacy and loss is not None and loss["phase"] == "planning":
+        require(row["phase"] == "selection" and row["status"] == "NOT_RUN"
+                and loss["policy"] == plan["policy"] and type(loss["checked"]) in (float, int)
+                and 0 < loss["checked"] and (reason == loss["reason"]
+                or legacy_selection_stop(report, row, primary[row["package"]])), "wrong legacy planning denial")
+    elif not legacy and label in plan["denials"]:
         require(row["status"] == "NOT_RUN" and row["phase"] == "selection"
                 and type(loss) is dict and loss["phase"] == "planning"
                 and matches_planning(run, label, loss), "changed planning denial")
@@ -3593,6 +3608,9 @@ for row, entry in zip(report["tests"]["cases"], plan["cases"], strict=True):
 review(97, "test_verdicts", "check_denial_observations", """
 ...
 stopped = None
+legacy = plan["schema"] == 1
+if legacy and not any("attempted" in item or "first_denial" in item for item in report["tests"]["cases"]):
+    return
 for row, entry in zip(report["tests"]["cases"], plan["cases"], strict=True):
     if row["status"] is None:
         continue
@@ -3638,6 +3656,10 @@ if failed_selection(report):
     rejected = run.get("kind", "build") == "build"
     if rejected:
         check_rejected_plan(run, report)
+if plan["schema"] == 1 and run["policy_exclusions"]:
+    check_rejected_plan(run, report)
+    excluded = set()
+    rejected = True
 if full and not rejected:
     require(len(targets) == 26 and [item["package"] for item in run["planned_builds"]] == list(targets)
             and not run["policy_exclusions"] and len(plan["cases"]) == 65
@@ -3760,7 +3782,11 @@ return 0
 # (including completed dependencies of a failed install) permits reuse.
 review(94, "test_verdicts", "check_primary_progress", """
 completed = receipts = 0
-for row in rows:
+for position, row in enumerate(rows, 1):
+    if row.get("new_builds") is not None:
+        require(row["new_builds"] <= position, "build beyond primary plan prefix")
+    if "unverified_reply" in row:
+        require(row["unverified_reply"]["completed"] <= position, "reply beyond primary plan prefix")
     if row.get("completed_builds") is not None:
         completed += row["completed_builds"]
     if "prefix" in row:
@@ -3953,7 +3979,12 @@ review(97, "test_verdicts", "check_denial_observations", """
 ...
 for row, entry in zip(report["tests"]["cases"], plan["cases"], strict=True):
     ...
-    if label in plan["denials"]:
+    if legacy and loss is not None and loss["phase"] == "planning":
+        require(row["phase"] == "selection" and row["status"] == "NOT_RUN"
+                and loss["policy"] == plan["policy"] and type(loss["checked"]) in (float, int)
+                and 0 < loss["checked"] and (reason == loss["reason"]
+                or legacy_selection_stop(report, row, primary[row["package"]])), "wrong legacy planning denial")
+    elif not legacy and label in plan["denials"]:
         ...
     elif loss is not None:
         ...
@@ -4080,13 +4111,19 @@ for row, entry in zip(report["tests"]["cases"], plan["cases"], strict=True):
     ...
     check_denial_reason(row, report["tests"])
     loss = row["first_denial"]
-    if label in plan["denials"]:
+    if legacy and loss is not None and loss["phase"] == "planning":
+        require(row["phase"] == "selection" and row["status"] == "NOT_RUN"
+                and loss["policy"] == plan["policy"] and type(loss["checked"]) in (float, int)
+                and 0 < loss["checked"] and (reason == loss["reason"]
+                or legacy_selection_stop(report, row, primary[row["package"]])), "wrong legacy planning denial")
+    elif not legacy and label in plan["denials"]:
         ...
     elif loss is not None:
         require(type(loss) is dict and loss.keys() == {"phase", "policy", "checked", "reason", "initial", "current"}
                 and loss["phase"] in ("installation", "preparation", "authorization", "use")
                 and loss["policy"] == plan["policy"] and type(loss["checked"]) is float
-                and math.isfinite(loss["checked"]) and loss["checked"] >= run["planning"]["checked"]
+                and math.isfinite(loss["checked"]) and loss["checked"] > 0
+                and (legacy or loss["checked"] >= run["planning"]["checked"])
                 and type(loss["reason"]) is str and loss["reason"]
                 and loss["initial"] == {grant[0]: grant[1] for grant in entry[4]}
                 and type(loss["current"]) is dict, "invalid later denial")
@@ -4117,6 +4154,84 @@ for rows, role in ((report.get("results", []), "install"),
         ...
 yield from deferred
 """, 'reason == "missing or changed authorization: case"', 'reason.startswith("missing or changed authorization:")')
+
+# The first child in a dependency-first plan can request only itself.
+review(94, "test_verdicts", "check_primary_progress", """
+completed = receipts = 0
+for position, row in enumerate(rows, 1):
+    if row.get("new_builds") is not None:
+        require(row["new_builds"] <= position, "build beyond primary plan prefix")
+    if "unverified_reply" in row:
+        require(row["unverified_reply"]["completed"] <= position, "reply beyond primary plan prefix")
+    ...
+""", 'row["new_builds"] <= position', 'row["new_builds"] <= len(rows)')
+review(94, "dev_records", "installation_detail", r"""
+reason = failure_detail(str(reason))
+if receipt_problem(row):
+    reason = "receipt " + row["receipt_status"] + ("" if reason == "PASS" else f" | {reason}")
+...
+known = (len(label) <= 80 and re.fullmatch(r"[a-zA-Z0-9_-]+(?:/[a-zA-Z0-9_-]+){0,4}", label)
+         and not re.search(CREDENTIAL_DETAIL, label))
+prefix = f"{label} | " if known else ""
+return f"{prefix}{child_outcome(row)} | {reason}"
+""", "reason = failure_detail(str(reason))", "pass")
+
+# An unknown option can leave just its value in an invalid-choice error.
+for option in ("--password", "--token", "--api-key", "--header"):
+    check(re.search(credential_detail, option), "unrecognized credential option")
+for option in ("--al", "--fun", "--ac", "--all", "--functional", "--acceptance"):
+    check(not re.search(credential_detail, option), "lost smoke option error")
+review(89, "kervlo", "error", r"""
+sensitive = any(len(arg) > 1024 or not arg.isprintable() or re.search(CREDENTIAL_DETAIL, arg)
+                for arg in sys.argv[1:] if arg.startswith("-"))
+if (sensitive or len(message) > 1024 or not message.isprintable() or "RUN_ID=" in message
+        or re.search(CREDENTIAL_DETAIL, message)
+        or (message.startswith("unrecognized arguments: ") and not re.fullmatch(
+            r"unrecognized arguments: --?[A-Za-z][A-Za-z-]{0,47}", message))):
+    message = "invalid arguments (unsafe or oversized detail omitted)"
+...
+""", "sys.argv[1:]", "[]")
+review(97, "test_verdicts", "check_denial_observations", """
+...
+legacy = plan["schema"] == 1
+if legacy and not any("attempted" in item or "first_denial" in item for item in report["tests"]["cases"]):
+    return
+for row, entry in zip(report["tests"]["cases"], plan["cases"], strict=True):
+    ...
+    check_denial_reason(row, report["tests"])
+    ...
+""", 'legacy and not any("attempted" in item or "first_denial" in item for item in report["tests"]["cases"])', "legacy")
+review(113, "test_verdicts", "saved_exclusions", """
+...
+if plan["schema"] == 1 and run["policy_exclusions"]:
+    check_rejected_plan(run, report)
+    excluded = set()
+    rejected = True
+if full and not rejected:
+    ...
+...
+""", 'plan["schema"] == 1 and run["policy_exclusions"]', 'plan["schema"] == 1')
+
+# A bounded child message can precede a signal. No trust flags, installation
+# or top-level counts can be inferred from an unverified observation.
+review(116, "test_install", "observe_confirmation", """
+with contextlib.suppress(ValueError, TypeError):
+    _, count = confirmation(stream, result, package)
+    check_build_counts(count, count, limit)
+    if not auxiliary or count > 0:
+        result["unverified_reply"] = dict(completed=count, cleanup_claimed=True)
+""", 'result["unverified_reply"] = dict(completed=count, cleanup_claimed=True)', 'result["cleanup_confirmed"] = True')
+review(116, "test_verdicts", "check_child_receipt", """
+...
+if "unverified_reply" in row:
+    reply = row["unverified_reply"]
+    require(not accepted and row["child_started"] and "cleanup_confirmed" not in row
+            and type(reply) is dict and reply.keys() == {"completed", "cleanup_claimed"}
+            and reply["cleanup_claimed"] is True and type(reply["completed"]) is int
+            and (not auxiliary or reply["completed"] > 0), "invalid unverified reply")
+    check_saved_counts(run, dict(row, new_builds=reply["completed"], completed_builds=reply["completed"]), auxiliary)
+...
+""", 'not accepted and row["child_started"] and "cleanup_confirmed" not in row and type(reply) is dict and reply.keys() == {"completed", "cleanup_claimed"} and reply["cleanup_claimed"] is True and type(reply["completed"]) is int and (not auxiliary or reply["completed"] > 0)', "True")
 
 # These are different from the PR-R controls and from external source copies.
 freeze_controls = []
@@ -4685,7 +4800,8 @@ sequence("dev_engine", "extended", "name not in plan", "name not in prepared", "
 sequence("dev_engine", "install_child", "channel.fileno()", "check_paths(active=bool(active))",
          "authorize()", "validate()", "stop.check()", "Popen(")
 sequence("kervlo", "update_packages", "store.locked(True)", "builder.execute(", "apply_selection(", "child.confirm(")
-sequence("test_install", "receipt", "stream.message()", "ref(", "store.locked(False)", "verify=True", "fields = dict(", "return (fields,")
+sequence("test_install", "confirmation", "stream.message()", "ref(", "return (build, count)")
+sequence("test_install", "receipt", "confirmation(", "store.locked(False)", "verify=True", "fields = dict(", "return (fields,")
 sequence("test_install", "read_installation", "store.locked(False)", "request.audit(", "store.active()",
          "build in store.profile(", "Installation(")
 sequence("test_runner", "run_tests", "dispatch(", "journal.reconcile(")
@@ -5828,11 +5944,18 @@ require(progress.cleanup_confirmed is True, "worker cleanup unconfirmed")
 self.compare()
 ...
 """, [("progress.cleanup_confirmed is True", "True")])
-contract("test_install", "receipt", """
+contract("test_install", "confirmation", """
 message = stream.message()
 require(isinstance(message, list) and len(message) == 3 and message[2] is True,
         "invalid child receipt or unconfirmed cleanup")
-...
+build, count = ref(message[0]), message[1]
+require(build[:2] == (result["package"], package["version"]) and type(count) is int and count >= 0,
+        "wrong child receipt")
+return build, count
+""", [("message[2] is True", "True")])
+contract("test_install", "receipt", """
+build, count = confirmation(stream, result, package)
+store = Store(home)
 with store.locked(False) as present:
     ...
     entry = store.record(build, verify=True)
@@ -5841,7 +5964,7 @@ with store.locked(False) as present:
         identity = entry["identity"]
         fields["tool_inputs_digest"] = identity_hash([identity["source"], identity["patches"]])
     return fields, {"build_id": build[2], **entry["provenance"]}
-""", [("message[2] is True", "True")])
+""", [("confirmation(stream, result, package)", "stream.message()")])
 
 contract("dev_engine", "attempt", """
 ...
@@ -5857,6 +5980,9 @@ try:
         ...
         if result["child_started"]:
             ...
+            limit = (len(request.auxiliary) if receipt_phase == "auxiliary_receipt"
+                     else min(stop.ordinal[0], len(stop.command.initial["planned_builds"])))
+            result.update(new_builds=None, completed_builds=None)
             if result["status"] == "PASS" and not result.get("runner_error"):
                 try:
                     with measured(audits, stop, receipt_phase):
@@ -5883,6 +6009,8 @@ try:
                     ...
                 except RUN_ERRORS:
                     ...
+            if "cleanup_confirmed" not in result:
+                observe_confirmation(parent, result, package, limit, receipt_phase == "auxiliary_receipt")
         ...
         if start_recorded:
             ...
@@ -5897,6 +6025,8 @@ if result["diagnostics"]["status"] in ("failed", "unavailable", "partial"):
 return result.get("runner_error")
 """, [
     ('check_build_counts(fields["new_builds"], fields["completed_builds"], limit)', "pass"),
+    ('observe_confirmation(parent, result, package, limit, receipt_phase == "auxiliary_receipt")', "pass"),
+    ('stop.ordinal[0]', 'stop.ordinal[1]'),
     ("not result['cleanup_confirmed']", "False"),
     ("measured(audits, stop, receipt_phase)", "contextlib.nullcontext()"),
     ("result['receipt_status'] = 'INTERRUPTED'", "return"),
@@ -6650,7 +6780,7 @@ for module, method, change in ordering:
     reject(function(module, method), predicates[module, method], change, method)
 
 check(len(revision_controls) == 72 and len(controls) == 194 + len(revision_controls)
-      and len(follow_up) == 127 + revision_mutations, "missing regression controls")
+      and len(follow_up) == 130 + revision_mutations, "missing regression controls")
 print(f"N04: {len(keys)} registrations, 6 probes, 3 invalid registries, 1 wrong binding, "
       f"{len(controls)} guards ({guard_count} mutations), {len(follow_up)} PR follow-up mutations, "
       f"{len(ordering)} ordering and scope mutations, {len(predicates)} positive controls")
@@ -7236,14 +7366,20 @@ try:
                 "completion replaced during final checks")
     if code != 130:
         self.stop.check()
-    publish_once(self.fd, private, "complete.json", (lambda: self.before_completion(code)) if code != 130 else None)
-    self.stop.published = True
-    self.code = code
+    previous = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT, signal.SIGTERM})
+    try:
+        checkpoint = (lambda: self.before_completion(code)) if code != 130 else None
+        publish_once(self.fd, private, "complete.json", checkpoint)
+        self.stop.published = True
+        self.code = code
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, previous)
 finally:
     ...
 ...
 """, [
     ("self.stop.published = True", "pass"), ("self.stop.check()", "pass"),
+    ("signal.SIG_BLOCK", "signal.SIG_UNBLOCK"), ("signal.SIG_SETMASK", "signal.SIG_BLOCK"),
     ("self.compare()", "pass"), (lambda tree: replace_node(tree, next(n for n in tree.body if isinstance(n, ast.Try)).body[1], ast.Pass())),
     ("self.code = code", "self.code = 0"),
 ])
@@ -7679,7 +7815,8 @@ def omit_last_checkpoint(tree):
 
 
 def premature_publication(tree):
-    block, = (node for node in tree.body if isinstance(node, ast.Try))
+    block, = (node for node in ast.walk(tree) if isinstance(node, ast.Try)
+              and any(ast.unparse(statement) == "self.stop.published = True" for statement in node.body))
     boundary = block.body.pop(-2)
     check(ast.unparse(boundary) == "self.stop.published = True", "missing publication latch")
     tree.body.insert(0, boundary)

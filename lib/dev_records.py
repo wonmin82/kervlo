@@ -561,9 +561,10 @@ def publish_once(fd, private, name, checkpoint=None):
         rename, flag = libc.renameatx_np, 4  # RENAME_EXCL
     else:
         rename, flag = libc.renameat2, 1  # RENAME_NOREPLACE
+    source, target = os.fsencode(private), os.fsencode(name)
     if checkpoint:
         checkpoint()
-    if rename(fd, os.fsencode(private), fd, os.fsencode(name), flag) != 0:
+    if rename(fd, source, fd, target, flag) != 0:
         raise OSError(ctypes.get_errno(), "exclusive publication failed")
 
 
@@ -586,13 +587,15 @@ def receipt_problem(row):
 
 
 def installation_detail(row, reason):
+    reason = failure_detail(str(reason))
     if receipt_problem(row):
         reason = "receipt " + row["receipt_status"] + ("" if reason == "PASS" else f" | {reason}")
     diagnostics = row.get("diagnostics")
     phase = diagnostics.get("failure_phase") if isinstance(diagnostics, dict) else None
     # Composite phases can end in a workspace path or command context.
     label = phase.partition(" ")[0] if isinstance(phase, str) else ""
-    known = re.fullmatch(r"[a-zA-Z0-9_-]+(?:/[a-zA-Z0-9_-]+){0,4}", label)
+    known = (len(label) <= 80 and re.fullmatch(r"[a-zA-Z0-9_-]+(?:/[a-zA-Z0-9_-]+){0,4}", label)
+             and not re.search(CREDENTIAL_DETAIL, label))
     prefix = f"{label} | " if known else ""
     return f"{prefix}{child_outcome(row)} | {reason}"
 
@@ -967,9 +970,16 @@ class Command:
                         "completion replaced during final checks")
             if code != 130:
                 self.stop.check()
-            publish_once(self.fd, private, "complete.json", (lambda: self.before_completion(code)) if code != 130 else None)
-            self.stop.published = True
-            self.code = code
+            # Sample pending signals after the last authority check. Defer
+            # delivery across rename and the corresponding in-memory commit.
+            previous = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT, signal.SIGTERM})
+            try:
+                checkpoint = (lambda: self.before_completion(code)) if code != 130 else None
+                publish_once(self.fd, private, "complete.json", checkpoint)
+                self.stop.published = True
+                self.code = code
+            finally:
+                signal.pthread_sigmask(signal.SIG_SETMASK, previous)
         finally:
             if not self.stop.published and os.path.samestat(stamp, os.stat(private, dir_fd=self.fd, follow_symlinks=False)):
                 os.unlink(private, dir_fd=self.fd)

@@ -22,7 +22,7 @@ from local_report import digest
 from test_verdicts import INSTALL_STATES as STATES, check_planning, registry_identity, standard_plan
 from host_tools import SYSTEM_PATH
 from source import AUDIT_METER, audit_checkpoint
-from test_install import CHANNEL, compare_inputs, delivery, failed_counts, read_installation, receipt, snapshot
+from test_install import CHANNEL, compare_inputs, delivery, failed_counts, observe_confirmation, read_installation, receipt, snapshot
 from test_verdicts import check_build_counts, confirmed_labels, execution_digest, install_flags, verdicts, verify_evidence, verify_plan
 from test_runner import Denied, describe, remember_failure, run_tests
 from store import (GENERATION, MARKER, cache_snapshot, directory, identity_hash, lookup, observed_entry,
@@ -541,7 +541,7 @@ def attempt(command, env, cwd, run, run_fd, logs_fd, validate, storage, events, 
                     except RUN_ERRORS as error:
                         add_runner_error(result, error)
                 limit = (len(request.auxiliary) if receipt_phase == "auxiliary_receipt"
-                         else len(stop.command.initial["planned_builds"]))
+                         else min(stop.ordinal[0], len(stop.command.initial["planned_builds"])))
                 result.update(new_builds=None, completed_builds=None)
                 if result["status"] == "PASS" and not result.get("runner_error"):
                     try:
@@ -573,6 +573,8 @@ def attempt(command, env, cwd, run, run_fd, logs_fd, validate, storage, events, 
                     except RUN_ERRORS:
                         result["counts_error"] = "child build counts unavailable"
                         add_runner_error(result, "cannot establish child input integrity or worker cleanup")
+                if "cleanup_confirmed" not in result:
+                    observe_confirmation(parent, result, package, limit, receipt_phase == "auxiliary_receipt")
 
             if result["child_started"] and result["status"] != "PASS":
                 try:

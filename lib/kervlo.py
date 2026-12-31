@@ -1728,7 +1728,11 @@ def validate_targets(parser, args):
 class CommandParser(argparse.ArgumentParser):
     def error(self, message):
         # Keep trusted usage formatting separate from the single argument error line.
-        if (len(message) > 1024 or not message.isprintable() or "RUN_ID=" in message
+        # argparse can report a value as a positional error before it
+        # reports the unknown credential option that preceded that value.
+        sensitive = any(len(arg) > 1024 or not arg.isprintable() or re.search(CREDENTIAL_DETAIL, arg)
+                        for arg in sys.argv[1:] if arg.startswith("-"))
+        if (sensitive or len(message) > 1024 or not message.isprintable() or "RUN_ID=" in message
                 or re.search(CREDENTIAL_DETAIL, message)
                 or (message.startswith("unrecognized arguments: ") and not re.fullmatch(
                     r"unrecognized arguments: --?[A-Za-z][A-Za-z-]{0,47}", message))):

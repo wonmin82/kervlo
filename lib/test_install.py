@@ -286,13 +286,27 @@ def read_installation(home, build, host, request):
         return Installation(home, build, store.prefix(build), profile, record, deps, host)
 
 
-def receipt(stream, home, result, package, request):
+def confirmation(stream, result, package):
     message = stream.message()
     require(isinstance(message, list) and len(message) == 3 and message[2] is True,
             "invalid child receipt or unconfirmed cleanup")
     build, count = ref(message[0]), message[1]
     require(build[:2] == (result["package"], package["version"]) and type(count) is int and count >= 0,
             "wrong child receipt")
+    return build, count
+
+
+def observe_confirmation(stream, result, package, limit, auxiliary):
+    """An EOF before interruption is evidence of a claim, never of a verified installation."""
+    with contextlib.suppress(ValueError, TypeError):
+        _, count = confirmation(stream, result, package)
+        check_build_counts(count, count, limit)
+        if not auxiliary or count > 0:
+            result["unverified_reply"] = dict(completed=count, cleanup_claimed=True)
+
+
+def receipt(stream, home, result, package, request):
+    build, count = confirmation(stream, result, package)
     store = Store(home)
     with store.locked(False) as present:
         require(present, "missing child store")

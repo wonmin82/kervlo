@@ -185,7 +185,12 @@ def check_saved_counts(run, row, auxiliary):
 def check_primary_progress(rows):
     """Later builds cannot justify earlier receipts in a fresh serial store."""
     completed = receipts = 0
-    for row in rows:
+    for position, row in enumerate(rows, 1):
+        # Each child requests one root. All its dependencies precede it.
+        if row.get("new_builds") is not None:
+            require(row["new_builds"] <= position, "build beyond primary plan prefix")
+        if "unverified_reply" in row:
+            require(row["unverified_reply"]["completed"] <= position, "reply beyond primary plan prefix")
         # A failed install can still have built reusable dependencies.
         if row.get("completed_builds") is not None:
             completed += row["completed_builds"]
@@ -584,7 +589,7 @@ def failed_selection(report):
 
 
 def check_rejected_plan(run, report):
-    """A rejected build selection has no exemptions, but still owns its actual plan."""
+    """Validate the enabled plan independently of full-catalog eligibility."""
     plan = run["tests"]
     targets = plan["targets"]
     packages = [item["package"] for item in run["planned_builds"]]
@@ -633,6 +638,12 @@ def saved_exclusions(run, report):
         rejected = run.get("kind", "build") == "build"
         if rejected:
             check_rejected_plan(run, report)
+    if plan["schema"] == 1 and run["policy_exclusions"]:
+        # The original all-enabled writer had no v2 policy verdict.
+        # A skipped root disqualifies the plan from full-plan exemptions.
+        check_rejected_plan(run, report)
+        excluded = set()
+        rejected = True
     if full and not rejected:
         require(len(targets) == 26 and [item["package"] for item in run["planned_builds"]] == list(targets)
                 and not run["policy_exclusions"] and len(plan["cases"]) == 65
@@ -780,6 +791,13 @@ def check_child_receipt(run, row, *, auxiliary=False):
     if row.get("new_builds") is not None:
         check_saved_counts(run, row, auxiliary)
     accepted = row.get("receipt_status") == "PASS" or implicit_receipt(run, row)
+    if "unverified_reply" in row:
+        reply = row["unverified_reply"]
+        require(not accepted and row["child_started"] and "cleanup_confirmed" not in row
+                and type(reply) is dict and reply.keys() == {"completed", "cleanup_claimed"}
+                and reply["cleanup_claimed"] is True and type(reply["completed"]) is int
+                and (not auxiliary or reply["completed"] > 0), "invalid unverified reply")
+        check_saved_counts(run, dict(row, new_builds=reply["completed"], completed_builds=reply["completed"]), auxiliary)
     if not accepted:
         require({"build", "prefix", "installed_provenance", "tool_inputs_digest"}.isdisjoint(row),
                 "installation without a receipt")
@@ -1176,6 +1194,10 @@ def check_denial_observations(run, report):
     plan = run["tests"]
     primary = {item["package"]: item for item in report["results"]}
     stopped = None
+    legacy = plan["schema"] == 1
+    # Some early v1 writers recorded neither attempts nor first losses.
+    if legacy and not any("attempted" in item or "first_denial" in item for item in report["tests"]["cases"]):
+        return
     for row, entry in zip(report["tests"]["cases"], plan["cases"], strict=True):
         if row["status"] is None:
             continue
@@ -1194,7 +1216,13 @@ def check_denial_observations(run, report):
         label = row["package"] + "/" + row["id"]
         check_denial_reason(row, report["tests"])
         loss = row["first_denial"]
-        if label in plan["denials"]:
+        if legacy and loss is not None and loss["phase"] == "planning":
+            # Individual v1 exemptions have their own stricter comparison.
+            require(row["phase"] == "selection" and row["status"] == "NOT_RUN"
+                    and loss["policy"] == plan["policy"] and type(loss["checked"]) in (float, int)
+                    and 0 < loss["checked"] and (reason == loss["reason"]
+                    or legacy_selection_stop(report, row, primary[row["package"]])), "wrong legacy planning denial")
+        elif not legacy and label in plan["denials"]:
             require(row["status"] == "NOT_RUN" and row["phase"] == "selection"
                     and type(loss) is dict and loss["phase"] == "planning"
                     and matches_planning(run, label, loss), "changed planning denial")
@@ -1205,7 +1233,8 @@ def check_denial_observations(run, report):
             require(type(loss) is dict and loss.keys() == {"phase", "policy", "checked", "reason", "initial", "current"}
                     and loss["phase"] in ("installation", "preparation", "authorization", "use")
                     and loss["policy"] == plan["policy"] and type(loss["checked"]) is float
-                    and math.isfinite(loss["checked"]) and loss["checked"] >= run["planning"]["checked"]
+                    and math.isfinite(loss["checked"]) and loss["checked"] > 0
+                    and (legacy or loss["checked"] >= run["planning"]["checked"])
                     and type(loss["reason"]) is str and loss["reason"]
                     and loss["initial"] == {grant[0]: grant[1] for grant in entry[4]}
                     and type(loss["current"]) is dict, "invalid later denial")
@@ -1246,8 +1275,7 @@ def check_saved_receipts(run, report):
     plan, tests = run["tests"], report["tests"]
     # Evidence success, independently of the policy result.
     success = report["status"] == "PASS"
-    if plan["schema"] == 2:
-        check_denial_observations(run, report)
+    check_denial_observations(run, report)
     if plan["schema"] == 2 and "evidence_error" not in tests:
         check_complete_denials(run, report)
         success = True
