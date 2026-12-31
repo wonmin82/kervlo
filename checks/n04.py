@@ -1458,7 +1458,7 @@ if index == 1:
 if index == 3:
     require(facts["diagnostic"] is exact(proc["stderr"], expected), "missing-recipe stream mismatch")
 elif facts["diagnostic"]:
-    minimum = len(BUILD_USAGE) if index >= 7 else len(b"usage: kervlo [-h] {recipe,plan,a,dev} ...")
+    minimum = len(BUILD_USAGE) if index >= 7 else len(ROOT_USAGE)
     require(proc["stderr"]["length"] >= len(expected) + minimum + 1,
             "missing usage or diagnostic")
 ...
@@ -1713,7 +1713,7 @@ review(57, "dev_smoke", "usage_matches", r"""
 text = b" ".join(line.strip() for line in lines)
 if index >= 7:
     return text == BUILD_USAGE
-return re.fullmatch(rb"usage: kervlo \[-h\] \{recipe,plan,(?:[a-z-]+,)+dev\} \.\.\.", text) is not None
+return text == ROOT_USAGE
 """, "text == BUILD_USAGE", "True")
 review(58, "dev_engine", "run_engine", """
 ...
@@ -1736,7 +1736,30 @@ idle()
 previous = supervise()
 ...
 """, "previous = supervise()", "previous = 0")
-print("PR #30: PR-R36 through PR-R59 and independent smoke segment field controls")
+review(60, "dev_smoke", "usage_matches", """
+text = b" ".join(line.strip() for line in lines)
+if index >= 7:
+    return text == BUILD_USAGE
+return text == ROOT_USAGE
+""", "text == ROOT_USAGE", "True")
+review(60, "dev_smoke", "matches", """
+...
+if index == 3:
+    ...
+elif facts["diagnostic"]:
+    minimum = len(BUILD_USAGE) if index >= 7 else len(ROOT_USAGE)
+    require(proc["stderr"]["length"] >= len(expected) + minimum + 1,
+            "missing usage or diagnostic")
+...
+""", "len(ROOT_USAGE)", "1")
+command_groups = [node.iter.func.value for node in function("kervlo", "arguments").body
+                  if isinstance(node, ast.For) and ast.unparse(node.target) == "(command, help_text)"]
+public_commands, = command_groups
+usage_names = ["recipe", "plan", *ast.literal_eval(public_commands), "dev"]
+check(ast.literal_eval(assignment("dev_smoke", "ROOT_USAGE")) ==
+      ("usage: kervlo [-h] {" + ",".join(usage_names) + "} ...").encode(),
+      "PR-R60 usage must name the actual root commands in order")
+print("PR #30: PR-R36 through PR-R60 and independent smoke segment field controls")
 
 # These are different from the PR-R controls and from external source copies.
 freeze_controls = []

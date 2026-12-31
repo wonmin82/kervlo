@@ -75,6 +75,8 @@ PLAN_ERRORS = ("JSON_INVALID", "FIELD_MISSING", "FIELD_TYPE", "PACKAGE_ORDER", "
                "TARGET_TYPE", "TARGET_INVALID", "OPTIONS_TYPE", "OPTIONS_MISSING")
 
 
+ROOT_USAGE = (b"usage: kervlo [-h] {recipe,plan,list,doctor,check,install,upgrade,activate,deactivate,"
+              b"rollback,remove,autoremove,purge,verify,clean,install-cli,shellenv,dev} ...")
 BUILD_USAGE = (b"usage: kervlo dev build [NAME ... | --all] (default: all enabled public and private) "
                b"kervlo dev build [NAME ... | --all] [--functional | --acceptance] [options]")
 
@@ -84,7 +86,7 @@ def usage_matches(index, lines):
     text = b" ".join(line.strip() for line in lines)
     if index >= 7:
         return text == BUILD_USAGE
-    return re.fullmatch(rb"usage: kervlo \[-h\] \{recipe,plan,(?:[a-z-]+,)+dev\} \.\.\.", text) is not None
+    return text == ROOT_USAGE
 
 
 def observe(index, process, arch, argv):
@@ -218,7 +220,7 @@ def matches(index, facts, extra, proc, arch, version):
     if index == 3:
         require(facts["diagnostic"] is exact(proc["stderr"], expected), "missing-recipe stream mismatch")
     elif facts["diagnostic"]:
-        minimum = len(BUILD_USAGE) if index >= 7 else len(b"usage: kervlo [-h] {recipe,plan,a,dev} ...")
+        minimum = len(BUILD_USAGE) if index >= 7 else len(ROOT_USAGE)
         require(proc["stderr"]["length"] >= len(expected) + minimum + 1,
                 "missing usage or diagnostic")
     return facts["diagnostic"] and proc["stdout"]["length"] == 0
