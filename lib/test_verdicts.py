@@ -284,6 +284,33 @@ def history_level(run, report):
     return level
 
 
+def history_case_status(run, row, entry, level):
+    """Recognize the journal's explicit placeholder only at its planned position."""
+    require(row["run_id"] == run["run_id"] and row["level"] == level
+            and (row["package"], row["id"]) == tuple(entry[:2]), "wrong case identity")
+    if row["status"] is None:
+        require(row["reason"] == "unresolved test result"
+                and row.keys() == {"package", "id", "level", "run_id", "status", "reason", "installation"},
+                "invalid unresolved case")
+        return None
+    require(observed_row(row, "test") and integer(row["schema"], 1) and row["event"] == "terminal"
+            and row["fixture"] == entry[3] and type(row["cleanup"]) is bool, "invalid terminal case")
+    if run["tests"]["schema"] == 2:
+        require(type(row["attempted"]) is bool, "invalid attempt history")
+    return row["status"]
+
+
+def check_legacy_attempts(run, rows):
+    # Older acceptance journals omitted attempted on every terminal event.
+    plan = run["tests"]
+    terminal = [row for row, entry, level in zip(rows, plan["cases"], plan["levels"], strict=True)
+                if history_case_status(run, row, entry, level) is not None]
+    if any("attempted" in row for row in terminal):
+        require(all(type(row.get("attempted")) is bool and
+                    (row["status"] != "NOT_RUN" or row["attempted"] is False) for row in terminal),
+                "ambiguous historical attempts")
+
+
 def saved_exclusions(run, report):
     """Identify historic omissions for display only, using the recorded selection."""
     level = history_level(run, report)
@@ -327,10 +354,8 @@ def saved_exclusions(run, report):
     require(excluded <= saved.keys() and {label.split("/")[0] for label in saved} == set(targets)
             and [row["package"] + "/" + row["id"] for row in rows] == list(saved)
             and integer(tests["planned"], len(saved)), "ambiguous case history")
-    if plan["schema"] == 1 and any("attempted" in row for row in rows):
-        require(all(type(row.get("attempted")) is bool and
-                    (row["status"] != "NOT_RUN" or row["attempted"] is False) for row in rows),
-                "ambiguous historical attempts")
+    if plan["schema"] == 1:
+        check_legacy_attempts(run, rows)
     labels = confirmed_labels(run, rows, excluded, saved)
     if labels:
         installs = {item["package"]: item for item in report["results"]}
@@ -415,16 +440,8 @@ def history_resolved(run, report):
     resolved = True
     require(type(tests["cases"]) is list, "invalid case history")
     for row, entry, level in zip(tests["cases"], plan["cases"], plan["levels"], strict=True):
-        require(row["run_id"] == run["run_id"] and row["level"] == level
-                and (row["package"], row["id"]) == tuple(entry[:2]), "wrong case identity")
-        if row["status"] is None:
-            require(row["reason"] == "unresolved test result" and "event" not in row, "invalid unresolved case")
+        if history_case_status(run, row, entry, level) is None:
             resolved = False
-            continue
-        require(observed_row(row, "test") and integer(row["schema"], 1) and row["event"] == "terminal"
-                and row["fixture"] == entry[3] and type(row["cleanup"]) is bool, "invalid terminal case")
-        if plan["schema"] == 2:
-            require(type(row["attempted"]) is bool, "invalid attempt history")
     return resolved
 
 
