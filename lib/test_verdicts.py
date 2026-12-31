@@ -692,6 +692,11 @@ def check_label_paths(value, *, allow_summary=False, depth=0):
             check_label_paths(child, depth=depth + 1)
 
 
+def check_run_binding(run, tests):
+    """Bind a schema 2 acceptance summary to the entire original run."""
+    require(tests["run_fingerprint"] == identity_hash(run), "Run identity mismatch")
+
+
 def verify_identity(run, report):
     """Check the saved pair without consulting today's fixture registry."""
     plan, tests = run["tests"], report["tests"]
@@ -730,7 +735,7 @@ def verify_identity(run, report):
     if version == 2:
         check_planning(run, report)
         require(run["entrypoint"] == report["entrypoint"], "Inconsistent entry point")
-        require(tests["run_fingerprint"] == identity_hash(run), "Run identity mismatch")
+        check_run_binding(run, tests)
         started = datetime.fromisoformat(run["started_at"])
         require(started.tzinfo is not None and 0 < started.timestamp() < plan["expires"],
                 "Policy expired at start")

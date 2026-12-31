@@ -17,7 +17,7 @@ from dev_process import ERROR, FRAME, OUTPUT
 from dev_smoke import MODE, execute, expectation, fingerprint, probe_detail, rejection, validate_smoke
 from local_report import UNBOUND, check_digest, digest, read_json, report_local
 from store import identity_hash, lookup, require
-from test_verdicts import LOCAL_ID, history_resolved, observed_row, saved_digest, saved_exclusions, stopped_children
+from test_verdicts import LOCAL_ID, check_run_binding, history_resolved, observed_row, saved_digest, saved_exclusions, stopped_children
 
 
 def safe(value):
@@ -97,10 +97,11 @@ def scope(run):
 
 
 def present(fd, relative, expected):
-    """Inspect a fixed producer path. Only legacy callers may request an unbound observation."""
+    """Inspect a fixed producer path. Unbound observations are diagnostic only."""
     require(re.fullmatch(r"(?:(?:auxiliary-[a-z][a-z0-9-]*/)?(?:results\.jsonl|logs/[a-z][a-z0-9-]*\.log)"
                          r"|tests/(?:events\.jsonl|[a-z][a-z0-9-]*/[a-z0-9-]+\.log))", relative)
-            or (expected is UNBOUND and relative in ("run.json", "summary.json", "summary.txt")),
+            or (expected is UNBOUND and relative in ("run.json", "summary.json", "summary.txt",
+                                                      "complete.json", "verify.json", "verify.log")),
             "unexpected evidence path")
     parts = relative.split("/")
     with contextlib.ExitStack() as handles:
@@ -137,8 +138,19 @@ def check_text(fd, expected):
     check_digest(expected, "summary.txt")
     with regular_file(fd, "summary.txt") as text:
         file_info(fd, "summary.txt", text)
-        require(dict(length=os.fstat(text.fileno()).st_size,
-                     sha256=hashlib.file_digest(text, "sha256").hexdigest()) == expected, "summary.txt changed")
+        before = os.fstat(text.fileno())
+        left = expected["length"]
+        require(before.st_size == left <= 16 << 20, "summary.txt size mismatch")
+        digest = hashlib.sha256()
+        while left:
+            block = text.read(min(left, 65536))
+            require(block, "short summary.txt")
+            digest.update(block)
+            left -= len(block)
+        after = os.fstat(text.fileno())
+        file_info(fd, "summary.txt", text)
+        require(after.st_size == before.st_size and after.st_ctime_ns == before.st_ctime_ns
+                and dict(length=after.st_size, sha256=digest.hexdigest()) == expected, "summary.txt changed")
 
 
 def check_outputs(fd, completion, exact, guide):
@@ -169,7 +181,13 @@ def log_status(fd, name, guide):
             return "present (legacy, identity unverified)"
         except (ValueError, OSError) as error:
             return damage_status(error)
-    return guide.get(name, "not created" if guide.get("complete.json") == "verified" else "identity unverified")
+    if guide.get("complete.json") != "verified" and guide.get(name, "identity unverified") == "identity unverified":
+        try:
+            present(fd, name, UNBOUND)
+            return "present (identity unverified)"
+        except (ValueError, OSError) as error:
+            return damage_status(error) + " (identity unverified)"
+    return guide.get(name, "not created")
 
 
 def installation_logs(run, report, created):
@@ -469,7 +487,7 @@ def validate_result(fd, marker, completion, *, exact=False, guide=None, bound=No
             for key in ("schema", "level"):
                 require(wire(run["tests"][key]) == wire(summary["tests"][key]), "summary.json tests mismatch")
             if selected["test_schema"] == 2:
-                require(summary["tests"]["run_fingerprint"] == identity_hash(run), "summary.json run mismatch")
+                check_run_binding(run, summary["tests"])
         if bound is not None:
             # Keep these exact originals for diagnostics if a later file check fails.
             bound.update(raw)
@@ -616,6 +634,8 @@ def failure_lines(fd, run, report, phase, reason, *, trusted, guide, bound=False
         first = "verify.log"
     for name in dict.fromkeys((first, "summary.txt")):
         status = log_status(fd, name, guide)
+        if status == "not created":
+            continue
         yield ("See " + safe(name)) if status == "verified" else (safe(name) + " " + status)
 
 

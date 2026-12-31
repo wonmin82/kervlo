@@ -773,9 +773,20 @@ review(26, "dev_records", "check_text", """
 check_digest(expected, "summary.txt")
 with regular_file(fd, "summary.txt") as text:
     file_info(fd, "summary.txt", text)
-    require(dict(length=os.fstat(text.fileno()).st_size,
-                 sha256=hashlib.file_digest(text, "sha256").hexdigest()) == expected, "summary.txt changed")
-""", 'hashlib.file_digest(text, "sha256").hexdigest()', 'expected["sha256"]')
+    before = os.fstat(text.fileno())
+    left = expected["length"]
+    require(before.st_size == left <= 16 << 20, "summary.txt size mismatch")
+    digest = hashlib.sha256()
+    while left:
+        block = text.read(min(left, 65536))
+        require(block, "short summary.txt")
+        digest.update(block)
+        left -= len(block)
+    after = os.fstat(text.fileno())
+    file_info(fd, "summary.txt", text)
+    require(after.st_size == before.st_size and after.st_ctime_ns == before.st_ctime_ns
+            and dict(length=after.st_size, sha256=digest.hexdigest()) == expected, "summary.txt changed")
+""", 'digest.hexdigest()', 'expected["sha256"]')
 print("PR #30: PR-R21 through PR-R26, including probes D through F")
 
 
@@ -1848,6 +1859,90 @@ for root in reversed(home.parents):
 """, 're.fullmatch(r"(?:auxiliary-[a-z][a-z0-9-]{0,47}/)?home", relative)', "True")
 print("PR #30: PR-R36 through PR-R65 and independent smoke segment field controls")
 
+review(66, "dev_runs", "legacy_pair", """
+...
+if "tests" in run:
+    ...
+    if run["tests"]["schema"] == 2:
+        check_run_binding(run, summary["tests"])
+""", 'check_run_binding(run, summary["tests"])', "pass")
+review(66, "dev_records", "validate_result", """
+...
+if "summary.json" in raw:
+    summary = raw["summary.json"]
+    ...
+    if "tests" in run:
+        ...
+        if selected["test_schema"] == 2:
+            check_run_binding(run, summary["tests"])
+    ...
+...
+""", 'check_run_binding(run, summary["tests"])', "pass")
+review(69, "dev_runs", "history", """
+if args.operation != "list":
+    return inspect_history(home, args.id, args)
+ids = set()
+code = 0
+for root in (home / LOGS, home / RUNS):
+    try:
+        if lookup(root):
+            with opened_directory(root, expected=directory(root, private=True)) as fd:
+                ids.update(name for name in os.listdir(fd) if ID.fullmatch(name))
+    except (ValueError, OSError) as error:
+        ...
+        code = 1
+for identifier in sorted(ids, reverse=True):
+    try:
+        inspect_history(home, run_id(identifier), args)
+    except (ValueError, OSError, OverflowError) as error:
+        print(identifier, "unavailable", damage(error))
+        code = 1
+return code
+""", "run_id(identifier)", "identifier")
+review(70, "dev_runs", "manual", """
+...
+if not resume and cleaned and args.operation == "clean":
+    lock(pair.fd, True)
+    pair.validate()
+    require(pair.cleaned() and not lookup(pair.recovery), "clean proof changed")
+    check_scope(pair, pair.fd, inventory(pair.fd, logs=True), True)
+    pair.validate()
+    require(pair.cleaned() and not lookup(pair.recovery), "clean proof changed during inspection")
+    return 0
+...
+""", "check_scope(pair, pair.fd, inventory(pair.fd, logs=True), True)", "pass")
+review(74, "dev_records", "check_text", """
+...
+with regular_file(fd, "summary.txt") as text:
+    ...
+    require(before.st_size == left <= 16 << 20, "summary.txt size mismatch")
+    digest = hashlib.sha256()
+    while left:
+        block = text.read(min(left, 65536))
+        require(block, "short summary.txt")
+        digest.update(block)
+        left -= len(block)
+    ...
+""", "min(left, 65536)", "-1")
+review(29, "dev_records", "log_status", """
+...
+if guide.get("complete.json") != "verified" and guide.get(name, "identity unverified") == "identity unverified":
+    try:
+        present(fd, name, UNBOUND)
+        return "present (identity unverified)"
+    except (ValueError, OSError) as error:
+        return damage_status(error) + " (identity unverified)"
+return guide.get(name, "not created")
+""", 'guide.get("complete.json") != "verified"', "False")
+review(44, "dev_records", "failure_lines", """
+...
+for name in dict.fromkeys((first, "summary.txt")):
+    status = log_status(fd, name, guide)
+    if status == "not created":
+        continue
+    ...
+""", 'status == "not created"', "False")
+
 # These are different from the PR-R controls and from external source copies.
 freeze_controls = []
 
@@ -2275,6 +2370,8 @@ if guide and guide.get("summary.txt") == "not created" and guide.get("verify.log
     first = "verify.log"
 for name in dict.fromkeys((first, "summary.txt")):
     status = log_status(fd, name, guide)
+    if status == "not created":
+        continue
     yield ("See " + safe(name)) if status == "verified" else (safe(name) + " " + status)
 """), "PR-R26 require positive verification for hints")
 sequence("dev_runs", "apply", "remove_tree(", "pair if path == pair.environment and (not pair.legacy) else None",
@@ -4822,8 +4919,9 @@ except (Exception, KeyboardInterrupt):
 
 # Each expression must be a condition of an actual require call.
 guards = {
+    "check_run_binding": ['tests["run_fingerprint"] == identity_hash(run)'],
     "verify_identity": [
-        'integer(tests["schema"], version)', 'version in (1, 2)', 'tests["run_fingerprint"] == identity_hash(run)',
+        'integer(tests["schema"], version)', 'version in (1, 2)',
         '0 < started.timestamp() < plan["expires"]',
     ],
     "selection_scope": [
@@ -4868,8 +4966,10 @@ if layout.intersection(run) or layout.intersection(report):
 ...
 if version == 2:
     check_planning(run, report)
+    require(run["entrypoint"] == report["entrypoint"], "Inconsistent entry point")
+    check_run_binding(run, tests)
     ...
-""", [('all(run[key] == report[key] for key in layout)', "True")])
+""", [('all(run[key] == report[key] for key in layout)', "True"), ("check_run_binding(run, tests)", "pass")])
 contract("test_verdicts", "verify_plan", """
 verify_identity(run, report)
 if "generation" in run:

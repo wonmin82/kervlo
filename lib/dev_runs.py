@@ -19,7 +19,7 @@ from local_report import read_json
 from removal import cleanup_plan, retained
 from store import (GENERATION, MARKER, UID, Store, directory, identity_hash, lookup, opened_directory,
                    require, same_directory)
-from test_verdicts import CASES, LOCAL_ID, LOCAL_MIRROR_ID, full_request, registry_identity
+from test_verdicts import CASES, LOCAL_ID, LOCAL_MIRROR_ID, check_run_binding, full_request, registry_identity
 
 
 LOGS = "kervlo-test-logs"
@@ -108,6 +108,8 @@ def legacy_pair(run, summary, identifier):
                     (("functional", 1), ("acceptance", 1), ("acceptance", 2)), "legacy test format")
         require(all(run["tests"][key] == summary["tests"][key] for key in ("level", "schema")),
                 "mixed legacy test formats")
+        if run["tests"]["schema"] == 2:
+            check_run_binding(run, summary["tests"])
 
 
 class Pair:
@@ -435,30 +437,43 @@ def show(pair, operation):
         print("logs", "directory" if info is not None and stat.S_ISDIR(info.st_mode) else "missing or unsafe")
 
 
+def inspect_history(home, identifier, args):
+    with contextlib.ExitStack() as stack:
+        pair = Pair(home, identifier, stack)
+        if args.operation in ("clean", "purge"):
+            outside(home)
+            try:
+                return manual(pair, args)
+            except (KeyError, TypeError, AttributeError, IndexError, EOFError) as error:
+                raise ValueError("invalid removal evidence or missing approval") from error
+        try:
+            pair.inspect(diagnostic=True)
+            show(pair, args.operation)
+        except (KeyError, TypeError, AttributeError, IndexError, OverflowError) as error:
+            raise ValueError("invalid history identity") from error
+    return 0
+
+
 def history(home, args):
-    if args.operation == "list":
-        ids = set()
-        for root in (home / LOGS, home / RUNS):
+    if args.operation != "list":
+        return inspect_history(home, args.id, args)
+    ids = set()
+    code = 0
+    for root in (home / LOGS, home / RUNS):
+        try:
             if lookup(root):
                 with opened_directory(root, expected=directory(root, private=True)) as fd:
-                    ids.update(run_id(name) for name in os.listdir(fd) if ID.fullmatch(name))
-    else:
-        ids = {args.id}
+                    ids.update(name for name in os.listdir(fd) if ID.fullmatch(name))
+        except (ValueError, OSError) as error:
+            print(root.name, "unavailable", damage(error))
+            code = 1
     for identifier in sorted(ids, reverse=True):
-        with contextlib.ExitStack() as stack:
-            pair = Pair(home, identifier, stack)
-            if args.operation in ("clean", "purge"):
-                outside(home)
-                try:
-                    return manual(pair, args)
-                except (KeyError, TypeError, AttributeError, IndexError, EOFError) as error:
-                    raise ValueError("invalid removal evidence or missing approval") from error
-            try:
-                pair.inspect(diagnostic=True)
-                show(pair, args.operation)
-            except (KeyError, TypeError, AttributeError) as error:
-                raise ValueError("invalid history identity") from error
-    return 0
+        try:
+            inspect_history(home, run_id(identifier), args)
+        except (ValueError, OSError, OverflowError) as error:
+            print(identifier, "unavailable", damage(error))
+            code = 1
+    return code
 
 
 def check_store(home, stack):
@@ -1052,8 +1067,9 @@ def manual(pair, args):
         lock(pair.fd, True)
         pair.validate()
         require(pair.cleaned() and not lookup(pair.recovery), "clean proof changed")
-        if pair.marker["schema"] == 2:
-            check_scope(pair, pair.fd, inventory(pair.fd, logs=True), True)
+        check_scope(pair, pair.fd, inventory(pair.fd, logs=True), True)
+        pair.validate()
+        require(pair.cleaned() and not lookup(pair.recovery), "clean proof changed during inspection")
         return 0
     if not resume:
         require(pair.env_fd is not None or cleaned, "unexplained environment absence")
