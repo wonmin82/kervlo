@@ -283,7 +283,13 @@ if args.action == "verify":
 ...
 with contextlib.ExitStack() as stack:
     ...
-    compare()
+    if candidate:
+        candidate.deadline = time.monotonic() + candidate.remaining
+        candidate.recheck(compare)
+        candidate.remaining = candidate.deadline - time.monotonic()
+        candidate.deadline = None
+    else:
+        compare()
     stop.check()
     with new_run(home, args.action, candidate) as pair, contextlib.ExitStack() as diagnostic_dirs:
         ...
@@ -1730,7 +1736,13 @@ review(58, "dev_engine", "run_engine", """
 ...
 with contextlib.ExitStack() as stack:
     ...
-    compare()
+    if candidate:
+        candidate.deadline = time.monotonic() + candidate.remaining
+        candidate.recheck(compare)
+        candidate.remaining = candidate.deadline - time.monotonic()
+        candidate.deadline = None
+    else:
+        compare()
     stop.check()
     with new_run(home, args.action, candidate) as pair, contextlib.ExitStack() as diagnostic_dirs:
         ...
@@ -1943,6 +1955,37 @@ for name in dict.fromkeys((first, "summary.txt")):
     ...
 """, 'status == "not created"', "False")
 
+review(67, "dev_records", "before_completion", """
+if self.integrated and code == 0:
+    self.publication_authority()
+if {signal.SIGINT, signal.SIGTERM} & signal.sigpending():
+    raise KeyboardInterrupt
+self.stop.check()
+""", "self.publication_authority()", "pass")
+review(67, "dev_engine", "run_engine", """
+...
+def publication_authority():
+    authorize()
+    policy = request.policy
+    history = policy.permissions
+    limit = min((history.grant_expiry[key] for key, grant in policy.grants.items() if grant.granted),
+                default=history.host_expires)
+    require(not history.lost and policy.now() < min(history.host_expires, limit, selection["expires"]),
+            "authorization expired before publication")
+...
+""", 'min(history.host_expires, limit, selection["expires"])', 'selection["expires"]')
+review(50, "dev_records", "review", """
+...
+if not self.integrated:
+    self.compare()
+self.validate()
+if self.integrated:
+    self.confirm_first()
+    self.boundary()
+self.reading = True
+...
+""", "not self.integrated", "True")
+
 # These are different from the PR-R controls and from external source copies.
 freeze_controls = []
 
@@ -2142,6 +2185,7 @@ with contextlib.ExitStack() as stack:
         ...
         with command_state:
             if candidate:
+                command_state.publication_authority = publication_authority
                 command_state.boundary = boundary
                 command_state.begin_smoke(candidate)
                 boundary()
@@ -3614,6 +3658,7 @@ with contextlib.ExitStack() as stack:
         ...
         with command_state:
             if candidate:
+                command_state.publication_authority = publication_authority
                 command_state.boundary = boundary
                 command_state.begin_smoke(candidate)
                 boundary()
@@ -4893,7 +4938,7 @@ try:
                 "completion replaced during final checks")
     if code != 130:
         self.stop.check()
-    publish_once(self.fd, private, "complete.json", self.before_completion if code != 130 else None)
+    publish_once(self.fd, private, "complete.json", (lambda: self.before_completion(code)) if code != 130 else None)
     self.stop.published = True
     self.code = code
 finally:
@@ -5465,7 +5510,8 @@ contract("dev_records", "review", """
 self.phase = "reader"
 self.progress("Reading saved evidence", 1, 1)
 self.stop.check()
-self.compare()
+if not self.integrated:
+    self.compare()
 self.validate()
 if self.integrated:
     self.confirm_first()

@@ -761,7 +761,8 @@ class Command:
         self.phase = "reader"
         self.progress("Reading saved evidence", 1, 1)
         self.stop.check()
-        self.compare()
+        if not self.integrated:
+            self.compare()
         self.validate()
         if self.integrated:
             self.confirm_first()
@@ -774,10 +775,12 @@ class Command:
         require(review.status == stage(self.reader, True)["status"] and (review.reason is None) == (self.reader == 0),
                 "invalid reader response")
 
-    def before_completion(self):
-        self.stop.check()
+    def before_completion(self, code):
+        if self.integrated and code == 0:
+            self.publication_authority()
         if {signal.SIGINT, signal.SIGTERM} & signal.sigpending():
             raise KeyboardInterrupt
+        self.stop.check()
 
     def commit(self, code):
         marker = self.pair.marker
@@ -831,7 +834,7 @@ class Command:
                         "completion replaced during final checks")
             if code != 130:
                 self.stop.check()
-            publish_once(self.fd, private, "complete.json", self.before_completion if code != 130 else None)
+            publish_once(self.fd, private, "complete.json", (lambda: self.before_completion(code)) if code != 130 else None)
             self.stop.published = True
             self.code = code
         finally:

@@ -736,6 +736,16 @@ def run_engine(root, home, host, args, overrides, recipes, plan, excluded, host_
                     and {"/".join(key) for key in policy.permissions.blocked} == selection["denials"].keys(),
                     "standard authorization changed before installation")
 
+    def publication_authority():
+        # Observe the current policy again after all file and candidate reads.
+        authorize()
+        policy = request.policy
+        history = policy.permissions
+        limit = min((history.grant_expiry[key] for key, grant in policy.grants.items() if grant.granted),
+                    default=history.host_expires)
+        require(not history.lost and policy.now() < min(history.host_expires, limit, selection["expires"]),
+                "authorization expired before publication")
+
     results = [{**item, "status": "NOT_RUN", "child_started": False,
                 "diagnostics": diagnostics_status("not_applicable")} for item in planned_builds]
     results.extend({**item, "version": excluded[item["package"]]["version"],
@@ -751,10 +761,11 @@ def run_engine(root, home, host, args, overrides, recipes, plan, excluded, host_
         stop.check()
         if candidate:
             candidate.deadline = time.monotonic() + candidate.remaining
-            candidate.recheck()
+            candidate.recheck(compare)
             candidate.remaining = candidate.deadline - time.monotonic()
             candidate.deadline = None
-        compare()
+        else:
+            compare()
         stop.check()
         with new_run(home, args.action, candidate) as pair, contextlib.ExitStack() as diagnostic_dirs:
             run, run_fd, logs_fd, validate = pair.logs, pair.fd, pair.logs_fd, pair.validate
@@ -766,6 +777,7 @@ def run_engine(root, home, host, args, overrides, recipes, plan, excluded, host_
             stop.full = getattr(args, "progress", None) == "full"
             with command_state:
                 if candidate:
+                    command_state.publication_authority = publication_authority
                     command_state.boundary = boundary
                     command_state.begin_smoke(candidate)
                     boundary()
