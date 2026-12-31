@@ -329,7 +329,7 @@ for rows, role in ((report.get("results", []), "install"),
                    (list(auxiliary.values()) if isinstance(auxiliary, dict) else [], "auxiliary"),
                    (tests.get("cases", []), "test")):
     ...
-    for row in sorted(usable, key=lambda item: item.get("status") == "NOT_RUN" and not item.get("runner_error")):
+    for row in usable:
         ...
         if role == "test":
             target += "/" + row["id"]
@@ -339,13 +339,14 @@ for rows, role in ((report.get("results", []), "install"),
         elif role == "auxiliary":
             path = "auxiliary-" + package + "/" + path
         ...
+yield from deferred
 """, "target in confirmed", "True")
 review(11, "dev_runs", "show", """
 ...
 try:
     if not pair.legacy and state == "INDETERMINATE":
         ...
-        originals = validate_result(fd, pair.marker, complete, guide=guide)
+        originals = validate_result(fd, pair.marker, complete, guide=guide, bound=bound)
         ...
         state = complete["status"]
     else:
@@ -393,13 +394,14 @@ print("PR #30: PR-R01 through PR-R14 positive and negative AST controls")
 review(17, "dev_records", "failure_lines", """
 confirmed = None
 resolved = None
-if trusted and report:
+stopped = set()
+if (trusted or bound) and report:
     try:
         confirmed = saved_exclusions(run, report)
         ...
     except (AttributeError, KeyError, IndexError, TypeError, ValueError, OverflowError, OSError):
         ...
-findings = list(failures(report, confirmed or set())) if report else []
+findings = list(failures(report, confirmed or set(), stopped)) if report else []
 ...
 for detail, path in findings[:3]:
     yield detail
@@ -537,11 +539,13 @@ for rows, role in ((report.get("results", []), "install"),
                    (list(auxiliary.values()) if isinstance(auxiliary, dict) else [], "auxiliary"),
                    (tests.get("cases", []), "test")):
     ...
-    for row in sorted(usable, key=lambda item: item.get("status") == "NOT_RUN" and not item.get("runner_error")):
+    for row in usable:
         ...
         if role != "test":
             reason = installation_detail(row, reason)
-        yield safe(redact(f"{role} {target} {reason}"))[:240], path
+        finding = safe(redact(f"{role} {target} {reason}"))[:240], path
+        ...
+yield from deferred
 """, "reason = installation_detail(row, reason)", "pass")
 review(20, "dev_records", "child_outcome", """
 started, completion, code = row.get("child_started"), row.get("completion"), row.get("exit_code")
@@ -779,14 +783,16 @@ for rows, role in ((report.get("results", []), "install"),
                    (tests.get("cases", []), "test")):
     if not isinstance(rows, list):
         continue
-    usable = [item for item in rows if observed_row(item, role)]
-    for row in sorted(usable, key=lambda item: item.get("status") == "NOT_RUN" and not item.get("runner_error")):
+    usable = [item for item in rows if observed_row(item, role, stopped)]
+    for row in usable:
         package = row["package"]
         if row["status"] in ("PASS", "SKIPPED") and not row.get("runner_error") and row.get("cleanup", True) is True:
             continue
         ...
-        yield safe(redact(f"{role} {target} {reason}"))[:240], path
-""", "observed_row(item, role)", 'observed_row(item, role) and item["status"] != "FAIL"')
+        finding = safe(redact(f"{role} {target} {reason}"))[:240], path
+        ...
+yield from deferred
+""", "observed_row(item, role, stopped)", 'observed_row(item, role, stopped) and item["status"] != "FAIL"')
 review(29, "dev_records", "validate_result", """
 ...
 if kind == "verify":
@@ -831,33 +837,36 @@ return writer
 review(28, "dev_records", "failure_lines", """
 confirmed = None
 resolved = None
-if trusted and report:
+stopped = set()
+if (trusted or bound) and report:
     try:
         confirmed = saved_exclusions(run, report)
-        resolved = history_resolved(run, report)
+        stopped = stopped_children(run, report)
+        if trusted:
+            resolved = history_resolved(run, report) and not stopped
     except (AttributeError, KeyError, IndexError, TypeError, ValueError, OverflowError, OSError):
         ...
-findings = list(failures(report, confirmed or set())) if report else []
+findings = list(failures(report, confirmed or set(), stopped)) if report else []
 ...
-""", "resolved = history_resolved(run, report)", "resolved = True")
-review(28, "test_verdicts", "history_resolved", """
-...
-for row, entry, level in zip(tests["cases"], plan["cases"], plan["levels"], strict=True):
-    require(row["run_id"] == run["run_id"] and row["level"] == level
-            and (row["package"], row["id"]) == tuple(entry[:2]), "wrong case identity")
-    if row["status"] is None:
-        require(row["reason"] == "unresolved test result" and "event" not in row, "invalid unresolved case")
-        resolved = False
-        continue
-    require(observed_row(row, "test") and integer(row["schema"], 1) and row["event"] == "terminal"
-            and row["fixture"] == entry[3] and type(row["cleanup"]) is bool, "invalid terminal case")
-    if plan["schema"] == 2:
-        require(type(row["attempted"]) is bool, "invalid attempt history")
-return resolved
+""", "resolved = history_resolved(run, report) and not stopped", "resolved = True")
+review(28, "test_verdicts", "history_case_status", """
+require(row["run_id"] == run["run_id"] and row["level"] == level
+        and (row["package"], row["id"]) == tuple(entry[:2]), "wrong case identity")
+if row["status"] is None:
+    require(row["reason"] == "unresolved test result"
+            and row.keys() == {"package", "id", "level", "run_id", "status", "reason", "installation"},
+            "invalid unresolved case")
+    return None
+require(observed_row(row, "test") and integer(row["schema"], 1) and row["event"] == "terminal"
+        and row["fixture"] == entry[3] and type(row["cleanup"]) is bool, "invalid terminal case")
+if run["tests"]["schema"] == 2:
+    require(type(row["attempted"]) is bool, "invalid attempt history")
+return row["status"]
 """, """if row["status"] is None:
-    require(row["reason"] == "unresolved test result" and "event" not in row, "invalid unresolved case")
-    resolved = False
-    continue""", 'if "status" not in row:\n    continue')
+    require(row["reason"] == "unresolved test result"
+            and row.keys() == {"package", "id", "level", "run_id", "status", "reason", "installation"},
+            "invalid unresolved case")
+    return None""", 'if "status" not in row:\n    return "PASS"')
 review(29, "dev_records", "validate_result", """
 ...
 originals = completion["originals"]
@@ -891,7 +900,8 @@ for producer, key, states in (
         isinstance(node, ast.ImportFrom) and node.module == "test_verdicts"
         and any(alias.name == key and alias.asname == "STATES" for alias in node.names)
         for node in modules[producer].body), f"PR-R28 {producer} outcome vocabulary")
-check(suite(normalized(function("test_verdicts", "observed_row")), """
+# J through L exercise presentation only. The reader keeps its own strict checks.
+review(30, "test_verdicts", "observed_row", """
 if (not isinstance(row, dict) or not isinstance(row.get("package"), str)
         or not re.fullmatch("[a-z][a-z0-9-]*", row["package"]) or "status" not in row):
     return False
@@ -899,30 +909,124 @@ status = row["status"]
 if role == "test":
     return (isinstance(row.get("id"), str) and re.fullmatch("[a-z0-9-]+", row["id"]) is not None
             and status in CASE_STATES)
-return status in INSTALL_STATES and status != "RUNNING" and (role == "install" or status != "SKIPPED")
-"""), "PR-R28 require an actual outcome before selecting a failure example")
-check(suite(normalized(function("test_verdicts", "history_resolved")), """
+if status == "RUNNING":
+    return (role, row["package"]) in stopped
+return status in INSTALL_STATES and (role == "install" or status != "SKIPPED")
+""", 'return (role, row["package"]) in stopped', "return False")
+review(31, "test_verdicts", "check_legacy_attempts", """
+plan = run["tests"]
+terminal = [row for row, entry, level in zip(rows, plan["cases"], plan["levels"], strict=True)
+            if history_case_status(run, row, entry, level) is not None]
 ...
+""", "history_case_status(run, row, entry, level) is not None", "True")
+review(32, "test_verdicts", "history_resolved", """
+...
+for level, group in counts.items():
+    check_counts(tests["counts"][level], group, "summary.tests.counts." + level)
+return all(group["unresolved"] == 0 for group in counts.values())
+""", 'check_counts(tests["counts"][level], group, "summary.tests.counts." + level)', "pass")
+
+review(30, "test_verdicts", "stopped_children", """
+def check_stop(row):
+    error = row.get("runner_error")
+    require(report["status"] in ("FAIL", "INTERRUPTED") and row["child_started"] is True
+            and row["completion"] == "unresolved" and isinstance(error, str) and error.strip()
+            and re.fullmatch("[a-z][a-z0-9-]*", row["package"]), "unproven runner stop")
+primary = run["planned_builds"]
+skipped = run["policy_exclusions"]
+rows = report["results"]
+packages = {row["package"] for row in rows}
+require(type(rows) is list and len(rows) == len(primary) + len(skipped)
+        and len(packages) == len(rows), "incomplete installation history")
+targets = set()
 for index, (row, item) in enumerate(zip(rows, [*primary, *skipped], strict=True)):
     require(row["package"] == item["package"] and type(row["child_started"]) is bool
             and (row["status"] == "SKIPPED") == (index >= len(primary))
             and (index >= len(primary) or row["version"] == item["version"]), "wrong installation identity")
     if row["status"] == "RUNNING":
-        resolved = False
+        check_stop(row)
+        targets.add(("install", row["package"]))
     else:
         require(observed_row(row, "install"), "invalid installation status")
 if "tests" not in run:
-    return resolved
-...
+    return targets
+plan, tests = run["tests"], report["tests"]
+auxiliary = tests["auxiliary_installs"]
+require(type(auxiliary) is dict and auxiliary.keys() <= set(plan["auxiliary"]) & set(plan["tools"]),
+        "unexpected auxiliary history")
 for name, row in auxiliary.items():
-    require(row["package"] == name and type(row["child_started"]) is bool
+    require(name not in packages and row["package"] == name and type(row["child_started"]) is bool
             and matches(VERSION, row["version"]), "wrong auxiliary identity")
     if row["status"] == "RUNNING":
-        resolved = False
+        check_stop(row)
+        targets.add(("auxiliary", name))
     else:
         require(observed_row(row, "auxiliary"), "invalid auxiliary status")
+return targets
+""", 'row["child_started"] is True', "True")
+review(30, "dev_records", "failures", """
+deferred = []
 ...
-"""), "PR-R28 count only resolved primary and auxiliary results")
+for rows, role in ((report.get("results", []), "install"),
+                   (list(auxiliary.values()) if isinstance(auxiliary, dict) else [], "auxiliary"),
+                   (tests.get("cases", []), "test")):
+    ...
+    for row in usable:
+        ...
+        if row["status"] == "RUNNING":
+            reason = row["runner_error"]
+        if role != "test":
+            reason = installation_detail(row, reason)
+        finding = safe(redact(f"{role} {target} {reason}"))[:240], path
+        if row["status"] == "NOT_RUN" and not row.get("runner_error"):
+            deferred.append(finding)
+        else:
+            yield finding
+yield from deferred
+""", "deferred.append(finding)", "yield finding")
+review(31, "test_verdicts", "check_legacy_attempts", """
+...
+if any("attempted" in row for row in terminal):
+    require(all(type(row.get("attempted")) is bool and
+                (row["status"] != "NOT_RUN" or row["attempted"] is False) for row in terminal),
+            "ambiguous historical attempts")
+""", 'any("attempted" in row for row in terminal)', 'all("attempted" in row for row in terminal)')
+review(32, "test_verdicts", "history_resolved", """
+if "tests" not in run:
+    return True
+plan, tests = run["tests"], report["tests"]
+require(type(tests["cases"]) is list and type(plan["cases"]) is list
+        and len({tuple(entry[:2]) for entry in plan["cases"]}) == len(plan["cases"]), "invalid case history")
+counts = {}
+for row, entry, level in zip(tests["cases"], plan["cases"], plan["levels"], strict=True):
+    require(level in ("functional", plan["level"]), "unexpected saved test level")
+    status = history_case_status(run, row, entry, level)
+    group = counts.setdefault(level, dict.fromkeys((*CASE_STATES, "planned", "unresolved"), 0))
+    group["planned"] += 1
+    group["unresolved" if status is None else status] += 1
+require(integer(tests["planned"], len(plan["cases"]))
+        and integer(tests["passed"], sum(group["PASS"] for group in counts.values()))
+        and type(tests["counts"]) is dict and tests["counts"].keys() == counts.keys(),
+        "inconsistent historical totals")
+...
+""", 'integer(tests["passed"], sum(group["PASS"] for group in counts.values()))', "True")
+review(32, "test_verdicts", "integer", """
+return type(value) is int and value == expected
+""", "type(value) is int", "True")
+check(suite(normalized(function("test_verdicts", "check_counts")), """
+require(isinstance(actual, dict) and actual.keys() == expected.keys(), location + ": unexpected fields")
+for key, count in expected.items():
+    require(integer(actual[key], count), f"{location}.{key}: inconsistent count")
+"""), "PR-R32 compare every raw count with strict integer types")
+check(suite(normalized(function("test_verdicts", "saved_exclusions")), """
+...
+if plan["schema"] == 1:
+    check_legacy_attempts(run, rows)
+labels = confirmed_labels(run, rows, excluded, saved)
+...
+return labels
+"""), "PR-R31 scope legacy attempts to acceptance before confirming exclusions")
+
 check(suite(normalized(function("dev_records", "finish")), """
 ...
 self.commit(code)
@@ -946,6 +1050,129 @@ run = record(evidence, "run.json")
 ...
 """), "PR-R27 require completion outside an authorized removal tail")
 print("PR #30: PR-R27 through PR-R29, including probes G through I")
+
+
+review(30, "dev_engine", "install_child", """
+with selectors.DefaultSelector() as selector:
+    ...
+    result.update(status="RUNNING", child_started=True, started_at=timestamp())
+    normal_exit = None
+    interrupted = False
+    with child.stdout as output:
+        ...
+        try:
+            ...
+            while True:
+                normal_exit = child.poll()
+                ...
+                if selector.get_map():
+                    pump(selector, mirror, 0.2)
+                else:
+                    time.sleep(0.2)
+            ...
+        except ATTEMPT_ERRORS as failure:
+            normal_exit = child.poll()
+            interrupted = normal_exit is None and isinstance(failure, KeyboardInterrupt)
+            add_runner_error(result, failure)
+            try:
+                cleanup = stop_child(child, selector, log)
+                ...
+            except RUN_ERRORS as error:
+                ...
+        finally:
+            result.update(exit_code=child.returncode, finished_at=timestamp(), duration_seconds=elapsed(start))
+            if normal_exit is not None:
+                result.update(status="PASS" if normal_exit == 0 else "FAIL", completion="normal_exit")
+            elif interrupted:
+                result.update(status="INTERRUPTED", completion="user_interruption")
+            else:
+                result["completion"] = "unresolved"
+""", 'result["completion"] = "unresolved"', 'result["completion"] = "normal_exit"')
+review(30, "dev_runs", "show", """
+...
+try:
+    lock(fd, False)
+except BlockingIOError:
+    state = "RUNNING or removal in progress"
+...
+bound = {}
+...
+try:
+    if not pair.legacy and state == "INDETERMINATE":
+        complete = record(fd, "complete.json")
+        originals = validate_result(fd, pair.marker, complete, guide=guide, bound=bound)
+        ...
+    else:
+        ...
+except (ValueError, OSError, TypeError, KeyError, AttributeError) as error:
+    ...
+    for value, name in ((run, "run.json"), (summary, "summary.json")):
+        if name in bound:
+            value.update(bound[name])
+        else:
+            ...
+...
+if operation != "list":
+    ...
+    try:
+        if state != "RUNNING or removal in progress" and (
+                (summary and summary.get("status") != "PASS") or complete.get("code") or detail):
+            for line in failure_lines(fd, run, summary, complete.get("failed_phase"), complete.get("reason"),
+                                      trusted=state in ("PASS", "FAIL", "INTERRUPTED"), guide=guide,
+                                      bound=bool(bound)):
+                print(line)
+        ...
+    except (ValueError, KeyError, TypeError, AttributeError, IndexError) as error:
+        ...
+    ...
+""", 'state != "RUNNING or removal in progress"', 'True')
+check(suite(normalized(function("dev_records", "validate_result")), """
+...
+validate_stages(kind, completion, raw)
+...
+if "summary.json" in raw:
+    summary = raw["summary.json"]
+    ...
+    if bound is not None:
+        bound.update(raw)
+created = completion["created"]
+...
+"""), "PR-R30 retain only command-bound inputs for diagnostics after log damage")
+check(suite(normalized(function("dev_engine", "add_runner_error")), """
+if not isinstance(error, KeyboardInterrupt):
+    previous = result.get("runner_error")
+    result["runner_error"] = f"{previous}; {error}" if previous else str(error)
+""") and suite(normalized(function("dev_engine", "describe_report")), """
+...
+for result in report["results"]:
+    ...
+    code = result.get("exit_code") if result.get("completion") == "normal_exit" else None
+    ...
+    if result["status"] not in ("PASS", "SKIPPED"):
+        rows.append("  " + safe(redact(installation_detail(result, result["status"]))))
+    ...
+...
+"""), "PR-R30 report runner errors separately from actual child exits")
+check(suite(normalized(function("test_runner", "summary")), """
+cases, counts = [], {}
+for case in plan.cases:
+    package, key, declaration = case[:3]
+    level = declaration["level"]
+    total = counts.setdefault(level, {**dict.fromkeys(STATES, 0), "unresolved": 0, "planned": 0})
+    total["planned"] += 1
+    item = rows.get((package, key))
+    if item is None:
+        ...
+        item = {"package": package, "id": key, "level": level, "run_id": self.run.name,
+                "status": None, "reason": "unresolved test result", "installation": self.refs[package]}
+    cases.append(item)
+    total[item["status"] or "unresolved"] += 1
+passed = sum(group["PASS"] for group in counts.values())
+return {"schema": 2 if plan.level == "acceptance" else 1, "level": plan.level, "cases": cases, "counts": counts,
+        "tools": self.tools, "runner_error": self.error, "runner_errors": list(self.errors),
+        "passed": passed, "planned": len(cases), "success": not self.error and passed == len(cases) > 0}
+"""), "PR-R31/R32 journal placeholder and per-level raw totals")
+print("PR #30: PR-R30 through PR-R32, including probes J through L")
 
 
 def sequence(module, name, *tokens):
@@ -4131,7 +4358,7 @@ sequence("dev_runs", "check_scope", "files.update(installation_logs(", "complete
 sequence("dev_runs", "apply", "plan_binding(plan)", "persist(", "check_early_tail(", "remove_tree(")
 sequence("dev_records", "display", "failure_lines(self.fd, run, report,", "trusted=self.stop.published")
 sequence("dev_runs", "show", "failure_lines(fd, run, summary,", "trusted=state in")
-sequence("dev_records", "failure_lines", "failures(report, confirmed or set())", "findings[:3]",
+sequence("dev_records", "failure_lines", "failures(report, confirmed or set(), stopped)", "findings[:3]",
          "'verify.log'", "phase == 'reader'", "findings[0][1]", "log_status(fd, name, guide)")
 sequence("dev_runs", "show", "recover(pair, plan, acquire=False)", "remainder(", "validate_result(",
          "compatibility(", "failure_lines(", "required_logs(", "log_status(fd, name, guide)")
