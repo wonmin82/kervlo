@@ -2326,14 +2326,6 @@ for unsafe in ("Bearer demo123", "passphrase demo123", "basic DEMO", "Bearer-dem
 check(not re.fullmatch(checkout_parent, "notes.txt") and not re.fullmatch(checkout_entry, "lib/notes.txt"),
       "PR-R75 keep directory and leaf grammars separate")
 
-review(38, "dev_smoke", "matches", """
-...
-if index == 2:
-    ...
-    require(proc["stdout"]["length"] >= minimum_plan_bytes(facts, arch), "impossible plan length")
-    return all(facts[k] for k in flags) and facts["extra_target"] == extra
-...
-""", "minimum_plan_bytes(facts, arch)", "100")
 review(38, "dev_smoke", "minimum_plan_bytes", """
 names = ["cmake", "ninja", "zlib", "zstd", *"abcdefghijklmnopqrstu"[:facts["count"] - 5], "llvm"]
 packages = [dict(name=name) for name in names]
@@ -4960,6 +4952,15 @@ if index == 2:
     return all(facts[k] for k in flags) and facts["extra_target"] == extra
 ...
 """, 'facts["extra_target"] == extra', "True")
+# PR-R38 also checks the return, so run R40 first to preserve its target diagnostic.
+review(38, "dev_smoke", "matches", """
+...
+if index == 2:
+    ...
+    require(proc["stdout"]["length"] >= minimum_plan_bytes(facts, arch), "impossible plan length")
+    return all(facts[k] for k in flags) and facts["extra_target"] == extra
+...
+""", "minimum_plan_bytes(facts, arch)", "100")
 freeze_case(32, "dev_smoke", "observe", r"""
 ...
 expected = diagnostic(index, arch, argv).encode()

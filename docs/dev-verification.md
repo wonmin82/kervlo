@@ -6,7 +6,7 @@
 
 - [ ] Record both repositories, branches, full base and head SHAs and trees. The pre-#32 baseline is `f088d8dae666b52833b8c14976e7da012d0dace5` (tree `4f11eb226f94f2f0505990f387bc389b93ed7a06`). Reviews 30 and 31 apply only there. Recheck the actual `codex/9-declarative-recipes` base (initially `b1267439c9a27062407e8a9c036a11ee28b4b3ba`, tree `bac9d63a96a6c9af33846d2fcb0047d02b7ed939`) and `codex/29-dev-cli` head. Review the #32 delta from the baseline and the complete base diff, including ancestry of #26 fixes, merged #28 and [#27 Option C and D01–D06](https://github.com/wonmin82/kervlo/issues/27#issuecomment-8224800847).
 - [ ] Refresh static checks on that clean candidate, including tracked sources, TOML, N01–N05 at minimum and latest stable Python, the retained mutations and new output controls. Record exact commands, identities, outcomes and omissions per criterion. Require two consecutive independent focused reviews on the same final SHA, each with zero new and zero unresolved findings. Restart after any change. Continue numbering after the latest PR-R finding.
-- [ ] Obtain separate approval for disposable regressions 01–30 and PR-R01–PR-R133 below, including the [48 output cases](#isolated-output-matrix) within the five specified groups. Record inputs, both streams, codes, files, permissions, handles, child counts, surviving workers and actual boundaries exercised by substitutes. Include reverse finish order, interrupted publication and recovery. Resolve failures and outstanding checks before native acceptance. Keep runtime checks out of ordinary CI.
+- [ ] Obtain separate approval for disposable regressions 01–30 and the runtime cases in PR-R01–PR-R134 below, including the [48 output cases](#isolated-output-matrix) within the five specified groups. Record inputs, both streams, codes, files, permissions, handles, child counts, surviving workers and actual boundaries exercised by substitutes. Include reverse finish order, interrupted publication and recovery. Resolve failures and outstanding checks before native acceptance. Keep runtime checks out of ordinary CI.
 
 ### One Linux run for #27, #29 and #32
 
@@ -587,6 +587,17 @@ The review covered `37ac7d5108dad31ec8c0bbc7b2959b7d94fbacdc` (tree `af2ea8212e3
 | PR-R131 | D07 / 04, 21, 29 | Progress and ProgressMirror.status | With either stream redirected, advance through LLVM stages, dependency targets and consecutive install children within 30 seconds of a compact counter update. Require immediate transitions without counts. Check just before and at 30 seconds from the last count. Only a changed, current count may appear once the interval expires. Keep full updates unsampled. | NOT RUN |
 | PR-R132 | D13, D14 / 04, 21, 29 | Sink, ProgressMirror and RawMirror | Leave 8 KiB of warning lines buffered at child exit. Redirect stderr to a regular file with 3 ms per synchronous write (`O_SYNC`). Require batched delivery of all healthy output within the drain deadline. Repeat with stalled writes and interruption. Check bounded callbacks, private log bytes, receipt processing, exit status and cleanup in every mode. | NOT RUN |
 | PR-R133 | D10, D13 / 04, 21, 29 | Sink | Supply a read-only pipe or terminal as fd 2 even when the underlying object can be reopened for writing. Require no writer open and no progress bytes on the input channel in any mode. Check unchanged flags, original private bytes and normal drainage. Repeat with writable stderr and require progress delivery. | NOT RUN |
+
+</details>
+
+<details>
+<summary>PR #30 focused review 42 · PR-R134</summary>
+
+The review covered `f088e9a40df582a1baf3a448b65b2fd5551511f2` (tree `01b0389637f20146358e8001e33a12a3cd94d49a`).
+
+| Finding | Code | Required static observation | Runtime |
+| --- | --- | --- | --- |
+| PR-R134 | N04 diagnostic order in dev_smoke.matches | Follow the [independent source comparisons](#independent-source-comparisons) with unchanged controls exiting 0 before and after. For extension 08, replace `facts["extra_target"] == extra` with `True` and require exit 1 with `R40 dev_smoke.matches`. In a separate copy, replace only `minimum_plan_bytes(facts, arch)` in the length check with `100` and require exit 1 with `PR-R38 dev_smoke.matches`. Keep this second comparison outside the 89 retained and extension sites. | STATIC ONLY |
 
 </details>
 
