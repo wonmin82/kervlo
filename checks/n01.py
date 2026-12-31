@@ -192,8 +192,14 @@ check(contains(abi, 'os.path.samefile(sys.executable, spec["file"]["resolved"])'
       "pinned Python aliases and static metadata")
 print("R04 pinned ABI and verified aliases")
 
-digest = function("dev_engine.execution_digest")
-initial, extension, result = digest.body
+digest = function("test_verdicts.execution_digest")
+versions, filter_options, initial, extension, result = digest.body
+check(contains(versions, "type(version) is int and version in (1, 2)") and
+      ast.dump(filter_options) == ast.dump(ast.parse(
+          'if version == 2:\n'
+          '    require(type(options["diagnostics"]) is bool, "invalid diagnostics option")\n'
+          '    options = {key: value for key, value in options.items() if key != "diagnostics"}').body[0]),
+      "only version 2 excludes diagnostic presentation")
 check(contains(initial, '{"source": source, "names": names, "plan": planned, "exclusions": exclusions, '
                         '"options": options}') and initial.targets[0].id == "inputs"
       and isinstance(extension, ast.If) and expression("tests is not None") == ast.dump(extension.test)
@@ -371,10 +377,12 @@ check(statements(runner, "selection = json.loads(json_line(request.selection()))
                      'denials[f"{pkg}/{key}"] = dict(reason=loss["reason"], phase=loss["phase"], '
                      'policy=loss["policy"], initial=dict(loss["initial"]), current=dict(loss["current"]))')
       and statements(function("test_verdicts.verify_plan"), "verify_identity(run, report)")
-      and contains(function("test_verdicts.verify_identity"),
-                   'identity_hash(dict(source=run["source_fingerprint"], names=run["requested_names"], '
-                   'plan=run["planned_builds"], exclusions=run["policy_exclusions"], '
-                   'options=run["options"], selection=plan))'),
+      and statements(function("test_verdicts.verify_identity"), "digest = saved_digest(run, report)")
+      and contains(function("test_verdicts.history_level"), "saved_digest(run, report)")
+      and statements(function("test_verdicts.saved_digest"),
+                     'return execution_digest(run["source_fingerprint"], run["requested_names"], '
+                     'run["planned_builds"], run["policy_exclusions"], run["options"], '
+                     'run.get("tests"), version=version)'),
       "PR #28 R01: use one stable selection for hashing, persistence and review")
 print("R15 functional phase, acceptance phase and first-use tool order")
 

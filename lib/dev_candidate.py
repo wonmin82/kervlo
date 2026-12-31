@@ -185,11 +185,16 @@ class Candidate:
             self.args.engine.get(name) == stamp for name, stamp in self.args.loaded.items()), "engine changed")
         require(os.environ.get("KERVLO_LLVM_EXTRA_TARGET", "") == self.request, "LLVM request changed")
 
-    def recheck(self):
+    def recheck(self, compare=None):
         require(self.object_store() == self.objects, "Git object store changed")
         require(self.tree_id() == self.tree and self.inventory() == self.items, "pinned tree changed")
         self.check_source(self.root, checkout=True)
-        self.check_engine()
+        if compare is None:
+            self.check_engine()
+        else:
+            # The engine comparison also checks loaded code, recipes and patches.
+            compare()
+            require(os.environ.get("KERVLO_LLVM_EXTRA_TARGET", "") == self.request, "LLVM request changed")
         require(self.git("rev-parse", "--verify", "HEAD^{commit}") == self.head.encode() + b"\n",
                 "HEAD changed during verification")
         self.check_time()

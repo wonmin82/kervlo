@@ -253,15 +253,15 @@ review(4, "dev_engine", "run_engine", """
 ...
 def authorize():
     first = args.action == "verify" and not results[0]["child_started"]
-    if first:
-        if candidate:
-            candidate.check_engine()
+    if first and not candidate:
         compare()
     current, now = request.policy.check()
     if first or candidate:
         policy = request.policy
-        require(now < selection["expires"] and current.expires == policy.expires
-                and current.grants == policy.grants and current.equipment == policy.equipment
+        if first:
+            require(current.expires == policy.expires and current.grants == policy.grants,
+                    "initial authorization changed")
+        require(now < selection["expires"] and current.equipment == policy.equipment
                 and {"/".join(key) for key in policy.permissions.blocked} == selection["denials"].keys(),
                 "standard authorization changed before installation")
 ...
@@ -1542,6 +1542,43 @@ for rows, role in ((report.get("results", []), "install"),
 ...
 """, "not include_skips", "False")
 
+review(48, "test_verdicts", "saved_digest", """
+version = 1
+if "execution_version" in run or "execution_version" in report:
+    require(all(integer(item["execution_version"], 2) and item["kind"] in ("build", "verify")
+                for item in (run, report)), "mixed execution fingerprint versions")
+    version = 2
+return execution_digest(run["source_fingerprint"], run["requested_names"], run["planned_builds"],
+                        run["policy_exclusions"], run["options"], run.get("tests"), version=version)
+""", "version = 1", "version = 2")
+review(49, "test_runner", "renew", """
+policy = self.policy
+try:
+    require(current.grants.keys() == policy.grants.keys() and current.equipment == policy.equipment,
+            "authorization keys or equipment changed")
+    for key, initial in policy.grants.items():
+        latest = current.grants[key]
+        require(latest.scope == initial.scope and latest.target == initial.target
+                and latest.granted is initial.granted, "authorization identity changed")
+        if initial.granted:
+            require(now < self.grant_expiry[key] and now < latest.expires, "authorization lapsed")
+            self.grant_expiry[key] = min(initial.expires, latest.expires)
+        else:
+            require(latest == initial, "initial denial changed")
+except ValueError:
+    self.lose_host(phase, now, current)
+    raise
+""", "now < self.grant_expiry[key]", "True")
+review(50, "dev_candidate", "recheck", """
+...
+if compare is None:
+    self.check_engine()
+else:
+    compare()
+    require(os.environ.get("KERVLO_LLVM_EXTRA_TARGET", "") == self.request, "LLVM request changed")
+...
+""", "compare()", "self.check_engine()")
+
 # These are different from the PR-R controls and from external source copies.
 freeze_controls = []
 
@@ -1598,7 +1635,11 @@ freeze_case(29, "dev_candidate", "recheck", """
 require(self.object_store() == self.objects, "Git object store changed")
 require(self.tree_id() == self.tree and self.inventory() == self.items, "pinned tree changed")
 self.check_source(self.root, checkout=True)
-self.check_engine()
+if compare is None:
+    self.check_engine()
+else:
+    compare()
+    require(os.environ.get("KERVLO_LLVM_EXTRA_TARGET", "") == self.request, "LLVM request changed")
 ...
 """, "self.tree_id() == self.tree", "True")
 freeze_case(29, "dev_candidate", "recheck", r"""
@@ -1853,14 +1894,15 @@ for index, (_, argv, _) in enumerate(PROBES, 1):
 check(suite(normalized(function("dev_engine", "run_engine")), """
 ...
 candidate = getattr(args, "candidate", None)
+if candidate:
+    request.policy.permissions.pin_authority()
 def boundary():
     if candidate:
-        candidate.recheck()
+        candidate.recheck(compare)
         if command_state.first and not command_state.prefix:
             command_state.confirm_first()
         require(args.prepared_target == candidate.effective and options["llvm_extra_target"] == candidate.request,
                 "LLVM inputs changed")
-        compare()
         standard_plan(dict(tests=selection, host=host, requested_names=args.names, policy_exclusions=exclusions), plan)
         authorize()
         ...
@@ -3214,7 +3256,7 @@ with contextlib.ExitStack() as stack:
                        "python": sys.executable, "source_fingerprint": source_fingerprint, "source_revision": candidate.revision if candidate else revision(root),
                        "entrypoint": str(root / "lib/kervlo.py"), "kind": args.action,
                        "generation": pair.generation, "registry": registry_identity(),
-                       "execution_fingerprint": execution_fingerprint, "options": options,
+                       "execution_fingerprint": execution_fingerprint, "execution_version": 2, "options": options,
                        "requested_names": args.names, "planned_builds": planned_builds, "policy_exclusions": exclusions,
                        "available_bytes": available}
             if candidate:
@@ -3348,6 +3390,8 @@ for row in results:
 contract("test_runner", "observe", """
 policy = self.policy
 self.check_host(current, phase, now)
+if self.grant_expiry is not None:
+    self.renew(current, phase, now)
 self.host_expires = min(policy.expires, current.expires)
 for key, case in self.pending.items():
     if key in self.blocked:

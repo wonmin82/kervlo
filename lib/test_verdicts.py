@@ -251,6 +251,27 @@ def confirmed_labels(run, rows, excluded, saved=None):
     return confirmed
 
 
+def execution_digest(source, names, planned, exclusions, options, tests=None, *, version=2):
+    require(type(version) is int and version in (1, 2), "unknown execution fingerprint")
+    if version == 2:
+        require(type(options["diagnostics"]) is bool, "invalid diagnostics option")
+        options = {key: value for key, value in options.items() if key != "diagnostics"}
+    inputs = {"source": source, "names": names, "plan": planned, "exclusions": exclusions, "options": options}
+    if tests is not None:
+        inputs["selection"] = tests
+    return identity_hash(inputs)
+
+
+def saved_digest(run, report):
+    version = 1
+    if "execution_version" in run or "execution_version" in report:
+        require(all(integer(item["execution_version"], 2) and item["kind"] in ("build", "verify")
+                    for item in (run, report)), "mixed execution fingerprint versions")
+        version = 2
+    return execution_digest(run["source_fingerprint"], run["requested_names"], run["planned_builds"],
+                            run["policy_exclusions"], run["options"], run.get("tests"), version=version)
+
+
 def history_level(run, report):
     """Validate the pair before selecting any counting rules."""
     layout = {"kind", "generation", "registry"}
@@ -274,11 +295,7 @@ def history_level(run, report):
             and matches(ID, run["source_fingerprint"]), "inconsistent build history")
     check_label_paths(run)
     check_label_paths(report)
-    inputs = dict(source=run["source_fingerprint"], names=run["requested_names"], plan=run["planned_builds"],
-                  exclusions=run["policy_exclusions"], options=run["options"])
-    if level == "functional":
-        inputs["selection"] = run["tests"]
-    require(run["execution_fingerprint"] == report["execution_fingerprint"] == identity_hash(inputs)
+    require(run["execution_fingerprint"] == report["execution_fingerprint"] == saved_digest(run, report)
             and all(identity_hash(run[key]) == identity_hash(report[key]) for key in run if key != "tests"),
             "inconsistent build inputs")
     return level
@@ -705,9 +722,7 @@ def verify_identity(run, report):
         require(identity_hash(run[key]) == identity_hash(report[key]), f"summary.{key}: differs from run.json")
     require(re.fullmatch(r"[0-9]{8}T[0-9]{6}Z-[0-9a-f]{12}", run["run_id"])
             and matches(ID, run["source_fingerprint"]), "Invalid run_id or source_fingerprint")
-    digest = identity_hash(dict(source=run["source_fingerprint"], names=run["requested_names"],
-                                plan=run["planned_builds"], exclusions=run["policy_exclusions"],
-                                options=run["options"], selection=plan))
+    digest = saved_digest(run, report)
     require(run["execution_fingerprint"] == digest, "execution_fingerprint: plan mismatch")
     if version == 1:
         require({"planning", "entrypoint"}.isdisjoint(run) and {"planning", "entrypoint"}.isdisjoint(report),

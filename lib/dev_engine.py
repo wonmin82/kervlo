@@ -23,7 +23,7 @@ from test_verdicts import INSTALL_STATES as STATES, registry_identity, standard_
 from host_tools import SYSTEM_PATH
 from source import AUDIT_METER, audit_checkpoint
 from test_install import CHANNEL, compare_inputs, delivery, failed_counts, read_installation, receipt, snapshot
-from test_verdicts import confirmed_labels, install_flags, verdicts, verify_evidence, verify_plan
+from test_verdicts import confirmed_labels, execution_digest, install_flags, verdicts, verify_evidence, verify_plan
 from test_runner import describe, remember_failure, run_tests
 from store import (GENERATION, MARKER, cache_snapshot, directory, identity_hash, lookup, observed_entry,
                    opened_directory, require, same_directory, store_snapshot)
@@ -669,13 +669,6 @@ def finalize_run(run, run_fd, initial, results, started, runner_error, stop, val
     return 0 if report["status"] == "PASS" else 1
 
 
-def execution_digest(source, names, planned, exclusions, options, tests=None):
-    inputs = {"source": source, "names": names, "plan": planned, "exclusions": exclusions, "options": options}
-    if tests is not None:
-        inputs["selection"] = tests
-    return identity_hash(inputs)
-
-
 def run_engine(root, home, host, args, overrides, recipes, plan, excluded, host_details, *, stop, request=None):
     require(Path(sys.executable).is_absolute(), "dev build requires the selected absolute Python path")
     options = {"jobs": args.jobs, "link_jobs": args.link_jobs, "diagnostics": args.diagnostics,
@@ -711,14 +704,16 @@ def run_engine(root, home, host, args, overrides, recipes, plan, excluded, host_
 
     candidate = getattr(args, "candidate", None)
 
+    if candidate:
+        request.policy.permissions.pin_authority()
+
     def boundary():
         if candidate:
-            candidate.recheck()
+            candidate.recheck(compare)
             if command_state.first and not command_state.prefix:
                 command_state.confirm_first()
             require(args.prepared_target == candidate.effective and options["llvm_extra_target"] == candidate.request,
                     "LLVM inputs changed")
-            compare()
             standard_plan(dict(tests=selection, host=host, requested_names=args.names, policy_exclusions=exclusions), plan)
             authorize()
             require(json.loads(json_line(request.policy.selection(request.tests))) ==
@@ -729,15 +724,15 @@ def run_engine(root, home, host, args, overrides, recipes, plan, excluded, host_
 
     def authorize():
         first = args.action == "verify" and not results[0]["child_started"]
-        if first:
-            if candidate:
-                candidate.check_engine()
+        if first and not candidate:
             compare()
         current, now = request.policy.check()
         if first or candidate:
             policy = request.policy
-            require(now < selection["expires"] and current.expires == policy.expires
-                    and current.grants == policy.grants and current.equipment == policy.equipment
+            if first:
+                require(current.expires == policy.expires and current.grants == policy.grants,
+                        "initial authorization changed")
+            require(now < selection["expires"] and current.equipment == policy.equipment
                     and {"/".join(key) for key in policy.permissions.blocked} == selection["denials"].keys(),
                     "standard authorization changed before installation")
 
@@ -783,7 +778,7 @@ def run_engine(root, home, host, args, overrides, recipes, plan, excluded, host_
                            "source_revision": candidate.revision if candidate else revision(root),
                            "entrypoint": str(root / "lib/kervlo.py"), "kind": args.action,
                            "generation": pair.generation, "registry": registry_identity(),
-                           "execution_fingerprint": execution_fingerprint, "options": options,
+                           "execution_fingerprint": execution_fingerprint, "execution_version": 2, "options": options,
                            "requested_names": args.names, "planned_builds": planned_builds, "policy_exclusions": exclusions,
                            "available_bytes": available}
                 if candidate:

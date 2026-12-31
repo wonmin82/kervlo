@@ -178,6 +178,7 @@ class Permissions:
         self.pending = {case[:2]: case for case in plan.cases}
         self.blocked, self.reasons, self.first = set(), {}, {}
         self.lost = False
+        self.grant_expiry = None
         self.host_expires = policy.expires
         self.case_expires = {}
         self.denials = set()
@@ -211,10 +212,34 @@ class Permissions:
             self.lose_host(phase, now, current)
             raise ValueError("dedicated host permission lost")
 
+    def pin_authority(self):
+        # Keep observing the entire integrated authority after cases leave pending.
+        self.grant_expiry = {key: grant.expires for key, grant in self.policy.grants.items()}
+
+    def renew(self, current, phase, now):
+        policy = self.policy
+        try:
+            require(current.grants.keys() == policy.grants.keys() and current.equipment == policy.equipment,
+                    "authorization keys or equipment changed")
+            for key, initial in policy.grants.items():
+                latest = current.grants[key]
+                require(latest.scope == initial.scope and latest.target == initial.target
+                        and latest.granted is initial.granted, "authorization identity changed")
+                if initial.granted:
+                    require(now < self.grant_expiry[key] and now < latest.expires, "authorization lapsed")
+                    self.grant_expiry[key] = min(initial.expires, latest.expires)
+                else:
+                    require(latest == initial, "initial denial changed")
+        except ValueError:
+            self.lose_host(phase, now, current)
+            raise
+
     def observe(self, current, phase, now):
         policy = self.policy
         # Only a still-live authorization can be renewed.
         self.check_host(current, phase, now)
+        if self.grant_expiry is not None:
+            self.renew(current, phase, now)
         self.host_expires = min(policy.expires, current.expires)
         for key, case in self.pending.items():
             if key in self.blocked:
