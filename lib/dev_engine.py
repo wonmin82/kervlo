@@ -24,7 +24,7 @@ from host_tools import SYSTEM_PATH
 from source import AUDIT_METER, audit_checkpoint
 from test_install import CHANNEL, compare_inputs, delivery, failed_counts, read_installation, receipt, snapshot
 from test_verdicts import confirmed_labels, execution_digest, install_flags, verdicts, verify_evidence, verify_plan
-from test_runner import describe, remember_failure, run_tests
+from test_runner import Denied, describe, remember_failure, run_tests
 from store import (GENERATION, MARKER, cache_snapshot, directory, identity_hash, lookup, observed_entry,
                    opened_directory, require, same_directory, store_snapshot)
 
@@ -514,6 +514,7 @@ def attempt(command, env, cwd, run, run_fd, logs_fd, validate, storage, events, 
                 log.write(json_line({"started_at": result["started_at"]}))
                 log.flush()
 
+            denial = None
             try:
                 compare()
                 if diagnostics_fd is not None:
@@ -524,6 +525,12 @@ def attempt(command, env, cwd, run, run_fd, logs_fd, validate, storage, events, 
                         diagnostics_fd = None
                 install_child(command, env, cwd, log, stop, check_paths, result, started, diagnostics_fd,
                               child, parent, authorize)
+            except Denied as error:
+                # The last auxiliary authorization precedes Popen. Finish
+                # the opened log before returning the denial to prepare_tools.
+                require(receipt_phase == "auxiliary_receipt" and not result["child_started"],
+                        "unexpected installation denial")
+                denial = error
             except ATTEMPT_ERRORS as error:
                 add_runner_error(result, error)
 
@@ -585,6 +592,8 @@ def attempt(command, env, cwd, run, run_fd, logs_fd, validate, storage, events, 
                 details = {key: value for key, value in result.items() if key not in ("package", "version")}
                 record_event(events, run_fd, result, "finish", evidence, **details)
             stop.progress(result["package"] + " " + result["status"])
+        if denial is not None:
+            raise denial
     except ATTEMPT_ERRORS as error:
         add_runner_error(result, error)
     if result["diagnostics"]["status"] in ("failed", "unavailable", "partial"):

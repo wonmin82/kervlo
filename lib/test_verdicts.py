@@ -949,14 +949,43 @@ def check_case_transitions(report, available, helpers):
             require(reference == expected and (phase == "selection" or tool in available), "wrong case tool")
 
 
+def check_complete_denials(run, report):
+    """A focused v2 denial can fail the policy despite complete evidence."""
+    plan, tests = run["tests"], report["tests"]
+    denied = set(plan["denials"])
+    require(report["runner_error"] is None and report["interruption"] is None
+            and tests["runner_error"] is None and (report["status"] == "PASS") ==
+            (denied == historical_exclusions(run)), "inconsistent completed selection")
+    contracts = {}
+    for entry, level, row in zip(plan["cases"], plan["levels"], tests["cases"], strict=True):
+        label = entry[0] + "/" + entry[1]
+        if label in denied:
+            contracts[label] = saved_contract(entry, level)
+            check_exclusion(run, label, row, contracts)
+        else:
+            require(row["status"] == "PASS", "unproven completed case")
+    require(contracts.keys() == denied, "missing planning denial")
+
+
 def check_saved_receipts(run, report):
     """Check every observed pass, including a prefix of a stopped run."""
     plan, tests = run["tests"], report["tests"]
+    # Evidence success, independently of the policy result.
     success = report["status"] == "PASS"
+    if plan["schema"] == 2 and "evidence_error" not in tests:
+        check_complete_denials(run, report)
+        success = True
     auxiliary = tests["auxiliary_installs"]
     tools = tests["tools"]
     require(type(tools) is list and [tool["name"] for tool in tools] == plan["tools"][:len(tools)],
             "unexpected historical tools")
+    if len(tools) < len(plan["tools"]):
+        # Preparation can stop early, but no case can then leave the
+        # runner-stop or interruption branch at the start of selection.
+        require((tests["runner_error"] or report["interruption"]) and all(
+            row["status"] is None or row["phase"] == "selection"
+            and row["reason"] in ("runner stopped", "interrupted before case")
+            for row in tests["cases"]), "missing tool preparation")
     helpers = set(plan["tools"])
     primary = {item["package"] for item in run["planned_builds"]}
     if success:

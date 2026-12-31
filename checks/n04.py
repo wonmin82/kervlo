@@ -831,6 +831,8 @@ try:
         if start_recorded:
             ...
         stop.progress(result["package"] + " " + result["status"])
+    if denial is not None:
+        raise denial
 except ATTEMPT_ERRORS as error:
     add_runner_error(result, error)
 ...
@@ -881,6 +883,8 @@ try:
         result.update(command=command, log=log_path)
         log = InstallLog(stream)
         ...
+    if denial is not None:
+        raise denial
 except ATTEMPT_ERRORS as error:
     add_runner_error(result, error)
 ...
@@ -2416,7 +2420,7 @@ except (OSError, RuntimeError):
 
 handoff = Path("docs/dev-verification.md").read_text(encoding="utf-8")
 latest = max(map(int, re.findall(r"^\| PR-R([0-9]+) \|", handoff, re.M)))
-check(latest >= 111 and f"PR-R01–PR-R{latest} below" in handoff.split("###", 1)[0],
+check(latest >= 112 and f"PR-R01–PR-R{latest} below" in handoff.split("###", 1)[0],
       "PR-R85 approval coverage")
 
 review(86, "test_verdicts", "observed_row", """
@@ -3409,6 +3413,64 @@ for phase, (minimum, maximum) in bounds.items():
     incomplete = {"auxiliary": stopped_audits, "after": stopped_after}.get(phase, 0)
     ...
 """, 'row.get("post_audit") == "INTERRUPTED"', "False")
+
+review(97, "test_verdicts", "check_complete_denials", """
+...
+denied = set(plan["denials"])
+require(report["runner_error"] is None and report["interruption"] is None
+        and tests["runner_error"] is None and (report["status"] == "PASS") ==
+        (denied == historical_exclusions(run)), "inconsistent completed selection")
+contracts = {}
+for entry, level, row in zip(plan["cases"], plan["levels"], tests["cases"], strict=True):
+    label = entry[0] + "/" + entry[1]
+    if label in denied:
+        contracts[label] = saved_contract(entry, level)
+        check_exclusion(run, label, row, contracts)
+    else:
+        require(row["status"] == "PASS", "unproven completed case")
+require(contracts.keys() == denied, "missing planning denial")
+""", "check_exclusion(run, label, row, contracts)", "pass")
+review(103, "test_verdicts", "check_saved_receipts", """
+...
+success = report["status"] == "PASS"
+if plan["schema"] == 2 and "evidence_error" not in tests:
+    check_complete_denials(run, report)
+    success = True
+...
+if len(tools) < len(plan["tools"]):
+    require((tests["runner_error"] or report["interruption"]) and all(
+        row["status"] is None or row["phase"] == "selection"
+        and row["reason"] in ("runner stopped", "interrupted before case")
+        for row in tests["cases"]), "missing tool preparation")
+...
+""", 'len(tools) < len(plan["tools"])', 'False')
+review(112, "dev_engine", "attempt", """
+...
+try:
+    ...
+    with delivery(nodes, fingerprint) as (parent, child), exclusive_file(
+            logs_fd, name, tracker=stop.command, relative=relative) as stream:
+        ...
+        denial = None
+        try:
+            ...
+            install_child(command, env, cwd, log, stop, check_paths, result, started, diagnostics_fd,
+                          child, parent, authorize)
+        except Denied as error:
+            require(receipt_phase == "auxiliary_receipt" and not result["child_started"],
+                    "unexpected installation denial")
+            denial = error
+        except ATTEMPT_ERRORS as error:
+            add_runner_error(result, error)
+        ...
+        stop.command.created[relative] = evidence.seal(logs_fd, name, log, writer)
+        ...
+    if denial is not None:
+        raise denial
+except ATTEMPT_ERRORS as error:
+    add_runner_error(result, error)
+...
+""", "raise denial", "pass")
 
 # These are different from the PR-R controls and from external source copies.
 freeze_controls = []
@@ -5129,6 +5191,8 @@ try:
             ...
             record_event(events, run_fd, result, "finish", evidence, **details)
         ...
+    if denial is not None:
+        raise denial
 except ATTEMPT_ERRORS as error:
     add_runner_error(result, error)
 if result["diagnostics"]["status"] in ("failed", "unavailable", "partial"):
