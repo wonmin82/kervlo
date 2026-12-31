@@ -193,6 +193,8 @@ def review(number, module, method, pattern, before, after):
 review(1, "dev_runs", "recover", """
 pair.remaining = {}
 recheck(pair, plan)
+if plan["operation"] == "clean" and pair.env_fd is None:
+    retained_evidence(pair, plan)
 for path, fd in ((pair.environment, pair.env_fd), (pair.logs, pair.fd)):
     ...
     entries = inventory(fd, logs=path == pair.logs)
@@ -569,7 +571,7 @@ for rows, role in ((report.get("results", []), "install"),
         ...
         if role != "test":
             reason = installation_detail(row, reason)
-        finding = safe(redact(f"{role} {target} {reason}"))[:240], path
+        finding = failure_detail(f"{role} {target} {reason}"), path
         ...
 yield from deferred
 """, "reason = installation_detail(row, reason)", "pass")
@@ -828,7 +830,7 @@ for rows, role in ((report.get("results", []), "install"),
         if row["status"] in ("PASS", "SKIPPED") and not row.get("runner_error") and row.get("cleanup", True) is True:
             continue
         ...
-        finding = safe(redact(f"{role} {target} {reason}"))[:240], path
+        finding = failure_detail(f"{role} {target} {reason}"), path
         ...
 yield from deferred
 """, "observed_row(item, role, stopped)", 'observed_row(item, role, stopped) and item["status"] != "FAIL"')
@@ -1019,7 +1021,7 @@ for rows, role in ((report.get("results", []), "install"),
             reason = row["runner_error"]
         if role != "test":
             reason = installation_detail(row, reason)
-        finding = safe(redact(f"{role} {target} {reason}"))[:240], path
+        finding = failure_detail(f"{role} {target} {reason}"), path
         if row["status"] == "NOT_RUN" and not row.get("runner_error"):
             deferred.append(finding)
         else:
@@ -1454,6 +1456,8 @@ try:
     with interpreter_warnings():
         try:
             result = main(stop)
+            if result == 0 and stop.published is False and sys.stdout is not None:
+                sys.stdout.flush()
         finally:
             if stop.published is False:
                 stop.check()
@@ -2152,6 +2156,89 @@ while True:
             return
     ...
 """, "time.monotonic() < deadline", "True")
+
+review(77, "dev_smoke", "standalone", r"""
+...
+if smoke["status"] != "PASS":
+    candidate.warning(f"Linux smoke {smoke['status']} {smoke['failure']}\n")
+    ...
+    candidate.warning(f"Affected checks {len(rejected) if rejected else 'unknown'}\n")
+    for item in rejected[:3]:
+        candidate.warning(probe_detail(item, smoke) + "\n")
+    return 1
+...
+""", r'candidate.warning(probe_detail(item, smoke) + "\n")', 'print(probe_detail(item, smoke), file=sys.stderr)')
+review(77, "dev_runs", "manual", """
+...
+try:
+    ...
+    apply(pair, plan, lambda: None, resume)
+except (Exception, KeyboardInterrupt):
+    if sys.stderr is not None:
+        with contextlib.suppress(OSError, ValueError, KeyboardInterrupt):
+            print(remainder(pair, args.operation), file=sys.stderr, flush=True)
+    raise
+return 0
+""", "contextlib.suppress(OSError, ValueError, KeyboardInterrupt)", "contextlib.nullcontext()")
+review(78, "dev_records", "failure_detail", """
+if len(text) > 1024:
+    return "Failure detail omitted (too long)"
+return safe(redact(text))[:240]
+""", "len(text) > 1024", "False")
+review(78, "dev_records", "failure_lines", """
+...
+detail = reason or report.get("reason")
+if isinstance(detail, str) and detail:
+    yield failure_detail(f"{phase or 'engine'}: {detail}")
+...
+""", """failure_detail(f"{phase or 'engine'}: {detail}")""", "safe(redact(detail))")
+review(79, "dev_runs", "recover", """
+pair.remaining = {}
+recheck(pair, plan)
+if plan["operation"] == "clean" and pair.env_fd is None:
+    retained_evidence(pair, plan)
+...
+""", "retained_evidence(pair, plan)", "pass")
+review(79, "dev_runs", "retained_evidence", """
+...
+pair.validate()
+check_scope(pair, pair.fd, inventory(pair.fd, logs=True), True, retry=True, recovery=plan)
+pair.validate()
+require(not lookup(pair.environment) and read_plan(pair) == plan, "clean recovery replaced")
+""", "check_scope(pair, pair.fd, inventory(pair.fd, logs=True), True, retry=True, recovery=plan)", "pass")
+review(79, "dev_runs", "apply", """
+...
+for path, fd in ((pair.environment, pair.env_fd), (pair.logs, pair.fd)):
+    if path == pair.logs:
+        ...
+        if plan["operation"] == "clean":
+            retained_evidence(pair, plan)
+            if not lookup(pair.logs / "clean.json"):
+                write_record(pair.fd, "clean.json", dict(pair.marker, removed=True))
+            require(pair.cleaned(), "cannot prove removal")
+            break
+        ...
+    ...
+...
+""", "retained_evidence(pair, plan)", "pass")
+review(80, "kervlo", "cli", """
+...
+try:
+    ...
+    with interpreter_warnings():
+        try:
+            result = main(stop)
+            if result == 0 and stop.published is False and sys.stdout is not None:
+                sys.stdout.flush()
+        finally:
+            if stop.published is False:
+                stop.check()
+        ...
+    ...
+except (OSError, ValueError, KeyboardInterrupt):
+    ...
+return result
+""", "sys.stdout.flush()", "pass")
 
 # These are different from the PR-R controls and from external source copies.
 freeze_controls = []
@@ -5432,6 +5519,8 @@ try:
     with interpreter_warnings():
         try:
             result = main(stop)
+            if result == 0 and stop.published is False and sys.stdout is not None:
+                sys.stdout.flush()
         finally:
             if stop.published is False:
                 stop.check()
@@ -5440,12 +5529,14 @@ try:
         stream.flush()
 except (OSError, ValueError, KeyboardInterrupt):
     if result is None or not stop.published:
+        stop.check()
         raise
     discard_failed_output(stream)
 return result
 """, [
     ("result is None or not stop.published", "True"), ("not stop.published", "False"),
     ("discard_failed_output(stream)", "raise"), ("return result", "return 0"),
+    ("sys.stdout.flush()", "pass"), ("result == 0", "False"),
 ])
 check(suite(modules["kervlo"], """
 ...

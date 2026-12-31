@@ -544,11 +544,11 @@ def standalone(candidate):
     smoke = execute(candidate)
     validate_smoke(smoke)
     if smoke["status"] != "PASS":
-        print("Linux smoke", smoke["status"], smoke["failure"], file=sys.stderr)
+        candidate.warning(f"Linux smoke {smoke['status']} {smoke['failure']}\n")
         rejected = [item for item in smoke["calls"] if item["result"] in ("FAIL", "BLOCKED")]
-        print("Affected checks", len(rejected) if rejected else "unknown", file=sys.stderr)
+        candidate.warning(f"Affected checks {len(rejected) if rejected else 'unknown'}\n")
         for item in rejected[:3]:
-            print(probe_detail(item, smoke), file=sys.stderr)
+            candidate.warning(probe_detail(item, smoke) + "\n")
         return 1
     print("HEAD", candidate.head)
     print("Tree", candidate.tree)

@@ -380,7 +380,7 @@ Use separate approval for the comparisons below. N04 checks changed syntax trees
 </details>
 
 <details>
-<summary>PR #30 findings PR-R66–PR-R76 and follow-up checks</summary>
+<summary>PR #30 findings PR-R66–PR-R80 and follow-up checks</summary>
 
 N01 traces the final authorization, inventory and publication calls. N02 checks LLVM bootstrap stages. N03 checks argument diagnostics. N04 checks positive and mutated syntax trees. N05 compares required plan names with the catalog. Keep the original numbering for follow-ups. Each runtime comparison requires separate approval.
 
@@ -397,6 +397,10 @@ N01 traces the final authorization, inventory and publication calls. N02 checks 
 | PR-R74 | check_text | Grow, replace, truncate or rewrite the summary. Reject oversized files before reading. Hash only the declared range and recheck the path. | NOT RUN |
 | PR-R75 | unexpected_path and check_source | Compare a harmless ignored path with control characters, long names and credential names. Preserve all checkout files. Never echo an untrusted copy path. | NOT RUN |
 | PR-R76 | policy_expiry and display | Compare UTC epochs 253402300799 and 253402300800 and a platform conversion error. Keep the ID and all other summary fields. | NOT RUN |
+| PR-R77 | standalone and manual | Close stderr before a failed standalone run or break it during interrupted removal. Keep stdout clean and preserve the original failure or interrupt. | NOT RUN |
+| PR-R78 | failure_detail | Use a long unbound failure reason. Omit the entire detail before pattern matching. Keep short redacted reasons and affected counts. | NOT RUN |
+| PR-R79 | recover, retained_evidence and apply | Interrupt clean after removing the environment, before or after the receipt. Damage logs or completion. Refuse approval and receipt publication, preserving the journal. | NOT RUN |
+| PR-R80 | cli | Fail the last buffered stdout write on a successful query. Return failure for undelivered output, preserving committed results and existing errors. | NOT RUN |
 | PR-R29 | log_status and present | Lose complete.json. Distinguish missing, unsafe and present files without granting identity or deletion authority. | NOT RUN |
 | PR-R38 | minimum_plan_bytes and matches | Reject 100-byte and 143-byte success claims and short plans for each count, target and stage set. Recheck frames and stored facts. Preserve genuine negative observations. | NOT RUN |
 | PR-R44 | failure_lines | Omit known uncreated files from immediate hints and retain their explicit history statuses. | NOT RUN |

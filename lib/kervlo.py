@@ -2361,6 +2361,8 @@ def cli():
         with interpreter_warnings():
             try:
                 result = main(stop)
+                if result == 0 and stop.published is False and sys.stdout is not None:
+                    sys.stdout.flush()
             finally:
                 if stop.published is False:
                     stop.check()
@@ -2371,6 +2373,7 @@ def cli():
     except (OSError, ValueError, KeyboardInterrupt):
         # Only the warning context's final output can fail after main returns.
         if result is None or not stop.published:
+            stop.check()
             raise
         discard_failed_output(stream)
     return result

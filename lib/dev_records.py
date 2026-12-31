@@ -560,6 +560,14 @@ def installation_detail(row, reason):
     return f"{prefix}{child_outcome(row)} | {reason}"
 
 
+def failure_detail(text):
+    # Even an unbound report can supply a long, unbroken string. Never
+    # search it for credentials or expose a fragment by clipping it first.
+    if len(text) > 1024:
+        return "Failure detail omitted (too long)"
+    return safe(redact(text))[:240]
+
+
 def failures(report, confirmed, uncertain, stopped, *, include_skips):
     deferred = []
     tests = report.get("tests")
@@ -593,7 +601,7 @@ def failures(report, confirmed, uncertain, stopped, *, include_skips):
                 reason = row["runner_error"]
             if role != "test":
                 reason = installation_detail(row, reason)
-            finding = safe(redact(f"{role} {target} {reason}"))[:240], path
+            finding = failure_detail(f"{role} {target} {reason}"), path
             if row["status"] == "NOT_RUN" and not row.get("runner_error"):
                 deferred.append(finding)
             else:
@@ -618,7 +626,7 @@ def failure_lines(fd, run, report, phase, reason, *, trusted, guide, bound=False
                              include_skips=confirmed is not None and (trusted or bound))) if report else []
     detail = reason or report.get("reason")
     if isinstance(detail, str) and detail:
-        yield safe(redact(f"{phase or 'engine'}: {detail}"))[:240]
+        yield failure_detail(f"{phase or 'engine'}: {detail}")
     if resolved is None or uncertain:
         yield "Affected unknown (incomplete or inconsistent saved evidence)"
     elif not resolved:

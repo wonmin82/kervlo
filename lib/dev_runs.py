@@ -977,9 +977,22 @@ def recheck(pair, plan, *, partial=True):
                     for k, v in current.items()), "unverified removal remainder")
 
 
+def retained_evidence(pair, plan):
+    # Clean leaves the log tree out of the removal inventory. After the
+    # environment disappears no remaining removal scope can prove the logs.
+    require(not pair.legacy and pair.env_fd is None and not lookup(pair.environment)
+            and read_plan(pair) == plan, "clean recovery changed")
+    pair.validate()
+    check_scope(pair, pair.fd, inventory(pair.fd, logs=True), True, retry=True, recovery=plan)
+    pair.validate()
+    require(not lookup(pair.environment) and read_plan(pair) == plan, "clean recovery replaced")
+
+
 def recover(pair, plan, *, acquire):
     pair.remaining = {}
     recheck(pair, plan)
+    if plan["operation"] == "clean" and pair.env_fd is None:
+        retained_evidence(pair, plan)
     for path, fd in ((pair.environment, pair.env_fd), (pair.logs, pair.fd)):
         if fd is None or path.parent.name not in plan["scopes"]:
             continue
@@ -1020,6 +1033,7 @@ def apply(pair, plan, checkpoint, resume=False, verify=None):
                 require(same_directory(path, fd) and wire(record(fd, ROLE)) == wire(pair.marker), "log identity changed")
             require(not lookup(pair.environment), "environment remains")
             if plan["operation"] == "clean":
+                retained_evidence(pair, plan)
                 if not lookup(pair.logs / "clean.json"):
                     write_record(pair.fd, "clean.json", dict(pair.marker, removed=True))
                 require(pair.cleaned(), "cannot prove removal")
@@ -1099,6 +1113,7 @@ def manual(pair, args):
         apply(pair, plan, lambda: None, resume)
     except (Exception, KeyboardInterrupt):
         if sys.stderr is not None:
-            print(remainder(pair, args.operation), file=sys.stderr)
+            with contextlib.suppress(OSError, ValueError, KeyboardInterrupt):
+                print(remainder(pair, args.operation), file=sys.stderr, flush=True)
         raise
     return 0
