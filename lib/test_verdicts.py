@@ -352,8 +352,7 @@ def saved_exclusions(run, report):
         saved[label] = fixture, level, scopes
     rows = tests["cases"]
     require(excluded <= saved.keys() and {label.split("/")[0] for label in saved} == set(targets)
-            and [row["package"] + "/" + row["id"] for row in rows] == list(saved)
-            and integer(tests["planned"], len(saved)), "ambiguous case history")
+            and [row["package"] + "/" + row["id"] for row in rows] == list(saved), "ambiguous case history")
     if plan["schema"] == 1:
         check_legacy_attempts(run, rows)
     labels = confirmed_labels(run, rows, excluded, saved)
@@ -437,12 +436,25 @@ def history_resolved(run, report):
     if "tests" not in run:
         return True
     plan, tests = run["tests"], report["tests"]
-    resolved = True
-    require(type(tests["cases"]) is list, "invalid case history")
+    require(type(tests["cases"]) is list and type(plan["cases"]) is list
+            and len({tuple(entry[:2]) for entry in plan["cases"]}) == len(plan["cases"]),
+            "invalid case history")
+    counts = {}
     for row, entry, level in zip(tests["cases"], plan["cases"], plan["levels"], strict=True):
-        if history_case_status(run, row, entry, level) is None:
-            resolved = False
-    return resolved
+        require(level in ("functional", plan["level"]), "unexpected saved test level")
+        status = history_case_status(run, row, entry, level)
+        group = counts.setdefault(level, dict.fromkeys((*CASE_STATES, "planned", "unresolved"), 0))
+        group["planned"] += 1
+        group["unresolved" if status is None else status] += 1
+
+    # Reconcile all results, including policy denials, before filtering examples.
+    require(integer(tests["planned"], len(plan["cases"]))
+            and integer(tests["passed"], sum(group["PASS"] for group in counts.values()))
+            and type(tests["counts"]) is dict and tests["counts"].keys() == counts.keys(),
+            "inconsistent historical totals")
+    for level, group in counts.items():
+        check_counts(tests["counts"][level], group, "summary.tests.counts." + level)
+    return all(group["unresolved"] == 0 for group in counts.values())
 
 
 def terminal_results(run, plan, tests, planned, helpers, builds, receipts, local, denied):
