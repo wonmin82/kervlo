@@ -6,7 +6,7 @@
 
 - [ ] Record both repositories, branches, full base and head SHAs and trees. The pre-#32 baseline is `f088d8dae666b52833b8c14976e7da012d0dace5` (tree `4f11eb226f94f2f0505990f387bc389b93ed7a06`). Reviews 30 and 31 apply only there. Recheck the actual `codex/9-declarative-recipes` base (initially `b1267439c9a27062407e8a9c036a11ee28b4b3ba`, tree `bac9d63a96a6c9af33846d2fcb0047d02b7ed939`) and `codex/29-dev-cli` head. Review the #32 delta from the baseline and the complete base diff, including ancestry of #26 fixes, merged #28 and [#27 Option C and D01–D06](https://github.com/wonmin82/kervlo/issues/27#issuecomment-8224800847).
 - [ ] Refresh static checks on that clean candidate, including tracked sources, TOML, N01–N05 at minimum and latest stable Python, the retained mutations and new output controls. Record exact commands, identities, outcomes and omissions per criterion. Require two consecutive independent focused reviews on the same final SHA, each with zero new and zero unresolved findings. Restart after any change. Continue numbering after the latest PR-R finding.
-- [ ] Obtain separate approval for disposable regressions 01–30 and PR-R01–PR-R127 below, including the [48 output cases](#isolated-output-matrix) within the five specified groups. Record inputs, both streams, codes, files, permissions, handles, child counts, surviving workers and actual boundaries exercised by substitutes. Include reverse finish order, interrupted publication and recovery. Resolve failures and outstanding checks before native acceptance. Keep runtime checks out of ordinary CI.
+- [ ] Obtain separate approval for disposable regressions 01–30 and PR-R01–PR-R128 below, including the [48 output cases](#isolated-output-matrix) within the five specified groups. Record inputs, both streams, codes, files, permissions, handles, child counts, surviving workers and actual boundaries exercised by substitutes. Include reverse finish order, interrupted publication and recovery. Resolve failures and outstanding checks before native acceptance. Keep runtime checks out of ordinary CI.
 
 ### One Linux run for #27, #29 and #32
 
@@ -527,6 +527,17 @@ The review covered `da88354360640e3248d57dc719f78a3fd3c134a7` (tree `ddaec689b61
 | Finding | #32 decisions / #29 groups | Code | Required observation | Runtime |
 | --- | --- | --- | --- | --- |
 | PR-R127 | D03, D04, D09, D11 / 04, 21 | ProgressMirror.describe_line and activity | Between valid LLVM Ninja counters, insert `build warning: second stage uses fallback` and `[note] new build requested`. Require a fixed warning and an uninterrupted count on the same target and stage. Check `[2/5] new build metadata` as Ninja activity without exposing its suffix. A complete installer header takes precedence over Ninja. A conflicting complete header or stage marker must suppress further counts until the next known invocation. | NOT RUN |
+
+</details>
+
+<details>
+<summary>PR #30 focused review 35 · PR-R128</summary>
+
+The review covered `de494a91189ca5d4c30995a38b2d45b278a5d438` (tree `2dbd4d38c351765530912f0d278740004779d970`). Retain the PR-R20 failure cases.
+
+| Finding | #32 decisions / #29 groups | Code | Required observation | Runtime |
+| --- | --- | --- | --- | --- |
+| PR-R128 | D07, D09, D10 / 02, 04, 21 | Command.display → failure_lines → failures → installation_detail | Put `DIAGNOSTIC_ONLY` only in the private `metadata.json` failure phase of failed primary and auxiliary installs. In all modes require zero copies on either live stream. Omit malformed labels, unplanned packages and mismatched profiles, stages and operations. Retain `source_acquisition` and a planned `llvm/llvm-bootstrap/stage-2/build` without command or path suffixes. Verify unchanged child outcomes, log hints, private evidence, history and verdicts. | NOT RUN |
 
 </details>
 

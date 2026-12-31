@@ -17,6 +17,7 @@ from build_diagnostics import redact, child_directory, exclusive_file, file_info
 from dev_progress import Progress
 from dev_process import ERROR, FRAME, OUTPUT
 from dev_smoke import MODE, execute, expectation, fingerprint, probe_detail, rejection, validate_smoke
+from engine import LLVM_STAGES, TOML_PROFILES
 from local_report import UNBOUND, check_digest, digest, read_json, report_local
 from store import identity_hash, lookup, require
 from test_verdicts import (LOCAL_ID, check_registry, check_report_activity, check_run_binding, child_code_in_range,
@@ -587,7 +588,44 @@ def receipt_problem(row):
     return row["status"] == "PASS" and row.get("receipt_status") in ("FAIL", "INTERRUPTED")
 
 
-def installation_detail(row, reason):
+# Only installer phases and planned adapter operations can appear in live
+# output. The saved diagnostic and its historical rendering stay independent.
+INSTALL_PHASES = {
+    "build_planning", "runtime_planning", "build_resolution", "reuse_verification",
+    "worker_preflight", "path_preflight", "build_prerequisite", "runtime_requirements",
+    "preflight", "export_conflicts", "cache_setup", "input_revalidation", "build_start",
+    "source_acquisition", "scratch_setup", "scratch_cleanup", "source_preparation",
+    "worker_setup", "staging_validation", "staging_audit", "publication", "installed_integrity",
+    "installed_audit", "store_setup", "store_revalidation", "activation_preparation",
+    "runtime_revalidation", "activation",
+}
+
+
+def public_phase(phase, label, plan):
+    if phase in INSTALL_PHASES:
+        return True
+    parts = label.split("/")
+    if len(parts) != 4:
+        return False
+    package, profile, stage, operation = parts
+    if package not in plan or package not in TOML_PROFILES:
+        return False
+    system, _, registered = TOML_PROFILES[package]
+    stages = tuple(item.name for item in LLVM_STAGES) if registered == "llvm-bootstrap" else ("build",)
+    if profile != (registered or system) or stage not in stages:
+        return False
+    if operation in ("setup", "prepare", "postprocess", "install"):
+        return True
+    if operation == "build":
+        return system != "files" and registered != "ninja-bootstrap"
+    if operation == "configure":
+        return system in ("autotools", "cmake", "meson")
+    return ((operation == "bootstrap" and system == "bootstrap")
+            or (operation == "Configure" and registered == "openssl")
+            or (operation == "curl-config" and registered == "git"))
+
+
+def installation_detail(row, reason, *, live_plan=None):
     reason = failure_detail(reason)
     if receipt_problem(row):
         reason = "receipt " + row["receipt_status"] + ("" if reason == "PASS" else f" | {reason}")
@@ -597,6 +635,8 @@ def installation_detail(row, reason):
     label = phase.partition(" ")[0] if isinstance(phase, str) else ""
     known = (len(label) <= 80 and re.fullmatch(r"[a-zA-Z0-9_-]+(?:/[a-zA-Z0-9_-]+){0,4}", label)
              and not re.search(CREDENTIAL_DETAIL, label))
+    if known and live_plan is not None:
+        known = public_phase(phase, label, live_plan)
     prefix = f"{label} | " if known else ""
     return f"{prefix}{child_outcome(row)} | {reason}"
 
@@ -631,7 +671,7 @@ def failure_detail(text):
     return safe(redact(text))[:240]
 
 
-def failures(report, confirmed, uncertain, stopped, *, include_skips):
+def failures(report, confirmed, uncertain, stopped, *, include_skips, live_plan=None):
     deferred = []
     tests = report.get("tests")
     tests = tests if isinstance(tests, dict) else {}
@@ -664,7 +704,7 @@ def failures(report, confirmed, uncertain, stopped, *, include_skips):
             if row["status"] == "RUNNING":
                 reason = row["runner_error"]
             if role != "test":
-                reason = installation_detail(row, reason)
+                reason = installation_detail(row, reason, live_plan=live_plan)
             # Keep the independently filtered target even when the reason
             # resembles a credential. Only this exact public denial is fixed.
             label = failure_detail(f"{role} {target}")
@@ -680,7 +720,7 @@ def failures(report, confirmed, uncertain, stopped, *, include_skips):
     yield from deferred
 
 
-def failure_lines(fd, run, report, phase, reason, *, trusted, guide, bound=False, reader_hint=False):
+def failure_lines(fd, run, report, phase, reason, *, trusted, guide, bound=False, reader_hint=False, live_plan=None):
     confirmed, resolved = None, None
     uncertain = set()
     stopped = set()
@@ -694,7 +734,7 @@ def failure_lines(fd, run, report, phase, reason, *, trusted, guide, bound=False
             resolved = None  # Keep any exclusions already established for individual rows.
     # A raw pair can explain a failure without establishing a count or granting deletion.
     findings = list(failures(report, confirmed or set(), uncertain, stopped,
-                             include_skips=confirmed is not None and (trusted or bound))) if report else []
+                             include_skips=confirmed is not None and (trusted or bound), live_plan=live_plan)) if report else []
     if not isinstance(phase, str):
         phase = None
     detail = reason or report.get("reason")
@@ -1092,7 +1132,8 @@ class Command:
             if self.code:
                 run = {key: value for key, value in (self.initial or {}).items() if key != "host_diagnostics"}
                 for line in failure_lines(self.fd, run, report, self.phase, self.reason,
-                                          trusted=self.stop.published, guide=self.diagnostic_guide()):
+                                          trusted=self.stop.published, guide=self.diagnostic_guide(),
+                                          live_plan=self.display_progress.plan):
                     self.warning(line + "\n")
             if self.integrated and self.smoke:
                 if self.code:

@@ -439,7 +439,7 @@ if report:
     except (AttributeError, KeyError, IndexError, TypeError, ValueError, OverflowError, OSError):
         ...
 findings = list(failures(report, confirmed or set(), uncertain, stopped,
-                         include_skips=confirmed is not None and (trusted or bound))) if report else []
+                         include_skips=confirmed is not None and (trusted or bound), live_plan=live_plan)) if report else []
 ...
 for detail, path in findings[:3]:
     yield detail
@@ -602,7 +602,7 @@ for rows, role in ((report.get("results", []), "install"),
     for row in usable:
         ...
         if role != "test":
-            reason = installation_detail(row, reason)
+            reason = installation_detail(row, reason, live_plan=live_plan)
         label = failure_detail(f"{role} {target}")
         if role == "test" and reason == "missing or changed authorization: case":
             detail = "missing or changed authorization: case"
@@ -611,7 +611,7 @@ for rows, role in ((report.get("results", []), "install"),
         finding = (label + " " + detail)[:240], path
         ...
 yield from deferred
-""", "reason = installation_detail(row, reason)", "pass")
+""", "reason = installation_detail(row, reason, live_plan=live_plan)", "pass")
 review(20, "dev_records", "child_outcome", """
 started, completion, code = row.get("child_started"), row.get("completion"), row.get("exit_code")
 if started is False and completion is None and code is None:
@@ -942,7 +942,7 @@ if report:
     except (AttributeError, KeyError, IndexError, TypeError, ValueError, OverflowError, OSError):
         ...
 findings = list(failures(report, confirmed or set(), uncertain, stopped,
-                         include_skips=confirmed is not None and (trusted or bound))) if report else []
+                         include_skips=confirmed is not None and (trusted or bound), live_plan=live_plan)) if report else []
 ...
 """, "resolved = history_resolved(run, report) and not stopped", "resolved = True")
 review(28, "test_verdicts", "history_case_status", """
@@ -1081,7 +1081,7 @@ for rows, role in ((report.get("results", []), "install"),
         if row["status"] == "RUNNING":
             reason = row["runner_error"]
         if role != "test":
-            reason = installation_detail(row, reason)
+            reason = installation_detail(row, reason, live_plan=live_plan)
         label = failure_detail(f"{role} {target}")
         if role == "test" and reason == "missing or changed authorization: case":
             detail = "missing or changed authorization: case"
@@ -1147,7 +1147,7 @@ if report:
     except (AttributeError, KeyError, IndexError, TypeError, ValueError, OverflowError, OSError):
         resolved = None
 findings = list(failures(report, confirmed or set(), uncertain, stopped,
-                         include_skips=confirmed is not None and (trusted or bound))) if report else []
+                         include_skips=confirmed is not None and (trusted or bound), live_plan=live_plan)) if report else []
 ...
 """, "resolved = None", "confirmed, resolved = set(), None")
 # S must fail on the traversal itself before the candidate checks below.
@@ -4342,6 +4342,8 @@ if receipt_problem(row):
 ...
 known = (len(label) <= 80 and re.fullmatch(r"[a-zA-Z0-9_-]+(?:/[a-zA-Z0-9_-]+){0,4}", label)
          and not re.search(CREDENTIAL_DETAIL, label))
+if known and live_plan is not None:
+    known = public_phase(phase, label, live_plan)
 prefix = f"{label} | " if known else ""
 return f"{prefix}{child_outcome(row)} | {reason}"
 """, "reason = failure_detail(reason)", "pass")
@@ -8009,6 +8011,13 @@ try:
     print(("Run " if interactive else "RUN_ID=") + identifier, file=output, flush=True)
     lines = []
     ...
+    report = self.report or {}
+    if self.code:
+        run = {key: value for key, value in (self.initial or {}).items() if key != "host_diagnostics"}
+        for line in failure_lines(self.fd, run, report, self.phase, self.reason,
+                                  trusted=self.stop.published, guide=self.diagnostic_guide(),
+                                  live_plan=self.display_progress.plan):
+            self.warning(line + "\\n")
     if self.integrated and self.smoke:
         ...
         if self.initial:
@@ -9327,6 +9336,10 @@ self.display_progress.parent(safe(text), number, total)
 """, [("safe(text)", "text")])
 for before, after in [
         ("self.display_progress.stdout_tty", "self.display_progress.terminal"),
+        ("failure_lines(self.fd, run, report, self.phase, self.reason, trusted=self.stop.published, "
+         "guide=self.diagnostic_guide(), live_plan=self.display_progress.plan)",
+         "failure_lines(self.fd, run, report, self.phase, self.reason, trusted=self.stop.published, "
+         "guide=self.diagnostic_guide())"),
         ("self.pair.logs.name", '"20260101T000000Z-000000000000"'),
         ('"RUN_ID="', '"RUN="'), ('"Post-clean check  PENDING"', '"PASS"'),
         ('plan["expires"]', 'str(plan["expires"])[:4]'),
@@ -9337,6 +9350,57 @@ for before, after in [
     reject(function("dev_records", "display"), predicates["dev_records", "display"],
            lambda tree: substitute(tree, before, after), "D12 " + before)
     follow_up.append(("display", before))
+
+# PR-R128. Compare the live fixed vocabulary to installer step literals,
+# excluding dynamic command, workspace and metadata text.
+fixed_phases = {call.args[0].value for call in ast.walk(modules["kervlo"])
+                if isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)
+                and call.func.attr in ("common", "step") and call.args
+                and isinstance(call.args[0], ast.Constant) and isinstance(call.args[0].value, str)}
+check(ast.literal_eval(assignment("dev_records", "INSTALL_PHASES")) == fixed_phases
+      and "DIAGNOSTIC_ONLY" not in fixed_phases, "PR-R128 installer phase vocabulary")
+contract("dev_records", "public_phase", """
+if phase in INSTALL_PHASES:
+    return True
+parts = label.split("/")
+if len(parts) != 4:
+    return False
+package, profile, stage, operation = parts
+if package not in plan or package not in TOML_PROFILES:
+    return False
+system, _, registered = TOML_PROFILES[package]
+stages = tuple(item.name for item in LLVM_STAGES) if registered == "llvm-bootstrap" else ("build",)
+if profile != (registered or system) or stage not in stages:
+    return False
+if operation in ("setup", "prepare", "postprocess", "install"):
+    return True
+if operation == "build":
+    return system != "files" and registered != "ninja-bootstrap"
+if operation == "configure":
+    return system in ("autotools", "cmake", "meson")
+return ((operation == "bootstrap" and system == "bootstrap")
+        or (operation == "Configure" and registered == "openssl")
+        or (operation == "curl-config" and registered == "git"))
+""", [("phase in INSTALL_PHASES", 'phase in INSTALL_PHASES or phase == "DIAGNOSTIC_ONLY"'),
+      ("phase in INSTALL_PHASES", "False"), ("package not in plan", "False"),
+      ("profile != (registered or system)", "False"), ("stage not in stages", "False"),
+      ('operation == "configure"', 'operation != "configure"')])
+contract("dev_records", "installation_detail", r"""
+reason = failure_detail(reason)
+if receipt_problem(row):
+    reason = "receipt " + row["receipt_status"] + ("" if reason == "PASS" else f" | {reason}")
+diagnostics = row.get("diagnostics")
+phase = diagnostics.get("failure_phase") if isinstance(diagnostics, dict) else None
+label = phase.partition(" ")[0] if isinstance(phase, str) else ""
+known = (len(label) <= 80 and re.fullmatch(r"[a-zA-Z0-9_-]+(?:/[a-zA-Z0-9_-]+){0,4}", label)
+         and not re.search(CREDENTIAL_DETAIL, label))
+if known and live_plan is not None:
+    known = public_phase(phase, label, live_plan)
+prefix = f"{label} | " if known else ""
+return f"{prefix}{child_outcome(row)} | {reason}"
+""", [("public_phase(phase, label, live_plan)", "True"),
+      ("live_plan is not None", "live_plan is None"),
+      ('f"{label} | "', 'f"{phase} | "')])
 
 # The lookahead covers the longest incomplete human Run line (32
 # characters). The decoder, CR and ID fragments all survive split reads.
@@ -9426,7 +9490,7 @@ def presentation_reads(tree):
 
 
 for name, module in modules.items():
-    expected = {"dev_engine": {"display_progress": 3}, "dev_records": {"display_progress": 8, "progress": 1},
+    expected = {"dev_engine": {"display_progress": 3}, "dev_records": {"display_progress": 9, "progress": 1},
                 "kervlo": {"progress": 1}}.get(name, {})
     check(presentation_reads(module) == expected, "D14 unexpected presentation access in " + name)
 reject(function("dev_engine", "run_engine"), lambda tree: not presentation_reads(tree),
