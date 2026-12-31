@@ -401,6 +401,21 @@ class VerifiedPlan(NamedTuple):
     excluded: set
 
 
+def check_label_paths(value, *, allow_summary=False, depth=0):
+    """Only the immediate tests object of a v2 acceptance summary may own the key."""
+    require(depth <= 64, "excessive evidence depth")
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if key == "confirmed_labels":
+                require(allow_summary and depth == 1 and type(item) is list
+                        and all(type(label) is str for label in item) and item == sorted(set(item)),
+                        "misplaced or invalid confirmed labels")
+            check_label_paths(item, allow_summary=allow_summary and depth == 0 and key == "tests", depth=depth + 1)
+    elif isinstance(value, (list, tuple)):
+        for child in value:
+            check_label_paths(child, depth=depth + 1)
+
+
 def verify_identity(run, report):
     """Check the saved pair without consulting today's fixture registry."""
     plan, tests = run["tests"], report["tests"]
@@ -411,6 +426,8 @@ def verify_identity(run, report):
     require(plan["level"] == tests["level"] == "acceptance", "Expected acceptance evidence")
     require(all("confirmed_labels" not in owner for owner in (run, report, plan))
             and (version == 2 or "confirmed_labels" not in tests), "Misplaced confirmed labels")
+    check_label_paths(run)
+    check_label_paths(report, allow_summary=version == 2)
     layout = {"kind", "generation", "registry"}
     if layout.intersection(run) or layout.intersection(report):
         require(version == 2 and run["kind"] in ("build", "verify")
