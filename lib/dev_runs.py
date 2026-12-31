@@ -81,6 +81,7 @@ class Pair:
         self.marker = None
         self.seals = {}
         self.legacy = False
+        self.home_removed = False
 
     def hold(self, path, parent):
         info = directory(path, private=parent is not None)
@@ -92,13 +93,17 @@ class Pair:
         os.mkdir(path.name, 0o700, dir_fd=parent)
         return self.hold(path, parent)
 
-    def validate(self):
+    def validate(self, *, logs_only=False):
+        if not logs_only and self.home_removed:
+            require(not lookup(self.environment / "home"), "removed home reappeared")
         for path, fd in self.anchors.items():
+            if logs_only and path not in (self.home, self.logs.parent, self.logs):
+                continue
             directory(path, private=path != self.home)
             require(same_directory(path, fd), "run path replaced")
         if self.marker:
             for fd, role in ((self.fd, "logs"), (self.env_fd, "environment")):
-                if fd is not None:
+                if fd is not None and (not logs_only or role == "logs"):
                     stamp = os.stat(ROLE, dir_fd=fd, follow_symlinks=False)
                     seal = inode(stamp) + [stamp.st_ctime_ns]
                     require(self.seals.setdefault(role, seal) == seal, "role marker replaced")
@@ -202,11 +207,12 @@ def remainder(pair, operation, *, recovered=None):
                     require(scope and inode(info) == scope["root"], "replaced root")
                 details.append(f"{path} remaining")
             else:
-                require(held is None and (scope or cleaned), "unexplained absence")
+                require(held is None and (scope or cleaned or (plan and logs_only_purge(pair, plan))), "unexplained absence")
                 details.append(f"{path} absent")
-        return safe(f"{phase} | " + " | ".join(details) + f" | inspect before dev runs {operation} {pair.logs.name}")
+        command = f"dev runs {operation} {pair.logs.name}"
+        return safe(f"{phase} | " + " | ".join(details) + f" | preview {command} --dry-run then reapprove {command}")
     except (KeyError, TypeError, OSError, ValueError, AttributeError):
-        return "Unverified removal state. Preserve both paths and inspect dev runs show " + pair.logs.name
+        return "Unverified removal state. Preserve both paths for inspection of " + pair.logs.name
 
 
 def damage(error):
@@ -598,7 +604,7 @@ def lock_remainders(pair, entries):
         lock(fd, True)
 
 
-def remove_tree(parent, name, expected, entries, checkpoint, legacy=False, after_homes=None):
+def remove_tree(parent, name, expected, entries, checkpoint, legacy=False, after_homes=None, env_pair=None):
     """Use only enumerated names and re-open every directory relative to a pinned parent."""
     def descend(fd, prefix, only=None):
         def priority(item):
@@ -626,7 +632,16 @@ def remove_tree(parent, name, expected, entries, checkpoint, legacy=False, after
                         os.fchmod(held, stat.S_IMODE(before.st_mode) | stat.S_IWUSR)
                     descend(held, key + "/")
                 require(os.path.samestat(before, os.stat(child, dir_fd=fd, follow_symlinks=False)), "path changed")
+                home = env_pair is not None and key == "home"
+                if home and env_pair.environment / "home" in env_pair.anchors:
+                    held_home = env_pair.anchors[env_pair.environment / "home"]
+                    require(os.path.samestat(before, os.fstat(held_home)), "home anchor changed")
                 os.rmdir(child, dir_fd=fd)
+                if home:
+                    require(child not in os.listdir(fd), "home removal incomplete")
+                    # ExitStack still owns the handle and the store locks.
+                    env_pair.anchors.pop(env_pair.environment / "home", None)
+                    env_pair.home_removed = True
             else:
                 os.unlink(child, dir_fd=fd)
 
@@ -658,6 +673,9 @@ def removal_plan(pair, operation):
         entries = inventory(fd, logs=logs)
         early = check_scope(pair, fd, entries, logs)
         scope = dict(root=inode(os.fstat(fd)), entries=entries)
+        if logs and pair.env_fd is None:
+            require(pair.cleaned(), "missing clean proof")
+            scope["clean"] = clean_binding(pair, entries)
         if logs and early:
             scope["early"] = early
         scopes[path.parent.name] = scope
@@ -665,6 +683,24 @@ def removal_plan(pair, operation):
                 legacy=pair.legacy, scopes=scopes, phase="environment")
     plan["binding"] = plan_binding(plan)
     return plan
+
+
+def clean_binding(pair, entries):
+    stamp = entries["clean.json"]
+    require(len(stamp) == 5 and all(type(n) is int for n in stamp) and stamp[2] == stat.S_IFREG,
+            "invalid approved clean proof")
+    return identity_hash([dict(pair.marker, removed=True), stamp])
+
+
+def logs_only_purge(pair, plan):
+    if pair.legacy or RUNS in plan["scopes"]:
+        return False
+    require(plan["schema"] == 3 and plan["operation"] == "purge" and set(plan["scopes"]) == {LOGS}
+            and pair.env_fd is None and not lookup(pair.environment), "wrong logs-only scope")
+    scope = plan["scopes"][LOGS]
+    require(scope["clean"] == clean_binding(pair, scope["entries"])
+            and (pair.cleaned() or plan["phase"] == "logs"), "unproven prior clean")
+    return True
 
 
 def plan_binding(plan):
@@ -708,8 +744,8 @@ def recheck(pair, plan, *, partial=True):
     require(plan["phase"] == "environment" or (plan["operation"] == "purge" and
             (pair.legacy or pair.env_fd is None)),
             "contradictory recovery phase")
-    require(plan["scopes"].keys() <= {RUNS, LOGS} and (pair.env_fd is not None or pair.legacy or
-            RUNS in plan["scopes"] or pair.cleaned() or plan["phase"] == "logs"), "unknown recovery scope")
+    require(plan["scopes"].keys() <= {RUNS, LOGS} and (RUNS in plan["scopes"] or logs_only_purge(pair, plan)),
+            "unknown recovery scope")
     require((LOGS in plan["scopes"]) == (not pair.legacy and plan["operation"] == "purge")
             and (pair.env_fd is None or RUNS in plan["scopes"]),
             "incomplete removal scope")
@@ -728,7 +764,7 @@ def recheck(pair, plan, *, partial=True):
             if path == pair.logs and plan["phase"] == "environment":
                 require(current == scope["entries"], "evidence changed before environment removal")
             require(partial or current == scope["entries"], "removal scope changed")
-            require(inode(os.fstat(fd)) == scope["root"] and all(scope["entries"].get(k) == v
+            require(inode(os.fstat(fd)) == scope["root"] and all(wire(scope["entries"].get(k)) == wire(v)
                     for k, v in current.items()), "unverified removal remainder")
 
 
@@ -798,11 +834,12 @@ def apply(pair, plan, checkpoint, resume=False, verify=None):
             # the independent worker and ownership records after the prompt.
             check_scope(pair, fd, inventory_names[path], False, retry=True, recovery=plan if resume else None)
         remove_tree(pair.parents[path.parent], path.name, scope["root"], scope["entries"], checkpoint,
-                    pair.legacy, after_homes)
+                    pair.legacy, after_homes, pair if path == pair.environment and not pair.legacy else None)
         if path == pair.environment:
             pair.env_fd = None
-            pair.anchors.pop(pair.environment / "home", None)
             pair.anchors.pop(pair.environment, None)
+            if not pair.legacy:
+                checkpoint()
     require(read_plan(pair) == plan, "removal record replaced")
     os.unlink(pair.recovery.name, dir_fd=parent)
 

@@ -448,7 +448,9 @@ class Command:
         with os.fdopen(os.open("verify.log", flags, dir_fd=self.fd), "ab") as stream:
             file_info(self.fd, "verify.log", stream)
             current = os.fstat(stream.fileno())
-            require(os.path.samestat(stamp, current) and current.st_size == stamp.st_size, "log replaced")
+            self.pair.validate(logs_only=True)
+            require(os.path.samestat(stamp, current) and current.st_size == stamp.st_size
+                    and current.st_ctime_ns == stamp.st_ctime_ns, "log replaced")
             stream.write(("Warning: " + message + "\n").encode())
 
     def review(self):
@@ -554,7 +556,7 @@ class Command:
             message = "Optional cleanup incomplete. " + remainder(self.pair, "clean")
             self.warn(message)
             with contextlib.suppress(Exception, KeyboardInterrupt):
-                self.pair.validate()
+                self.pair.validate(logs_only=True)
                 require(visible(self.pair.logs, self.fd), "log path replaced")
                 self.append_warning(message)
 
