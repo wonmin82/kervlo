@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 from typing import NamedTuple
 
+from rust_tools import check_rust_versions
 from source import https, valid_input_path
 from store import ID, VERSION, build_provenance, identity_hash, matches, require
 from test_contracts import CONTRACTS, FIXTURES
@@ -75,18 +76,24 @@ def check_rust_pair(run, row, tools):
         require((row["package"], row["version"]) != ("git", "2.56.1"), "missing Git Rust tools")
         return
     require(pair <= tools.keys(), "incomplete Rust tool pair")
-    versions = set()
+    directories = set()
     for name in pair:
         tool = tools[name]
         path = Path(tool["path"])
-        version = re.match(rf"{name} ([0-9]+)\.([0-9]+)\.[0-9]+(?:[ +\-]|$)", tool["version"])
-        require(version and re.fullmatch(rf"{name}(?:[-.][0-9][0-9.]*)?", path.name)
-                and "shims" not in path.parts, "invalid Rust tool")
-        versions.add(version.groups())
+        require(path.anchor == "/" and str(path) == tool["path"] and "\0" not in tool["path"]
+                and ".." not in path.parts and "shims" not in path.parts
+                and re.fullmatch(rf"{name}(?:[-.][0-9][0-9.]*)?", path.name)
+                and "\n" not in tool["version"] and "\0" not in tool["version"], "invalid Rust tool")
+        directories.add(path.parent)
     arch = "aarch64" if run["host"]["arch"] == "arm64" else "x86_64"
     platform = "apple-darwin" if run["host"]["os"] == "Darwin" else "unknown-linux-gnu"
-    require(len(versions) == 1 and tools["rustc"]["version"].endswith(f" ({arch}-{platform})"),
-            "inconsistent Rust toolchain")
+    target = f" ({arch}-{platform})"
+    require(len(directories) == 1 and tools["rustc"]["version"].endswith(target), "inconsistent Rust toolchain")
+    try:
+        check_rust_versions(tools["cargo"]["version"], tools["rustc"]["version"].removesuffix(target))
+    except ValueError:
+        # Live probe errors can contain raw tool output. Do not copy it into saved evidence.
+        raise ValueError("invalid recorded Rust versions") from None
 
 
 def check_installation(run, row, name, helpers):
@@ -132,6 +139,28 @@ def check_build_counts(started, completed, limit):
     """Each node runs at most once per child. A failed build stops the loop."""
     require(type(started) is int and type(completed) is int and 0 <= completed <= started <= limit
             and started - completed <= 1, "impossible serial build counts")
+
+
+def check_build_phase(row):
+    """A missing diagnostic proves nothing. Compare only unambiguous phase observations."""
+    info = row.get("diagnostics")
+    phase = info.get("failure_phase") if type(info) is dict else None
+    if not phase:
+        return
+    require(row["status"] in ("FAIL", "INTERRUPTED", "RUNNING"), "unexpected failure phase")
+    started = row.get("new_builds")
+    if started is None:
+        return
+    if phase in ("store_setup", "build_planning", "build_resolution", "reuse_verification",
+                 "runtime_planning", "worker_preflight", "path_preflight", "build_prerequisite",
+                 "preflight", "export_conflicts", "cache_setup"):
+        require(started == 0, "build before preflight completed")
+    elif phase in ("source_acquisition", "scratch_setup", "source_preparation", "worker_setup",
+                   "staging_validation", "staging_audit", "publication", "scratch_cleanup"):
+        require(started > 0, "build phase without a start")
+    elif phase in ("input_revalidation", "store_revalidation", "activation_preparation",
+                   "runtime_revalidation", "activation"):
+        require(started == row["completed_builds"], "unfinished build during revalidation")
 
 
 def check_saved_counts(run, row, auxiliary):
@@ -182,6 +211,7 @@ def installations(run, report, packages, helpers):
             provenance = row["installed_provenance"]
             build_provenance({key: value for key, value in provenance.items() if key != "build_id"})
             check_rust_pair(run, row, provenance["tools"])
+        check_build_phase(row)
         check_saved_counts(run, row, False)
         for key, value in (("version", versions[name]), ("completion", "normal_exit"), ("status", "PASS"),
                            ("receipt_status", "PASS")):
@@ -734,6 +764,7 @@ def check_child_receipt(run, row, *, auxiliary=False):
     """Check any claimed receipt independently of the eventual command verdict."""
     plan = run.get("tests", {})
     name, version = row["package"], row["version"]
+    check_build_phase(row)
     if row.get("new_builds") is not None:
         check_saved_counts(run, row, auxiliary)
     accepted = row.get("receipt_status") == "PASS" or implicit_receipt(run, row)
@@ -1473,6 +1504,7 @@ def verify_evidence(run, report, scope):
     for name in plan["auxiliary"]:
         row = tests["auxiliary_installs"][name]
         check_installation(run, row, name, helpers)
+        check_build_phase(row)
         check_saved_counts(run, row, True)
         receipts[name] = row
         # The auxiliary store has its own HOME beneath the same run.

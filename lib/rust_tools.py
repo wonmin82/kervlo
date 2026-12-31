@@ -188,6 +188,15 @@ def tool_version(name, report):
     return release, designation[1] if designation else None
 
 
+def check_rust_versions(cargo_version, rust_version):
+    cargo_release, cargo_channel = tool_version("cargo", cargo_version)
+    rust_release, rust_channel = tool_version("rustc", rust_version)
+    require(cargo_release[:2] == rust_release[:2],
+            f"Cargo and rustc release series differ: {cargo_version}; {rust_version}")
+    require(not (cargo_channel and rust_channel) or cargo_channel == rust_channel,
+            f"Cargo and rustc release channels differ: {cargo_version}; {rust_version}")
+
+
 def rust_toolchain(host, inspection_tool):
     arch = "aarch64" if host["arch"] == "arm64" else "x86_64"
     target = f"{arch}-{'apple-darwin' if host['os'] == 'Darwin' else 'unknown-linux-gnu'}"
@@ -208,12 +217,7 @@ def rust_toolchain(host, inspection_tool):
     rust_report = probe(str(tools["rustc"]), "--version", "--verbose")
     cargo_version = cargo_report.partition("\n")[0]
     rust_version = rust_report.partition("\n")[0]
-    cargo_release, cargo_channel = tool_version("cargo", cargo_version)
-    rust_release, rust_channel = tool_version("rustc", rust_version)
-    require(cargo_release[:2] == rust_release[:2],
-            f"Cargo and rustc release series differ: {cargo_version}; {rust_version}")
-    require(not (cargo_channel and rust_channel) or cargo_channel == rust_channel,
-            f"Cargo and rustc release channels differ: {cargo_version}; {rust_version}")
+    check_rust_versions(cargo_version, rust_version)
     actual_target = re.search(r"^host:\s*(\S+)\s*$", rust_report, re.M)
     require(actual_target and actual_target[1] == target,
             f"unsupported rustc host {actual_target[1] if actual_target else 'unknown'}; expected {target}")

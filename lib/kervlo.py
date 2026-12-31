@@ -62,7 +62,7 @@ from dev_runs import history, retain_home, run_id, worker_leases
 from dev_candidate import Candidate
 from dev_smoke import standalone
 from dev_engine import Interruption, discard_failed_output, report_warning, run_engine
-from dev_records import CREDENTIAL_DETAIL, safe
+from dev_records import CREDENTIAL_DETAIL, failure_detail, safe
 from test_install import child_channel, prepare
 from test_runner import Policy
 from test_verdicts import LOCAL_ID
@@ -2410,7 +2410,7 @@ if __name__ == "__main__":
         report_warning("kervlo: interrupted\n")
         sys.exit(130)
     except (ValueError, OSError, subprocess.SubprocessError, tarfile.TarError, RuntimeError) as error:
-        detail = safe(error) if sys.argv[1:2] == ["dev"] else str(error)
+        detail = failure_detail(str(error)) if sys.argv[1:2] == ["dev"] else str(error)
         report_warning("kervlo: " + detail + "\n")
         sys.exit(1)
     finally:

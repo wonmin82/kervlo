@@ -2545,6 +2545,7 @@ self.exit(2)
 credential_detail = ast.literal_eval(assignment("dev_records", "CREDENTIAL_DETAIL"))
 for detail in ("unrecognized arguments: --password demo123", "engine: Bearer demo123", "Basic DEMO",
                "--header demo", "passphrase demo", "API_KEY demo", "client-secret demo", "auth demo",
+               "linux/x86_64 glpat-demo123 (request → packages/glpat-demo123.toml): missing TOML file",
                "tests/git/glpat-aaaaaaaaaaaaaaaaaaaa.log", "logs/glrt-a1-b2-c3.log",
                "auxiliary-xoxb-demo/logs/xoxb-demo.log", "argument ghp_demo", "logs/sk-live-demo.log",
                "tests/git/abcdefghijklmnopqrst.log", "logs/AKIA0000000000000000.log",
@@ -2553,9 +2554,26 @@ for detail in ("unrecognized arguments: --password demo123", "engine: Bearer dem
 for detail in ("unrecognized arguments: --al", "unrecognized arguments: --fun", "unrecognized arguments: --ac",
                "--all cannot be combined with names", "argument --acceptance: not allowed with argument --functional",
                "standard plan or authorization mismatch", "installation failed", "tests/git/https.log",
+               "linux/x86_64 nija (request → packages/nija.toml): missing TOML file",
                "logs/llvm.log", "logs/glib-tools.log", "tests/git/task-status.log",
                "auxiliary-ninja/logs/ninja.log"):
     check(not re.search(credential_detail, detail), "PR-R89 lost ordinary diagnostic")
+
+# A syntactically valid but unknown package reaches the operational error handler.
+def filtered_operation(tree):
+    entry = tree.body[-1]
+    return (isinstance(entry, ast.If) and ast.unparse(entry.test) == "__name__ == '__main__'"
+            and isinstance(entry.body[-1], ast.Try) and suite(entry.body[-1].handlers[-1], r"""
+detail = failure_detail(str(error)) if sys.argv[1:2] == ["dev"] else str(error)
+report_warning("kervlo: " + detail + "\n")
+sys.exit(1)
+"""))
+
+
+operation = deepcopy(modules["kervlo"])
+check(filtered_operation(operation), "PR-R89 missing developer exception filter")
+substitute(operation, "failure_detail(str(error))", "safe(error)")
+check(not filtered_operation(operation), "PR-R89 accepted unfiltered resolver error")
 
 review(90, "dev_candidate", "catalog_bytes", """
 def checkpoint():
@@ -3773,6 +3791,7 @@ check_build_counts(row["new_builds"], row["completed_builds"], limit)
 """, 'len(run["planned_builds"])', 'row["new_builds"]')
 review(94, "test_verdicts", "check_child_receipt", """
 ...
+check_build_phase(row)
 if row.get("new_builds") is not None:
     check_saved_counts(run, row, auxiliary)
 accepted = row.get("receipt_status") == "PASS" or implicit_receipt(run, row)
@@ -3786,6 +3805,48 @@ if not pair.intersection(tools):
 require(pair <= tools.keys(), "incomplete Rust tool pair")
 ...
 """, "pair <= tools.keys()", "bool(pair.intersection(tools))")
+
+review(94, "test_verdicts", "check_build_phase", """
+info = row.get("diagnostics")
+phase = info.get("failure_phase") if type(info) is dict else None
+if not phase:
+    return
+require(row["status"] in ("FAIL", "INTERRUPTED", "RUNNING"), "unexpected failure phase")
+started = row.get("new_builds")
+if started is None:
+    return
+if phase in ("store_setup", "build_planning", "build_resolution", "reuse_verification",
+             "runtime_planning", "worker_preflight", "path_preflight", "build_prerequisite",
+             "preflight", "export_conflicts", "cache_setup"):
+    require(started == 0, "build before preflight completed")
+elif phase in ("source_acquisition", "scratch_setup", "source_preparation", "worker_setup",
+               "staging_validation", "staging_audit", "publication", "scratch_cleanup"):
+    require(started > 0, "build phase without a start")
+elif phase in ("input_revalidation", "store_revalidation", "activation_preparation",
+               "runtime_revalidation", "activation"):
+    require(started == row["completed_builds"], "unfinished build during revalidation")
+""", "started == 0", "started <= 1")
+review(103, "test_verdicts", "check_rust_pair", """
+...
+directories = set()
+for name in pair:
+    ...
+    directories.add(path.parent)
+...
+require(len(directories) == 1 and tools["rustc"]["version"].endswith(target), "inconsistent Rust toolchain")
+try:
+    check_rust_versions(tools["cargo"]["version"], tools["rustc"]["version"].removesuffix(target))
+except ValueError:
+    raise ValueError("invalid recorded Rust versions") from None
+""", "len(directories) == 1", "True")
+review(103, "rust_tools", "check_rust_versions", """
+cargo_release, cargo_channel = tool_version("cargo", cargo_version)
+rust_release, rust_channel = tool_version("rustc", rust_version)
+require(cargo_release[:2] == rust_release[:2],
+        f"Cargo and rustc release series differ: {cargo_version}; {rust_version}")
+require(not (cargo_channel and rust_channel) or cargo_channel == rust_channel,
+        f"Cargo and rustc release channels differ: {cargo_version}; {rust_version}")
+""", "cargo_channel == rust_channel", "True")
 
 # These are different from the PR-R controls and from external source copies.
 freeze_controls = []
@@ -4396,6 +4457,10 @@ sequence("test_runtime", "start", "subprocess.Popen(", "before_spawn()", "self.c
 sequence("test_install", "child_channel", "yield child", "child.incomplete(progress)")
 sequence("dev_engine", "attempt", "len(request.auxiliary)", "len(stop.command.initial['planned_builds'])",
          "new_builds=None", "receipt(", "check_build_counts(", "failed_counts(")
+sequence("rust_tools", "rust_toolchain", "check_rust_versions(cargo_version, rust_version)", "return RustToolchain(")
+sequence("kervlo", "update_packages", "builder.preflight(", "builder.execute(", "progress.common('store_revalidation')")
+sequence("kervlo", "preflight", "self.progress.common('worker_preflight')", "self.progress.common('path_preflight')",
+         "self.progress.common('cache_setup')")
 sequence("kervlo", "execute", "self.progress.new_builds += 1", "self.install(build,", "raise",
          "self.progress.completed.append(build)")
 sequence("test_runner", "emit", "self.inspect_files()", "self.events.write(", "self.stamp = current")
@@ -5330,6 +5395,7 @@ for row in report["results"]:
         provenance = row["installed_provenance"]
         build_provenance({key: value for key, value in provenance.items() if key != "build_id"})
         check_rust_pair(run, row, provenance["tools"])
+    check_build_phase(row)
     check_saved_counts(run, row, False)
     for key, value in (("version", versions[name]), ("completion", "normal_exit"), ("status", "PASS"),
                        ("receipt_status", "PASS")):
@@ -6993,6 +7059,7 @@ receipts = {row["package"]: row for row in report["results"]}
 for name in plan["auxiliary"]:
     row = tests["auxiliary_installs"][name]
     check_installation(run, row, name, helpers)
+    check_build_phase(row)
     check_saved_counts(run, row, True)
     receipts[name] = row
     ...
