@@ -234,7 +234,7 @@ def history_logs(report):
     """Derive fixed diagnostic paths independently for each recognizable row."""
     def rows(items):
         for row in items if type(items) is list else ():
-            if (type(row) is dict and isinstance(row.get("package"), str)
+            if (isinstance(row, dict) and isinstance(row.get("package"), str)
                     and re.fullmatch("[a-z][a-z0-9-]{0,47}", row["package"])):
                 yield row
 
@@ -587,7 +587,7 @@ def receipt_problem(row):
 
 
 def installation_detail(row, reason):
-    reason = failure_detail(str(reason))
+    reason = failure_detail(reason)
     if receipt_problem(row):
         reason = "receipt " + row["receipt_status"] + ("" if reason == "PASS" else f" | {reason}")
     diagnostics = row.get("diagnostics")
@@ -603,7 +603,7 @@ def installation_detail(row, reason):
 # These short CLI and history details can contain a separate credential
 # argument. Omit the whole detail instead of guessing where the value ends.
 CREDENTIAL_DETAIL = (r"(?i)(?:bearer|pass[-_ ]?(?:word|phrase|wd)|credential|secret|token|cookie"
-                     r"|(?:api|access|private)[-_ ]?key|--(?:auth|header|user)|authorization(?:\s*[:=]|(?=[-_.\/]))"
+                     r"|(?:api|access|private)[-_ ]?key|--(?:auth|header|user)|authorization(?! mismatch\Z)"
                      r"|(?:gl(?:pat|rt|ptt|cbt|oas|deploy)|gh[pousr]|github_pat|xox[a-z])[_-]"
                      r"|(?<![a-z0-9])(?:sk|rk|pk|npm|pypi)[_-]"
                      r"|(?:akia|asia)[a-z0-9]{16}|[a-z0-9]{20,}"
@@ -621,6 +621,8 @@ def log_label(name):
 def failure_detail(text):
     # Even an unbound report can supply a long, unbroken string. Never
     # search it for credentials or expose a fragment by clipping it first.
+    if not isinstance(text, str):
+        return "Failure detail omitted (invalid type)"
     if len(text) > 1024:
         return "Failure detail omitted (too long)"
     if not text.isprintable() or re.search(CREDENTIAL_DETAIL, text):
@@ -668,7 +670,7 @@ def failures(report, confirmed, uncertain, stopped, *, include_skips):
             if role == "test" and reason == "missing or changed authorization: case":
                 detail = "missing or changed authorization: case"
             else:
-                detail = failure_detail(str(reason))
+                detail = failure_detail(reason)
             finding = (label + " " + detail)[:240], path
             if row["status"] == "NOT_RUN" and not row.get("runner_error"):
                 deferred.append(finding)
@@ -692,6 +694,8 @@ def failure_lines(fd, run, report, phase, reason, *, trusted, guide, bound=False
     # A raw pair can explain a failure without establishing a count or granting deletion.
     findings = list(failures(report, confirmed or set(), uncertain, stopped,
                              include_skips=confirmed is not None and (trusted or bound))) if report else []
+    if not isinstance(phase, str):
+        phase = None
     detail = reason or report.get("reason")
     if isinstance(detail, str) and detail:
         yield failure_detail(f"{phase or 'engine'}: {detail}")

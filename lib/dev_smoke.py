@@ -492,13 +492,19 @@ def call_groups(smoke):
     return groups
 
 
+def supported_python(version):
+    # sys.version's leading word can include a prerelease or a local suffix.
+    match = re.fullmatch(r"3\.([1-9][0-9]*)\.[0-9]+[a-zA-Z0-9.+-]*", version)
+    return match is not None and int(match[1]) >= 11
+
+
 def validate_smoke(smoke):
     arch = smoke["host"]["arch"]
     require(set(smoke) == {"version", "started_ns", "finished_ns", "frame_received", "candidate", "host", "python", "python_version", "request", "effective",
                            "zip_sha256", "zip_verified", "frame_verified", "copy_verified", "cleaned", "rechecked",
                            "calls", "failure", "groups", "checker", "recovered", "elapsed_ms", "status", "checks_passed"}
             and set(smoke["host"]) == {"os", "arch"}
-            and re.fullmatch(r"3\.[0-9]+\.[a-zA-Z0-9.+-]+", smoke["python_version"])
+            and supported_python(smoke["python_version"])
             and all(type(smoke[k]) is bool for k in ("zip_verified", "frame_received", "frame_verified", "copy_verified", "cleaned",
                                                       "rechecked", "recovered"))
             and (smoke["zip_sha256"] is None or valid_digest(smoke["zip_sha256"])), "invalid smoke fields")

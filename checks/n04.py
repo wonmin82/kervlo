@@ -596,7 +596,7 @@ for rows, role in ((report.get("results", []), "install"),
         if role == "test" and reason == "missing or changed authorization: case":
             detail = "missing or changed authorization: case"
         else:
-            detail = failure_detail(str(reason))
+            detail = failure_detail(reason)
         finding = (label + " " + detail)[:240], path
         ...
 yield from deferred
@@ -646,7 +646,7 @@ except (ValueError, TypeError, KeyError, OSError, AttributeError):
 ...
 """, "cleaned = None", "raise")
 review(20, "dev_records", "installation_detail", """
-reason = failure_detail(str(reason))
+reason = failure_detail(reason)
 if receipt_problem(row):
     reason = "receipt " + row["receipt_status"] + ("" if reason == "PASS" else f" | {reason}")
 diagnostics = row.get("diagnostics")
@@ -870,7 +870,7 @@ for rows, role in ((report.get("results", []), "install"),
         if role == "test" and reason == "missing or changed authorization: case":
             detail = "missing or changed authorization: case"
         else:
-            detail = failure_detail(str(reason))
+            detail = failure_detail(reason)
         finding = (label + " " + detail)[:240], path
         ...
 yield from deferred
@@ -1075,7 +1075,7 @@ for rows, role in ((report.get("results", []), "install"),
         if role == "test" and reason == "missing or changed authorization: case":
             detail = "missing or changed authorization: case"
         else:
-            detail = failure_detail(str(reason))
+            detail = failure_detail(reason)
         finding = (label + " " + detail)[:240], path
         if row["status"] == "NOT_RUN" and not row.get("runner_error"):
             deferred.append(finding)
@@ -2282,6 +2282,8 @@ except (Exception, KeyboardInterrupt):
 return 0
 """, "contextlib.suppress(OSError, ValueError, KeyboardInterrupt)", "contextlib.nullcontext()")
 review(78, "dev_records", "failure_detail", """
+if not isinstance(text, str):
+    return "Failure detail omitted (invalid type)"
 if len(text) > 1024:
     return "Failure detail omitted (too long)"
 if not text.isprintable() or re.search(CREDENTIAL_DETAIL, text):
@@ -2456,7 +2458,7 @@ except (OSError, RuntimeError):
 
 handoff = Path("docs/dev-verification.md").read_text(encoding="utf-8")
 latest = max(map(int, re.findall(r"^\| PR-R([0-9]+) \|", handoff, re.M)))
-check(latest >= 119 and f"PR-R01–PR-R{latest} below" in handoff.split("###", 1)[0],
+check(latest >= 120 and f"PR-R01–PR-R{latest} below" in handoff.split("###", 1)[0],
       "PR-R85 approval coverage")
 
 review(86, "test_verdicts", "observed_row", """
@@ -2559,6 +2561,8 @@ return primary, excluded, request
 """, "Catalog(root, candidate=candidate)", "Catalog(root)")
 
 review(89, "dev_records", "failure_detail", """
+if not isinstance(text, str):
+    return "Failure detail omitted (invalid type)"
 if len(text) > 1024:
     return "Failure detail omitted (too long)"
 if not text.isprintable() or re.search(CREDENTIAL_DETAIL, text):
@@ -2583,7 +2587,8 @@ report_warning(self.format_usage() + f"{self.prog}: error: {safe(redact(message)
 self.exit(2)
 """, "re.search(CREDENTIAL_DETAIL, message)", "False")
 credential_detail = ast.literal_eval(assignment("dev_records", "CREDENTIAL_DETAIL"))
-for detail in ("unrecognized arguments: --password demo123", "engine: Bearer demo123", "Basic DEMO",
+for detail in ("{'Authorization': 'GreenRiver'}", "Authorization GreenRiver",
+               "unrecognized arguments: --password demo123", "engine: Bearer demo123", "Basic DEMO",
                "--header demo", "passphrase demo", "API_KEY demo", "client-secret demo", "auth demo",
                "linux/x86_64 glpat-demo123 (request → packages/glpat-demo123.toml): missing TOML file",
                "tests/git/glpat-aaaaaaaaaaaaaaaaaaaa.log", "logs/glrt-a1-b2-c3.log",
@@ -3168,7 +3173,7 @@ confirmed, uncertain = saved_exclusions(run, report)
 review(103, "test_verdicts", "check_child_receipt", """
 ...
 build = row["build"]
-require(row["status"] == "PASS" and row["cleanup_confirmed"] is True
+require(row["status"] == "PASS" and (isinstance(row, PreRecovery) or row["cleanup_confirmed"] is True)
         and type(build) is list and len(build) == 3 and build[:2] == [name, version]
         and matches(VERSION, version) and matches(ID, build[2])
         and row["installed_provenance"]["build_id"] == build[2]
@@ -3262,6 +3267,7 @@ for phase, (minimum, maximum) in bounds.items():
     require(all(type(meter[key]) is int and meter[key] >= 0
                 for key in ("attempts", "completed", "elapsed_ns", "hashed_bytes"))
             and 0 < meter["attempts"] <= maximum and minimum <= meter["completed"] <= meter["attempts"]
+            and meter["attempts"] - meter["completed"] <= 1
             and meter["completed"] + incomplete <= meter["attempts"]
             and ("interrupted_at" not in meter or meter["completed"] < meter["attempts"]),
             "inconsistent partial audit history")
@@ -3318,6 +3324,10 @@ if "receipt" in tool:
 review(103, "test_verdicts", "check_partial_audits", """
 tests = report["tests"]
 if plan["schema"] == 1 and "integrity_audits" not in tests:
+    if isinstance(tests, UnmeteredReceipts):
+        require(all(not item["child_started"] or isinstance(item, PreRecovery)
+                    for item in [*report["results"], *auxiliary.values()]), "missing installation meters")
+        return
     require("generation" not in report and not any("receipt_status" in row for row in
             [*report["results"], *auxiliary.values()]) and not any("attempted" in row for row in tests["cases"]),
             "missing historical audits")
@@ -3601,6 +3611,9 @@ for row, entry in zip(report["tests"]["cases"], plan["cases"], strict=True):
         continue
     ...
     label = row["package"] + "/" + row["id"]
+    if (isinstance(report["tests"], UnmeteredReceipts) and "integrity_audits" not in report["tests"]
+            and "first_denial" not in row):
+        continue
     check_denial_reason(row, report["tests"])
     loss = row["first_denial"]
     if (isinstance(report["tests"], UnmeteredReceipts) and type(loss) is dict
@@ -3738,7 +3751,7 @@ require(type(checked) is float and type(start) is float and math.isfinite(checke
 review(94, "test_verdicts", "check_child_receipt", """
 ...
 build = row["build"]
-require(row["status"] == "PASS" and row["cleanup_confirmed"] is True
+require(row["status"] == "PASS" and (isinstance(row, PreRecovery) or row["cleanup_confirmed"] is True)
         and type(build) is list and len(build) == 3 and build[:2] == [name, version]
         and matches(VERSION, version) and matches(ID, build[2])
         and row["installed_provenance"]["build_id"] == build[2]
@@ -4145,6 +4158,9 @@ review(97, "test_verdicts", "check_denial_observations", """
 ...
 for row, entry in zip(report["tests"]["cases"], plan["cases"], strict=True):
     ...
+    if (isinstance(report["tests"], UnmeteredReceipts) and "integrity_audits" not in report["tests"]
+            and "first_denial" not in row):
+        continue
     check_denial_reason(row, report["tests"])
     loss = row["first_denial"]
     if (isinstance(report["tests"], UnmeteredReceipts) and type(loss) is dict
@@ -4191,7 +4207,7 @@ for rows, role in ((report.get("results", []), "install"),
         if role == "test" and reason == "missing or changed authorization: case":
             detail = "missing or changed authorization: case"
         else:
-            detail = failure_detail(str(reason))
+            detail = failure_detail(reason)
         finding = (label + " " + detail)[:240], path
         ...
 yield from deferred
@@ -4208,7 +4224,7 @@ for position, row in enumerate(rows, 1):
     ...
 """, 'row["new_builds"] <= position', 'row["new_builds"] <= len(rows)')
 review(94, "dev_records", "installation_detail", r"""
-reason = failure_detail(str(reason))
+reason = failure_detail(reason)
 if receipt_problem(row):
     reason = "receipt " + row["receipt_status"] + ("" if reason == "PASS" else f" | {reason}")
 ...
@@ -4216,7 +4232,7 @@ known = (len(label) <= 80 and re.fullmatch(r"[a-zA-Z0-9_-]+(?:/[a-zA-Z0-9_-]+){0
          and not re.search(CREDENTIAL_DETAIL, label))
 prefix = f"{label} | " if known else ""
 return f"{prefix}{child_outcome(row)} | {reason}"
-""", "reason = failure_detail(str(reason))", "pass")
+""", "reason = failure_detail(reason)", "pass")
 
 # An unknown option can leave just its value in an invalid-choice error.
 for option in ("--password", "--token", "--api-key", "--header"):
@@ -4246,6 +4262,9 @@ if legacy and not any("attempted" in item or "first_denial" in item for item in 
     return
 for row, entry in zip(report["tests"]["cases"], plan["cases"], strict=True):
     ...
+    if (isinstance(report["tests"], UnmeteredReceipts) and "integrity_audits" not in report["tests"]
+            and "first_denial" not in row):
+        continue
     check_denial_reason(row, report["tests"])
     ...
 """, 'legacy and not any("attempted" in item or "first_denial" in item for item in report["tests"]["cases"])', "legacy")
@@ -4414,7 +4433,8 @@ review(117, "test_verdicts", "stopped_tool", """
 name, = pending
 errors = tests["runner_errors"]
 require(name == plan["tools"][len(tools)] and (report["interruption"] or any(
-    error.startswith("tool preparation error: ") or error == "unexpected tool preparation interruption"
+    error.startswith("tool preparation error: ") or error in (
+        "unexpected tool preparation interruption", "interrupted during tool preparation", "cannot publish test event")
     for error in errors)) and all(row["status"] is None or row["phase"] == "selection" and
     row["reason"] in ("runner stopped", "interrupted before case") for row in tests["cases"]),
     "unproven early tool stop")
@@ -4547,6 +4567,48 @@ check_audit_stops(tests, meters, stopped_audits, stopped_after)
 for phase, (minimum, maximum) in bounds.items():
     ...
 """, "check_audit_stops(tests, meters, stopped_audits, stopped_after)", "pass")
+
+review(120, "dev_smoke", "supported_python", r"""
+match = re.fullmatch(r"3\.([1-9][0-9]*)\.[0-9]+[a-zA-Z0-9.+-]*", version)
+return match is not None and int(match[1]) >= 11
+""", "int(match[1]) >= 11", "True")
+version_rule, = [
+    node for node in ast.walk(function("dev_smoke", "supported_python"))
+    if isinstance(node, ast.Call) and ast.unparse(node.func) == "re.fullmatch"]
+for word, expected in (("3.10.18", False), ("3.11.0", True), ("3.15.0rc1", True),
+                       ("3.15.3+", True), ("3.9.0", False), ("3.11.x", False), ("4.11.0", False)):
+    parsed = re.fullmatch(ast.literal_eval(version_rule.args[0]), word)
+    check((parsed is not None and int(parsed[1]) >= 11) == expected, "PR-R120 version boundary")
+review(120, "dev_smoke", "validate_smoke", """
+arch = smoke["host"]["arch"]
+require(set(smoke) == {"version", "started_ns", "finished_ns", "frame_received", "candidate", "host", "python", "python_version", "request", "effective",
+                       "zip_sha256", "zip_verified", "frame_verified", "copy_verified", "cleaned", "rechecked",
+                       "calls", "failure", "groups", "checker", "recovered", "elapsed_ms", "status", "checks_passed"}
+        and set(smoke["host"]) == {"os", "arch"}
+        and supported_python(smoke["python_version"])
+        and all(type(smoke[k]) is bool for k in ("zip_verified", "frame_received", "frame_verified", "copy_verified", "cleaned",
+                                                  "rechecked", "recovered"))
+        and (smoke["zip_sha256"] is None or valid_digest(smoke["zip_sha256"])), "invalid smoke fields")
+...
+""", 'supported_python(smoke["python_version"])', "True")
+review(117, "test_verdicts", "historical_view", """
+...
+if "runner_errors" not in tests:
+    ...
+    children = [*rows, *auxiliary.values()]
+    early = all("cleanup_confirmed" not in item for item in children)
+    metered = "integrity_audits" in tests
+    require(metered or early, "missing audits on a later journal")
+    ...
+else:
+    ...
+...
+""", 'all("cleanup_confirmed" not in item for item in children)', "True")
+review(89, "dev_records", "failure_detail", """
+if not isinstance(text, str):
+    return "Failure detail omitted (invalid type)"
+...
+""", "not isinstance(text, str)", "False")
 
 # These are different from the PR-R controls and from external source copies.
 freeze_controls = []

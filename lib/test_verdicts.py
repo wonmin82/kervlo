@@ -813,6 +813,14 @@ def check_child_receipt(run, row, *, auxiliary=False):
                     and "cleanup_confirmed" not in row, "unverified receipt cleanup")
         else:
             require("receipt_status" not in row, "unexpected installation receipt")
+        if isinstance(row, PreRecovery) and row["status"] != "PASS":
+            if row.get("new_builds") is None:
+                require(row.get("completed_builds") is None and "integrity_failed" not in row,
+                        "partial early failure counts")
+            else:
+                require(type(row["integrity_failed"]) is bool and "counts_error" not in row,
+                        "invalid early failure counts")
+            return
         if row["child_started"] and "cleanup_confirmed" not in row:
             # A failed receipt leaves blank counts. A failed installation
             # either supplies the entire count message or reports its loss.
@@ -831,7 +839,7 @@ def check_child_receipt(run, row, *, auxiliary=False):
         return
 
     build = row["build"]
-    require(row["status"] == "PASS" and row["cleanup_confirmed"] is True
+    require(row["status"] == "PASS" and (isinstance(row, PreRecovery) or row["cleanup_confirmed"] is True)
             and type(build) is list and len(build) == 3 and build[:2] == [name, version]
             and matches(VERSION, version) and matches(ID, build[2])
             and row["installed_provenance"]["build_id"] == build[2]
@@ -987,6 +995,10 @@ def historical_exclusions(run):
     return exclusions(run["tests"]["policy"]) if not names or len(names) == 26 else set()
 
 
+class PreRecovery(dict):
+    """Display-only installation written before worker recovery was recorded."""
+
+
 class UnmeteredReceipts(dict):
     """In-memory view for the pre-receipt-meter writer. Never read from JSON."""
 
@@ -1016,7 +1028,8 @@ def stopped_tool(plan, report, tests, auxiliary):
     name, = pending
     errors = tests["runner_errors"]
     require(name == plan["tools"][len(tools)] and (report["interruption"] or any(
-        error.startswith("tool preparation error: ") or error == "unexpected tool preparation interruption"
+        error.startswith("tool preparation error: ") or error in (
+            "unexpected tool preparation interruption", "interrupted during tool preparation", "cannot publish test event")
         for error in errors)) and all(row["status"] is None or row["phase"] == "selection" and
         row["reason"] in ("runner stopped", "interrupted before case") for row in tests["cases"]),
         "unproven early tool stop")
@@ -1058,8 +1071,25 @@ def historical_view(run, report):
         require(all("available" not in tool for tool in tools), "mixed tool availability")
         cases = [early_terminal(row) for row in tests["cases"]]
 
+        children = [*rows, *auxiliary.values()]
+        early = all("cleanup_confirmed" not in item for item in children)
+        metered = "integrity_audits" in tests
+        require(metered or early, "missing audits on a later journal")
+        if not metered and not any("first_denial" in case for case in cases):
+            # Before first losses were logged, no individual exemption is possible.
+            for case in cases:
+                if case["status"] == "PASS":
+                    case["first_denial"] = None
+        single_count = not metered and not any("completed_builds" in item for item in children)
+
         def result(item):
-            return dict(item, receipt_status="PASS") if "build" in item else item
+            saved = PreRecovery(item) if early and item["child_started"] else dict(item)
+            if "build" in item:
+                saved["receipt_status"] = "PASS"
+                if single_count:
+                    # The first writer sent one count only after installation returned.
+                    saved["completed_builds"] = item["new_builds"]
+            return saved
 
         rows = [result(item) for item in rows]
         auxiliary = {name: result(item) for name, item in auxiliary.items()}
@@ -1128,6 +1158,10 @@ def check_partial_audits(plan, report, auxiliary, available):
     tests = report["tests"]
     if plan["schema"] == 1 and "integrity_audits" not in tests:
         # Receipt status and explicit attempts both postdate audit metering.
+        if isinstance(tests, UnmeteredReceipts):
+            require(all(not item["child_started"] or isinstance(item, PreRecovery)
+                        for item in [*report["results"], *auxiliary.values()]), "missing installation meters")
+            return
         require("generation" not in report and not any("receipt_status" in row for row in
                 [*report["results"], *auxiliary.values()]) and not any("attempted" in row for row in tests["cases"]),
                 "missing historical audits")
@@ -1197,6 +1231,7 @@ def check_partial_audits(plan, report, auxiliary, available):
         require(all(type(meter[key]) is int and meter[key] >= 0
                     for key in ("attempts", "completed", "elapsed_ns", "hashed_bytes"))
                 and 0 < meter["attempts"] <= maximum and minimum <= meter["completed"] <= meter["attempts"]
+                and meter["attempts"] - meter["completed"] <= 1
                 and meter["completed"] + incomplete <= meter["attempts"]
                 and ("interrupted_at" not in meter or meter["completed"] < meter["attempts"]),
                 "inconsistent partial audit history")
@@ -1397,6 +1432,9 @@ def check_denial_observations(run, report):
         if row["status"] == "INTERRUPTED":
             stopped = "interrupted before case"
         label = row["package"] + "/" + row["id"]
+        if (isinstance(report["tests"], UnmeteredReceipts) and "integrity_audits" not in report["tests"]
+                and "first_denial" not in row):
+            continue
         check_denial_reason(row, report["tests"])
         loss = row["first_denial"]
         if (isinstance(report["tests"], UnmeteredReceipts) and type(loss) is dict
@@ -1560,7 +1598,7 @@ def check_report_activity(run, report):
     auxiliary = report.get("tests", {}).get("auxiliary_installs", {})
     require(report["reason"] is None and report["runner_error"] is None and all(
         row.get("runner_error") is None and (row["status"] == "SKIPPED" or
-        (row["status"] == "PASS" and row["cleanup_confirmed"] is True
+        (row["status"] == "PASS" and (isinstance(row, PreRecovery) or row["cleanup_confirmed"] is True)
          and (row.get("receipt_status") == "PASS" or implicit_receipt(run, row))))
         for row in [*report["results"], *auxiliary.values()]), "inconsistent successful installations")
     if "tests" not in run:

@@ -20,7 +20,7 @@ from local_report import read_json
 from removal import cleanup_plan, retained
 from store import (GENERATION, MARKER, UID, Store, directory, identity_hash, lookup, opened_directory,
                    require, same_directory)
-from test_verdicts import (CASES, LOCAL_ID, LOCAL_MIRROR_ID, check_report_activity, check_run_binding,
+from test_verdicts import (CASES, LOCAL_ID, LOCAL_MIRROR_ID, PreRecovery, check_report_activity, check_run_binding,
                            copied_inputs, full_request, historical_view, implicit_receipt, registry_identity)
 
 
@@ -428,6 +428,10 @@ def show(pair, operation):
                  f"workers_recovered={complete['workers_recovered']}")
     elif not pair.legacy and pair.marker["schema"] == 2:
         level = "unknown mode=with_smoke"
+    if pair.legacy and state in ("PASS", "FAIL", "INTERRUPTED") and any(
+            isinstance(row, PreRecovery) for row in [*summary["results"],
+            *summary.get("tests", {}).get("auxiliary_installs", {}).values()]):
+        level += " historical outcome only, worker recovery unrecorded"
     started = history_start(run.get("started_at"))
     print(safe(f"{root.name} {started} {kind} {level} {state} environment={retention}"))
     if recovery:
