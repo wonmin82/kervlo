@@ -531,6 +531,12 @@ check(block.index("check_keys(value, allowed, location)") < next(
 print(f"N03: editor schema, {len(catalog)} recipes, {len(contracts)} contracts, {len(examples)} examples, "
       f"{len(controls)} LLVM controls, public system and diagnostic checks passed")
 
+includes("kervlo", "error", 'not message.isprintable()', '"RUN_ID=" in message',
+         'safe(redact(message))', 'self.format_usage()', 'self.exit(2)')
+parser, = (node for node in entry.body if isinstance(node, ast.ClassDef) and node.name == "CommandParser")
+check([ast.unparse(base) for base in parser.bases] == ["argparse.ArgumentParser"] and
+      any(isinstance(node, ast.FunctionDef) and node.name == "error" for node in parser.body),
+      "argument diagnostics must cover inherited subparsers")
 # Only inherited execution flags may register abbreviated spellings.
 includes("kervlo", "arguments", '("--jobs", "--link-jobs", "--diagnostics")',
          'execution.add_argument("-j", "--jobs", metavar="N", type=job_count, action=ExecutionOption)',

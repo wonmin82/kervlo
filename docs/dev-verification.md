@@ -5,7 +5,7 @@ Implementation and static review are separate from runtime evidence. All runtime
 ## Approval gates
 
 - [ ] Review the new [#30](https://github.com/wonmin82/kervlo/pull/30) head independently. Verify both repositories and refs, full commit, tree, #26 and #28 ancestry, [#27 Option C and D01–D06](https://github.com/wonmin82/kervlo/issues/27#issuecomment-8224800847), and the complete base diff. Run the static matrix on that exact clean candidate. The product reads local Git only. The operator verifies the PR separately.
-- [ ] Obtain separate approval for disposable regressions 01–30 and PR-R01–PR-R65 below. Use small cases, identify any substitutes for costly operations and record the real boundaries tested. Compare both streams, codes, files, permissions, handles and surviving workers separately. Exercise reverse finish order, interrupted publication and recovery, primary and auxiliary users and all TTY combinations. Keep this work out of ordinary CI.
+- [ ] Obtain separate approval for disposable regressions 01–30 and PR-R01–PR-R76 below. Use small cases, identify any substitutes for costly operations and record the real boundaries tested. Compare both streams, codes, files, permissions, handles and surviving workers separately. Exercise reverse finish order, interrupted publication and recovery, primary and auxiliary users and all TTY combinations. Keep this work out of ordinary CI.
 - [ ] Obtain approval for one physical glibc Linux x86_64 or ARM64 machine, a dedicated non-root account, Python 3.11+ in the 3.x series and a valid existing `n07-linux-local` policy. Use the reviewed checkout. Confirm that any private capture files for stdout and stderr are separate and outside the checkout, both managed roots and temporary storage. Redirection inside the checkout changes the candidate before it can be checked.
 - [ ] Run **`./bin/kervlo dev verify --with-smoke` once**. Save the actual status immediately. The [status-preserving example](usage.md#quick-start-on-a-dedicated-linux-host) is an alternative. Do not run standalone smoke first, repeat the installation with another command or reuse any earlier smoke result. AC05, integrated AC19 and AC20 share this invocation.
 - [ ] Verify one checker with exit 0, three groups, eight checks and parent `LINUX SMOKE PASS`. Compare the commit, tree, archive SHA-256, verified copy and cleanup, host, Python and requested, effective and observed LLVM values. Require a verified first log segment and successful handoff before engine entry. A smoke or handoff failure starts zero installs.
@@ -26,7 +26,7 @@ The parent compares the complete tracked tree to the index and actual checkout, 
 
 The checker runs the copied launcher with a private regular file as HOME. The negative name must be absent from the catalog. The first group requires `recipe validate --all` exit 0 with 26 roots and four targets. The second requires `plan llvm --json` exit 0, static schema 1, this Linux architecture, only llvm as root, unique ordered packages, cmake, ninja, zlib and zstd before the final llvm, and all three llvm-bootstrap stages. Compare the explicit string `options.extra_target` to the effective request and prepared plan. Require `plan n06-no-such-recipe --json` exit 1 with that package’s missing TOML diagnosis. In group three, append each of `--al`, `--fun`, `--ac`, `--all` and `--functional --acceptance` separately to `dev build n06-no-such-recipe`. Each must return 2 for that exact abbreviation or conflict. All six errors require empty stdout.
 
-The 600-second monotonic budget includes candidate inspection through the frozen N06 result, excluding ordinary preflight and N07. Git and CLI calls get at most 60 seconds each. Independent limits are 16 MiB stdout, 1 MiB stderr and 256 KiB for one framed result including its header. A surviving descendant fails the attempt even after successful recovery. Only proven children qualify for TERM and then KILL, with five seconds per step. Uncertain ownership blocks cleanup and installation.
+The 600-second monotonic budget includes candidate inspection through the frozen N06 result, excluding ordinary preflight and N07. Git and CLI calls get at most 60 seconds each. The checker stops launching or waiting for probes 20 seconds before the outer deadline to leave time for child recovery, one frame, EOF and final checks. This reserve does not extend the 600-second limit. Independent limits are 16 MiB stdout, 1 MiB stderr and 256 KiB for one framed result including its header. A surviving descendant fails the attempt even after successful recovery. Only proven children qualify for TERM and then KILL, with five seconds per step. Uncertain ownership blocks cleanup and installation.
 
 ## Traceability
 
@@ -379,11 +379,37 @@ Use separate approval for the comparisons below. N04 checks changed syntax trees
 
 </details>
 
+<details>
+<summary>PR #30 findings PR-R66–PR-R76 and follow-up checks</summary>
+
+N01 traces the final authorization, inventory and publication calls. N02 checks LLVM bootstrap stages. N03 checks argument diagnostics. N04 checks positive and mutated syntax trees. N05 compares required plan names with the catalog. Keep the original numbering for follow-ups. Each runtime comparison requires separate approval.
+
+| Finding | Static path | Approved disposable comparison | Runtime |
+| --- | --- | --- | --- |
+| PR-R66 | legacy_pair and check_run_binding | Remove or replace a v2 acceptance run fingerprint. Require indeterminate lookup and refuse purge and resume. Retain functional, v1 and approved identity tails. | NOT RUN |
+| PR-R67 | before_completion and publication_authority | Expire a host or grant during evidence checks. Compare live renewal with lapse, changed grants and changed initial denials. Preserve both prior zeros and verify.json. Publish no success after loss. Interrupt at the last check. | NOT RUN |
+| PR-R68 | report_warning and flush_outputs | Break stderr or its final flush on success, operation failure, usage error and interruption. Preserve exits 0, 1, 2 and 130 without stray stdout. | NOT RUN |
+| PR-R69 | history and inspect_history | Mix valid runs with an unfinished marker, invalid date and colliding roots. List readable rows, identify failures and return 1 for inaccessible IDs. Readable indeterminate rows alone return 0. | NOT RUN |
+| PR-R70 | manual and check_scope | Repeat clean after proven removal on both schemas. Require intact originals, logs and completion even for a no-op. Reject damage without writes. | NOT RUN |
+| PR-R71 | ProgressMirror and install_child | Split credentials, headers, URLs, key blocks, ANSI sequences and ID lines across reads. Include oversized lines and unterminated tails. Check bounded presentation and unchanged private bytes. | NOT RUN |
+| PR-R72 | CommandParser.error | Inject controls or a machine ID in a rejected option. Preserve usage layout, the fixed N06 errors and exit 2. | NOT RUN |
+| PR-R73 | blob, check_source and extract | Try early EOF, excess bytes, a wrong OID, replacement, short writes and interruption within a large blob. Require exclusive publication after validation and a full copy recheck. | NOT RUN |
+| PR-R74 | check_text | Grow, replace, truncate or rewrite the summary. Reject oversized files before reading. Hash only the declared range and recheck the path. | NOT RUN |
+| PR-R75 | unexpected_path and check_source | Compare a harmless ignored path with control characters, long names and credential names. Preserve all checkout files. Never echo an untrusted copy path. | NOT RUN |
+| PR-R76 | policy_expiry and display | Compare UTC epochs 253402300799 and 253402300800 and a platform conversion error. Keep the ID and all other summary fields. | NOT RUN |
+| PR-R29 | log_status and present | Lose complete.json. Distinguish missing, unsafe and present files without granting identity or deletion authority. | NOT RUN |
+| PR-R38 | minimum_plan_bytes and matches | Reject 100-byte and 143-byte success claims and short plans for each count, target and stage set. Recheck frames and stored facts. Preserve genuine negative observations. | NOT RUN |
+| PR-R44 | failure_lines | Omit known uncreated files from immediate hints and retain their explicit history statuses. | NOT RUN |
+| PR-R50 | run_engine and Command.review | Count one input comparison within each integrated preflight and reader boundary. Preserve separate candidate, receipt and publication checks. | NOT RUN |
+| PR-R55 | checker and Process.drain | Run out of probe time after prior successes. Recover and deliver one frame with the observed prefix. Refuse late success. | NOT RUN |
+
+</details>
+
 ## Independent source comparisons
 
 The internal N04 controls compare the real owner and a changed AST in memory. For the independent series, use Python 3.11 with `-I -S -B` on separate source copies outside the checkout. Keep the checker identical. Parse each changed file with the CI grammar, require exactly the intended AST substitution and a distinct resulting AST, and require N04 exit 1 with the expected finding, module and function. Unchanged controls must return 0 before and after. Exclude syntax errors, duplicates, tool failures and unrelated diagnostics. No product imports or fixtures are involved.
 
-For PR-R01–35, the retained 67 sites use the exact module, function and before/after operands of the 67 top-level `review` calls at baseline `67efee8`, in source order. For changed owners, use the corresponding current operand. The checker exit comparison moved to `inspect_copy`. The frame itself has a separate identity control. The numbers below index that list, independently of execution order. Q–T are included in the 67. The separate extension uses the 22 `freeze_case` calls in source order.
+For PR-R01–35, the retained 67 sites use the exact module, function and before/after operands of the 67 top-level `review` calls at baseline `67efee8`, in source order. For changed owners, use the corresponding current operand. The checker exit comparison moved to `inspect_copy`. The frame itself has a separate identity control. The summary digest mutation now targets the bounded digest. The ZIP mutation removes the streaming blob check before the exclusive link. The numbers below index that list, independently of execution order. Q–T are included in the 67. The separate extension uses the 22 `freeze_case` calls in source order.
 
 | Series | Sites | Findings and boundaries |
 | --- | --- | --- |
