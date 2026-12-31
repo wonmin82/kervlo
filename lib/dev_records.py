@@ -536,7 +536,7 @@ class Command:
         try:
             if code == 0:
                 self.compare()
-                self.validate()
+            self.validate()
             self.pair.validate()
             validate_result(self.fd, marker, record(self.fd, private, expected), exact=True, guide=self.guide)
             current = os.stat(private, dir_fd=self.fd, follow_symlinks=False)

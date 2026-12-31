@@ -16,7 +16,7 @@ import time
 from pathlib import Path
 
 from build_diagnostics import FD_KEY, diagnostic_result, exclusive_file, file_info, json_payload, redact, regular_file, save_file
-from dev_records import Command, installation_detail, revision, safe
+from dev_records import Command, inode, installation_detail, revision, safe
 from dev_runs import new_run
 from local_report import digest
 from test_verdicts import registry_identity, standard_plan
@@ -353,13 +353,15 @@ class Evidence:
         self.files = {}
         self.logs = {}
 
-    def seal(self, fd, name, log):
+    def seal(self, fd, name, log, writer):
         stamp = os.fstat(log.fileno())
+        require(inode(stamp) == writer, "install log writer changed")
         with regular_file(fd, name, stamp) as stream:
             file_info(fd, name, stream)
             require(hashlib.file_digest(stream, "sha256").digest() == log.digest.digest(),
                     "install log content changed")
         self.logs[name] = fd, stamp
+        return writer
 
     def append(self, name, stream, payload):
         stamp, data = self.files.setdefault(name, (os.fstat(stream.fileno()), bytearray()))
@@ -433,6 +435,9 @@ def attempt(command, env, cwd, run, run_fd, logs_fd, validate, storage, events, 
         relative = log_path if receipt_phase == "primary_receipt" else "auxiliary-" + result["package"] + "/" + log_path
         with delivery(nodes, fingerprint) as (parent, child), exclusive_file(
                 logs_fd, name, tracker=stop.command, relative=relative) as stream:
+            # Keep the path pending on every exit until the original bytes are verified.
+            writer = stop.command.created[relative]
+            stop.command.created[relative] = None
             result.update(command=command, log=log_path)
             log = InstallLog(stream)
             stop.progress("Installing " + result["package"], *stop.ordinal)
@@ -519,7 +524,7 @@ def attempt(command, env, cwd, run, run_fd, logs_fd, validate, storage, events, 
             file_info(logs_fd, name, log)
             log.write(b"\n" + json_line(result))
             log.flush()
-            evidence.seal(logs_fd, name, log)
+            stop.command.created[relative] = evidence.seal(logs_fd, name, log, writer)
             if start_recorded:
                 details = {key: value for key, value in result.items() if key not in ("package", "version")}
                 record_event(events, run_fd, result, "finish", evidence, **details)
