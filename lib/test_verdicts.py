@@ -949,6 +949,32 @@ def check_case_transitions(report, available, helpers):
             require(reference == expected and (phase == "selection" or tool in available), "wrong case tool")
 
 
+def check_denial_observations(run, report):
+    """A terminal always retains the first loss, even if another failure took precedence."""
+    plan = run["tests"]
+    primary = {item["package"]: item for item in report["results"]}
+    for row, entry in zip(report["tests"]["cases"], plan["cases"], strict=True):
+        if row["status"] is None:
+            continue
+        label = row["package"] + "/" + row["id"]
+        loss = row["first_denial"]
+        if label in plan["denials"]:
+            require(row["status"] == "NOT_RUN" and row["phase"] == "selection"
+                    and type(loss) is dict and loss["phase"] == "planning"
+                    and matches_planning(run, label, loss), "changed planning denial")
+            require(legacy_selection_stop(report, row, primary[row["package"]]) or (
+                    row["reason"] == loss["reason"] and row["installation"]["build_id"] is not None
+                    and "audit" not in row["installation"]), "unexplained planning denial")
+        elif loss is not None:
+            require(type(loss) is dict and loss.keys() == {"phase", "policy", "checked", "reason", "initial", "current"}
+                    and loss["phase"] in ("installation", "preparation", "authorization", "use")
+                    and loss["policy"] == plan["policy"] and type(loss["checked"]) is float
+                    and math.isfinite(loss["checked"]) and loss["checked"] > 0
+                    and type(loss["reason"]) is str and loss["reason"]
+                    and loss["initial"] == {grant[0]: grant[1] for grant in entry[4]}
+                    and type(loss["current"]) is dict, "invalid later denial")
+
+
 def check_complete_denials(run, report):
     """A focused v2 denial can fail the policy despite complete evidence."""
     plan, tests = run["tests"], report["tests"]
@@ -972,6 +998,8 @@ def check_saved_receipts(run, report):
     plan, tests = run["tests"], report["tests"]
     # Evidence success, independently of the policy result.
     success = report["status"] == "PASS"
+    if plan["schema"] == 2:
+        check_denial_observations(run, report)
     if plan["schema"] == 2 and "evidence_error" not in tests:
         check_complete_denials(run, report)
         success = True

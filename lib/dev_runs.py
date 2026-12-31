@@ -561,7 +561,7 @@ def private_directory(path):
     # Remain checkable after partial deletion, without reopening a store
     # whose lock or ownership markers may already have been removed.
     return re.fullmatch(
-        r"(?:auxiliary-[a-z][a-z0-9-]*/)?home(?:/\.local/kervlo"
+        r"auxiliary-[a-z][a-z0-9-]*|(?:auxiliary-[a-z][a-z0-9-]*/)?home(?:/\.local/kervlo"
         r"(?:/state(?:/staging(?:/stage-[a-z0-9_]{8})?)?|/packages(?:/[^/]+(?:/[^/]+)?)?|/profiles)?"
         r"|/\.cache/kervlo(?:/downloads|/work(?:/work-[a-z0-9_]{8})?)?)?", path) is not None
 

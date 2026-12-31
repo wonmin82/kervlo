@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import shutil
 import stat
+import struct
 import sys
 import tempfile
 import time
@@ -35,6 +36,23 @@ def different_roots(left, right):
 def valid_path(name):
     require(name and all(part not in ("", ".", "..", ".git") for part in name.split("/"))
             and "\\" not in name and name.isprintable(), "unsafe candidate path")
+
+
+def check_zip_layout(raw, archive, checkpoint):
+    """Check Git's contiguous local records before ZipExtFile clips any reads."""
+    header = struct.Struct("<4s5H3I2H")
+    cursor = 0
+    for item in archive.infolist():
+        checkpoint()
+        require(cursor == item.header_offset and cursor + header.size <= archive.start_dir <= len(raw),
+                "unexpected ZIP record boundary")
+        magic, _, flags, method, _, _, crc, packed, size, name, extra = header.unpack_from(raw, cursor)
+        require(magic == b"PK\x03\x04" and flags == item.flag_bits and not flags & ~0x800
+                and method == item.compress_type == zipfile.ZIP_STORED
+                and crc == item.CRC and packed == item.compress_size and size == item.file_size,
+                "inconsistent local ZIP header")
+        cursor += header.size + name + extra + packed
+    require(cursor == archive.start_dir, "unexpected ZIP payload")
 
 
 def blob(source, size, expected, checkpoint, target=None, *, content=None):
@@ -336,6 +354,7 @@ class Candidate:
             names = archive.namelist()
             require(archive.comment == self.head.encode() and len(names) == len(expected)
                     and set(names) == expected, "ZIP identity or inventory mismatch")
+            check_zip_layout(raw, archive, self.check_time)
             for name in sorted(directories):
                 self.check_time()
                 (root / name).mkdir()

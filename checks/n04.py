@@ -2860,6 +2860,10 @@ def visit(parent, prefix):
 """, "private_directory(path)", "False")
 directory_rule, = [ast.literal_eval(n.args[0]) for n in ast.walk(function("dev_runs", "private_directory"))
                    if isinstance(n, ast.Call) and ast.unparse(n.func) == "re.fullmatch"]
+check(all(re.fullmatch(directory_rule, name) for name in ("auxiliary-ninja", "auxiliary-cmake"))
+      and not any(re.fullmatch(directory_rule, name) for name in
+                  ("auxiliary-", "auxiliary-ninja/logs", "home/bin/auxiliary-ninja")),
+      "PR-R99 private auxiliary root before removing either home")
 for home in ("home", "auxiliary-cmake/home"):
     check(all(re.fullmatch(directory_rule, home + suffix) for suffix in
               ("", "/.local/kervlo", "/.local/kervlo/state/staging", "/.local/kervlo/packages/llvm",
@@ -3433,6 +3437,8 @@ require(contracts.keys() == denied, "missing planning denial")
 review(103, "test_verdicts", "check_saved_receipts", """
 ...
 success = report["status"] == "PASS"
+if plan["schema"] == 2:
+    check_denial_observations(run, report)
 if plan["schema"] == 2 and "evidence_error" not in tests:
     check_complete_denials(run, report)
     success = True
@@ -3471,6 +3477,59 @@ except ATTEMPT_ERRORS as error:
     add_runner_error(result, error)
 ...
 """, "raise denial", "pass")
+
+review(73, "dev_candidate", "check_zip_layout", r"""
+header = struct.Struct("<4s5H3I2H")
+cursor = 0
+for item in archive.infolist():
+    checkpoint()
+    require(cursor == item.header_offset and cursor + header.size <= archive.start_dir <= len(raw),
+            "unexpected ZIP record boundary")
+    magic, _, flags, method, _, _, crc, packed, size, name, extra = header.unpack_from(raw, cursor)
+    require(magic == b"PK\x03\x04" and flags == item.flag_bits and not flags & ~0x800
+            and method == item.compress_type == zipfile.ZIP_STORED
+            and crc == item.CRC and packed == item.compress_size and size == item.file_size,
+            "inconsistent local ZIP header")
+    cursor += header.size + name + extra + packed
+require(cursor == archive.start_dir, "unexpected ZIP payload")
+""", "cursor == item.header_offset", "cursor <= item.header_offset")
+review(73, "dev_candidate", "extract", """
+...
+with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+    ...
+    check_zip_layout(raw, archive, self.check_time)
+    for name in sorted(directories):
+        ...
+    ...
+...
+""", "check_zip_layout(raw, archive, self.check_time)", "pass")
+review(97, "test_verdicts", "check_saved_receipts", """
+...
+success = report["status"] == "PASS"
+if plan["schema"] == 2:
+    check_denial_observations(run, report)
+if plan["schema"] == 2 and "evidence_error" not in tests:
+    check_complete_denials(run, report)
+    success = True
+...
+""", "check_denial_observations(run, report)", "pass")
+review(97, "test_verdicts", "check_denial_observations", """
+...
+for row, entry in zip(report["tests"]["cases"], plan["cases"], strict=True):
+    if row["status"] is None:
+        continue
+    label = row["package"] + "/" + row["id"]
+    loss = row["first_denial"]
+    if label in plan["denials"]:
+        require(row["status"] == "NOT_RUN" and row["phase"] == "selection"
+                and type(loss) is dict and loss["phase"] == "planning"
+                and matches_planning(run, label, loss), "changed planning denial")
+        require(legacy_selection_stop(report, row, primary[row["package"]]) or (
+                row["reason"] == loss["reason"] and row["installation"]["build_id"] is not None
+                and "audit" not in row["installation"]), "unexplained planning denial")
+    elif loss is not None:
+        ...
+""", "matches_planning(run, label, loss)", "True")
 
 # These are different from the PR-R controls and from external source copies.
 freeze_controls = []
