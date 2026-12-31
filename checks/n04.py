@@ -511,7 +511,7 @@ if excluded:
         require(plan["denials"].keys() == excluded, "inconsistent initial exclusions")
 ...
 if plan["schema"] == 1:
-    return legacy_exclusions(run, rows, excluded, saved, installs)
+    return legacy_exclusions(run, report, excluded, saved, installs)
 contracts = {label: saved_contract(*saved[label]) for label in excluded}
 labels = confirmed_labels(run, rows, excluded, contracts)
 for label, row in zip(saved, rows, strict=True):
@@ -1046,22 +1046,26 @@ findings = list(failures(report, confirmed or set(), uncertain, stopped)) if rep
 ...
 """, "resolved = None", "confirmed, resolved = set(), None")
 review(33, "test_verdicts", "legacy_exclusions", """
+rows = report["tests"]["cases"]
 explicit = any("attempted" in row for row in rows)
 versions = {item["package"]: item.get("version") for item in run["planned_builds"]}
 confirmed, uncertain = set(), set()
 for label, row in zip(saved, rows, strict=True):
     if label not in excluded or "status" not in row or row["status"] != "NOT_RUN":
         continue
-    reason = row.get("reason")
-    if row.get("runner_error") or (isinstance(reason, str) and reason and reason != "missing or changed authorization: case"):
-        continue
     try:
         require(not explicit or row.get("attempted") is False, "unproven legacy attempt")
-        check_exclusion(run, label, row, {label: saved_contract(*saved[label])})
+        require(history_case_status(run, row, *saved[label]) == "NOT_RUN"
+                and row["phase"] == "selection" and row["post_audit"] == "NOT_RUN"
+                and row["cleanup"] is True and not row.get("runner_error"), "invalid legacy selection")
         item = installs[row["package"]]
-        require(matches(VERSION, item["version"]) and item["version"] == versions[row["package"]]
-                and matches(ID, item["build"][2])
-                and isinstance(item["prefix"], str) and item["prefix"], "invalid legacy installation")
+        require(matches(VERSION, item["version"]) and item["version"] == versions[row["package"]],
+                "invalid legacy installation version")
+        if legacy_selection_stop(report, row, item):
+            continue
+        check_exclusion(run, label, row, {label: saved_contract(*saved[label])})
+        require(matches(ID, item["build"][2]) and isinstance(item["prefix"], str) and item["prefix"],
+                "invalid legacy installation")
         check_saved_installation(row, item)
     except (KeyError, IndexError, TypeError, ValueError):
         uncertain.add(label)
@@ -1069,6 +1073,34 @@ for label, row in zip(saved, rows, strict=True):
         confirmed.add(label)
 return confirmed, uncertain
 """, 'row.get("attempted") is False', "True")
+# O restores the arbitrary-reason bypass. P drops a corroborated interruption.
+review(34, "test_verdicts", "legacy_selection_stop", """
+reason = row["reason"]
+...
+return False
+""", "return False", 'return isinstance(reason, str) and bool(reason) and reason != "missing or changed authorization: case"')
+review(34, "test_verdicts", "legacy_selection_stop", """
+reason = row["reason"]
+if reason == "interrupted before case":
+    return report["status"] == "INTERRUPTED" and report["interruption"] in ("SIGINT", "SIGTERM")
+if reason == "runner stopped":
+    tests = report["tests"]
+    error, errors = tests["runner_error"], tests["runner_errors"]
+    command_error = report["runner_error"]
+    return (report["status"] in ("FAIL", "INTERRUPTED") and tests["success"] is False
+            and isinstance(error, str) and bool(error) and not error.isspace()
+            and isinstance(errors, list) and errors[:1] == [error]
+            and isinstance(command_error, str) and bool(command_error) and not command_error.isspace()
+            and report["reason"] == command_error
+            and (command_error == error or "stopped during installation" in errors))
+if reason == "target installation failed":
+    return (report["status"] in ("FAIL", "INTERRUPTED")
+            and item["package"] == row["package"] and item["status"] == "FAIL"
+            and item["child_started"] is True and item["completion"] == "normal_exit"
+            and type(item["exit_code"]) is int and item["exit_code"] != 0
+            and row["installation"] == {"build_id": None, "missing": "no verified successful installation"})
+return False
+""", 'return report["status"] == "INTERRUPTED" and report["interruption"] in ("SIGINT", "SIGTERM")', "return False")
 check(suite(normalized(function("test_verdicts", "saved_exclusions")), """
 level = history_level(run, report)
 builds = [*run["planned_builds"], *run["policy_exclusions"]]
@@ -1090,7 +1122,7 @@ require(excluded <= saved.keys() and {label.split("/")[0] for label in saved} ==
         and [(row["package"], row["id"]) for row in rows] ==
         [tuple(entry[:2]) for entry, level in saved.values()], "ambiguous case history")
 if plan["schema"] == 1:
-    return legacy_exclusions(run, rows, excluded, saved, installs)
+    return legacy_exclusions(run, report, excluded, saved, installs)
 ...
 """), "PR-R33 bind the original plan and ordered cases before candidate checks")
 check(suite(normalized(function("test_verdicts", "saved_contract")), """
@@ -1254,7 +1286,7 @@ return {"schema": 2 if plan.level == "acceptance" else 1, "level": plan.level, "
         "tools": self.tools, "runner_error": self.error, "runner_errors": list(self.errors),
         "passed": passed, "planned": len(cases), "success": not self.error and passed == len(cases) > 0}
 """), "PR-R31/R32 journal placeholder and per-level raw totals")
-print("PR #30: PR-R30 through PR-R33, including probes J through N")
+print("PR #30: PR-R30 through PR-R34, including probes J through P")
 
 
 def sequence(module, name, *tokens):
