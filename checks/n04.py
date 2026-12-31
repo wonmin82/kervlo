@@ -8982,7 +8982,8 @@ def timeout(_signum, frame):
 alarm = signal.SIGALRM
 previous = signal.pthread_sigmask(signal.SIG_BLOCK, {alarm, signal.SIGINT, signal.SIGTERM})
 try:
-    if (alarm in previous or signal.getsignal(alarm) != signal.SIG_DFL
+    disposition = signal.getsignal(alarm)
+    if (disposition not in (signal.SIG_DFL, signal.SIG_IGN)
             or signal.getitimer(signal.ITIMER_REAL) != (0, 0) or alarm in signal.sigpending()):
         raise OSError("progress timeout unavailable")
     signal.signal(alarm, timeout)
@@ -8997,16 +8998,21 @@ try:
         except OSError:
             signal.alarm(0)
         signal.signal(alarm, signal.SIG_IGN)
-        signal.signal(alarm, signal.SIG_DFL)
+        signal.signal(alarm, disposition)
 finally:
     signal.pthread_sigmask(signal.SIG_SETMASK, previous)
 """, [
-    ("frame.f_code is write.__code__", "True"), ("alarm in previous", "False"),
-    ("signal.getsignal(alarm) != signal.SIG_DFL", "False"), ("alarm in signal.sigpending()", "False"),
+    ("frame.f_code is write.__code__", "True"),
+    ("disposition not in (signal.SIG_DFL, signal.SIG_IGN)", "disposition != signal.SIG_DFL"),
+    ("disposition not in (signal.SIG_DFL, signal.SIG_IGN)", "False"),
+    ("alarm in signal.sigpending()", "alarm in previous or alarm in signal.sigpending()"),
+    ("alarm in signal.sigpending()", "False"),
     ("signal.getitimer(signal.ITIMER_REAL) != (0, 0)", "False"),
     ("signal.setitimer(signal.ITIMER_REAL, 0.01, 0.01)", "signal.setitimer(signal.ITIMER_REAL, 0.01)"),
+    ("signal.pthread_sigmask(signal.SIG_UNBLOCK, {alarm})", "pass"),
     ("signal.setitimer(signal.ITIMER_REAL, 0)", "pass"), ("signal.alarm(0)", "pass"),
-    ("signal.signal(alarm, signal.SIG_IGN)", "pass"), ("signal.signal(alarm, signal.SIG_DFL)", "pass"),
+    ("signal.signal(alarm, signal.SIG_IGN)", "pass"), ("signal.signal(alarm, disposition)", "pass"),
+    ("signal.signal(alarm, disposition)", "signal.signal(alarm, signal.SIG_DFL)"),
     ("signal.pthread_sigmask(signal.SIG_SETMASK, previous)", "pass"),
 ])
 
@@ -9296,6 +9302,8 @@ if cmake or meson:
     if self.full:
         self.status("Configure" if cmake else "Compile")
     return
+if line.startswith("ninja: warning: "):
+    return
 if line.startswith(("ninja:", "-- Install", "Installing ", "FAILED:", "-- Configuring ")):
     self.end_invocation()
 if self.invocation and re.match(r"\[[0-9]+/[0-9]+\]", line):
@@ -9328,6 +9336,9 @@ elif self.full:
     ('self.work', '".*/"'), ('re.escape(self.stage)', '"build"'),
     ('self.scratch in (None, notice[1])', 'True'), ('self.scratch = notice[1]', 'pass'),
     ('self.generator = None', 'pass'),
+    ('if line.startswith("ninja: warning: "): return', 'pass'),
+    ('line.startswith("ninja: warning: ")', 'line.startswith("ninja:")'),
+    ('"ninja:"', '"ninja: warning:"'),
     (r'self.invocation and re.match(r"\[[0-9]+/[0-9]+\]", line)', r're.match(r"\[[0-9]+/[0-9]+\]", line)'),
     ('nested_build(activity)', 'False'), ('nested_build(line)', 'False'),
     (r're.match(r"\[[0-9]+/[0-9]+\]", line)', 'line.startswith("[")'),
@@ -9354,6 +9365,13 @@ def check_marker_patterns():
                 and isinstance(node.targets[0], ast.Name) and node.targets[0].id in names}
     prefix, = [re.compile(ast.literal_eval(call.args[0])) for call in ast.walk(activity)
                if isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute) and call.func.attr == "match"]
+    warning, = [ast.literal_eval(branch.test.args[0]) for branch in activity.body
+                if isinstance(branch, ast.If) and isinstance(branch.test, ast.Call)
+                and isinstance(branch.body[0], ast.Return)]
+    check("ninja: warning: premature end of file; recovering".startswith(warning)
+          and not "ninja: error: loading build.ninja".startswith(warning)
+          and not "ninja: Entering directory ".startswith(warning),
+          "PR-R127 preserve the invocation only for Ninja warnings")
     selector = "llvm:" + "a" * 64
     header = f"[2/5] new build {selector} (23.1.7)"
     action = "[2/5] new build metadata"

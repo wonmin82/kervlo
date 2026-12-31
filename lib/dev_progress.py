@@ -45,7 +45,9 @@ def timed_write(fd, block):
     alarm = signal.SIGALRM
     previous = signal.pthread_sigmask(signal.SIG_BLOCK, {alarm, signal.SIGINT, signal.SIGTERM})
     try:
-        if (alarm in previous or signal.getsignal(alarm) != signal.SIG_DFL
+        # An inherited mask or ignored disposition need not reserve the timer.
+        disposition = signal.getsignal(alarm)
+        if (disposition not in (signal.SIG_DFL, signal.SIG_IGN)
                 or signal.getitimer(signal.ITIMER_REAL) != (0, 0) or alarm in signal.sigpending()):
             raise OSError("progress timeout unavailable")
         signal.signal(alarm, timeout)
@@ -62,7 +64,7 @@ def timed_write(fd, block):
                 signal.alarm(0)
             # POSIX discards pending alarms when their disposition becomes IGN.
             signal.signal(alarm, signal.SIG_IGN)
-            signal.signal(alarm, signal.SIG_DFL)
+            signal.signal(alarm, disposition)
     finally:
         signal.pthread_sigmask(signal.SIG_SETMASK, previous)
 
@@ -438,6 +440,9 @@ class ProgressMirror:
                 self.generator = None
             if self.full:
                 self.status("Configure" if cmake else "Compile")
+            return
+        # describe_line already reported the warning. Ninja can continue.
+        if line.startswith("ninja: warning: "):
             return
         if line.startswith(("ninja:", "-- Install", "Installing ", "FAILED:", "-- Configuring ")):
             self.end_invocation()

@@ -565,6 +565,18 @@ The review covered `594a8ebca3d46aeb4cb1f74fda6f0c6211a8bbd1` (tree `62604d71f96
 
 </details>
 
+<details>
+<summary>PR #30 focused review 38 · PR-R125 and PR-R127 follow-up</summary>
+
+The review covered `9f8a90cfeb8d0cef73e931e492ce92208b898e07` (tree `70557527ef87b573d4d08e8eee1678970ee029e3`).
+
+| Finding | #32 decisions / #29 groups | Code | Required observation | Runtime |
+| --- | --- | --- | --- | --- |
+| PR-R125 | D09, D10, D13 / 04, 21, 29 | Sink and timed_write | With a blocking pipe or terminal that cannot be reopened and an idle real timer, inherit ignored SIGALRM (`trap '' ALRM`), a blocked SIGALRM or both. Require healthy delivery in every mode, bounded writes on stalls and restoration of the original mask and disposition after success or timeout. Separately check that an active timer, pending alarm or custom handler remains undisturbed. | NOT RUN |
+| PR-R127 | D03, D04, D09, D11 / 04, 21 | ProgressMirror.activity | Insert `ninja: warning: premature end of file; recovering` before the first counter and between valid counters in a known invocation. Require only the fixed warning and continued progress on the same target and stage in compact and full, respecting compact refresh limits. A Ninja error or directory switch must still invalidate the old count. | NOT RUN |
+
+</details>
+
 ## Independent source comparisons
 
 The internal N04 controls compare the real owner and a changed AST in memory. For the independent series, use Python 3.11 with `-I -S -B` on separate source copies outside the checkout. Keep the checker identical. Parse each changed file with the CI grammar, require exactly the intended AST substitution and a distinct resulting AST, and require N04 exit 1 with the expected finding, module and function. Unchanged controls must return 0 before and after. Exclude syntax errors, duplicates, tool failures and unrelated diagnostics. No product imports or fixtures are involved.
