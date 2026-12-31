@@ -54,14 +54,26 @@ def blob(source, size, expected, checkpoint, target=None):
     require(not source.read(1) and digest.hexdigest() == expected, "candidate blob mismatch")
 
 
+# Only the checkout scan reaches this diagnostic. It descends through pinned
+# directories, but the unexpected leaf has no provenance, even with a familiar suffix.
+CHECKOUT_PARENT = (r"\.github(?:/workflows)?|bin|checks(?:/examples)?|docs|lib|packages|schemas|tools|work"
+                   r"|patches(?:/(?:git|ninja)(?:/[0-9]{1,2}\.[0-9]{1,2}\.[0-9]{1,2})?)?")
+CHECKOUT_ENTRY = (r"__pycache__|\.(?:cache|pytest_cache|mypy_cache|ruff_cache|venv|vscode|idea|coverage)"
+                  r"|\.DS_Store|Thumbs\.db|work|codex-watch|build|dist|kervlo_equipment\.json"
+                  r"|(?:(?:local|new|test|ignored|extra|untracked)[_-])?"
+                  r"(?:notes?|draft|scratch|sample|example|hello|foo|bar|file|data|output|report|debug|cache"
+                  r"|extra|ignored|untracked|unexpected|local|temp|tmp|test|backup|readme|README|TODO|todo"
+                  r"|LICENSE|AGENTS|kervlo)"
+                  r"(?:\.(?:txt|md|log|json|toml|py|pyc|pyo|sh|csv))?(?:~|\.(?:bak|orig|tmp|rej|swp|swo))?")
+
+
 def unexpected_path(name):
-    # Only a bounded checkout-relative path may reach the operator.
-    if (not re.fullmatch(r"[A-Za-z0-9_.+ /-]{1,160}", name)
-            or any(part in ("", ".", "..") for part in name.split("/"))
-            or re.search(r"(?i)secret|credential|token|password|passwd|private|auth|key|cookie|\.env|\.netrc"
-                         r"|run_id|github_pat|gh[pousr]_|[a-z0-9_+-]{24}", name)):
+    parent, separator, leaf = name.rpartition("/")
+    if separator and not re.fullmatch(CHECKOUT_PARENT, parent):
         return "[path withheld]"
-    return name
+    if len(name) <= 160 and re.fullmatch(CHECKOUT_ENTRY, leaf):
+        return name
+    return (parent or ".") + "/[name withheld]"
 
 
 def listing(output, width):

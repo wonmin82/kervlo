@@ -2126,6 +2126,34 @@ def scan(path):
         ...
 ...
 """, "unexpected_path(name)", "name")
+review(75, "dev_candidate", "unexpected_path", """
+parent, separator, leaf = name.rpartition("/")
+if separator and not re.fullmatch(CHECKOUT_PARENT, parent):
+    return "[path withheld]"
+if len(name) <= 160 and re.fullmatch(CHECKOUT_ENTRY, leaf):
+    return name
+return (parent or ".") + "/[name withheld]"
+""", 'return (parent or ".") + "/[name withheld]"', "return name")
+
+# Check the literal patterns against independent examples without importing
+# the candidate module or running its formatter.
+checkout_parent = ast.literal_eval(assignment("dev_candidate", "CHECKOUT_PARENT"))
+checkout_entry = ast.literal_eval(assignment("dev_candidate", "CHECKOUT_ENTRY"))
+for directory in ("lib", "checks/examples", ".github/workflows", "patches/git/2.56.1"):
+    check(re.fullmatch(checkout_parent, directory), "PR-R75 lost checkout location")
+for entry in ("notes.txt", "ignored.tmp", "local-notes.md", "foo.pyc", "file.py.bak", "README.md~",
+              "kervlo.py.bak", "kervlo_equipment.json", "work", "__pycache__", ".pytest_cache",
+              ".cache", ".DS_Store", "Thumbs.db"):
+    check(re.fullmatch(checkout_entry, entry), "PR-R75 lost ordinary checkout hint")
+for unsafe in ("Bearer demo123", "passphrase demo123", "basic DEMO", "Bearer-demo123.txt",
+               "pass_phrase.demo", "a.u.t.h", "token=demo", "demo:demo", "demo@host", ".env", ".netrc",
+               "ghp_demo", "abc123", "Ab3qR7.txt", "qwxzprtk.log", "extra-abc123.tmp", "RUN_ID=demo",
+               "notes .txt", "notes\t.txt", "notes.txt\n", "notes\r.txt", "\x1b[31mnotes.txt", "ｎotes.txt",
+               "lib/../lib", "/lib", "lib//docs", "lib/Bearer demo123", "lib\\notes.txt", "x" * 161, "", ".", ".."):
+    check(not re.fullmatch(checkout_entry, unsafe) and not re.fullmatch(checkout_parent, unsafe),
+          "PR-R75 unsafe checkout label")
+check(not re.fullmatch(checkout_parent, "notes.txt") and not re.fullmatch(checkout_entry, "lib/notes.txt"),
+      "PR-R75 keep directory and leaf grammars separate")
 
 review(38, "dev_smoke", "matches", """
 ...
