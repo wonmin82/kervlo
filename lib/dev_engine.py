@@ -584,7 +584,7 @@ def attempt(command, env, cwd, run, run_fd, logs_fd, validate, storage, events, 
                         validate_diagnostics(run, diagnostics_fd)
                         code = result.get("exit_code")
                         interrupted = result["completion"] != "normal_exit" or code == 130 or (code is not None and code < 0)
-                        result["diagnostics"] = diagnostic_result(diagnostics_fd, result["package"],
+                        result["diagnostics"] = diagnostic_result(diagnostics_fd, result["package"], signature=signature,
                                                                   interrupted=interrupted)
                         validate_diagnostics(run, diagnostics_fd)
                 except RUN_ERRORS as error:

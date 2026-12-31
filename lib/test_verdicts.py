@@ -124,7 +124,7 @@ def check_installation(run, row, name, helpers):
             and row["log"] == f"logs/{name}.log", "Inconsistent installation command or log")
 
 
-def check_tool_inputs(item, receipt):
+def tool_input_digest(item):
     sources, patches = item["source"], item["patches"]
     require(isinstance(sources, list) and sources, "Missing tool sources")
     for source in sources:
@@ -132,7 +132,11 @@ def check_tool_inputs(item, receipt):
         https(source[0], "tool source")
     require(isinstance(patches, dict) and all(valid_input_path(path) and matches(ID, digest)
                                               for path, digest in patches.items()), "Invalid tool patches")
-    require(receipt["tool_inputs_digest"] == identity_hash([sources, patches]), "Tool inputs differ from receipt")
+    return identity_hash([sources, patches])
+
+
+def check_tool_inputs(item, receipt):
+    require(receipt["tool_inputs_digest"] == tool_input_digest(item), "Tool inputs differ from receipt")
 
 
 def check_build_counts(started, completed, limit):
@@ -410,7 +414,7 @@ def history_level(run, report):
     level = "install"
     if "tests" in run:
         plan, tests = run["tests"], report["tests"]
-        require(type(plan) is dict and type(tests) is dict and plan["level"] == tests["level"]
+        require(type(plan) is dict and type(tests) in (dict, UnmeteredReceipts) and plan["level"] == tests["level"]
                 and plan["level"] in ("functional", "acceptance"), "inconsistent test level")
         level = plan["level"]
         if level == "acceptance":
@@ -987,6 +991,36 @@ class UnmeteredReceipts(dict):
     """In-memory view for the pre-receipt-meter writer. Never read from JSON."""
 
 
+def early_terminal(row):
+    """The early writer ran the post-check in finally but did not emit its result."""
+    require("post_audit" not in row, "mixed post-test generations")
+    status = row["status"]
+    if status is None:
+        return row
+    active = row["phase"] in ("prerequisites", "execution") or (row["phase"] == "setup" and status != "NOT_RUN")
+    # A failed recheck forced FAIL unless a signal took precedence.
+    post = "NOT_RUN" if not active else "UNOBSERVED" if status in ("FAIL", "INTERRUPTED") else "PASS"
+    return dict(row, post_audit=post)
+
+
+def stopped_tool(plan, report, tests, auxiliary):
+    """Before explicit availability, a raised install_aux left no tool event."""
+    tools = tests["tools"]
+    pending = auxiliary.keys() - {item["name"] for item in tools}
+    if not pending:
+        return
+    name, = pending
+    errors = tests["runner_errors"]
+    require(name == plan["tools"][len(tools)] and (report["interruption"] or any(
+        error.startswith("tool preparation error: ") or error == "unexpected tool preparation interruption"
+        for error in errors)) and all(row["status"] is None or row["phase"] == "selection" and
+        row["reason"] in ("runner stopped", "interrupted before case") for row in tests["cases"]),
+        "unproven early tool stop")
+    # Only an unavailable display row. Never infer an audit or a receipt.
+    tests["tools"] = [*tools, dict(name=name, available=False, reason="tool preparation error: no return",
+                                  installation=dict(build_id=None, missing="no verified successful installation"))]
+
+
 def historical_view(run, report):
     """Adapt early single-root v1 for display only, without changing either original."""
     plan, tests = run.get("tests", {}), report.get("tests", {})
@@ -1001,13 +1035,17 @@ def historical_view(run, report):
         require(all("receipt_status" not in item for item in [*rows, *auxiliary.values()])
                 and {"primary_receipt", "auxiliary_receipt"}.isdisjoint(tests.get("integrity_audits", {})),
                 "mixed receipt generations")
+        require(all("available" not in tool for tool in tools), "mixed tool availability")
+        cases = [early_terminal(row) for row in tests["cases"]]
+
         def result(item):
             return dict(item, receipt_status="PASS") if "build" in item else item
 
         rows = [result(item) for item in rows]
         auxiliary = {name: result(item) for name, item in auxiliary.items()}
         error = tests["runner_error"]
-        tests = UnmeteredReceipts(tests, auxiliary_installs=auxiliary, runner_errors=[] if error is None else [error])
+        tests = UnmeteredReceipts(tests, cases=cases, auxiliary_installs=auxiliary,
+                                   runner_errors=[] if error is None else [error])
     else:
         tests = dict(tests)
     if tools and all("available" not in tool for tool in tools):
@@ -1024,6 +1062,8 @@ def historical_view(run, report):
                 item["receipt"] = ref
             converted.append(item)
         tests["tools"] = converted
+    if all("available" not in tool for tool in tools):
+        stopped_tool(plan, report, tests, auxiliary)
     return dict(report, results=rows, tests=tests)
 
 
@@ -1192,7 +1232,8 @@ def check_case_transitions(report, available, helpers):
         # Journal.error or a latched signal before the next selection.
         halted = halted or not row["cleanup"] or post in ("FAIL", "INTERRUPTED") or status == "INTERRUPTED"
         require(phase in ("selection", "integrity", "authorization", "setup", "prerequisites", "execution")
-                and post in ("NOT_RUN", "PASS", "FAIL", "INTERRUPTED")
+                and (post in ("NOT_RUN", "PASS", "FAIL", "INTERRUPTED") or (
+                    isinstance(tests, UnmeteredReceipts) and post == "UNOBSERVED" and status in ("FAIL", "INTERRUPTED")))
                 and (status == "PASS" or type(row["reason"]) is str and row["reason"]),
                 "invalid terminal outcome")
         if tests["schema"] == 2:
@@ -1251,6 +1292,19 @@ def check_denial_reason(row, tests):
         require(reason == "interrupted" or tests["runner_errors"], "unexplained authorization stop")
 
 
+def check_compact_loss(report, row, primary, loss):
+    reason = row["reason"]
+    # Early journals predate public target maps. Never grant an exemption from these fields.
+    require(loss["phase"] in ("planning", "installation", "preparation", "authorization", "use")
+            and type(loss["checked"]) in (int, float) and math.isfinite(loss["checked"]) and loss["checked"] > 0
+            and type(loss["reason"]) is str and loss["reason"] and row["status"] != "PASS"
+            and (row["phase"] == "selection" and (reason == loss["reason"]
+                 or legacy_selection_stop(report, row, primary[row["package"]]))
+                 or row["phase"] == "authorization" and loss["phase"] == "authorization"
+                 or row["phase"] in ("prerequisites", "execution") and loss["phase"] == "use"),
+            "invalid early denial")
+
+
 def check_denial_observations(run, report):
     """A terminal always retains the first loss, even if another failure took precedence."""
     plan = run["tests"]
@@ -1278,6 +1332,10 @@ def check_denial_observations(run, report):
         label = row["package"] + "/" + row["id"]
         check_denial_reason(row, report["tests"])
         loss = row["first_denial"]
+        if (isinstance(report["tests"], UnmeteredReceipts) and type(loss) is dict
+                and loss.keys() == {"phase", "checked", "reason"}):
+            check_compact_loss(report, row, primary, loss)
+            continue
         if legacy and loss is not None and loss["phase"] == "planning":
             check_denial_targets(loss, entry[4])
             # Individual v1 exemptions have their own stricter comparison.
@@ -1385,6 +1443,8 @@ def check_saved_receipts(run, report):
         reference = saved_reference(item)
         require(tool["installation"] == reference and tool.get("failure") is None, "invalid historical tool")
         source = check_available_tool(tool, auxiliary, reference)
+        if plan["schema"] == 1:
+            tool_input_digest(tool)  # Earlier receipts have no independent digest.
         if plan["schema"] == 2:
             check_tool_inputs(tool, item)
             require(plan["provisioning"][name] == source, "invalid tool provenance")
@@ -1473,6 +1533,8 @@ def terminal_results(run, plan, tests, planned, helpers, builds, receipts, local
         require(name in helpers and name not in available and item["available"] is True
                 and item["installation"] == builds[name] and item.get("failure") is None, "summary.tests.tools")
         source = check_available_tool(item, tests["auxiliary_installs"], builds[name])
+        if tests["schema"] == 1:
+            tool_input_digest(item)
         if tests["schema"] == 2:
             check_tool_inputs(item, receipts[name])
             require(plan["provisioning"][name] == source, "Invalid tool evidence")

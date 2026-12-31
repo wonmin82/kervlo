@@ -972,6 +972,23 @@ def remove_tree(parent, name, expected, entries, checkpoint, legacy=False, after
         require(name not in os.listdir(parent), "removal incomplete")
 
 
+def check_diagnostic_entries(fd, entries):
+    """Bind surviving optional evidence before its first inclusion in a purge."""
+    packages = {path for path in entries if path.startswith("diagnostics/") and path != "diagnostics/host.json"}
+    if not packages:
+        return
+    summary = record(fd, "summary.json")
+    auxiliary = summary.get("tests", {}).get("auxiliary_installs", {})
+    manifests = {row["package"]: row.get("diagnostics", {}) for row in [*summary["results"], *auxiliary.values()]}
+    for path in packages:
+        _, name, *parts = path.split("/")
+        manifest = manifests[name]
+        relative = "/".join(parts) or "."
+        require(manifest.get("directory") == "diagnostics/" + name
+                and wire(manifest.get("entries", {}).get(relative)) == wire(entries[path]),
+                "unverified package diagnostics")
+
+
 def removal_plan(pair, operation):
     scopes = {}
     for path, fd in ((pair.environment, pair.env_fd), (pair.logs, pair.fd)):
@@ -984,6 +1001,8 @@ def removal_plan(pair, operation):
         modes = {}
         entries = inventory(fd, logs=logs, capture=modes)
         early = check_scope(pair, fd, entries, logs)
+        if operation == "purge" and (logs or pair.legacy):
+            check_diagnostic_entries(fd, entries)
         scope = dict(root=inode(os.fstat(fd)), entries=entries, modes=modes)
         if not pair.legacy and pair.marker["schema"] == 2:
             complete = record(pair.fd, "complete.json")

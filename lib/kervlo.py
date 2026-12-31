@@ -1733,6 +1733,15 @@ def validate_targets(parser, args):
     args.targets = targets
 
 
+def count_diagnostic(parser, message):
+    """Reconstruct only a registered limit error, never a piece of argv."""
+    detail = f"expected an integer from 1 to {MAX_JOBS}"
+    for action in parser._actions:
+        if action.type is job_count and message == str(argparse.ArgumentError(action, detail)):
+            return f"argument --{action.dest.replace('_', '-')}: {detail}"
+    return None
+
+
 class CommandParser(argparse.ArgumentParser):
     def error(self, message):
         # Keep trusted usage formatting separate from the single argument error line.
@@ -1742,7 +1751,10 @@ class CommandParser(argparse.ArgumentParser):
         sensitive = any(len(arg) > 1024 or not arg.isprintable() or re.search(CREDENTIAL_DETAIL, arg)
                         for arg in options)
         unknown = any(arg.partition("=")[0] not in self._option_string_actions for arg in options)
-        if (sensitive or (unknown and not message.startswith("unrecognized arguments: "))
+        fixed = count_diagnostic(self, message)
+        if fixed is not None:
+            message = fixed
+        elif (sensitive or (unknown and not message.startswith("unrecognized arguments: "))
                 or len(message) > 1024 or not message.isprintable() or "RUN_ID=" in message
                 or re.search(CREDENTIAL_DETAIL, message)
                 or (message.startswith("unrecognized arguments: ") and not re.fullmatch(

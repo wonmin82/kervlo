@@ -745,7 +745,7 @@ require(integer(run["schema"], 1) and integer(report["schema"], 1)
 level = "install"
 if "tests" in run:
     plan, tests = run["tests"], report["tests"]
-    require(type(plan) is dict and type(tests) is dict and plan["level"] == tests["level"]
+    require(type(plan) is dict and type(tests) in (dict, UnmeteredReceipts) and plan["level"] == tests["level"]
             and plan["level"] in ("functional", "acceptance"), "inconsistent test level")
     level = plan["level"]
     if level == "acceptance":
@@ -2104,7 +2104,10 @@ options = [arg for arg in sys.argv[1:] if arg.startswith("-") and arg != "--"]
 sensitive = any(len(arg) > 1024 or not arg.isprintable() or re.search(CREDENTIAL_DETAIL, arg)
                 for arg in options)
 unknown = any(arg.partition("=")[0] not in self._option_string_actions for arg in options)
-if (sensitive or (unknown and not message.startswith("unrecognized arguments: "))
+fixed = count_diagnostic(self, message)
+if fixed is not None:
+    message = fixed
+elif (sensitive or (unknown and not message.startswith("unrecognized arguments: "))
         or len(message) > 1024 or not message.isprintable() or "RUN_ID=" in message
         or re.search(CREDENTIAL_DETAIL, message)
         or (message.startswith("unrecognized arguments: ") and not re.fullmatch(
@@ -2453,7 +2456,7 @@ except (OSError, RuntimeError):
 
 handoff = Path("docs/dev-verification.md").read_text(encoding="utf-8")
 latest = max(map(int, re.findall(r"^\| PR-R([0-9]+) \|", handoff, re.M)))
-check(latest >= 117 and f"PR-R01–PR-R{latest} below" in handoff.split("###", 1)[0],
+check(latest >= 118 and f"PR-R01–PR-R{latest} below" in handoff.split("###", 1)[0],
       "PR-R85 approval coverage")
 
 review(86, "test_verdicts", "observed_row", """
@@ -2567,7 +2570,10 @@ options = [arg for arg in sys.argv[1:] if arg.startswith("-") and arg != "--"]
 sensitive = any(len(arg) > 1024 or not arg.isprintable() or re.search(CREDENTIAL_DETAIL, arg)
                 for arg in options)
 unknown = any(arg.partition("=")[0] not in self._option_string_actions for arg in options)
-if (sensitive or (unknown and not message.startswith("unrecognized arguments: "))
+fixed = count_diagnostic(self, message)
+if fixed is not None:
+    message = fixed
+elif (sensitive or (unknown and not message.startswith("unrecognized arguments: "))
         or len(message) > 1024 or not message.isprintable() or "RUN_ID=" in message
         or re.search(CREDENTIAL_DETAIL, message)
         or (message.startswith("unrecognized arguments: ") and not re.fullmatch(
@@ -3597,6 +3603,10 @@ for row, entry in zip(report["tests"]["cases"], plan["cases"], strict=True):
     label = row["package"] + "/" + row["id"]
     check_denial_reason(row, report["tests"])
     loss = row["first_denial"]
+    if (isinstance(report["tests"], UnmeteredReceipts) and type(loss) is dict
+            and loss.keys() == {"phase", "checked", "reason"}):
+        ...
+        continue
     if legacy and loss is not None and loss["phase"] == "planning":
         check_denial_targets(loss, entry[4])
         require(row["phase"] == "selection" and row["status"] == "NOT_RUN"
@@ -3823,6 +3833,8 @@ review(103, "test_verdicts", "terminal_results", """
 for item in tests["tools"]:
     ...
     source = check_available_tool(item, tests["auxiliary_installs"], builds[name])
+    if tests["schema"] == 1:
+        tool_input_digest(item)
     if tests["schema"] == 2:
         check_tool_inputs(item, receipts[name])
         require(plan["provisioning"][name] == source, "Invalid tool evidence")
@@ -3834,6 +3846,8 @@ review(103, "test_verdicts", "check_saved_receipts", """
 for tool in tools:
     ...
     source = check_available_tool(tool, auxiliary, reference)
+    if plan["schema"] == 1:
+        tool_input_digest(tool)
     if plan["schema"] == 2:
         check_tool_inputs(tool, item)
         require(plan["provisioning"][name] == source, "invalid tool provenance")
@@ -3994,6 +4008,10 @@ review(97, "test_verdicts", "check_denial_observations", """
 ...
 for row, entry in zip(report["tests"]["cases"], plan["cases"], strict=True):
     ...
+    if (isinstance(report["tests"], UnmeteredReceipts) and type(loss) is dict
+            and loss.keys() == {"phase", "checked", "reason"}):
+        ...
+        continue
     if legacy and loss is not None and loss["phase"] == "planning":
         check_denial_targets(loss, entry[4])
         require(row["phase"] == "selection" and row["status"] == "NOT_RUN"
@@ -4129,6 +4147,10 @@ for row, entry in zip(report["tests"]["cases"], plan["cases"], strict=True):
     ...
     check_denial_reason(row, report["tests"])
     loss = row["first_denial"]
+    if (isinstance(report["tests"], UnmeteredReceipts) and type(loss) is dict
+            and loss.keys() == {"phase", "checked", "reason"}):
+        ...
+        continue
     if legacy and loss is not None and loss["phase"] == "planning":
         check_denial_targets(loss, entry[4])
         require(row["phase"] == "selection" and row["status"] == "NOT_RUN"
@@ -4206,7 +4228,10 @@ options = [arg for arg in sys.argv[1:] if arg.startswith("-") and arg != "--"]
 sensitive = any(len(arg) > 1024 or not arg.isprintable() or re.search(CREDENTIAL_DETAIL, arg)
                 for arg in options)
 unknown = any(arg.partition("=")[0] not in self._option_string_actions for arg in options)
-if (sensitive or (unknown and not message.startswith("unrecognized arguments: "))
+fixed = count_diagnostic(self, message)
+if fixed is not None:
+    message = fixed
+elif (sensitive or (unknown and not message.startswith("unrecognized arguments: "))
         or len(message) > 1024 or not message.isprintable() or "RUN_ID=" in message
         or re.search(CREDENTIAL_DETAIL, message)
         or (message.startswith("unrecognized arguments: ") and not re.fullmatch(
@@ -4261,7 +4286,10 @@ review(89, "kervlo", "error", """
 options = [arg for arg in sys.argv[1:] if arg.startswith("-") and arg != "--"]
 ...
 unknown = any(arg.partition("=")[0] not in self._option_string_actions for arg in options)
-if (sensitive or (unknown and not message.startswith("unrecognized arguments: "))
+fixed = count_diagnostic(self, message)
+if fixed is not None:
+    message = fixed
+elif (sensitive or (unknown and not message.startswith("unrecognized arguments: "))
         or len(message) > 1024 or not message.isprintable() or "RUN_ID=" in message
         or re.search(CREDENTIAL_DETAIL, message)
         or (message.startswith("unrecognized arguments: ") and not re.fullmatch(
@@ -4323,6 +4351,8 @@ if tools and all("available" not in tool for tool in tools):
             item["receipt"] = ref
         converted.append(item)
     tests["tools"] = converted
+if all("available" not in tool for tool in tools):
+    stopped_tool(plan, report, tests, auxiliary)
 return dict(report, results=rows, tests=tests)
 """, 'tool.keys() == fields', "True")
 review(117, "dev_runs", "show", """
@@ -4344,6 +4374,80 @@ except (ValueError, OSError, TypeError, KeyError, AttributeError, IndexError, Ov
 uses = [(module, method.name) for module, tree in modules.items()
         for method in ast.walk(tree) if isinstance(method, ast.FunctionDef) and calls_to(method, "historical_view")]
 check(uses == [("dev_runs", "show")], "PR-R117 compatibility view outside history")
+
+review(100, "kervlo", "count_diagnostic", """
+detail = f"expected an integer from 1 to {MAX_JOBS}"
+for action in parser._actions:
+    if action.type is job_count and message == str(argparse.ArgumentError(action, detail)):
+        return f"argument --{action.dest.replace('_', '-')}: {detail}"
+return None
+""", "message == str(argparse.ArgumentError(action, detail))", "message.endswith(detail)")
+review(117, "test_verdicts", "early_terminal", """
+require("post_audit" not in row, "mixed post-test generations")
+status = row["status"]
+if status is None:
+    return row
+active = row["phase"] in ("prerequisites", "execution") or (row["phase"] == "setup" and status != "NOT_RUN")
+post = "NOT_RUN" if not active else "UNOBSERVED" if status in ("FAIL", "INTERRUPTED") else "PASS"
+return dict(row, post_audit=post)
+""", 'status in ("FAIL", "INTERRUPTED")', 'status == "FAIL"')
+review(117, "test_verdicts", "historical_view", """
+...
+if "runner_errors" not in tests:
+    ...
+    require(all("available" not in tool for tool in tools), "mixed tool availability")
+    cases = [early_terminal(row) for row in tests["cases"]]
+    ...
+    tests = UnmeteredReceipts(tests, cases=cases, auxiliary_installs=auxiliary,
+                               runner_errors=[] if error is None else [error])
+else:
+    tests = dict(tests)
+...
+""", "early_terminal(row)", "row")
+review(117, "test_verdicts", "stopped_tool", """
+...
+name, = pending
+errors = tests["runner_errors"]
+require(name == plan["tools"][len(tools)] and (report["interruption"] or any(
+    error.startswith("tool preparation error: ") or error == "unexpected tool preparation interruption"
+    for error in errors)) and all(row["status"] is None or row["phase"] == "selection" and
+    row["reason"] in ("runner stopped", "interrupted before case") for row in tests["cases"]),
+    "unproven early tool stop")
+...
+""", 'row["phase"] == "selection"', "True")
+review(118, "dev_runs", "check_diagnostic_entries", """
+packages = {path for path in entries if path.startswith("diagnostics/") and path != "diagnostics/host.json"}
+if not packages:
+    return
+summary = record(fd, "summary.json")
+auxiliary = summary.get("tests", {}).get("auxiliary_installs", {})
+manifests = {row["package"]: row.get("diagnostics", {}) for row in [*summary["results"], *auxiliary.values()]}
+for path in packages:
+    _, name, *parts = path.split("/")
+    manifest = manifests[name]
+    relative = "/".join(parts) or "."
+    require(manifest.get("directory") == "diagnostics/" + name
+            and wire(manifest.get("entries", {}).get(relative)) == wire(entries[path]),
+            "unverified package diagnostics")
+""", 'wire(manifest.get("entries", {}).get(relative)) == wire(entries[path])', "True")
+review(118, "dev_runs", "removal_plan", """
+...
+for path, fd in ((pair.environment, pair.env_fd), (pair.logs, pair.fd)):
+    ...
+    early = check_scope(pair, fd, entries, logs)
+    if operation == "purge" and (logs or pair.legacy):
+        check_diagnostic_entries(fd, entries)
+    scope = dict(root=inode(os.fstat(fd)), entries=entries, modes=modes)
+    ...
+...
+""", "logs or pair.legacy", "logs")
+review(118, "build_diagnostics", "diagnostic_result", """
+entries = {}
+def observe(relative, opened):
+    stamp = signature(os.fstat(opened))
+    require(entries.setdefault(relative, stamp) == stamp, "changed diagnostic entry")
+...
+""", 'entries.setdefault(relative, stamp) == stamp', "True")
 
 # These are different from the PR-R controls and from external source copies.
 freeze_controls = []
@@ -7723,7 +7827,7 @@ require(row["command"] == [python, "-E", "-s", "-S", "-B", entry, "install", nam
     ('install_flags(run["options"])', "[]"), ('f"logs/{name}.log"', '"logs/git.log"'),
     ('[python, "-E", "-s", "-S", "-B", entry, "install", name, *flags]', 'row["command"]'),
 ])
-contract("test_verdicts", "check_tool_inputs", """
+contract("test_verdicts", "tool_input_digest", """
 sources, patches = item["source"], item["patches"]
 require(isinstance(sources, list) and sources, "Missing tool sources")
 for source in sources:
@@ -7731,12 +7835,17 @@ for source in sources:
     https(source[0], "tool source")
 require(isinstance(patches, dict) and all(valid_input_path(path) and matches(ID, digest)
                                           for path, digest in patches.items()), "Invalid tool patches")
-require(receipt["tool_inputs_digest"] == identity_hash([sources, patches]), "Tool inputs differ from receipt")
+return identity_hash([sources, patches])
 """, [
     ("isinstance(source, list)", "True"), ("len(source) == 2", "True"),
     ('https(source[0], "tool source")', "pass"), ("matches(ID, source[1])", "True"),
     ("valid_input_path(path)", "True"), ("matches(ID, digest)", "True"),
-    ('receipt["tool_inputs_digest"] == identity_hash([sources, patches])', "True"),
+    ('identity_hash([sources, patches])', "None"),
+])
+contract("test_verdicts", "check_tool_inputs", """
+require(receipt["tool_inputs_digest"] == tool_input_digest(item), "Tool inputs differ from receipt")
+""", [
+    ('receipt["tool_inputs_digest"] == tool_input_digest(item)', "True"),
 ])
 contract("test_verdicts", "confirmed_labels", """
 candidates = {}
@@ -8138,6 +8247,10 @@ sequence("dev_runs", "check_store", "stack.enter_context(store.locked(True))", "
 sequence("dev_runs", "removal_plan", "capture=modes", "check_scope(", "modes=modes", "plan_binding(plan)")
 sequence("dev_runs", "recheck", "approved=scope.get('modes')", "partial=partial")
 sequence("dev_runs", "remove_tree", "check_directory_mode(os.fstat(held)", "os.fchmod(", "check_directory_mode(current")
+sequence("dev_engine", "attempt", "diagnostic_result(diagnostics_fd,", "signature=signature", "validate_diagnostics(")
+sequence("build_diagnostics", "diagnostic_result", "observe('.', child)", "observe('metadata.json', stream.fileno())",
+         "data = stream.read(", "observe('metadata.json', stream.fileno())", "observe=observe",
+         "observe(relative, stream.fileno())", "result['collected_files'].append(relative)")
 sequence("dev_engine", "run_engine", "command_state.host_entries['diagnostics']", "saved = save_file(",
          "command_state.host_entries['diagnostics/host.json'] = signature(saved)")
 sequence("build_diagnostics", "save_file", "file_info(fd, name, stream)", "return os.fstat(stream.fileno())")

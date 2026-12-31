@@ -170,15 +170,17 @@ def clean_artifact(name, data):
 
 
 @contextlib.contextmanager
-def descended(fd, parts, *, create=False):
+def descended(fd, parts, *, create=False, observe=None):
     with contextlib.ExitStack() as stack:
-        for part in parts:
+        for index, part in enumerate(parts, 1):
             require(part not in {"", ".", ".."} and "/" not in part, "invalid diagnostic path component")
             try:
                 fd = stack.enter_context(child_directory(fd, part, create=create, private=create))
             except FileExistsError:
                 require(create, f"unexpected diagnostic directory collision: {part}")
                 fd = stack.enter_context(child_directory(fd, part, private=True))
+            if observe is not None:
+                observe("/".join(parts[:index]), fd)
         yield fd
 
 
@@ -484,15 +486,26 @@ def print_diagnostic_error(message):
         print(f"kervlo: failure diagnostics: {redact(message)[:1024]}", file=sys.stderr)
 
 
-def diagnostic_result(fd, name, *, interrupted=False):
+def diagnostic_result(fd, name, *, signature, interrupted=False):
+    entries = {}
+
+    def observe(relative, opened):
+        stamp = signature(os.fstat(opened))
+        require(entries.setdefault(relative, stamp) == stamp, "changed diagnostic entry")
+
     result = {"status": "unavailable", "directory": None, "collected_files": [], "warnings": [],
               "failure_phase": None}
     try:
         with child_directory(fd, name, private=True) as child:
             result["directory"] = f"diagnostics/{name}"
+            result["entries"] = entries
+            observe(".", child)
             with regular_file(child, "metadata.json") as stream:
+                observe("metadata.json", stream.fileno())
                 file_info(child, "metadata.json", stream)
                 data = stream.read(MAX_METADATA + 1)
+                file_info(child, "metadata.json", stream)
+                observe("metadata.json", stream.fileno())
             require(len(data) <= MAX_METADATA, "diagnostic metadata exceeds size limit")
             metadata = json.loads(data)
             require(isinstance(metadata, dict) and metadata.get("status") in ("complete", "partial", "unavailable"),
@@ -508,9 +521,10 @@ def diagnostic_result(fd, name, *, interrupted=False):
                 require(path.as_posix() == relative and not path.is_absolute() and
                         (path == Path("audit.json") or 2 <= len(path.parts) <= MAX_DEPTH
                          and path.parts[0] == "work" and path.name in CONFIG_FILES), "unexpected diagnostic file name")
-                with descended(child, path.parts[:-1]) as parent:
+                with descended(child, path.parts[:-1], observe=observe) as parent:
                     with regular_file(parent, path.name) as stream:
                         file_info(parent, path.name, stream)
+                        observe(relative, stream.fileno())
                 result["collected_files"].append(relative)
             result["collected_files"].append("metadata.json")
             result.update(status=metadata["status"], warnings=warnings, failure_phase=phase)
