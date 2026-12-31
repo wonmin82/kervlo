@@ -5,10 +5,10 @@ Implementation and static review are separate from runtime evidence. All runtime
 ## Approval gates
 
 - [ ] Obtain separate approval for isolated fault tests. Use a disposable account and storage, capture both streams and exit codes independently, and compare files, permissions and directory identities before and after each action. Use the matrix below. Prioritize cases 07, 08, 17 and 18 at each publication boundary, then 09–11, 16, 19 and 20 with concurrent primary and auxiliary users, then 06, 15 and 21 with reversed finish order and mixed redirections. Check the absent-ID case and count rendered rows at 80 columns. Use targeted fixtures for failures. These are not 21 full builds.
-- [ ] After review, record the actual implementing PR URL, full head SHA and tree. Require `git merge-base --is-ancestor b1267439c9a27062407e8a9c036a11ee28b4b3ba "$HEAD_SHA"` and compare `git rev-parse "$HEAD_SHA^{tree}"` with the pin. Review #26, #27 Option C and D01–D06, and the CLI diff. Refresh the static matrix on a clean checkout of the pin. Neither the reviewed #28 head nor its merge is the candidate.
-- [ ] Copy the [#15 runner](https://github.com/wonmin82/kervlo/issues/15) outside the checkout. Replace its old commit constant, branch expectation, archive selection and rejection argument vectors. Use `git --no-replace-objects archive --format=zip "$HEAD_SHA"`. Compare the archive comment, complete file set, executable modes and blob IDs from extracted bytes against `git --no-replace-objects ls-tree -r "$HEAD_SHA"`. Reject extra, missing or substituted sources. Confirm the worktree for N07 matches the same tree.
-- [ ] Obtain physical execution approval. On one physical Linux x86-64 or ARM64 host run the three updated N06 checks together. Require `recipe validate --all` exit 0, 26 roots and four targets. Require `plan llvm --json` exit 0, schema 1 for this host, unique package list equal to the order, cmake, ninja, zlib and zstd preceding the final llvm and llvm-bootstrap stages 1, 2 and 3. Require `plan n06-no-such-recipe --json` exit 1, empty stdout and the missing TOML diagnostic. Append each of `--al`, `--fun`, `--ac`, `--all` and `--functional --acceptance` separately to `dev build n06-no-such-recipe`. Require five exits of 2 and empty stdout. Match the exact rejected abbreviated option, name versus all conflict or mutually exclusive level diagnostic. A generic unknown command fails N06. Check retired command rejection separately under AC01, including help and full acceptance. Stop unless the runner reports 3/3, `LINUX SMOKE PASS` and exit 0.
-- [ ] On that revision, with explicit approval for the dedicated physical glibc Linux account and effective `n07-linux-local` policy, run `./bin/kervlo dev verify` once with default retention. Capture the shell status immediately. Do not repeat the suite. Record architecture, Python, full ID, summary and log and environment locations. Require 26/26 installations, 27/27 functional, 29/29 required additional of 38 including LLDB launch and attach. Each pass must have attempted=true. Compare original reasons for all nine NOT_RUN rows with attempted=false against the [exact local exclusions](usage.md#acceptance-verdicts-and-automation). Require tests.schema=2, policy PASS 56/56, full INCOMPLETE 56/65 and tests.success=false. Check both originals, verify.log prefix, verify.json and complete.json together. Engine, independent reader and actual command exits must each be 0.
+- [ ] After review, record the actual implementing PR URL, full head SHA and tree. Compare the GitHub head and tree with local Git and confirm inclusion of #26 and #28. Require `git merge-base --is-ancestor b1267439c9a27062407e8a9c036a11ee28b4b3ba "$HEAD_SHA"` and compare `git rev-parse "$HEAD_SHA^{tree}"` with the pin. Review #26, #27 Option C and D01–D06, and the CLI diff. Refresh the static matrix on a clean checkout of the pin. Neither the reviewed #28 head nor its merge is the candidate.
+- [ ] Copy the [#15 runner](https://github.com/wonmin82/kervlo/issues/15) outside the checkout. Replace its old commit constant, branch expectation, archive selection and rejection argument vectors. Use `git --no-replace-objects archive --format=zip "$HEAD_SHA"`. Compare the archive comment, complete file set, executable modes and blob IDs from extracted bytes against `git --no-replace-objects ls-tree -r "$HEAD_SHA"`. Reject extra, missing or substituted sources. Confirm the worktree for N07 matches the same tree. Keep external provenance for an archive without Git metadata.
+- [ ] Obtain physical execution approval. On one physical glibc Linux x86-64 or ARM64 host with a dedicated non-root account run the three updated N06 checks together. Require `recipe validate --all` exit 0, 26 roots and four targets. Require `plan llvm --json` exit 0, schema 1 for this host, unique package list equal to the order, cmake, ninja, zlib and zstd preceding the final llvm and llvm-bootstrap stages 1, 2 and 3. Require `plan n06-no-such-recipe --json` exit 1, empty stdout and the missing TOML diagnostic. Append each of `--al`, `--fun`, `--ac`, `--all` and `--functional --acceptance` separately to `dev build n06-no-such-recipe`. Require five exits of 2 and empty stdout. Match the exact rejected abbreviated option, name versus all conflict or mutually exclusive level diagnostic. A generic unknown command fails N06. Check retired command rejection separately under AC01, including help and full acceptance. Stop unless the runner reports 3/3, `LINUX SMOKE PASS` and exit 0.
+- [ ] On that revision, with explicit approval for the dedicated physical glibc Linux account and effective `n07-linux-local` policy, run `./bin/kervlo dev verify` once with default retention and without `--clean-on-success`. Capture the shell status immediately. Do not repeat the suite. Record architecture, Python, full ID, summary and log and environment locations. Require 26/26 installations, 27/27 functional, 29/29 required additional of 38 including LLDB launch and attach. Each pass must have attempted=true. Compare original reasons for all nine NOT_RUN rows with attempted=false against the [exact local exclusions](usage.md#acceptance-verdicts-and-automation). Require tests.schema=2, policy PASS 56/56, full INCOMPLETE 56/65 and tests.success=false. Check both originals, verify.log prefix, verify.json and complete.json together. Engine, independent reader and actual command exits must each be 0.
 - [ ] Set `LOG_DIR="$HOME/kervlo-test-logs/$id"`. Save lengths and SHA-256 with `wc -c "$LOG_DIR/run.json" "$LOG_DIR/summary.json"` and `sha256sum "$LOG_DIR/run.json" "$LOG_DIR/summary.json"`. Obtain explicit approval to clean only this disposable environment. Use `./bin/kervlo dev runs clean "$id"`. Confirm environment absence, retained logs and unchanged hashes and lengths. Require `python3 -I -S -B tools/kervlo_policy.py report-local "$LOG_DIR"` exit 0 on the same pair. Never purge this evidence.
 - [ ] Report candidate, archive comparison, static and isolated results, N06, N07, first read and post-clean read on the implementation PR. Link from #29 and #9 after approval. Identify shared #27 coverage, outstanding failures and unobserved scope. Follow [§10.2](https://github.com/wonmin82/kervlo/issues/9#issuecomment-8127432127) on every head change. Refresh the archive, N06 and affected evidence. Never combine revisions. Mirror and 65/65 native runs are outside this gate.
 
@@ -33,20 +33,20 @@ The tables refer to [issue #29](https://github.com/wonmin82/kervlo/issues/29). S
 | AD10 | stage, finish and commit | N04 | NOT RUN |
 | AD11 | Command.display | N04 and layout review | NOT RUN |
 | AD12 | progress and Interruption.console | N01/N04 | NOT RUN |
-| AD13 | display, installation_detail and describe_report | N04 | NOT RUN |
+| AD13 | display, failure_lines, installation_detail and describe_report | N04 | NOT RUN |
 | AD14 | commit, validate_stages and validate_result | N04 | NOT RUN |
 | AD15 | new_run and exclusive_file | N04 | NOT RUN |
 | AD16 | Combined candidate checklist | review | NOT RUN |
 | AD17 | Pair and new_run | N04 | NOT RUN |
-| AD18 | attempt, installation_logs, Journal and FailureDiagnostics | N04 | NOT RUN |
+| AD18 | exclusive_file, attempt, installation_logs, Journal and FailureDiagnostics | N04 | NOT RUN |
 | AD19 | extended and workspace | N04 | NOT RUN |
 | AD20 | Pair.validate and role records | N04 | NOT RUN |
 | AD21 | finish and manual | N04 | NOT RUN |
-| AD22 | commit and cleanup | N04 | NOT RUN |
+| AD22 | commit, cleanup and append_warning | N04 | NOT RUN |
 | AD23 | history and apply | review | NOT RUN |
 | AD24 | local_report and check_installation | N04 | NOT RUN |
-| AD25 | history, show and compatibility | N04 | NOT RUN |
-| AD26 | Pair.inspect, saved_exclusions and report_local | N04 | NOT RUN |
+| AD25 | history, show, log_status and compatibility | N04 | NOT RUN |
+| AD26 | Pair.inspect, history_level, saved_exclusions and report_local | N04 | NOT RUN |
 | AD27 | arguments and main | N04 | NOT RUN |
 | AD28 | arguments and dependency_order | N03/N04 | NOT RUN |
 | AD29 | arguments and standard_plan | N04 | NOT RUN |
@@ -71,7 +71,7 @@ The tables refer to [issue #29](https://github.com/wonmin82/kervlo/issues/29). S
 | R03 | Command.display | N04 | NOT RUN |
 | R04 | main, history, show and Pair.cleaned | N04 | NOT RUN |
 | R05 | retain_home, worker_leases and check_store | N01/N04 | NOT RUN |
-| R06 | removal_plan, persist, recheck, check_early_tail and remove_tree | N04 | NOT RUN |
+| R06 | removal_plan, persist, logs_only_purge, recheck, check_early_tail and remove_tree | N04 | NOT RUN |
 | R07 | publish_reports and Command.commit | N04 | NOT RUN |
 | R08 | scope, stage and validate_result | N04 | NOT RUN |
 | R09 | standard_plan and Permissions.observe | N04 | NOT RUN |
@@ -85,7 +85,7 @@ The tables refer to [issue #29](https://github.com/wonmin82/kervlo/issues/29). S
 | R17 | Pair.cleaned, retain_home and automatic_clean | N04 | NOT RUN |
 | R18 | Pair.inspect, check_scope and remove_tree | review | NOT RUN |
 | R19 | safe, progress and display | N04 | NOT RUN |
-| R20 | show, run_engine and verify_plan | N01/N04 | NOT RUN |
+| R20 | show, history_level, run_engine and verify_plan | N01/N04 | NOT RUN |
 
 </details>
 
@@ -101,10 +101,10 @@ The tables refer to [issue #29](https://github.com/wonmin82/kervlo/issues/29). S
 | AC05 | review and verify_evidence | N04 and physical handoff | NOT RUN |
 | AC06 | verify_identity, check_exclusion, saved_exclusions and terminal_results | N04 | NOT RUN |
 | AC07 | progress, display, child_outcome and InstallLog | N04 | NOT RUN |
-| AC08 | commit, validate_result, required_logs and Interruption | N04 | NOT RUN |
+| AC08 | commit, validate_result, check_outputs, required_logs and Interruption | N04 | NOT RUN |
 | AC09 | Pair, extended and report_local | N04 | NOT RUN |
-| AC10 | Command.cleanup and apply | N04 | NOT RUN |
-| AC11 | manual, check_store, recover, check_early_tail and recheck | N04 | NOT RUN |
+| AC10 | Command.cleanup, remove_tree and apply | N04 | NOT RUN |
+| AC11 | manual, check_store, recover, check_early_tail, clean_binding and recheck | N04 | NOT RUN |
 | AC12 | Pair.inspect, Pair.cleaned, failure_lines, show and local_report | N04 | NOT RUN |
 
 </details>
@@ -152,7 +152,7 @@ Each row links the new PR finding to the frozen acceptance criteria and original
 | PR-R05 | 03, 04, 08 / 05 | EngineLoader.get_code, main and compare, N01 measured bytes through commit | Replace reader code during doctor or after snapshot. Require a fresh run. Compare stable dirty sources and stale bytecode. | NOT RUN |
 | PR-R06 | 04, 09, 11 / 03, 09, 17 | standard_plan and selection_scope before new_run, check_scope and check_early_tail for proven early absence | Reject plan drift without ID or roots. Contrast an empty pre-engine failure with later loss of either original. | NOT RUN |
 | PR-R07 | 08, 10 / 07, 17, 18 | publish_once and Command.commit, exclusive rename and signal latch | Fail publication on each platform, interrupt on both sides and add an unknown link. Verify readable single-link success after ancillary failure. | NOT RUN |
-| PR-R08 | 08, 12 / 05, 08, 12 | Command.track, installation_logs, Journal.log and log_index, all outcomes | Lose an event, auxiliary log or case file after rejection and interruption. Contrast a stage never entered and optional diagnostic loss. | NOT RUN |
+| PR-R08 | 08, 12 / 05, 08, 12 | exclusive_file, Command.track, installation_logs, Journal.log and log_index, all outcomes | Lose an event, auxiliary log or case file after rejection and interruption. Contrast a stage never entered and optional diagnostic loss. | NOT RUN |
 | PR-R09 | 05, 08 / 05, 07, 14 | read_report → report_local → Command.review or main → sys.exit | Compare PASS/0, FAIL/1, NOT_RUN/null and NO_RETURN/null across both entry points. Preserve raw PASS on rejection and historical v1 FAIL on successful review. | NOT RUN |
 | PR-R10 | 06–07, 12 / 02, 04, 12 | saved_exclusions, confirmed_labels, failures and child_outcome, exact exemption membership | Fail LLDB attach, a primary install, auxiliary install and reader separately. Verify first file, missing notices, affected counts and three-example limit. | NOT RUN |
 | PR-R11 | 10–12 / 11, 12, 19, 20 | Pair.cleaned, show, remainder and Command.cleanup, separate recovery and command results | Interrupt legacy purge in each phase. Fail the clean receipt after removal. Check paths, retained exit and safe warning append. | NOT RUN |
@@ -170,10 +170,26 @@ These checks extend the numbered scenarios above. N04 checks source structure an
 | Finding | AC / scenarios | Static evidence | Disposable checks | Runtime |
 | --- | --- | --- | --- | --- |
 | PR-R15 | 11 / 09, 11, 19, 20 | check_scope → removal_plan → check_early_tail, including C | Interrupt early build and verify purge after logs/ and before complete.json. Remove either verify file first and both together. Expect 130 then fresh approval for only the remainder. Reject prior loss, changed roots, phase, operation, workers or extra entries. | NOT RUN |
-| PR-R16 | 08, 11 / 02, 08, 12 | attempt and install_aux → Command.track → required_logs, installation_logs and check_scope | Fail channel setup before spawn. Stop after auxiliary event creation or after log creation. Compare valid purge with later replacement or loss, including interrupted runs. | NOT RUN |
-| PR-R17 | 06, 12 / 04, 12, 14 | saved_exclusions → confirmed_labels → check_exclusion, failure_lines input A | Compare old and new v2, implicit and explicit full plans, local nine and mirror eight. Expect one failed LLDB attach and its case log. Keep focused denials, target failures, revocation and failed cleanup visible. Flag contradictory totals. | NOT RUN |
-| PR-R18 | 12 / 05, 14 | verify_identity, verify_evidence and read_report | Keep legacy FAIL/1 with reader PASS/0. Reject v1 null or empty labels and misplaced fields. Compare absent old v2 labels with reordered, repeated, missing and extra members. Preserve install-only and functional history. | NOT RUN |
-| PR-R19 | 10–12 / 10–12, 19 | Pair.cleaned, show and remainder, including root check B | Truncate a middle receipt, try numeric true, boolean schema, wrong generation, a present environment and replaced paths around approval. Expect lookup 0, unknown retention and removal refusal. Confirm clean no-op and safe optional warnings. | NOT RUN |
-| PR-R20 | 07, 12 / 02, 04, 12 | installation_detail and child_outcome → failures → failure_lines | Compare primary and auxiliary exits, signals, interruptions, no spawn, missing or malformed phases, reader rejection and LLDB failure. Verify log hints, three examples, separate command exit and no forged ID. | NOT RUN |
+| PR-R16 | 08, 11 / 02, 08, 12 | attempt and install_aux → exclusive_file → Command.track → required_logs, installation_logs and check_scope | Fail channel setup before spawn. Stop after auxiliary event creation or after log creation. Compare valid purge with later replacement or loss, including interrupted runs. | NOT RUN |
+| PR-R17 | 06, 12 / 04, 12, 14 | history_level → saved_exclusions → confirmed_labels → check_exclusion, failure_lines input A | Compare old and new v2, implicit and explicit full plans, local nine and mirror eight. Expect one failed LLDB attach and its case log. Keep focused denials, target failures, revocation and failed cleanup visible. Flag contradictory totals. | NOT RUN |
+| PR-R18 | 12 / 05, 14 | verify_identity, check_label_paths, verify_evidence and read_report | Keep legacy FAIL/1 with reader PASS/0. Reject v1 null or empty labels and misplaced fields. Compare absent old v2 labels with reordered, repeated, missing and extra members. Preserve install-only and functional history. | NOT RUN |
+| PR-R19 | 10–12 / 10–12, 19 | Pair.cleaned, logs_only_purge, show and remainder, including root check B | Truncate a middle receipt, try numeric true, boolean schema, wrong generation, a present environment and replaced paths around approval. Expect lookup 0, unknown retention and removal refusal. Confirm clean no-op and safe optional warnings. | NOT RUN |
+| PR-R20 | 07, 12 / 02, 04, 12 | installation_detail and child_outcome → failures → failure_lines → log_status | Compare primary and auxiliary exits, signals, interruptions, no spawn, missing or malformed phases, reader rejection and LLDB failure. Verify log hints, three examples, separate command exit and no forged ID. | NOT RUN |
+
+</details>
+
+<details>
+<summary>PR #30 re-review findings PR-R21–PR-R26</summary>
+
+N04 checks the source paths and negative AST controls below. D, E and F are separate probes for writer identity, home retirement and affected count. Use the same numbered disposable scenarios with separate permission, file identity, stream and exit observations.
+
+| Finding | AC / scenarios | Static evidence | Disposable checks | Runtime |
+| --- | --- | --- | --- | --- |
+| PR-R21 | 08, 11 / 02, 08, 17 | exclusive_file → Command.track → log_index and check_scope | Contrast channel failure and exclusive-open refusal with first stat, wrapping and close failures after creation. Retain unknown ownership, reject commitment and removal. Check event-only auxiliary output. | NOT RUN |
+| PR-R22 | 06, 07, 12 / 04, 12–14 | history_level → saved_exclusions → failure_lines, including F | Compare v1 FAIL/1 with Affected 0 and reader PASS/0, a single LLDB failure, focused Git and a level mismatch with unknown total. | NOT RUN |
+| PR-R23 | 12 / 05, 14 | verify_identity → check_label_paths and verify_evidence | Inject labels at array children and wrong roots in both reports. Contrast ordinary strings, old v2 omission, correct v2 lists and malformed membership or order. | NOT RUN |
+| PR-R24 | 10–12 / 07, 11, 18, 19 | remove_tree and Pair.validate → remainder, cleanup and append_warning, including E | Interrupt after home removal and before root removal. Fail receipt writing. Check the committed zero, stderr, safe append and refusal on replaced or truncated logs. | NOT RUN |
+| PR-R25 | 10–12 / 11, 16, 20 | removal_plan → clean_binding → logs_only_purge, recheck and remainder | Clean a disposable run, interrupt purge after receipt removal, inspect, preview and reapprove. Reject earlier proof loss, changed phase, survivors or environment reappearance. | NOT RUN |
+| PR-R26 | 07, 08, 12 / 02, 04, 08, 12, 18 | present → log_index, check_outputs and log_status, including D | Compare primary, auxiliary, LLDB and reader failures. Reject later namesakes, changed writers, summaries and log prefixes. Preserve valid suffixes and qualify legacy presence. | NOT RUN |
 
 </details>

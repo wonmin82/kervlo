@@ -500,17 +500,43 @@ See summary.txt
 
 An auxiliary failure points to `auxiliary-NAME/logs/NAME.log`. Signals, interruptions, a child that never started and a child without a confirmed return have separate descriptions. An unavailable phase is omitted. Missing, replaced or unsafe logs can prevent a positive location hint.
 
-For historical and current local acceptance, the affected count discounts only uniquely established initial exclusions from a full selection. Nine such exclusions and a single failed LLDB attach give `Affected 1`. A missing or contradictory basis gives `Affected unknown` with available failure details. History uses saved evidence without invoking the reader or current policy. In acceptance v2, only `summary.json` under `tests` can contain `confirmed_labels`. A present list must exactly match the sorted confirmed cases. Earlier v2 reports may lack the list. Even an empty or null field is invalid in v1.
+For historical and current local acceptance, the affected count discounts only uniquely established initial exclusions from a full selection. Nine such exclusions and a single failed LLDB attach give `Affected 1`. A missing or contradictory basis gives `Affected unknown` with available failure details. History uses saved evidence without invoking the reader or current policy. In acceptance v2, only `summary.json` under `tests` can contain `confirmed_labels`. A present list must exactly match the sorted confirmed cases. Earlier v2 reports may lack the list. Even an empty or null field is invalid anywhere in v1. The restriction covers nested objects in arrays, including case and installation records. A string mentioning the key remains ordinary text.
+
+For example, a compatible historical v1 local run with 56 passes and nine verified initial denials retains command FAIL/1 and can pass independent review with exit 0. Its history can show the following lines.
+
+```text
+engine: required test evidence incomplete
+Affected 0
+summary.txt present (legacy, identity unverified)
+```
+
+A reader rejection also adds no failed installation or test by itself. Look for `See verify.log` when its original prefix verifies. If one report says acceptance and the other functional, expect `Affected unknown (incomplete or inconsistent saved evidence)`. Available failure examples remain visible. The history command does not rerun the reader.
 
 Completion uses exclusive rename on Linux or macOS. Missing platform support prevents commitment. Installation logs, event files and case logs are indexed from creation even on failure or interruption. A missing binding or changed mandatory log makes the command indeterminate. Raw status remains visible separately. Optional diagnostic loss does not invalidate a completed command. Installation-only and functional runs have no local acceptance reread. Historical fixture identities may lack enough detail to establish compatibility. Changes to probes, levels, grants, targets or tool requirements can prevent current rereading without changing the stored verdict.
 
-Channel setup precedes creation of each installation log. The auxiliary event file can already exist when channel setup fails. An opened package log can also outlive a failed spawn. Check the creation index and per-installation records separately. Later loss of either registered writer makes modern history indeterminate even on a failed or interrupted run.
+Channel setup precedes creation of each installation log. The auxiliary event file can already exist when channel setup fails. An opened package log can also outlive a failed spawn. Registration starts immediately after exclusive creation. Failure to confirm that handle prevents commitment and automatic cleanup. An existing file at the same path cannot complete registration later. Check the creation index and per-installation records separately. Later loss of either registered writer makes modern history indeterminate even on a failed or interrupted run.
 
 Purge checks both roots before deleting the environment. Build evidence cannot include verification files. Test and auxiliary paths must correspond to the recorded selection and reached stages. A pre-engine failure without originals requires a verified completion explaining their absence, no started engine, matching role markers and an empty environment. Preserve ambiguous remains for inspection. Recovery rechecks surviving objects and reacquires existing exclusive store locks without creating replacements. Use `dev runs show ID` for the last verified phase and remaining paths. Stop other users, preview the same operation and give fresh approval. A missing or changed lock with surviving payload blocks retry. Never use purge to recover a failed clean. An optional cleanup warning may extend the original verified log prefix only while it is still intact.
 
 A damaged or contradictory `clean.json` leaves environment status unknown. Readable history still exits 0 and reports the command independently. Preserve both paths. Approval cannot override this error. A verified clean receipt with the environment absent allows a repeated clean to return 0 without prompting.
 
 For a pre-engine failure, the first check requires the empty internal `logs/` and all command-specific files. A new removal journal binds the verified completion to the original inventory and phase. Only an approved purge already in its logs phase with the environment gone can resume after removing that directory or either verify file in any order. The completion stays until those files are gone. The role marker comes last. Missing proof in an older journal can block recovery. Neither lookup nor preview repairs a run.
+
+### File status and interrupted removal
+
+A `See` hint requires a verified file. For example, `logs/llvm.log not created` can follow channel setup failure even if an unrelated file appears later. A registered file can be `missing` or `changed or unsafe`. Incomplete bindings give `identity unverified`. A verified `summary.txt` remains useful after damage to a sibling file. Its entire length and digest must match. For `verify.log`, the original identity and committed prefix must match. A safe cleanup warning can follow that prefix.
+
+If optional cleanup stops just after removing the isolated home, the committed command still returns 0. Look on stderr for the last verified phase and remaining environment. An intact log can receive the same warning. Preserve both locations when identity is uncertain.
+
+For a disposable run already cleaned before purge, interruption after removing `clean.json` can leave only logs. For example, use the following read-only steps with the full ID.
+
+```bash
+id=20261230T120000Z-123456789abc
+./bin/kervlo dev runs show "$id"
+./bin/kervlo dev runs purge "$id" --dry-run
+```
+
+Expect phase `logs`, the absent environment and the remaining log root and entry count. Check the preview before giving fresh approval with `./bin/kervlo dev runs purge "$id"`. Recovery requires the original clean proof bound to the approved inventory, the same generation, an absent environment and unchanged survivors. A reappearing environment, changed object or insufficient older journal blocks removal. Never use this purge example for the combined verification evidence.
 
 ### Declarative tests on a dedicated host
 
