@@ -10,7 +10,7 @@ from typing import NamedTuple
 from rust_tools import check_rust_versions
 from source import https, valid_input_path
 from store import ID, VERSION, build_provenance, identity_hash, matches, require
-from test_contracts import CONTRACTS, FIXTURES
+from test_contracts import CONTRACTS, FIXTURES, INPUT_FILES
 
 
 INSTALL_STATES = ("NOT_RUN", "RUNNING", "PASS", "FAIL", "SKIPPED", "INTERRUPTED")
@@ -145,8 +145,9 @@ def check_build_phase(row):
     """A missing diagnostic proves nothing. Compare only unambiguous phase observations."""
     info = row.get("diagnostics")
     phase = info.get("failure_phase") if type(info) is dict else None
-    if not phase:
+    if phase is None:
         return
+    require(type(phase) is str and phase, "invalid failure phase")
     require(row["status"] in ("FAIL", "INTERRUPTED", "RUNNING"), "unexpected failure phase")
     started = row.get("new_builds")
     if started is None:
@@ -155,9 +156,14 @@ def check_build_phase(row):
                  "runtime_planning", "worker_preflight", "path_preflight", "build_prerequisite",
                  "preflight", "export_conflicts", "cache_setup"):
         require(started == 0, "build before preflight completed")
-    elif phase in ("source_acquisition", "scratch_setup", "source_preparation", "worker_setup",
-                   "staging_validation", "staging_audit", "publication", "scratch_cleanup"):
+    elif phase == "scratch_cleanup":
+        # The last cleanup marker may survive until after the completion increment.
         require(started > 0, "build phase without a start")
+    elif (phase in ("source_acquisition", "scratch_setup", "source_preparation", "worker_setup",
+                    "staging_validation", "staging_audit", "publication")
+          or (phase == "runtime_requirements" and started)
+          or re.match(r"(?:[a-zA-Z0-9_-]+/){3}[a-zA-Z0-9_-]+ ", phase)):
+        require(started == row["completed_builds"] + 1, "missing in-progress build")
     elif phase in ("input_revalidation", "store_revalidation", "activation_preparation",
                    "runtime_revalidation", "activation"):
         require(started == row["completed_builds"], "unfinished build during revalidation")
@@ -423,6 +429,9 @@ def history_case_status(run, row, entry, level):
     require(observed_row(row, "test") and integer(row["schema"], 1) and row["event"] == "terminal"
             and row["fixture"] == entry[3] and type(row["cleanup"]) is bool, "invalid terminal case")
     require(row.get("runner_error") is None, "contradictory terminal error")
+    if row.get("attempted") is True:
+        require(row["phase"] == "execution" or (row["phase"] == "prerequisites" and entry[2] == "transfer"
+                and row["fixture"] in INPUT_FILES), "attempt before resource use")
     if row["status"] == "PASS":
         require(row["phase"] == "execution" and row["post_audit"] == "PASS" and row["cleanup"] is True
                 and row["reason"] is None and row["first_denial"] is None, "inconsistent historical pass")
@@ -1081,6 +1090,10 @@ def check_case_transitions(report, available, helpers):
                     and row["cleanup"] is True, "unexpected inactive case")
         else:
             require(phase in ("setup", "prerequisites", "execution"), "unexpected post-test audit")
+        if phase == "setup":
+            require(status != "UNAVAILABLE" and (status != "FAIL" or errors), "unproven setup failure")
+        if status == "UNAVAILABLE":
+            require(row["cleanup"] is True and post == "PASS", "unconfirmed unavailable case")
         if post == "INTERRUPTED":
             require(status == "INTERRUPTED" and report["interruption"] or
                     status == "FAIL" and "unexpected post-test audit interruption" in errors,

@@ -929,6 +929,9 @@ if row["status"] is None:
 require(observed_row(row, "test") and integer(row["schema"], 1) and row["event"] == "terminal"
         and row["fixture"] == entry[3] and type(row["cleanup"]) is bool, "invalid terminal case")
 require(row.get("runner_error") is None, "contradictory terminal error")
+if row.get("attempted") is True:
+    require(row["phase"] == "execution" or (row["phase"] == "prerequisites" and entry[2] == "transfer"
+            and row["fixture"] in INPUT_FILES), "attempt before resource use")
 if row["status"] == "PASS":
     require(row["phase"] == "execution" and row["post_audit"] == "PASS" and row["cleanup"] is True
             and row["reason"] is None and row["first_denial"] is None, "inconsistent historical pass")
@@ -3809,8 +3812,9 @@ require(pair <= tools.keys(), "incomplete Rust tool pair")
 review(94, "test_verdicts", "check_build_phase", """
 info = row.get("diagnostics")
 phase = info.get("failure_phase") if type(info) is dict else None
-if not phase:
+if phase is None:
     return
+require(type(phase) is str and phase, "invalid failure phase")
 require(row["status"] in ("FAIL", "INTERRUPTED", "RUNNING"), "unexpected failure phase")
 started = row.get("new_builds")
 if started is None:
@@ -3819,13 +3823,24 @@ if phase in ("store_setup", "build_planning", "build_resolution", "reuse_verific
              "runtime_planning", "worker_preflight", "path_preflight", "build_prerequisite",
              "preflight", "export_conflicts", "cache_setup"):
     require(started == 0, "build before preflight completed")
-elif phase in ("source_acquisition", "scratch_setup", "source_preparation", "worker_setup",
-               "staging_validation", "staging_audit", "publication", "scratch_cleanup"):
+elif phase == "scratch_cleanup":
     require(started > 0, "build phase without a start")
+elif (phase in ("source_acquisition", "scratch_setup", "source_preparation", "worker_setup",
+                "staging_validation", "staging_audit", "publication")
+      or (phase == "runtime_requirements" and started)
+      or re.match(r"(?:[a-zA-Z0-9_-]+/){3}[a-zA-Z0-9_-]+ ", phase)):
+    require(started == row["completed_builds"] + 1, "missing in-progress build")
 elif phase in ("input_revalidation", "store_revalidation", "activation_preparation",
                "runtime_revalidation", "activation"):
     require(started == row["completed_builds"], "unfinished build during revalidation")
 """, "started == 0", "started <= 1")
+
+# Exercise both the preflight and the in-flight count rules independently.
+phase_tree = deepcopy(function("test_verdicts", "check_build_phase"))
+active_guard = ast.parse('require(started == row["completed_builds"] + 1, "missing in-progress build")').body[0]
+check(len(matches_in(phase_tree, active_guard)) == 1, "missing unfinished build control")
+substitute(phase_tree, 'started == row["completed_builds"] + 1', "started > 0")
+check(not matches_in(phase_tree, active_guard), "accepted a completed build during staging")
 review(103, "test_verdicts", "check_rust_pair", """
 ...
 directories = set()
@@ -3847,6 +3862,25 @@ require(cargo_release[:2] == rust_release[:2],
 require(not (cargo_channel and rust_channel) or cargo_channel == rust_channel,
         f"Cargo and rustc release channels differ: {cargo_version}; {rust_version}")
 """, "cargo_channel == rust_channel", "True")
+
+review(103, "test_verdicts", "history_case_status", """
+...
+if row.get("attempted") is True:
+    require(row["phase"] == "execution" or (row["phase"] == "prerequisites" and entry[2] == "transfer"
+            and row["fixture"] in INPUT_FILES), "attempt before resource use")
+...
+""", 'row["phase"] == "execution" or (row["phase"] == "prerequisites" and entry[2] == "transfer" and row["fixture"] in INPUT_FILES)',
+     'row["phase"] in ("setup", "prerequisites", "execution")')
+review(103, "test_verdicts", "check_case_transitions", """
+...
+for row in tests["cases"]:
+    ...
+    if phase == "setup":
+        require(status != "UNAVAILABLE" and (status != "FAIL" or errors), "unproven setup failure")
+    if status == "UNAVAILABLE":
+        require(row["cleanup"] is True and post == "PASS", "unconfirmed unavailable case")
+    ...
+""", 'status != "FAIL" or errors', "True")
 
 # These are different from the PR-R controls and from external source copies.
 freeze_controls = []
@@ -4461,6 +4495,14 @@ sequence("rust_tools", "rust_toolchain", "check_rust_versions(cargo_version, rus
 sequence("kervlo", "update_packages", "builder.preflight(", "builder.execute(", "progress.common('store_revalidation')")
 sequence("kervlo", "preflight", "self.progress.common('worker_preflight')", "self.progress.common('path_preflight')",
          "self.progress.common('cache_setup')")
+sequence("kervlo", "install", "self.progress.step('source_acquisition'", "self.progress.step('scratch_setup'",
+         "self.build(", "self.progress.step('scratch_cleanup')")
+sequence("kervlo", "build", "self.progress.step('source_preparation'", "self.progress.step('worker_setup'",
+         "self.run_stage(", "self.progress.step('staging_validation')", "self.progress.step('staging_audit')",
+         "self.progress.step('publication')", "self.store.publish(")
+sequence("test_runner", "run_case", "phase = 'setup'", "runtime = Runtime(", "phase = 'prerequisites'",
+         "bind_equipment(", "phase = 'execution'", "execute(runtime,", "'attempted': runtime is not None and runtime.attempted")
+sequence("test_runner", "bind_equipment", "INPUT_FILES.get(runtime.fixture", "runtime.attempt()", "equipment_file(")
 sequence("kervlo", "execute", "self.progress.new_builds += 1", "self.install(build,", "raise",
          "self.progress.completed.append(build)")
 sequence("test_runner", "emit", "self.inspect_files()", "self.events.write(", "self.stamp = current")
@@ -4497,7 +4539,11 @@ sequence("test_probes_transfer", "repo_init", "for directory in (client, manifes
 sequence("test_probes_transfer", "git_remote", "https_helper(rt, env)", "'clone'", "'fetch'")
 sequence("test_probes_transfer", "https_helper", "git-remote-https", "os.access(path, os.X_OK)",
          "digest(target)", "env['PATH'] = str(path.parent)", "rt.record(")
-inputs = ast.literal_eval(assignment("test_runner", "INPUT_FILES"))
+for owner in ("test_runner", "test_verdicts"):
+    check(any(isinstance(node, ast.ImportFrom) and node.module == "test_contracts"
+              and any(alias.name == "INPUT_FILES" and alias.asname is None for alias in node.names)
+              for node in modules[owner].body), "unshared prerequisite bindings")
+inputs = ast.literal_eval(assignment("test_contracts", "INPUT_FILES"))
 check(inputs == {"git-ssh": ("key", "known_hosts", "wrong_hosts"), "mc-sftp": ("key", "known_hosts"),
                  "ssh-sftp": ("key",), "repo-verified-init": ("release_keys",), "wget-https": ("ca", "wrong_ca"),
                  "cmake-https": ("ca",), "git-https": ("ca",), "curl-https": ("ca",)}
@@ -6754,7 +6800,7 @@ failures = self.launch_failures
 guard(not failures, "resource cleanup failed: " + ", ".join(failures))
 self.boundary()
 """) and contains(function("test_probes_transfer", "wget"), 'rt.run([*args, f"ftp://{host}:{port}/fixture"])')
-      and "wget-ftp" not in ast.literal_eval(assignment("test_runner", "INPUT_FILES")),
+      and "wget-ftp" not in ast.literal_eval(assignment("test_contracts", "INPUT_FILES")),
       "R09: retain cleanup failures and start FTP without prior equipment access")
 print("PR #26: checked launcher, execution handoff, failed startup cleanup and terminal attempt flags")
 

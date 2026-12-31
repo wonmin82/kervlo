@@ -11,7 +11,7 @@ from build_diagnostics import child_directory, exclusive_file, file_info, redact
 from engine import freeze
 from host_tools import equipment_file
 from store import NAME, UID, identity_hash, require, same_directory, unique_pairs
-from test_contracts import (FIXTURES, Authorization, TestContext, intersect_permissions,
+from test_contracts import (FIXTURES, INPUT_FILES, Authorization, TestContext, intersect_permissions,
                             valid_grant, validate_case)
 from test_policy import SYSTEM_POLICY, policy_bytes
 from test_verdicts import CASE_STATES as STATES
@@ -120,18 +120,6 @@ def registry():
     require(not native.keys() & other.keys() and native.keys() | other.keys() == FIXTURES.keys(),
             "incomplete or ambiguous fixture registry")
     return {**native, **other}
-
-
-INPUT_FILES = {
-    "git-ssh": ("key", "known_hosts", "wrong_hosts"),
-    "ssh-sftp": ("key",),
-    "mc-sftp": ("key", "known_hosts"),
-    "repo-verified-init": ("release_keys",),
-    "wget-https": ("ca", "wrong_ca"),
-    "cmake-https": ("ca",),
-    "git-https": ("ca",),
-    "curl-https": ("ca",),
-}
 
 
 def bind_equipment(runtime, equipment):
