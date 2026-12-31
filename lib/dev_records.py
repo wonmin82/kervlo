@@ -565,11 +565,20 @@ def installation_detail(row, reason):
     return f"{prefix}{child_outcome(row)} | {reason}"
 
 
+# These short CLI and history details can contain a separate credential
+# argument. Omit the whole detail instead of guessing where the value ends.
+CREDENTIAL_DETAIL = (r"(?i)(?:bearer|pass[-_ ]?(?:word|phrase|wd)|credential|secret|token|cookie"
+                     r"|(?:api|access|private)[-_ ]?key|--(?:auth|header|user)|authorization\s*[:=]"
+                     r"|(?<![a-z0-9])(?:basic|auth|passwd|pwd)(?![a-z0-9]))")
+
+
 def failure_detail(text):
     # Even an unbound report can supply a long, unbroken string. Never
     # search it for credentials or expose a fragment by clipping it first.
     if len(text) > 1024:
         return "Failure detail omitted (too long)"
+    if not text.isprintable() or re.search(CREDENTIAL_DETAIL, text):
+        return "Failure detail omitted (unsafe content)"
     return safe(redact(text))[:240]
 
 

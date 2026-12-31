@@ -60,7 +60,7 @@ from dev_runs import history, retain_home, run_id, worker_leases
 from dev_candidate import Candidate
 from dev_smoke import standalone
 from dev_engine import Interruption, discard_failed_output, report_warning, run_engine
-from dev_records import safe
+from dev_records import CREDENTIAL_DETAIL, safe
 from test_install import child_channel, prepare
 from test_runner import Policy
 from test_verdicts import LOCAL_ID
@@ -1726,7 +1726,10 @@ def validate_targets(parser, args):
 class CommandParser(argparse.ArgumentParser):
     def error(self, message):
         # Keep trusted usage formatting separate from the single argument error line.
-        if len(message) > 1024 or not message.isprintable() or "RUN_ID=" in message:
+        if (len(message) > 1024 or not message.isprintable() or "RUN_ID=" in message
+                or re.search(CREDENTIAL_DETAIL, message)
+                or (message.startswith("unrecognized arguments: ") and not re.fullmatch(
+                    r"unrecognized arguments: --?[A-Za-z][A-Za-z-]{0,47}", message))):
             message = "invalid arguments (unsafe or oversized detail omitted)"
         report_warning(self.format_usage() + f"{self.prog}: error: {safe(redact(message))}\n")
         self.exit(2)

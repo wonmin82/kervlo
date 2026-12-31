@@ -2054,7 +2054,10 @@ with selectors.DefaultSelector() as selector:
             ...
 """, "log.write(data)", "pass")
 review(72, "kervlo", "error", r"""
-if len(message) > 1024 or not message.isprintable() or "RUN_ID=" in message:
+if (len(message) > 1024 or not message.isprintable() or "RUN_ID=" in message
+        or re.search(CREDENTIAL_DETAIL, message)
+        or (message.startswith("unrecognized arguments: ") and not re.fullmatch(
+            r"unrecognized arguments: --?[A-Za-z][A-Za-z-]{0,47}", message))):
     message = "invalid arguments (unsafe or oversized detail omitted)"
 report_warning(self.format_usage() + f"{self.prog}: error: {safe(redact(message))}\n")
 self.exit(2)
@@ -2224,6 +2227,8 @@ return 0
 review(78, "dev_records", "failure_detail", """
 if len(text) > 1024:
     return "Failure detail omitted (too long)"
+if not text.isprintable() or re.search(CREDENTIAL_DETAIL, text):
+    return "Failure detail omitted (unsafe content)"
 return safe(redact(text))[:240]
 """, "len(text) > 1024", "False")
 review(78, "dev_records", "failure_lines", """
@@ -2390,7 +2395,7 @@ except (OSError, RuntimeError):
 
 handoff = Path("docs/dev-verification.md").read_text(encoding="utf-8")
 latest = max(map(int, re.findall(r"^\| PR-R([0-9]+) \|", handoff, re.M)))
-check(latest >= 88 and f"PR-R01–PR-R{latest} below" in handoff.split("###", 1)[0],
+check(latest >= 89 and f"PR-R01–PR-R{latest} below" in handoff.split("###", 1)[0],
       "PR-R85 approval coverage")
 
 review(86, "test_verdicts", "observed_row", """
@@ -2488,6 +2493,31 @@ request = Request(policy, tests, resources, auxiliary, nodes, snapshot(root, ind
 request.compare(root)
 return primary, excluded, request
 """, "Catalog(root, candidate=candidate)", "Catalog(root)")
+
+review(89, "dev_records", "failure_detail", """
+if len(text) > 1024:
+    return "Failure detail omitted (too long)"
+if not text.isprintable() or re.search(CREDENTIAL_DETAIL, text):
+    return "Failure detail omitted (unsafe content)"
+return safe(redact(text))[:240]
+""", "re.search(CREDENTIAL_DETAIL, text)", "False")
+review(89, "kervlo", "error", r"""
+if (len(message) > 1024 or not message.isprintable() or "RUN_ID=" in message
+        or re.search(CREDENTIAL_DETAIL, message)
+        or (message.startswith("unrecognized arguments: ") and not re.fullmatch(
+            r"unrecognized arguments: --?[A-Za-z][A-Za-z-]{0,47}", message))):
+    message = "invalid arguments (unsafe or oversized detail omitted)"
+report_warning(self.format_usage() + f"{self.prog}: error: {safe(redact(message))}\n")
+self.exit(2)
+""", "re.search(CREDENTIAL_DETAIL, message)", "False")
+credential_detail = ast.literal_eval(assignment("dev_records", "CREDENTIAL_DETAIL"))
+for detail in ("unrecognized arguments: --password demo123", "engine: Bearer demo123", "Basic DEMO",
+               "--header demo", "passphrase demo", "API_KEY demo", "client-secret demo", "auth demo"):
+    check(re.search(credential_detail, detail), "PR-R89 exposed credential argument")
+for detail in ("unrecognized arguments: --al", "unrecognized arguments: --fun", "unrecognized arguments: --ac",
+               "--all cannot be combined with names", "argument --acceptance: not allowed with argument --functional",
+               "standard plan or authorization mismatch", "installation failed"):
+    check(not re.search(credential_detail, detail), "PR-R89 lost ordinary diagnostic")
 
 # These are different from the PR-R controls and from external source copies.
 freeze_controls = []
