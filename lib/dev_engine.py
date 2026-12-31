@@ -175,7 +175,11 @@ def stop_child(child, selector, log, stop, progress):
             child.terminate()
     deadline = time.monotonic() + CLEANUP_GRACE
     exit_deadline = None
-    log_error = None
+    log_error = pump_error = None
+
+    def outcome(timeout=None):
+        failures = [error for error in (pump_error, log_error, timeout) if error is not None]
+        return RuntimeError("; ".join(map(str, failures))) if failures else None
 
     def save(data):
         nonlocal log_error
@@ -183,7 +187,7 @@ def stop_child(child, selector, log, stop, progress):
             try:
                 log.write(data)
                 log.flush()
-            except OSError as error:
+            except RUN_ERRORS as error:
                 log_error = error
             else:
                 stop.console(progress, data, draining=True)
@@ -191,7 +195,7 @@ def stop_child(child, selector, log, stop, progress):
     while time.monotonic() < deadline:
         if child.poll() is not None:
             if not selector.get_map():
-                return log_error
+                return outcome()
             if exit_deadline is None:
                 exit_deadline = time.monotonic() + OUTPUT_GRACE
             if time.monotonic() >= exit_deadline:
@@ -200,7 +204,8 @@ def stop_child(child, selector, log, stop, progress):
             try:
                 pump(selector, save, 0.2)
             except RUN_ERRORS as error:
-                log_error = log_error or error
+                # A rejected receipt does not close the independent output pipe.
+                pump_error = pump_error or error
         else:
             time.sleep(0.2)
     # The worker can have its own session. Escalation here cannot guarantee its cleanup.
@@ -209,7 +214,7 @@ def stop_child(child, selector, log, stop, progress):
             os.killpg(child.pid, signal.SIGKILL)
         with contextlib.suppress(subprocess.TimeoutExpired):
             child.wait(timeout=OUTPUT_GRACE)
-    return RuntimeError("child shutdown or output drain timed out; worker cleanup may be incomplete")
+    return outcome("child shutdown or output drain timed out; worker cleanup may be incomplete")
 
 
 def add_runner_error(result, error):

@@ -335,20 +335,29 @@ class ProgressMirror:
         if not line.isprintable():
             self.end_invocation()
             return
+        if re.search(r"(?i)\bwarning(?:\s|:|$)", line):
+            message = "Warning: build diagnostic for " + (self.target or self.package)
+            if self.full:
+                self.display.line(message, self.ordinal)
+            else:
+                self.display.warning(message + "\n")
+
+        # A child may print prose with the same prefixes as the installer.
+        # Only validated transitions replace the target and its stage sequence.
         if line.startswith("reuse "):
-            self.reset()
             match = re.fullmatch(r"reuse ([a-z][a-z0-9-]*) ([^ ]+) [a-f0-9]{64}", line)
-            if match and match[1] in self.targets and match[2] == self.targets[match[1]]["version"]:
-                self.display.line("Reuse " + match[1], self.ordinal)
+            if match:
+                self.end_invocation()
+                if self.total is None and match[1] in self.targets and match[2] == self.targets[match[1]]["version"]:
+                    self.display.line("Reuse " + match[1], self.ordinal)
             return
         if line.startswith("Plan:"):
-            self.reset()
-            self.total = None
             plan = re.fullmatch(r"Plan: ([0-9]{1,4}) identities \| ([0-9]{1,4}) required \| "
                                 r"([0-9]{1,4}) reusable \| ([0-9]{1,4}) new", line)
             if plan:
+                self.end_invocation()
                 identities, required, reused, new = map(int, plan.groups())
-                if identities == len(self.targets) and 0 < required == reused + new <= identities:
+                if self.total is None and identities == len(self.targets) and 0 < required == reused + new <= identities:
                     self.total = new
                     if self.full:
                         self.display.line(f"Plan: {identities} identities | {required} required | "
@@ -356,27 +365,29 @@ class ProgressMirror:
             return
         # Kervlo's own ordinal is not a Ninja counter.
         if line.startswith("[") and "] new build " in line:
-            self.reset()
             header = re.fullmatch(r"\[([1-9][0-9]{0,3})/([1-9][0-9]{0,3})\] new build "
                                   r"([a-z][a-z0-9-]*):([a-f0-9]{64}) \(([^ ]+)\)", line)
             if (header and header[3] in self.targets and header[5] == self.targets[header[3]]["version"]
                     and self.index + 1 == int(header[1]) <= int(header[2]) == self.total):
+                self.reset()
                 self.index += 1
                 self.target, self.identity = header[3], header[4]
                 self.label = "" if self.target == "llvm" else "Build"
                 self.status(transition=True)
+            else:
+                self.end_invocation()
             return
-        if line.startswith("build "):
+        if line.startswith("build ") and " stage " in line:
             marker = re.fullmatch(r"build ([a-z][a-z0-9-]*):([a-f0-9]{64}) stage ([a-z0-9-]+)", line)
             if not marker or (marker[1], marker[2]) != (self.target, self.identity):
-                self.reset()
+                self.end_invocation()
                 return
             build = self.targets[self.target]["config"]["build"]
             llvm = self.target == "llvm" and build.get("profile") == "llvm-bootstrap"
             stages = tuple(stage.name for stage in LLVM_STAGES) if llvm else ("build",)
             index = stages.index(self.stage) + 1 if self.stage else 0
             if index >= len(stages) or marker[3] != stages[index]:
-                self.reset()
+                self.end_invocation()
                 return
             self.stage = stages[index]
             self.label = f"Stage {index + 1}/{len(stages)}" if llvm else "Build"
@@ -387,12 +398,6 @@ class ProgressMirror:
             return
         if self.stage:
             self.activity(line)
-        if re.search(r"(?i)\bwarning(?:\s|:|$)", line):
-            message = "Warning: build diagnostic for " + (self.target or self.package)
-            if self.full:
-                self.display.line(message, self.ordinal)
-            else:
-                self.display.warning(message + "\n")
 
     def activity(self, line):
         # The adapter builds after CMake writes this stage's build files.

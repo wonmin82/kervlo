@@ -19,7 +19,7 @@ from pathlib import Path
 
 from source import AUDIT_METER, audit_checkpoint
 from engine import python_launcher
-from host_tools import PROBE_ENV, SYSTEM_PATH, host_file, optional_host_absent
+from host_tools import PROBE_ENV, SYSTEM_PATH, host_file, optional_host_absent, probe_stderr
 from llvm_contract import ALIASES, LIBCXX_CONFIG, libcxx_launcher, llvm_commands
 from store import BUILD_DIR, NAME, SYSTEM_TOOL_DIRS, UID, CommonError, checked, confined, inside, lookup, require, walk
 
@@ -88,9 +88,7 @@ def audit_warning(label, message):
 
 def inspection_command(command, *, capture_output=False, **options):
     # Required stderr observations (e.g. readelf) still participate in the verdict.
-    stderr = subprocess.PIPE if capture_output else None
-    if not capture_output and PARENT_AUDIT.get() is not None:
-        stderr = subprocess.DEVNULL
+    stderr = subprocess.PIPE if capture_output else probe_stderr()
     if AUDIT_METER.get() is None:
         return subprocess.run(command, stdout=subprocess.PIPE, stderr=stderr, **options)
     audit_checkpoint("tool launch")

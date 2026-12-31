@@ -6,7 +6,7 @@
 
 - [ ] Record both repositories, branches, full base and head SHAs and trees. The pre-#32 baseline is `f088d8dae666b52833b8c14976e7da012d0dace5` (tree `4f11eb226f94f2f0505990f387bc389b93ed7a06`). Reviews 30 and 31 apply only there. Recheck the actual `codex/9-declarative-recipes` base (initially `b1267439c9a27062407e8a9c036a11ee28b4b3ba`, tree `bac9d63a96a6c9af33846d2fcb0047d02b7ed939`) and `codex/29-dev-cli` head. Review the #32 delta from the baseline and the complete base diff, including ancestry of #26 fixes, merged #28 and [#27 Option C and D01–D06](https://github.com/wonmin82/kervlo/issues/27#issuecomment-8224800847).
 - [ ] Refresh static checks on that clean candidate, including tracked sources, TOML, N01–N05 at minimum and latest stable Python, the retained mutations and new output controls. Record exact commands, identities, outcomes and omissions per criterion. Require two consecutive independent focused reviews on the same final SHA, each with zero new and zero unresolved findings. Restart after any change. Continue numbering after the latest PR-R finding.
-- [ ] Obtain separate approval for disposable regressions 01–30 and PR-R01–PR-R126 below, including the [48 output cases](#isolated-output-matrix) within the five specified groups. Record inputs, both streams, codes, files, permissions, handles, child counts, surviving workers and actual boundaries exercised by substitutes. Include reverse finish order, interrupted publication and recovery. Resolve failures and outstanding checks before native acceptance. Keep runtime checks out of ordinary CI.
+- [ ] Obtain separate approval for disposable regressions 01–30 and PR-R01–PR-R127 below, including the [48 output cases](#isolated-output-matrix) within the five specified groups. Record inputs, both streams, codes, files, permissions, handles, child counts, surviving workers and actual boundaries exercised by substitutes. Include reverse finish order, interrupted publication and recovery. Resolve failures and outstanding checks before native acceptance. Keep runtime checks out of ordinary CI.
 
 ### One Linux run for #27, #29 and #32
 
@@ -503,6 +503,19 @@ The review covered `d3011b881facd496a8087f509a6385897e182f0f` (tree `67b8e476082
 | PR-R124 | D10, D12, D13 / 15, 21, 29 | Sink.drain and RawMirror.feed | Deliver SIGINT after a successful or partial write before pending bytes are retired, and around decoder tail and line-state updates. Check that the interrupted display never replays bytes or joins a warning or summary to a partial line. Require one summary and ID on working stdout after allocation. | NOT RUN |
 | PR-R125 | D09, D10, D13 / 04, 21, 29 | Sink | On Darwin let a second writer fill the pipe after readiness. On Linux supply a writable inherited pipe whose owner differs from the writer and which cannot be reopened. Check delivery on healthy pipes, bounded fallback on stalled pipes, unchanged inherited flags, child drainage and prompt interruption. Include full and raw and compare original private bytes. | NOT RUN |
 | PR-R126 | D08, D12 / 15, 29 | Command.display and policy_expiry | Test a 128-character policy ID on a build, routine verification with the local policy and integrated verification. Compare narrow terminals, 80×24 and redirected stdout in every mode. Require the full UTC expiry even when the policy line wraps. Include the largest valid epoch, both ID formats, verdict denominators and the 16-line rendered success limit at 80 columns (AD11, AC18). | NOT RUN |
+
+</details>
+
+<details>
+<summary>PR #30 focused review 33 · PR-R122 and PR-R123 follow-up, PR-R127</summary>
+
+The review covered `57d17c9aa1afdf506ee84d0d33b97b686603de47` (tree `579be1d35ada1082a17f0c12cac6166471070343`). Retain the round 32 checks alongside these additional cases.
+
+| Finding | #32 decisions / #29 groups | Code | Required observation | Runtime |
+| --- | --- | --- | --- | --- |
+| PR-R122 | D10, D13, D14 / 04, 21, 29 | stop_child and pump | After TERM, send a malformed private receipt before a final split install diagnostic. Preserve the receipt failure and continue draining within the deadline. Check the later original bytes and flush before exactly one copy on healthy raw stderr. Neither filtered mode may expose arbitrary text. No receipt marker may appear in any display. | NOT RUN |
+| PR-R123 | D07, D10, D13, D14 / 04, 15, 21, 29 | probe_stderr, probe, toolchain, process_snapshot, cxx_headers and inspection_command | Have parent probes write distinct markers directly to fd 2 during doctor, host diagnostics, GCC checks and metered and unmetered inspection. Check both verify forms and build where applicable. No marker reaches either public stream in any mode, even before allocation. Stall or close stderr and verify progress remains bounded. Preserve captured stderr checks, tool failure verdicts, ordinary command inheritance and install child logging. | NOT RUN |
+| PR-R127 | D03, D04, D09, D11 / 04, 21 | ProgressMirror | Between genuine LLVM stage and counter records inject unrelated `build warning: ...` text. Require the fixed warning in compact and full, no untrusted suffix and the next valid count on the same target and stage. Contrast an actual target or stage transition and a conflicting stage marker. No stale count may survive a lost context. | NOT RUN |
 
 </details>
 

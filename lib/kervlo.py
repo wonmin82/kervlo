@@ -77,7 +77,7 @@ from test_verdicts import LOCAL_ID
 from gcc_tools import check_gcc_inputs, gcc_development
 from host_tools import (SYSTEM_PATH, capture_runtime, check_fingerprint, checked_tool_digest, embedding_abi, fingerprint,
                         host_directory, host_file,
-                        openssl_directory, perl_version, probe, python_library,
+                        openssl_directory, perl_version, probe, probe_stderr, python_library,
                         runtime_context, verify_external)
 from llvm_profile import driver_configs, finish_stage
 from removal import PRIVATE_NOTICE, clean, exact_build, release_history, remove_installations, select_exact
@@ -152,7 +152,7 @@ def host_platform():
 def toolchain(host, *, fingerprint=True, timeout=None, env=None):
     def inspect(*command):
         return subprocess.check_output(command, text=True, encoding="utf-8", errors="replace",
-                                       timeout=timeout, env=env).strip()
+                                       timeout=timeout, env=env, stderr=probe_stderr()).strip()
 
     if host["os"] == "Darwin":
         xcrun = system_tool("xcrun")
@@ -448,7 +448,7 @@ LINUX_STATE = rb"[DISRTtXZUWIKxP][<NLsl+]*"
 def process_snapshot(target=None):
     selection = ["-ax"] if target is None else ["-p", str(target)]
     table = subprocess.check_output([system_tool("ps"), *selection, "-o", "uid=,pid=,ppid=,pgid=,stat="],
-                                    env={"LC_ALL": "C", "PATH": SYSTEM_PATH}, timeout=2)
+                                    env={"LC_ALL": "C", "PATH": SYSTEM_PATH}, timeout=2, stderr=probe_stderr())
     seen = set()
     for row in table.splitlines():
         uid, pid, parent, group, state = row.split()

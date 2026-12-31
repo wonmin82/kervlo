@@ -2165,52 +2165,61 @@ except (OverflowError, OSError, ValueError):
 """, "OverflowError", "TypeError")
 
 # The install ordinal must bind an in-plan dependency before its stage
-# marker can open an invocation. No path, suffix or identity may be echoed.
+# marker can open an invocation. PR-R127: check warnings before parsing
+# installer prefixes. Prose cannot reset the target or LLVM stage sequence.
 review(71, "dev_progress", "ProgressMirror.describe_line", r"""
 if not line.isprintable():
     self.end_invocation()
     return
+if re.search(r"(?i)\bwarning(?:\s|:|$)", line):
+    message = "Warning: build diagnostic for " + (self.target or self.package)
+    if self.full:
+        self.display.line(message, self.ordinal)
+    else:
+        self.display.warning(message + "\n")
 if line.startswith("reuse "):
-    self.reset()
     match = re.fullmatch(r"reuse ([a-z][a-z0-9-]*) ([^ ]+) [a-f0-9]{64}", line)
-    if match and match[1] in self.targets and match[2] == self.targets[match[1]]["version"]:
-        self.display.line("Reuse " + match[1], self.ordinal)
+    if match:
+        self.end_invocation()
+        if self.total is None and match[1] in self.targets and match[2] == self.targets[match[1]]["version"]:
+            self.display.line("Reuse " + match[1], self.ordinal)
     return
 if line.startswith("Plan:"):
-    self.reset()
-    self.total = None
     plan = re.fullmatch(r"Plan: ([0-9]{1,4}) identities \| ([0-9]{1,4}) required \| "
                         r"([0-9]{1,4}) reusable \| ([0-9]{1,4}) new", line)
     if plan:
+        self.end_invocation()
         identities, required, reused, new = map(int, plan.groups())
-        if identities == len(self.targets) and 0 < required == reused + new <= identities:
+        if self.total is None and identities == len(self.targets) and 0 < required == reused + new <= identities:
             self.total = new
             if self.full:
                 self.display.line(f"Plan: {identities} identities | {required} required | "
                                   f"{reused} reusable | {new} new", self.ordinal)
     return
 if line.startswith("[") and "] new build " in line:
-    self.reset()
     header = re.fullmatch(r"\[([1-9][0-9]{0,3})/([1-9][0-9]{0,3})\] new build "
                           r"([a-z][a-z0-9-]*):([a-f0-9]{64}) \(([^ ]+)\)", line)
     if (header and header[3] in self.targets and header[5] == self.targets[header[3]]["version"]
             and self.index + 1 == int(header[1]) <= int(header[2]) == self.total):
+        self.reset()
         self.index += 1
         self.target, self.identity = header[3], header[4]
         self.label = "" if self.target == "llvm" else "Build"
         self.status(transition=True)
+    else:
+        self.end_invocation()
     return
-if line.startswith("build "):
+if line.startswith("build ") and " stage " in line:
     marker = re.fullmatch(r"build ([a-z][a-z0-9-]*):([a-f0-9]{64}) stage ([a-z0-9-]+)", line)
     if not marker or (marker[1], marker[2]) != (self.target, self.identity):
-        self.reset()
+        self.end_invocation()
         return
     build = self.targets[self.target]["config"]["build"]
     llvm = self.target == "llvm" and build.get("profile") == "llvm-bootstrap"
     stages = tuple(stage.name for stage in LLVM_STAGES) if llvm else ("build",)
     index = stages.index(self.stage) + 1 if self.stage else 0
     if index >= len(stages) or marker[3] != stages[index]:
-        self.reset()
+        self.end_invocation()
         return
     self.stage = stages[index]
     self.label = f"Stage {index + 1}/{len(stages)}" if llvm else "Build"
@@ -2221,13 +2230,11 @@ if line.startswith("build "):
     return
 if self.stage:
     self.activity(line)
-if re.search(r"(?i)\bwarning(?:\s|:|$)", line):
-    message = "Warning: build diagnostic for " + (self.target or self.package)
-    if self.full:
-        self.display.line(message, self.ordinal)
-    else:
-        self.display.warning(message + "\n")
 """, 'self.activity(line)', 'self.display.line(line)',
+       ('" stage " in line', 'True'), (r'self.display.warning(message + "\n")', 'pass'),
+       ('self.display.line(message, self.ordinal)', 'self.display.line(line, self.ordinal)'),
+       ('if not marker or (marker[1], marker[2]) != (self.target, self.identity): self.end_invocation(); return',
+        'if not marker or (marker[1], marker[2]) != (self.target, self.identity): self.reset(); return'),
        ('"Reuse " + match[1]', 'line'), ('match[1] in self.targets', 'True'),
        ('header[3] in self.targets', 'True'), ('self.target, self.identity = header[3], header[4]',
                                              'self.target, self.identity = self.package, header[4]'),
@@ -6967,7 +6974,7 @@ return type(error).__name__
 contract("kervlo", "process_snapshot", """
 selection = ["-ax"] if target is None else ["-p", str(target)]
 table = subprocess.check_output([system_tool("ps"), *selection, "-o", "uid=,pid=,ppid=,pgid=,stat="],
-                                env={"LC_ALL": "C", "PATH": SYSTEM_PATH}, timeout=2)
+                                env={"LC_ALL": "C", "PATH": SYSTEM_PATH}, timeout=2, stderr=probe_stderr())
 seen = set()
 for row in table.splitlines():
     uid, pid, parent, group, state = row.split()
@@ -8809,21 +8816,24 @@ if child.poll() is None:
         child.terminate()
 deadline = time.monotonic() + CLEANUP_GRACE
 exit_deadline = None
-log_error = None
+log_error = pump_error = None
+def outcome(timeout=None):
+    failures = [error for error in (pump_error, log_error, timeout) if error is not None]
+    return RuntimeError("; ".join(map(str, failures))) if failures else None
 def save(data):
     nonlocal log_error
     if log_error is None:
         try:
             log.write(data)
             log.flush()
-        except OSError as error:
+        except RUN_ERRORS as error:
             log_error = error
         else:
             stop.console(progress, data, draining=True)
 while time.monotonic() < deadline:
     if child.poll() is not None:
         if not selector.get_map():
-            return log_error
+            return outcome()
         if exit_deadline is None:
             exit_deadline = time.monotonic() + OUTPUT_GRACE
         if time.monotonic() >= exit_deadline:
@@ -8832,16 +8842,21 @@ while time.monotonic() < deadline:
         try:
             pump(selector, save, 0.2)
         except RUN_ERRORS as error:
-            log_error = log_error or error
+            pump_error = pump_error or error
     else:
         time.sleep(0.2)
 ...
+return outcome("child shutdown or output drain timed out; worker cleanup may be incomplete")
 """, [
     ("stop.console(progress, data, draining=True)", "pass"),
     ("stop.console(progress, data, draining=True)", "stop.console(progress, data)"),
     ("log.flush()", "stop.console(progress, data, draining=True)"), ("log.write(data)", "pass"),
     ("pump(selector, save, 0.2)", "pump(selector, log.write, 0.2)"),
-    ("time.monotonic() < deadline", "True"), ("return log_error", "return None"),
+    ("time.monotonic() < deadline", "True"), ("return outcome()", "return None"),
+    ("pump_error = pump_error or error", "log_error = log_error or error"),
+    ("log_error is None", "log_error is None and pump_error is None"),
+    ("(pump_error, log_error, timeout)", "(pump_error, timeout)"),
+    ("(pump_error, log_error, timeout)", "(log_error, timeout)"),
 ])
 
 # PR-R123. Restrict fixed-label diagnostics to the parent audit and keep
@@ -8863,10 +8878,33 @@ if forward is None:
 else:
     forward(f"Warning: {label}\n")
 """, [("forward is None", "True"), (r'forward(f"Warning: {label}\n")', "forward(message)")])
+# Python stream redirection does not cover inherited file descriptor 2.
+# Apply the parent choice even before the command's metered audit context.
+contract("host_tools", "probe_stderr", """
+return subprocess.DEVNULL if sys.argv[1:3] in (["dev", "build"], ["dev", "verify"]) else None
+""", [
+    ('(["dev", "build"], ["dev", "verify"])', '(["dev", "verify"],)'),
+    ('subprocess.DEVNULL', 'None'), ('None', 'subprocess.DEVNULL'),
+])
+
+
+def probe_redirected(tree):
+    check_output = ast.parse("subprocess.check_output", mode="eval").body
+    redirect = ast.parse("probe_stderr()", mode="eval").body
+    calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call) and structure(node.func, check_output)]
+    return len(calls) == 1 and any(kw.arg == "stderr" and structure(kw.value, redirect) for kw in calls[0].keywords)
+
+
+for module, method in (("host_tools", "probe"), ("gcc_tools", "cxx_headers"),
+                       ("kervlo", "toolchain"), ("kervlo", "process_snapshot")):
+    original = function(module, method)
+    label = f"PR-R123 {module}.{method}"
+    check(probe_redirected(original), label)
+    reject(original, probe_redirected, lambda tree: substitute(tree, "probe_stderr()", "None"), label)
+    follow_up.append((method, "probe_stderr()"))
+
 contract("audit", "inspection_command", """
-stderr = subprocess.PIPE if capture_output else None
-if not capture_output and PARENT_AUDIT.get() is not None:
-    stderr = subprocess.DEVNULL
+stderr = subprocess.PIPE if capture_output else probe_stderr()
 if AUDIT_METER.get() is None:
     return subprocess.run(command, stdout=subprocess.PIPE, stderr=stderr, **options)
 audit_checkpoint("tool launch")
@@ -8874,7 +8912,9 @@ timeout = options.pop("timeout", None)
 deadline = time.monotonic() + timeout if timeout is not None else None
 child = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=stderr, **options)
 ...
-""", [("not capture_output", "True"), ("stderr = subprocess.DEVNULL", "stderr = None"),
+""", [("capture_output", "False"), ("probe_stderr()", "None"),
+      ("subprocess.run(command, stdout=subprocess.PIPE, stderr=stderr, **options)",
+       "subprocess.run(command, stdout=subprocess.PIPE, **options)"),
       ("subprocess.Popen(command, stdout=subprocess.PIPE, stderr=stderr, **options)",
        "subprocess.Popen(command, stdout=subprocess.PIPE, **options)")])
 contract("audit", "Audit.elf", """
