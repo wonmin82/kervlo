@@ -1808,16 +1808,45 @@ if self.verify and (self.prefix or self.first):
 return guide
 """, "self.verify", "self.integrated")
 review(63, "dev_runs", "retain_home", """
-require(all(root.parent.name != LOGS or not ID.fullmatch(root.name) for root in (home, *home.parents)),
+require(all(not managed_id(root, LOGS) for root in (home, *home.parents)),
         "evidence cannot serve as an install home")
-require(home.parent.name != RUNS or not ID.fullmatch(home.name), "run root cannot serve as an install home")
-for root in home.parents:
-    if root.parent.name == RUNS and ID.fullmatch(root.name):
+require(not managed_id(home, RUNS), "run root cannot serve as an install home")
+for root in reversed(home.parents):
+    if managed_id(root, RUNS):
         ...
         lock(fd, False)
         ...
 """, "(home, *home.parents)", "home.parents")
-print("PR #30: PR-R36 through PR-R63 and independent smoke segment field controls")
+review(64, "dev_runs", "managed_name", """
+if path.name == name:
+    return True
+if path.name.casefold() != name.casefold():
+    return False
+canonical = lookup(path.with_name(name))
+return canonical is not None and os.path.samestat(canonical, path.lstat())
+""", "os.path.samestat(canonical, path.lstat())", "True")
+review(64, "dev_runs", "managed_id", """
+if not managed_name(root.parent, role):
+    return False
+name = root.name[:16].upper() + root.name[16:].lower()
+return ID.fullmatch(name) is not None and managed_name(root, name)
+""", "managed_name(root.parent, role)", "root.parent.name == role")
+review(64, "dev_runs", "outside", """
+require(not any(managed_name(path, name) for path in (home, *home.parents) for name in (LOGS, RUNS)),
+        "HOME inside managed test data")
+""", "managed_name(path, name)", "path.name == name")
+review(65, "dev_runs", "retain_home", """
+...
+for root in reversed(home.parents):
+    if managed_id(root, RUNS):
+        relative = home.relative_to(root).as_posix()
+        require(re.fullmatch(r"(?:auxiliary-[a-z][a-z0-9-]{0,47}/)?home", relative),
+                "expected a primary or auxiliary install home")
+        fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        lock(fd, False)
+        ...
+""", 're.fullmatch(r"(?:auxiliary-[a-z][a-z0-9-]{0,47}/)?home", relative)', "True")
+print("PR #30: PR-R36 through PR-R65 and independent smoke segment field controls")
 
 # These are different from the PR-R controls and from external source copies.
 freeze_controls = []

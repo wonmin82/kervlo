@@ -43,13 +43,33 @@ def worker_leases(home):
     return (retain_home.fd,) if getattr(retain_home, "home", None) == home else ()
 
 
+def managed_name(path, name):
+    """Recognize a case alias only when it names the same directory entry."""
+    if path.name == name:
+        return True
+    if path.name.casefold() != name.casefold():
+        return False
+    canonical = lookup(path.with_name(name))
+    return canonical is not None and os.path.samestat(canonical, path.lstat())
+
+
+def managed_id(root, role):
+    if not managed_name(root.parent, role):
+        return False
+    name = root.name[:16].upper() + root.name[16:].lower()
+    return ID.fullmatch(name) is not None and managed_name(root, name)
+
+
 def retain_home(home):
     """Hold a shared run lock through ordinary commands, even before a store exists."""
-    require(all(root.parent.name != LOGS or not ID.fullmatch(root.name) for root in (home, *home.parents)),
+    require(all(not managed_id(root, LOGS) for root in (home, *home.parents)),
             "evidence cannot serve as an install home")
-    require(home.parent.name != RUNS or not ID.fullmatch(home.name), "run root cannot serve as an install home")
-    for root in home.parents:
-        if root.parent.name == RUNS and ID.fullmatch(root.name):
+    require(not managed_id(home, RUNS), "run root cannot serve as an install home")
+    for root in reversed(home.parents):
+        if managed_id(root, RUNS):
+            relative = home.relative_to(root).as_posix()
+            require(re.fullmatch(r"(?:auxiliary-[a-z][a-z0-9-]{0,47}/)?home", relative),
+                    "expected a primary or auxiliary install home")
             fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
             lock(fd, False)
             require(same_directory(root, fd) and home.resolve(strict=True) == home
@@ -60,7 +80,8 @@ def retain_home(home):
 
 
 def outside(home):
-    require(not {LOGS, RUNS}.intersection(home.parts), "HOME inside managed test data")
+    require(not any(managed_name(path, name) for path in (home, *home.parents) for name in (LOGS, RUNS)),
+            "HOME inside managed test data")
 
 
 def legacy_identity(item, identifier):

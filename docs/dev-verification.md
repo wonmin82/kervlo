@@ -5,7 +5,7 @@ Implementation and static review are separate from runtime evidence. All runtime
 ## Approval gates
 
 - [ ] Review the new [#30](https://github.com/wonmin82/kervlo/pull/30) head independently. Verify both repositories and refs, full commit, tree, #26 and #28 ancestry, [#27 Option C and D01–D06](https://github.com/wonmin82/kervlo/issues/27#issuecomment-8224800847), and the complete base diff. Run the static matrix on that exact clean candidate. The product reads local Git only. The operator verifies the PR separately.
-- [ ] Obtain separate approval for disposable regressions 01–30 and PR-R01–PR-R63 below. Use small cases, identify any substitutes for costly operations and record the real boundaries tested. Compare both streams, codes, files, permissions, handles and surviving workers separately. Exercise reverse finish order, interrupted publication and recovery, primary and auxiliary users and all TTY combinations. Keep this work out of ordinary CI.
+- [ ] Obtain separate approval for disposable regressions 01–30 and PR-R01–PR-R65 below. Use small cases, identify any substitutes for costly operations and record the real boundaries tested. Compare both streams, codes, files, permissions, handles and surviving workers separately. Exercise reverse finish order, interrupted publication and recovery, primary and auxiliary users and all TTY combinations. Keep this work out of ordinary CI.
 - [ ] Obtain approval for one physical glibc Linux x86_64 or ARM64 machine, a dedicated non-root account, Python 3.11+ in the 3.x series and a valid existing `n07-linux-local` policy. Use the reviewed checkout. Confirm that any private capture files for stdout and stderr are separate and outside the checkout, both managed roots and temporary storage. Redirection inside the checkout changes the candidate before it can be checked.
 - [ ] Run **`./bin/kervlo dev verify --with-smoke` once**. Save the actual status immediately. The [status-preserving example](usage.md#quick-start-on-a-dedicated-linux-host) is an alternative. Do not run standalone smoke first, repeat the installation with another command or reuse any earlier smoke result. AC05, integrated AC19 and AC20 share this invocation.
 - [ ] Verify one checker with exit 0, three groups, eight checks and parent `LINUX SMOKE PASS`. Compare the commit, tree, archive SHA-256, verified copy and cleanup, host, Python and requested, effective and observed LLVM values. Require a verified first log segment and successful handoff before engine entry. A smoke or handoff failure starts zero installs.
@@ -340,7 +340,7 @@ Compare v1 `dev runs show` and `dev runs logs` on separately approved disposable
 </details>
 
 <details>
-<summary>PR #30 findings PR-R36–PR-R63</summary>
+<summary>PR #30 findings PR-R36–PR-R65</summary>
 
 Use separate approval for the comparisons below. N04 checks changed syntax trees against the live owners. N01 and N03 also protect execution identity and parser registration. A static result never establishes an actual signal, elapsed time, authorization renewal, screen height or deletion outcome.
 
@@ -374,6 +374,8 @@ Use separate approval for the comparisons below. N04 checks changed syntax trees
 | PR-R61 | read_plan, persist and apply | Replace the removal record during environment deletion with changed or byte-identical data. Require the approved file and binding before retiring logs. Compare both layouts and a resumed log phase. | NOT RUN |
 | PR-R62 | diagnostic_guide and close_log | Fail routine verification publication without a summary. Recheck the closed log before suggesting it. Reject a changed prefix and retain the integrated first-segment fallback. | NOT RUN |
 | PR-R63 | retain_home | Try both ID directories as HOME and a nested path in evidence. Reject before store access. Keep the shared lease for normal primary and auxiliary install homes. | NOT RUN |
+| PR-R64 | managed_name, managed_id, retain_home and outside | Vary the case of each managed parent and ID on a case-insensitive volume. Preserve denials and leases. Distinguish unrelated names on a case-sensitive volume. | NOT RUN |
+| PR-R65 | retain_home and install_aux | Reject legacy logs, tests and nested evidence as HOME. Accept only the primary and auxiliary install homes under the outer run ID and require a shared lock. | NOT RUN |
 
 </details>
 
