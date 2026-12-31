@@ -14,7 +14,7 @@ import sys
 import time
 
 from build_diagnostics import redact, child_directory, exclusive_file, file_info, regular_file, save_file
-from dev_progress import Progress, columns
+from dev_progress import Progress
 from dev_process import ERROR, FRAME, OUTPUT
 from dev_smoke import MODE, execute, expectation, fingerprint, probe_detail, rejection, validate_smoke
 from local_report import UNBOUND, check_digest, digest, read_json, report_local
@@ -1137,11 +1137,6 @@ class Command:
                 lines.append("Environment REMOVED")
             elif visible(self.pair.environment, self.pair.env_fd):
                 lines.append("Environment ~/kervlo-test-runs/<Run>")
-            if interactive:
-                width = columns(output)
-                # Let critical facts wrap intact. Shorten only secondary metadata.
-                lines = [line[:width] if line.startswith("Policy ") and "expires " in line else line
-                         for line in lines]
             self.display_progress.finish()
             print("\n".join(lines), file=output, flush=True)
         except (Exception, KeyboardInterrupt):

@@ -1367,7 +1367,7 @@ with selectors.DefaultSelector() as selector:
             interrupted = normal_exit is None and isinstance(failure, KeyboardInterrupt)
             add_runner_error(result, failure)
             try:
-                cleanup = stop_child(child, selector, log)
+                cleanup = stop_child(child, selector, log, stop, progress)
                 ...
             except RUN_ERRORS as error:
                 ...
@@ -2073,20 +2073,19 @@ for stream in (sys.stderr, sys.stdout):
             discard_failed_output(stream)
 """, "discard_failed_output(stream)", "pass")
 review(71, "dev_engine", "console", r"""
-self.mirroring = True
+if not draining and not data:
+    self.check()
 try:
+    if data is None:
+        mirror.tick()
+    else:
+        mirror.feed(data, final=final)
+except (OSError, OverflowError, TypeError, ValueError, KeyError):
+    self.command.display_progress.sink.disable()
+if not draining:
     self.check()
-    try:
-        if data is None:
-            mirror.tick()
-        else:
-            mirror.feed(data, final=final)
-    except (OSError, OverflowError, TypeError, ValueError, KeyError):
-        self.command.display_progress.sink.disable()
-    self.check()
-finally:
-    self.mirroring = False
-""", "mirror.feed(data, final=final)", "report_warning(data.decode())", ("self.mirroring = True", "pass"),
+""", "mirror.feed(data, final=final)", "report_warning(data.decode())",
+       ("not draining and not data", "not draining"), ("if not draining: self.check()", "pass"),
        ("self.command.display_progress.sink.disable()", "report_warning(data.decode())"))
 review(71, "dev_progress", "ProgressMirror.feed", r"""
 parts = data.split(b"\n")
@@ -2108,7 +2107,7 @@ if final:
 review(71, "dev_engine", "install_child", """
 with selectors.DefaultSelector() as selector:
     ...
-    progress = stop.command.display_progress.child(result["package"], stop.ordinal)
+    progress = stop.command.display_progress.child(result["package"], stop.ordinal, env["HOME"])
     stop.command.install_entered = True
     validate()
     stop.check()
@@ -2134,6 +2133,7 @@ with selectors.DefaultSelector() as selector:
             ...
             stop.command.display_progress.end_child()
 """, "log.write(data)", "pass",
+       ('env["HOME"]', 'os.environ["HOME"]'),
        ("log.flush()", "pass"),
        ("def mirror(data):\n    log.write(data)\n    log.flush()\n    stop.console(progress, data)",
         "def mirror(data):\n    stop.console(progress, data)\n    log.write(data)\n    log.flush()"),
@@ -5989,7 +5989,7 @@ def extended_checks(tree):
     return suite(tree, """
 ...
 def audited(home, build, phase):
-    with measured(audits, stop, phase):
+    with measured(audits, stop, phase), parent_audit_warnings(stop.command.warning):
         return read_installation(home, build, host, request)
 def validate_all(*, final_report=None):
     stage = "run evidence"
@@ -7976,7 +7976,10 @@ def single_summary(tree):
     # branches. Include both test levels and the ID. Wraps need a real TTY.
     append = ast.parse("lines.append", mode="eval").body
     sites = len(matches_in(tree, append))
-    return len(calls_to(tree, "print")) == 2 and sites - 3 + 1 + 1 == 16
+    # PR-R126. Never replace the assembled lines with clipped copies.
+    writes = [node for node in ast.walk(tree)
+              if isinstance(node, ast.Name) and node.id == "lines" and isinstance(node.ctx, ast.Store)]
+    return len(writes) == 1 and len(calls_to(tree, "print")) == 2 and sites - 3 + 1 + 1 == 16
 
 
 contract("dev_records", "display", """
@@ -7999,12 +8002,18 @@ try:
     ...
     if self.integrated and self.smoke:
         ...
+        if self.initial:
+            lines.append("Policy expiry  " + policy_expiry(self.initial["tests"]["expires"]))
+        ...
         groups = sum(self.smoke["groups"])
         checks = sum(item["result"] == "PASS" for item in self.smoke["calls"])
         lines.append(f"N06  {groups}/3 groups  {checks}/8 checks  LINUX SMOKE {self.smoke['status']}")
     if report and not self.publication_failure:
         ...
         if tests:
+            ...
+            if not self.integrated:
+                lines.append(safe(f"Policy {plan['policy']}  expires {plan['expires']} UTC epoch"))
             ...
             if "policy_result" in tests:
                 policy, full = tests["policy_result"], tests["full_acceptance"]
@@ -8021,9 +8030,6 @@ try:
         lines.append("Environment REMOVED")
     elif visible(self.pair.environment, self.pair.env_fd):
         lines.append("Environment ~/kervlo-test-runs/<Run>")
-    if interactive:
-        width = columns(output)
-        ...
     self.display_progress.finish()
     print("\\n".join(lines), file=output, flush=True)
 except (Exception, KeyboardInterrupt):
@@ -8308,12 +8314,12 @@ contract("dev_engine", "restore", """
 if not self.published:
     signal.signal(signum, previous)
 """, [("not self.published", "True")])
+# PR-R124. The handler must not unwind a partial write or decoder update.
+# Delivery belongs to the explicit interruption checkpoints.
 contract("dev_engine", "receive", """
 if self.signal is None:
     self.signal = signum
-    if self.mirroring:
-        raise KeyboardInterrupt
-""", [("self.mirroring", "True")])
+""", [lambda tree: tree.body[0].body.append(ast.parse("raise KeyboardInterrupt").body[0])])
 contract("dev_engine", "report_warning", """
 if sys.argv[1:3] in (["dev", "build"], ["dev", "verify"]):
     with contextlib.closing(Sink()) as sink:
@@ -8700,7 +8706,7 @@ sequence("dev_runs", "show", "recover(pair, plan, acquire=False)", "remainder(",
 sequence("dev_records", "cleanup", "automatic_clean(", "remainder(", "self.warn(", "self.append_warning(")
 sequence("dev_runs", "compatibility", "'tests' not in run", "'functional'", "'acceptance'", "full_request(",
          "wire(stored) != wire(registry_identity())")
-sequence("dev_records", "display", "'RUN_ID='", "failure_lines(", "columns(output)")
+sequence("dev_records", "display", "'RUN_ID='", "failure_lines(", "self.display_progress.finish()")
 
 # Issue #32 D01, D09. Check the one shared option independently of the
 # integrated duplicate check (PR-R42) and the old N06 byte checks (PR-R38).
@@ -8790,6 +8796,110 @@ contract("dev_engine", "InstallLog.flush", """
 self.stream.flush()
 """, [("self.stream.flush()", "pass")])
 
+# PR-R122, PR-R124. Continue the same display after termination. A
+# latched signal may interrupt ordinary control flow but cannot replay a
+# decoder fragment or cause private log failures to be ignored.
+contract("dev_engine", "Interruption.check", """
+if self.signal is not None:
+    raise KeyboardInterrupt
+""", [("self.signal is not None", "False")])
+contract("dev_engine", "stop_child", """
+if child.poll() is None:
+    with contextlib.suppress(ProcessLookupError):
+        child.terminate()
+deadline = time.monotonic() + CLEANUP_GRACE
+exit_deadline = None
+log_error = None
+def save(data):
+    nonlocal log_error
+    if log_error is None:
+        try:
+            log.write(data)
+            log.flush()
+        except OSError as error:
+            log_error = error
+        else:
+            stop.console(progress, data, draining=True)
+while time.monotonic() < deadline:
+    if child.poll() is not None:
+        if not selector.get_map():
+            return log_error
+        if exit_deadline is None:
+            exit_deadline = time.monotonic() + OUTPUT_GRACE
+        if time.monotonic() >= exit_deadline:
+            break
+    if selector.get_map():
+        try:
+            pump(selector, save, 0.2)
+        except RUN_ERRORS as error:
+            log_error = log_error or error
+    else:
+        time.sleep(0.2)
+...
+""", [
+    ("stop.console(progress, data, draining=True)", "pass"),
+    ("stop.console(progress, data, draining=True)", "stop.console(progress, data)"),
+    ("log.flush()", "stop.console(progress, data, draining=True)"), ("log.write(data)", "pass"),
+    ("pump(selector, save, 0.2)", "pump(selector, log.write, 0.2)"),
+    ("time.monotonic() < deadline", "True"), ("return log_error", "return None"),
+])
+
+# PR-R123. Restrict fixed-label diagnostics to the parent audit and keep
+# stderr captured whenever the inspection itself must validate it.
+reject(function("dev_engine", "extended"), extended_checks,
+       lambda tree: substitute(tree, "parent_audit_warnings(stop.command.warning)", "contextlib.nullcontext()"),
+       "PR-R123 unfiltered parent audit")
+contract("audit", "parent_audit_warnings", """
+token = PARENT_AUDIT.set(forward)
+try:
+    yield
+finally:
+    PARENT_AUDIT.reset(token)
+""", [("PARENT_AUDIT.set(forward)", "PARENT_AUDIT.set(None)"), ("PARENT_AUDIT.reset(token)", "pass")])
+contract("audit", "audit_warning", r"""
+forward = PARENT_AUDIT.get()
+if forward is None:
+    print(message, file=sys.stderr)
+else:
+    forward(f"Warning: {label}\n")
+""", [("forward is None", "True"), (r'forward(f"Warning: {label}\n")', "forward(message)")])
+contract("audit", "inspection_command", """
+stderr = subprocess.PIPE if capture_output else None
+if not capture_output and PARENT_AUDIT.get() is not None:
+    stderr = subprocess.DEVNULL
+if AUDIT_METER.get() is None:
+    return subprocess.run(command, stdout=subprocess.PIPE, stderr=stderr, **options)
+audit_checkpoint("tool launch")
+timeout = options.pop("timeout", None)
+deadline = time.monotonic() + timeout if timeout is not None else None
+child = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=stderr, **options)
+...
+""", [("not capture_output", "True"), ("stderr = subprocess.DEVNULL", "stderr = None"),
+      ("subprocess.Popen(command, stdout=subprocess.PIPE, stderr=stderr, **options)",
+       "subprocess.Popen(command, stdout=subprocess.PIPE, **options)")])
+contract("audit", "Audit.elf", """
+...
+for needed in dependencies:
+    ...
+    if needed in versions:
+        ...
+        for name, weak in versions[needed].items():
+            ...
+            if weak:
+                audit_warning("unmet weak ELF version requirement", f"kervlo: weak requirement: {problem}")
+            else:
+                raise ValueError(problem)
+""", [('"unmet weak ELF version requirement"', "problem")], extra=lambda tree: not calls_to(tree, "print"))
+contract("audit", "Audit.shebang", """
+...
+if via_env:
+    if re.fullmatch(r"[A-Za-z0-9_.+-]+", command) and (path := shutil.which(command, path=SYSTEM_PATH)):
+        ...
+    else:
+        audit_warning("script interpreter depends on PATH or options",
+                      f"kervlo: /usr/bin/env interpreter depends on the user's PATH or options: {file}")
+""", [('"script interpreter depends on PATH or options"', 'str(file)')], extra=lambda tree: not calls_to(tree, "print"))
+
 contract("dev_progress", "is_terminal", """
 try:
     return stream.isatty() is True
@@ -8808,10 +8918,49 @@ check(suite(normalized(sink_class), "LIMIT = 1 << 20\n...")
       and structure(assignment("dev_progress", "STREAM_ERRORS"), ast.parse(
           "(AttributeError, OSError, OverflowError, RuntimeError, TypeError, ValueError)", mode="eval").body),
       "D13 bounded reads, pending writes and stream exceptions")
+# PR-R125. When the parent only has the inherited blocking pipe, a second
+# writer can consume the capacity between the poll and the atomic write.
+contract("dev_progress", "pipe_write", """
+def write():
+    return os.write(fd, block)
+def timeout(_signum, frame):
+    if frame is not None and frame.f_code is write.__code__:
+        raise TimeoutError("progress pipe stalled")
+alarm = signal.SIGALRM
+previous = signal.pthread_sigmask(signal.SIG_BLOCK, {alarm, signal.SIGINT, signal.SIGTERM})
+try:
+    if (alarm in previous or signal.getsignal(alarm) != signal.SIG_DFL
+            or signal.getitimer(signal.ITIMER_REAL) != (0, 0) or alarm in signal.sigpending()):
+        raise OSError("progress timeout unavailable")
+    signal.signal(alarm, timeout)
+    try:
+        signal.setitimer(signal.ITIMER_REAL, 0.01, 0.01)
+        signal.pthread_sigmask(signal.SIG_UNBLOCK, {alarm})
+        return write()
+    finally:
+        signal.pthread_sigmask(signal.SIG_BLOCK, {alarm})
+        try:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+        except OSError:
+            signal.alarm(0)
+        signal.signal(alarm, signal.SIG_IGN)
+        signal.signal(alarm, signal.SIG_DFL)
+finally:
+    signal.pthread_sigmask(signal.SIG_SETMASK, previous)
+""", [
+    ("frame.f_code is write.__code__", "True"), ("alarm in previous", "False"),
+    ("signal.getsignal(alarm) != signal.SIG_DFL", "False"), ("alarm in signal.sigpending()", "False"),
+    ("signal.getitimer(signal.ITIMER_REAL) != (0, 0)", "False"),
+    ("signal.setitimer(signal.ITIMER_REAL, 0.01, 0.01)", "signal.setitimer(signal.ITIMER_REAL, 0.01)"),
+    ("signal.setitimer(signal.ITIMER_REAL, 0)", "pass"), ("signal.alarm(0)", "pass"),
+    ("signal.signal(alarm, signal.SIG_IGN)", "pass"), ("signal.signal(alarm, signal.SIG_DFL)", "pass"),
+    ("signal.pthread_sigmask(signal.SIG_SETMASK, previous)", "pass"),
+])
 contract("dev_progress", "Sink.__init__", """
 self.pending = bytearray()
 self.fd = self.owned = self.socket = None
 self.block = 65536
+self.shared_pipe = False
 try:
     fd = sys.stderr.fileno()
     info = os.fstat(fd)
@@ -8819,21 +8968,26 @@ try:
         ...
     elif stat.S_ISREG(info.st_mode) or not os.get_blocking(fd):
         self.fd = fd
-    elif stat.S_ISFIFO(info.st_mode) and sys.platform != "linux":
-        self.block = select.PIPE_BUF
-        self.fd = fd
     elif stat.S_ISFIFO(info.st_mode) or os.isatty(fd):
-        path = f"/proc/self/fd/{fd}" if sys.platform == "linux" else os.ttyname(fd)
-        self.owned = os.open(path, os.O_WRONLY | os.O_NONBLOCK | os.O_NOCTTY)
-        if not os.path.samestat(info, os.fstat(self.owned)) or os.get_blocking(self.owned):
-            raise OSError("cannot isolate progress output")
-        self.fd = self.owned
+        if not stat.S_ISFIFO(info.st_mode) or sys.platform == "linux":
+            path = f"/proc/self/fd/{fd}" if sys.platform == "linux" else os.ttyname(fd)
+            with contextlib.suppress(OSError):
+                self.owned = os.open(path, os.O_WRONLY | os.O_NONBLOCK | os.O_NOCTTY)
+        if self.owned is not None:
+            if not os.path.samestat(info, os.fstat(self.owned)) or os.get_blocking(self.owned):
+                raise OSError("cannot isolate progress output")
+            self.fd = self.owned
+        elif stat.S_ISFIFO(info.st_mode):
+            self.shared_pipe = True
+            self.block = select.PIPE_BUF
+            self.fd = fd
     if self.fd is not None:
         self.ready = select.poll()
         self.ready.register(self.fd, select.POLLOUT)
 except STREAM_ERRORS:
     self.disable()
 """, [("sys.stderr", "sys.stdout"), ("self.disable()", "raise"), ("os.O_NONBLOCK", "0"),
+      ("self.shared_pipe = True", "pass"), ("contextlib.suppress(OSError)", "contextlib.nullcontext()"),
       ("select.PIPE_BUF", "65536"), ("os.get_blocking(self.owned)", "False")])
 contract("dev_progress", "Sink.disable", """
 self.fd = None
@@ -8868,7 +9022,9 @@ try:
             raise OSError("progress output unavailable")
         block = self.pending[:self.block]
         try:
-            if self.socket is None:
+            if self.shared_pipe:
+                written = pipe_write(self.fd, block)
+            elif self.socket is None:
                 written = os.write(self.fd, block)
             else:
                 written = self.socket.send(block, socket.MSG_DONTWAIT)
@@ -8883,6 +9039,7 @@ except STREAM_ERRORS:
     self.disable()
 """, [
     ("time.monotonic() < deadline", "True"), ("self.ready.poll(10 if final else 0)", "self.ready.poll()"),
+    ("pipe_write(self.fd, block)", "os.write(self.fd, block)"), ("not ready[0][1] & select.POLLOUT", "False"),
     ("socket.MSG_DONTWAIT", "0"), ("del self.pending[:written]", "self.pending.clear()"),
     ("self.disable()", "raise"),
 ])
@@ -8914,11 +9071,11 @@ contract("dev_progress", "Progress.child", """
 if self.mode == "raw":
     self.raw = RawMirror(self.sink)
     return self.raw
-return ProgressMirror(self, package, ordinal)
+return ProgressMirror(self, package, ordinal, home)
 """, [
     ('self.mode == "raw"', 'self.mode != "compact"'),
-    ('return ProgressMirror(self, package, ordinal)', 'return RawMirror(self.sink)'),
-    ('return self.raw', 'return ProgressMirror(self, package, ordinal)'),
+    ('return ProgressMirror(self, package, ordinal, home)', 'return RawMirror(self.sink)'),
+    ('return self.raw', 'return ProgressMirror(self, package, ordinal, home)'),
 ])
 contract("dev_progress", "Progress.line", r"""
 seconds = int(time.monotonic() - self.started)
@@ -8967,9 +9124,10 @@ self.clear()
 self.sink.write(message)
 """, [("self.clear()", "pass")])
 
-# D03-D06, D11. Keep the actual target and stage separate from the
+# D03-D06, D11, PR-R121. Keep the actual target and stage separate from the
 # enclosing installation ordinal, and never round incomplete work up to 100%.
 contract("dev_progress", "ProgressMirror.__init__", """
+self.work = re.escape(home + "/.cache/kervlo/work/") + r"(work-[a-z0-9_]{8})/"
 self.display, self.package, self.ordinal = display, package, ordinal
 self.full = display.mode == "full"
 self.partial = b""
@@ -8984,16 +9142,19 @@ self.index = 0
 self.total = None
 self.target = None
 self.reset()
-""", [('display.mode == "full"', 'False'), ('item["build"] + item["runtime"]', 'item["runtime"]')])
+""", [('display.mode == "full"', 'False'), ('item["build"] + item["runtime"]', 'item["runtime"]'),
+      ('re.escape(home + "/.cache/kervlo/work/")', '".*/"'), ('"(work-[a-z0-9_]{8})/"', '"(.+)/"')])
 contract("dev_progress", "ProgressMirror.reset", """
 if self.target:
     self.display.clear()
 self.target = self.identity = self.stage = self.generator = None
+self.scratch = None
 self.label = ""
 self.invocation = False
 self.count = self.shown = None
 self.refresh = 0
-""", [('self.count = self.shown = None', 'pass'), ('self.invocation = False', 'pass')])
+""", [('self.count = self.shown = None', 'pass'), ('self.invocation = False', 'pass'),
+      ('self.scratch = None', 'pass')])
 contract("dev_progress", "ProgressMirror.status", """
 now = time.monotonic()
 if not self.full and not transition:
@@ -9032,12 +9193,13 @@ cmake = line.startswith("-- Build files have been written to: ")
 meson = line.startswith("ninja: Entering directory ")
 if cmake or meson:
     self.end_invocation()
-    if ((self.generator == "cmake" and line.startswith("-- Build files have been written to: /")
-         and line.endswith("/" + self.stage))
-            or (self.generator == "meson" and line.startswith("ninja: Entering directory `/")
-                and line.endswith("/build'"))):
+    prefix = "-- Build files have been written to: " if cmake else "ninja: Entering directory `"
+    notice = re.fullmatch(re.escape(prefix) + self.work + re.escape(self.stage) + ("" if cmake else "'"), line)
+    if (notice and self.generator == ("cmake" if cmake else "meson")
+            and self.scratch in (None, notice[1])):
+        self.scratch = notice[1]
         self.invocation = True
-    self.generator = None
+        self.generator = None
     if self.full:
         self.status("Configure" if cmake else "Compile")
     return
@@ -9068,8 +9230,10 @@ elif self.full:
             self.status(label)
             break
 """, [
-    ('self.generator == "cmake"', 'True'), ('self.generator == "meson"', 'True'),
-    ('line.endswith("/" + self.stage)', 'True'), ('self.generator = None', 'pass'),
+    ('self.generator == ("cmake" if cmake else "meson")', 'True'),
+    ('self.work', '".*/"'), ('re.escape(self.stage)', '"build"'),
+    ('self.scratch in (None, notice[1])', 'True'), ('self.scratch = notice[1]', 'pass'),
+    ('self.generator = None', 'pass'),
     ('line.startswith("[") and self.invocation', 'line.startswith("[")'),
     ('done > total', 'False'), ('done <= self.count[0]', 'False'), ('total != self.count[1]', 'False'),
     ('done != 1', 'False'), ('detail if self.full else ""', 'activity'),
@@ -9095,6 +9259,8 @@ for before, after in [
         ("self.display_progress.stdout_tty", "self.display_progress.terminal"),
         ("self.pair.logs.name", '"20260101T000000Z-000000000000"'),
         ('"RUN_ID="', '"RUN="'), ('"Post-clean check  PENDING"', '"PASS"'),
+        ('plan["expires"]', 'str(plan["expires"])[:4]'),
+        ('report = self.report or {}', 'lines = [line[:79] for line in lines]'),
         ('lines.append("Logs ~/kervlo-test-logs/<Run>")', 'lines.append("RUN_ID=" + identifier)'),
         ('report = self.report or {}', 'lines.append("RUN_ID=" + identifier)'),
         ('report = self.report or {}', 'print("RUN_ID=" + identifier, file=output)')]:

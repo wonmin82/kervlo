@@ -5,6 +5,7 @@ import contextlib
 import os
 import re
 import select
+import signal
 import socket
 import stat
 import sys
@@ -30,6 +31,42 @@ def columns(stream):
         return 79
 
 
+def pipe_write(fd, block):
+    """Bound the race between POLLOUT and a competing writer on a shared pipe."""
+
+    def write():
+        return os.write(fd, block)
+
+    def timeout(_signum, frame):
+        # Only interrupt the syscall's frame, never timer setup or cleanup.
+        if frame is not None and frame.f_code is write.__code__:
+            raise TimeoutError("progress pipe stalled")
+
+    alarm = signal.SIGALRM
+    previous = signal.pthread_sigmask(signal.SIG_BLOCK, {alarm, signal.SIGINT, signal.SIGTERM})
+    try:
+        if (alarm in previous or signal.getsignal(alarm) != signal.SIG_DFL
+                or signal.getitimer(signal.ITIMER_REAL) != (0, 0) or alarm in signal.sigpending()):
+            raise OSError("progress timeout unavailable")
+        signal.signal(alarm, timeout)
+        try:
+            # Repeat in case the first alarm arrives just before os.write.
+            signal.setitimer(signal.ITIMER_REAL, 0.01, 0.01)
+            signal.pthread_sigmask(signal.SIG_UNBLOCK, {alarm})
+            return write()
+        finally:
+            signal.pthread_sigmask(signal.SIG_BLOCK, {alarm})
+            try:
+                signal.setitimer(signal.ITIMER_REAL, 0)
+            except OSError:
+                signal.alarm(0)
+            # POSIX discards pending alarms when their disposition becomes IGN.
+            signal.signal(alarm, signal.SIG_IGN)
+            signal.signal(alarm, signal.SIG_DFL)
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, previous)
+
+
 class Sink:
     """Keep the parent stream's file status flags and buffering untouched."""
 
@@ -39,6 +76,7 @@ class Sink:
         self.pending = bytearray()
         self.fd = self.owned = self.socket = None
         self.block = 65536
+        self.shared_pipe = False
         try:
             fd = sys.stderr.fileno()
             info = os.fstat(fd)
@@ -47,18 +85,21 @@ class Sink:
                 self.fd = self.socket.fileno()
             elif stat.S_ISREG(info.st_mode) or not os.get_blocking(fd):
                 self.fd = fd
-            elif stat.S_ISFIFO(info.st_mode) and sys.platform != "linux":
-                # Darwin anonymous pipes cannot be reopened. POLLOUT and
-                # atomic pipe-sized writes are the portable fallback.
-                self.block = select.PIPE_BUF
-                self.fd = fd
             elif stat.S_ISFIFO(info.st_mode) or os.isatty(fd):
                 # dup and Darwin /dev/fd share the original open file description.
-                path = f"/proc/self/fd/{fd}" if sys.platform == "linux" else os.ttyname(fd)
-                self.owned = os.open(path, os.O_WRONLY | os.O_NONBLOCK | os.O_NOCTTY)
-                if not os.path.samestat(info, os.fstat(self.owned)) or os.get_blocking(self.owned):
-                    raise OSError("cannot isolate progress output")
-                self.fd = self.owned
+                # Linux may deny reopening an inherited writable FIFO.
+                if not stat.S_ISFIFO(info.st_mode) or sys.platform == "linux":
+                    path = f"/proc/self/fd/{fd}" if sys.platform == "linux" else os.ttyname(fd)
+                    with contextlib.suppress(OSError):
+                        self.owned = os.open(path, os.O_WRONLY | os.O_NONBLOCK | os.O_NOCTTY)
+                if self.owned is not None:
+                    if not os.path.samestat(info, os.fstat(self.owned)) or os.get_blocking(self.owned):
+                        raise OSError("cannot isolate progress output")
+                    self.fd = self.owned
+                elif stat.S_ISFIFO(info.st_mode):
+                    self.shared_pipe = True
+                    self.block = select.PIPE_BUF
+                    self.fd = fd
             if self.fd is not None:
                 self.ready = select.poll()
                 self.ready.register(self.fd, select.POLLOUT)
@@ -79,8 +120,8 @@ class Sink:
     def drain(self, *, final=False):
         if self.fd is None or not self.pending:
             return
-        # Never wait in the child pump. Only the final boundary gets a
-        # short grace period, also bounded for repeated one-byte writes.
+        # Poll without waiting during the child pump. Only the final
+        # boundary gets a grace period for backpressure or short writes.
         deadline = time.monotonic() + (0.2 if final else 0.005)
         try:
             while self.pending and time.monotonic() < deadline:
@@ -93,7 +134,9 @@ class Sink:
                     raise OSError("progress output unavailable")
                 block = self.pending[:self.block]
                 try:
-                    if self.socket is None:
+                    if self.shared_pipe:
+                        written = pipe_write(self.fd, block)
+                    elif self.socket is None:
                         written = os.write(self.fd, block)
                     else:
                         written = self.socket.send(block, socket.MSG_DONTWAIT)
@@ -174,11 +217,11 @@ class Progress:
         self.overwrite = False
         self.raw = None
 
-    def child(self, package, ordinal):
+    def child(self, package, ordinal, home):
         if self.mode == "raw":
             self.raw = RawMirror(self.sink)
             return self.raw
-        return ProgressMirror(self, package, ordinal)
+        return ProgressMirror(self, package, ordinal, home)
 
     def end_child(self):
         # Also finish a partial line on the interruption/cleanup path.
@@ -227,7 +270,8 @@ class Progress:
 class ProgressMirror:
     """Recognize complete ASCII records in one installation's dependency closure."""
 
-    def __init__(self, display, package, ordinal):
+    def __init__(self, display, package, ordinal, home):
+        self.work = re.escape(home + "/.cache/kervlo/work/") + r"(work-[a-z0-9_]{8})/"
         self.display, self.package, self.ordinal = display, package, ordinal
         self.full = display.mode == "full"
         self.partial = b""
@@ -247,6 +291,7 @@ class ProgressMirror:
         if self.target:
             self.display.clear()
         self.target = self.identity = self.stage = self.generator = None
+        self.scratch = None
         self.label = ""
         self.invocation = False
         self.count = self.shown = None
@@ -357,14 +402,16 @@ class ProgressMirror:
         meson = line.startswith("ninja: Entering directory ")
         if cmake or meson:
             self.end_invocation()
-            if ((self.generator == "cmake" and line.startswith("-- Build files have been written to: /")
-                 and line.endswith("/" + self.stage))
-                    or (self.generator == "meson" and line.startswith("ninja: Entering directory `/")
-                        and line.endswith("/build'"))):
+            # Only the direct stage output under this child's work root
+            # can start progress. All LLVM stages share one scratch directory.
+            prefix = "-- Build files have been written to: " if cmake else "ninja: Entering directory `"
+            notice = re.fullmatch(re.escape(prefix) + self.work + re.escape(self.stage) + ("" if cmake else "'"), line)
+            if (notice and self.generator == ("cmake" if cmake else "meson")
+                    and self.scratch in (None, notice[1])):
+                self.scratch = notice[1]
                 self.invocation = True
-            # Each registered stage schedules one top-level Ninja build.
-            # Never re-arm on nested or repeated build-directory notices.
-            self.generator = None
+                # Never re-arm on nested or repeated notices in this stage.
+                self.generator = None
             if self.full:
                 self.status("Configure" if cmake else "Compile")
             return

@@ -14,7 +14,7 @@ import sys
 import time
 from pathlib import Path
 
-from audit import interpreter_warnings
+from audit import interpreter_warnings, parent_audit_warnings
 from build_diagnostics import FD_KEY, diagnostic_result, exclusive_file, file_info, json_payload, redact, regular_file, save_file
 from dev_progress import Sink
 from dev_records import Command, inode, installation_detail, receipt_problem, record, revision, safe
@@ -118,7 +118,6 @@ def publish_reports(fd, files, validate, checkpoint, command, *, retain=False):
 class Interruption:
     def __init__(self):
         self.signal = None
-        self.mirroring = False
         self.published = False
 
     def restore(self, signum, previous):
@@ -129,28 +128,27 @@ class Interruption:
 
     def receive(self, signum, _frame):
         if self.signal is None:
+            # Do not interrupt an in-flight display write or decoder update.
             self.signal = signum
-            if self.mirroring:
-                raise KeyboardInterrupt
 
     def check(self):
         if self.signal is not None:
             raise KeyboardInterrupt
 
-    def console(self, mirror, data, *, final=False):
-        self.mirroring = True
+    def console(self, mirror, data, *, final=False, draining=False):
+        # Already logged bytes must reach the display even if a signal
+        # arrived during the read or flush. Cleanup honors the original stop.
+        if not draining and not data:
+            self.check()
         try:
+            if data is None:
+                mirror.tick()
+            else:
+                mirror.feed(data, final=final)
+        except (OSError, OverflowError, TypeError, ValueError, KeyError):
+            self.command.display_progress.sink.disable()
+        if not draining:
             self.check()
-            try:
-                if data is None:
-                    mirror.tick()
-                else:
-                    mirror.feed(data, final=final)
-            except (OSError, OverflowError, TypeError, ValueError, KeyError):
-                self.command.display_progress.sink.disable()
-            self.check()
-        finally:
-            self.mirroring = False
 
 
 def pump(selector, sink, timeout):
@@ -171,7 +169,7 @@ def pump(selector, sink, timeout):
             selector.unregister(key.fd)
 
 
-def stop_child(child, selector, log):
+def stop_child(child, selector, log, stop, progress):
     if child.poll() is None:
         with contextlib.suppress(ProcessLookupError):
             child.terminate()
@@ -187,6 +185,8 @@ def stop_child(child, selector, log):
                 log.flush()
             except OSError as error:
                 log_error = error
+            else:
+                stop.console(progress, data, draining=True)
 
     while time.monotonic() < deadline:
         if child.poll() is not None:
@@ -234,7 +234,7 @@ def install_child(command, env, cwd, log, stop, check_paths, result, started, di
             if active is None and authorize:
                 authorize()
 
-        progress = stop.command.display_progress.child(result["package"], stop.ordinal)
+        progress = stop.command.display_progress.child(result["package"], stop.ordinal, env["HOME"])
         stop.command.install_entered = True
         validate()
         stop.check()
@@ -284,7 +284,7 @@ def install_child(command, env, cwd, log, stop, check_paths, result, started, di
                 interrupted = normal_exit is None and isinstance(failure, KeyboardInterrupt)
                 add_runner_error(result, failure)
                 try:
-                    cleanup = stop_child(child, selector, log)
+                    cleanup = stop_child(child, selector, log, stop, progress)
                     if cleanup:
                         add_runner_error(result, cleanup)
                 except RUN_ERRORS as error:
@@ -980,7 +980,7 @@ def extended(root, home, host, run, run_fd, validate, storage, compare, request,
     auxiliary_stores = []
 
     def audited(home, build, phase):
-        with measured(audits, stop, phase):
+        with measured(audits, stop, phase), parent_audit_warnings(stop.command.warning):
             return read_installation(home, build, host, request)
 
     def validate_all(*, final_report=None):

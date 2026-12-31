@@ -5,8 +5,8 @@
 ## Approval gates
 
 - [ ] Record both repositories, branches, full base and head SHAs and trees. The pre-#32 baseline is `f088d8dae666b52833b8c14976e7da012d0dace5` (tree `4f11eb226f94f2f0505990f387bc389b93ed7a06`). Reviews 30 and 31 apply only there. Recheck the actual `codex/9-declarative-recipes` base (initially `b1267439c9a27062407e8a9c036a11ee28b4b3ba`, tree `bac9d63a96a6c9af33846d2fcb0047d02b7ed939`) and `codex/29-dev-cli` head. Review the #32 delta from the baseline and the complete base diff, including ancestry of #26 fixes, merged #28 and [#27 Option C and D01–D06](https://github.com/wonmin82/kervlo/issues/27#issuecomment-8224800847).
-- [ ] Refresh static checks on that clean candidate, including tracked sources, TOML, N01–N05 at minimum and latest stable Python, the retained mutations and new output controls. Record exact commands, identities, outcomes and omissions per criterion. Require two consecutive independent focused reviews on the same final SHA, each with zero new and zero unresolved findings. Restart after any change. Number new findings from PR-R121.
-- [ ] Obtain separate approval for disposable regressions 01–30 and PR-R01–PR-R120 below, including the [48 output cases](#isolated-output-matrix) within the five specified groups. Record inputs, both streams, codes, files, permissions, handles, child counts, surviving workers and actual boundaries exercised by substitutes. Include reverse finish order, interrupted publication and recovery. Resolve failures and outstanding checks before native acceptance. Keep runtime checks out of ordinary CI.
+- [ ] Refresh static checks on that clean candidate, including tracked sources, TOML, N01–N05 at minimum and latest stable Python, the retained mutations and new output controls. Record exact commands, identities, outcomes and omissions per criterion. Require two consecutive independent focused reviews on the same final SHA, each with zero new and zero unresolved findings. Restart after any change. Continue numbering after the latest PR-R finding.
+- [ ] Obtain separate approval for disposable regressions 01–30 and PR-R01–PR-R126 below, including the [48 output cases](#isolated-output-matrix) within the five specified groups. Record inputs, both streams, codes, files, permissions, handles, child counts, surviving workers and actual boundaries exercised by substitutes. Include reverse finish order, interrupted publication and recovery. Resolve failures and outstanding checks before native acceptance. Keep runtime checks out of ordinary CI.
 
 ### One Linux run for #27, #29 and #32
 
@@ -487,6 +487,22 @@ N01 traces the final authorization, inventory and publication calls. N02 checks 
 | PR-R44 | failure_lines | Omit known uncreated files from immediate hints and retain their explicit history statuses. Compare no original (null selection), one original (bound scope) and two originals (all copied inputs). For running or indeterminate integrated histories, show the role mode without speculative activity. | NOT RUN |
 | PR-R50 | run_engine and Command.review | Count one input comparison within each integrated preflight and reader boundary. Preserve separate candidate, receipt and publication checks. | NOT RUN |
 | PR-R55 | checker and Process.drain | Run out of probe time after prior successes. Recover and deliver one frame with the observed prefix. Refuse late success. | NOT RUN |
+
+</details>
+
+<details>
+<summary>PR #30 focused review 32 · PR-R121–PR-R126</summary>
+
+The review covered `d3011b881facd496a8087f509a6385897e182f0f` (tree `67b8e476082c57ef793471de3c84cf3032b8c671`). These are additional disposable checks within the existing groups. Apply the same stream, evidence and execution comparisons as in the [output matrix](#isolated-output-matrix).
+
+| Finding | #32 decisions / #29 groups | Code | Required observation | Runtime |
+| --- | --- | --- | --- | --- |
+| PR-R121 | D03, D04, D11 / 04, 21 | ProgressMirror.activity | Before the real invocation, inject nested CMake build directories and Meson Ninja directories ending in the expected stage or `build` name, then plausible counters. Reject those counters. Verify the actual target and invocation independently, including dependencies, each LLVM stage and successive installs. | NOT RUN |
+| PR-R122 | D10, D13, D14 / 04, 21, 29 | install_child and stop_child | Interrupt primary and auxiliary installs. Have the child write a distinct final diagnostic after TERM while the parent drains, including a split and an unterminated tail. Check private bytes and flush before one raw copy on healthy stderr. Keep arbitrary text out of compact and full. Preserve drain deadlines, receipt processing, interruption status and mandatory log failures. | NOT RUN |
+| PR-R123 | D07, D10, D13, D14 / 04, 15, 21, 29 | extended.audited, audit_warning and inspection_command | Put paths, credentials, controls and false IDs in weak ELF and env interpreter warnings and uncaptured host tool stderr during parent rechecks. In every mode require fixed warnings only and no tool text. Close or stall stderr. Preserve verdicts, including failure on captured readelf stderr or a missing strong version. Verify ordinary audits and private install logs separately. | NOT RUN |
+| PR-R124 | D10, D12, D13 / 15, 21, 29 | Sink.drain and RawMirror.feed | Deliver SIGINT after a successful or partial write before pending bytes are retired, and around decoder tail and line-state updates. Check that the interrupted display never replays bytes or joins a warning or summary to a partial line. Require one summary and ID on working stdout after allocation. | NOT RUN |
+| PR-R125 | D09, D10, D13 / 04, 21, 29 | Sink | On Darwin let a second writer fill the pipe after readiness. On Linux supply a writable inherited pipe whose owner differs from the writer and which cannot be reopened. Check delivery on healthy pipes, bounded fallback on stalled pipes, unchanged inherited flags, child drainage and prompt interruption. Include full and raw and compare original private bytes. | NOT RUN |
+| PR-R126 | D08, D12 / 15, 29 | Command.display and policy_expiry | Test a 128-character policy ID on a build, routine verification with the local policy and integrated verification. Compare narrow terminals, 80×24 and redirected stdout in every mode. Require the full UTC expiry even when the policy line wraps. Include the largest valid epoch, both ID formats, verdict denominators and the 16-line rendered success limit at 80 columns (AD11, AC18). | NOT RUN |
 
 </details>
 
