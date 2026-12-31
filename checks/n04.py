@@ -392,9 +392,11 @@ print("PR #30: PR-R01 through PR-R14 positive and negative AST controls")
 # membership, lock and type checks above.
 review(17, "dev_records", "failure_lines", """
 confirmed = None
+resolved = None
 if trusted and report:
     try:
         confirmed = saved_exclusions(run, report)
+        ...
     except (AttributeError, KeyError, IndexError, TypeError, ValueError, OverflowError, OSError):
         ...
 findings = list(failures(report, confirmed or set())) if report else []
@@ -628,8 +630,10 @@ def descend(fd, prefix, only=None):
 """, 'env_pair.anchors.pop(env_pair.environment / "home", None)', "pass")
 review(22, "dev_records", "failure_lines", """
 ...
-if confirmed is None:
+if resolved is None:
     yield "Affected unknown (incomplete or inconsistent saved evidence)"
+elif not resolved:
+    yield "Affected unknown (unresolved results)"
 else:
     yield f"Affected {len(findings)}"
 for detail, path in findings[:3]:
@@ -722,8 +726,15 @@ return True
 """, 'scope["clean"] == clean_binding(pair, scope["entries"])', "True")
 review(26, "dev_records", "check_outputs", """
 for name, key in (("verify.log", "log"), ("summary.txt", "summary_text")):
-    ...
+    required = completion["kind"] == "verify" if name == "verify.log" else "summary.json" in completion["originals"]
     try:
+        if key not in completion or (required and completion[key] is None):
+            guide[name] = "identity unverified"
+            continue
+        if not required:
+            require(completion[key] is None and name not in os.listdir(fd), "unexpected " + name)
+            guide[name] = "not created"
+            continue
         if name == "verify.log":
             check_log(fd, completion[key], exact=exact)
         else:
@@ -740,6 +751,201 @@ with regular_file(fd, "summary.txt") as text:
                  sha256=hashlib.file_digest(text, "sha256").hexdigest()) == expected, "summary.txt changed")
 """, 'hashlib.file_digest(text, "sha256").hexdigest()', 'expected["sha256"]')
 print("PR #30: PR-R21 through PR-R26, including probes D through F")
+
+
+# The first three mutations are the independent review probes G, H and I.
+review(27, "dev_engine", "attempt", """
+...
+try:
+    ...
+    with delivery(nodes, fingerprint) as (parent, child), exclusive_file(
+            logs_fd, name, tracker=stop.command, relative=relative) as stream:
+        ...
+        log.write(b"\\n" + json_line(result))
+        log.flush()
+        stop.command.created[relative] = evidence.seal(logs_fd, name, log, writer)
+        if start_recorded:
+            ...
+        stop.progress(result["package"] + " " + result["status"])
+except ATTEMPT_ERRORS as error:
+    add_runner_error(result, error)
+...
+""", "stop.command.created[relative] = evidence.seal(logs_fd, name, log, writer)",
+       "try:\n    stop.command.created[relative] = evidence.seal(logs_fd, name, log, writer)\nexcept ValueError:\n    pass")
+review(28, "dev_records", "failures", """
+...
+for rows, role in ((report.get("results", []), "install"),
+                   (list(auxiliary.values()) if isinstance(auxiliary, dict) else [], "auxiliary"),
+                   (tests.get("cases", []), "test")):
+    if not isinstance(rows, list):
+        continue
+    usable = [item for item in rows if observed_row(item, role)]
+    for row in sorted(usable, key=lambda item: item.get("status") == "NOT_RUN" and not item.get("runner_error")):
+        package = row["package"]
+        if row["status"] in ("PASS", "SKIPPED") and not row.get("runner_error") and row.get("cleanup", True) is True:
+            continue
+        ...
+        yield safe(redact(f"{role} {target} {reason}"))[:240], path
+""", "observed_row(item, role)", 'observed_row(item, role) and item["status"] != "FAIL"')
+review(29, "dev_records", "validate_result", """
+...
+if kind == "verify":
+    final = record(fd, "verify.json", completion["verification"])
+    require(wire(final) == wire({k: v for k, v in completion.items() if k != "verification"}),
+            "verify.json mismatch")
+    guide["verify.json"] = "verified"
+else:
+    require("verification" not in completion and completion["log"] is None, "mixed command records")
+...
+check_outputs(fd, completion, exact, guide)
+for name in completion["absent"]:
+    ...
+...
+""", "check_outputs(fd, completion, exact, guide)", "if exact:\n    check_outputs(fd, completion, exact, guide)")
+
+# Exercise the underlying faults separately from the review probes.
+review(27, "dev_engine", "attempt", """
+...
+try:
+    ...
+    with delivery(nodes, fingerprint) as (parent, child), exclusive_file(
+            logs_fd, name, tracker=stop.command, relative=relative) as stream:
+        writer = stop.command.created[relative]
+        stop.command.created[relative] = None
+        result.update(command=command, log=log_path)
+        log = InstallLog(stream)
+        ...
+except ATTEMPT_ERRORS as error:
+    add_runner_error(result, error)
+...
+""", "stop.command.created[relative] = None", "stop.command.created[relative] = writer")
+review(27, "dev_engine", "seal", """
+stamp = os.fstat(log.fileno())
+require(inode(stamp) == writer, "install log writer changed")
+with regular_file(fd, name, stamp) as stream:
+    file_info(fd, name, stream)
+    require(hashlib.file_digest(stream, "sha256").digest() == log.digest.digest(), "install log content changed")
+self.logs[name] = fd, stamp
+return writer
+""", 'hashlib.file_digest(stream, "sha256").digest() == log.digest.digest()', "True")
+review(28, "dev_records", "failure_lines", """
+confirmed = None
+resolved = None
+if trusted and report:
+    try:
+        confirmed = saved_exclusions(run, report)
+        resolved = history_resolved(run, report)
+    except (AttributeError, KeyError, IndexError, TypeError, ValueError, OverflowError, OSError):
+        ...
+findings = list(failures(report, confirmed or set())) if report else []
+...
+""", "resolved = history_resolved(run, report)", "resolved = True")
+review(28, "test_verdicts", "history_resolved", """
+...
+for row, entry, level in zip(tests["cases"], plan["cases"], plan["levels"], strict=True):
+    require(row["run_id"] == run["run_id"] and row["level"] == level
+            and (row["package"], row["id"]) == tuple(entry[:2]), "wrong case identity")
+    if row["status"] is None:
+        require(row["reason"] == "unresolved test result" and "event" not in row, "invalid unresolved case")
+        resolved = False
+        continue
+    require(observed_row(row, "test") and integer(row["schema"], 1) and row["event"] == "terminal"
+            and row["fixture"] == entry[3] and type(row["cleanup"]) is bool, "invalid terminal case")
+    if plan["schema"] == 2:
+        require(type(row["attempted"]) is bool, "invalid attempt history")
+return resolved
+""", """if row["status"] is None:
+    require(row["reason"] == "unresolved test result" and "event" not in row, "invalid unresolved case")
+    resolved = False
+    continue""", 'if "status" not in row:\n    continue')
+review(29, "dev_records", "validate_result", """
+...
+originals = completion["originals"]
+require(type(originals) is dict and set(originals) <= {"run.json", "summary.json"}, "unknown original")
+require(completion["absent"] == {name: completion["reason"] for name in ("run.json", "summary.json")
+                                 if name not in originals}, "unexplained absence")
+check_outputs(fd, completion, exact, guide)
+...
+for name, stamp in originals.items():
+    try:
+        item = record(fd, name, stamp)
+        ...
+        raw[name] = item
+        guide[name] = "verified"
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        guide[name] = damage_status(error)
+for name in originals:
+    require(name in raw, name + " " + guide[name])
+validate_stages(kind, completion, raw)
+...
+for name in ("verify.log", "summary.txt"):
+    require(guide[name] in ("verified", "not created"), name + " " + guide[name])
+guide["complete.json"] = "verified"
+return raw
+""", "type(originals) is dict", 'type(originals) is dict and record(fd, "run.json", originals["run.json"])')
+
+for producer, key, states in (
+        ("dev_engine", "INSTALL_STATES", ("NOT_RUN", "RUNNING", "PASS", "FAIL", "SKIPPED", "INTERRUPTED")),
+        ("test_runner", "CASE_STATES", ("PASS", "FAIL", "NOT_RUN", "UNAVAILABLE", "INTERRUPTED"))):
+    check(ast.literal_eval(assignment("test_verdicts", key)) == states and any(
+        isinstance(node, ast.ImportFrom) and node.module == "test_verdicts"
+        and any(alias.name == key and alias.asname == "STATES" for alias in node.names)
+        for node in modules[producer].body), f"PR-R28 {producer} outcome vocabulary")
+check(suite(normalized(function("test_verdicts", "observed_row")), """
+if (not isinstance(row, dict) or not isinstance(row.get("package"), str)
+        or not re.fullmatch("[a-z][a-z0-9-]*", row["package"]) or "status" not in row):
+    return False
+status = row["status"]
+if role == "test":
+    return (isinstance(row.get("id"), str) and re.fullmatch("[a-z0-9-]+", row["id"]) is not None
+            and status in CASE_STATES)
+return status in INSTALL_STATES and status != "RUNNING" and (role == "install" or status != "SKIPPED")
+"""), "PR-R28 require an actual outcome before selecting a failure example")
+check(suite(normalized(function("test_verdicts", "history_resolved")), """
+...
+for index, (row, item) in enumerate(zip(rows, [*primary, *skipped], strict=True)):
+    require(row["package"] == item["package"] and type(row["child_started"]) is bool
+            and (row["status"] == "SKIPPED") == (index >= len(primary))
+            and (index >= len(primary) or row["version"] == item["version"]), "wrong installation identity")
+    if row["status"] == "RUNNING":
+        resolved = False
+    else:
+        require(observed_row(row, "install"), "invalid installation status")
+if "tests" not in run:
+    return resolved
+...
+for name, row in auxiliary.items():
+    require(row["package"] == name and type(row["child_started"]) is bool
+            and matches(VERSION, row["version"]), "wrong auxiliary identity")
+    if row["status"] == "RUNNING":
+        resolved = False
+    else:
+        require(observed_row(row, "auxiliary"), "invalid auxiliary status")
+...
+"""), "PR-R28 count only resolved primary and auxiliary results")
+check(suite(normalized(function("dev_records", "finish")), """
+...
+self.commit(code)
+if code == 0 and self.verify and self.args.clean_on_success:
+    self.cleanup()
+""") and suite(normalized(function("dev_records", "__exit__")), """
+try:
+    self.finish(error)
+except (Exception, KeyboardInterrupt) as failure:
+    if not self.stop.published:
+        self.code = 130 if self.stop.signal or isinstance(failure, KeyboardInterrupt) else 1
+        ...
+    ...
+self.display()
+return True
+"""), "PR-R27 reject incomplete publication before cleanup and retain interrupt priority")
+check(suite(normalized(function("dev_runs", "check_scope")), """
+...
+require(pair.legacy or complete is not None or deleting_logs, "missing completion proof")
+run = record(evidence, "run.json")
+...
+"""), "PR-R27 require completion outside an authorized removal tail")
+print("PR #30: PR-R27 through PR-R29, including probes G through I")
 
 
 def sequence(module, name, *tokens):
@@ -1809,7 +2015,7 @@ contract("test_verdicts", "installations", """
 ...
 roots = set()
 completed = 0
-counts = dict.fromkeys(("NOT_RUN", "RUNNING", "PASS", "FAIL", "SKIPPED", "INTERRUPTED"), 0)
+counts = dict.fromkeys(INSTALL_STATES, 0)
 attempted = 0
 for row in report["results"]:
     ...
@@ -1973,6 +2179,8 @@ try:
     relative = log_path if receipt_phase == "primary_receipt" else "auxiliary-" + result["package"] + "/" + log_path
     with delivery(nodes, fingerprint) as (parent, child), exclusive_file(
             logs_fd, name, tracker=stop.command, relative=relative) as stream:
+        writer = stop.command.created[relative]
+        stop.command.created[relative] = None
         result.update(command=command, log=log_path)
         log = InstallLog(stream)
         ...
@@ -3293,7 +3501,7 @@ expected = write_record(self.fd, private, value)
 try:
     if code == 0:
         self.compare()
-        self.validate()
+    self.validate()
     self.pair.validate()
     validate_result(self.fd, marker, record(self.fd, private, expected), exact=True, guide=self.guide)
     ...
@@ -3876,8 +4084,8 @@ sequence("dev_records", "finish", "self.engine != 0", "elif self.verify:", "self
 sequence("dev_records", "close_log", "exclusive_file(", "stream.write(data)", "stream.flush()", "file_info(",
          "inode(os.fstat(", "digest(data)", "check_log(")
 sequence("dev_records", "check_log", "inode(info) == prefix['inode']", "digest(stream.read(length))")
-sequence("dev_records", "validate_result", "completion['verification']", "record(fd, name, stamp)",
-         "validate_stages(kind, completion, raw)", "check_outputs(fd, completion, exact, guide)", "log_index(fd, created, guide) == completion['log_index']")
+sequence("dev_records", "validate_result", "completion['verification']", "check_outputs(fd, completion, exact, guide)",
+         "record(fd, name, stamp)", "validate_stages(kind, completion, raw)", "log_index(fd, created, guide) == completion['log_index']")
 sequence("dev_records", "validate_stages", "engine == stage(0, True)", "reader == stage(0, True)")
 sequence("dev_records", "cleanup", "self.compare()", "self.completion", "validate_result(", "self.stop.check()",
          "automatic_clean(", "self.removed = True", "self.append_warning(")
