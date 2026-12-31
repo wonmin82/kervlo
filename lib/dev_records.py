@@ -13,7 +13,8 @@ import sys
 import time
 
 from build_diagnostics import redact, child_directory, exclusive_file, file_info, regular_file, save_file
-from dev_smoke import MODE, execute, fingerprint, validate_smoke
+from dev_process import ERROR, FRAME, OUTPUT
+from dev_smoke import MODE, execute, expectation, fingerprint, probe_detail, rejection, validate_smoke
 from local_report import UNBOUND, check_digest, digest, read_json, report_local
 from store import identity_hash, lookup, require
 from test_verdicts import LOCAL_ID, history_resolved, observed_row, saved_exclusions, stopped_children
@@ -223,8 +224,58 @@ def required_logs(report):
 
 
 def smoke_segment(smoke, stamp):
-    return (f"Linux smoke {smoke['status']} | {smoke['failure'] or 'complete'}\n"
-            f"Smoke SHA-256 {stamp}\n").encode("ascii")
+    """Only validated public facts enter the first, independently readable JSON lines."""
+    validate_smoke(smoke)
+    arch = smoke["host"]["arch"]
+    version, extra = smoke["python_version"], smoke["effective"]
+    limits = dict(stdout=OUTPUT, stderr=ERROR, frame=FRAME, total_ms=600000)
+    lines = [wire(dict(event="N06_START", started_ns=smoke["started_ns"], candidate=smoke["candidate"],
+                       host=smoke["host"], python_version=version, request=smoke["request"], effective=extra,
+                       zip_sha256=smoke["zip_sha256"], zip_verified=smoke["zip_verified"], limits=limits))]
+    for group, passed in enumerate(smoke["groups"], 1):
+        lines.append(wire(dict(event="N06_GROUP", group=group, passed=passed)))
+        for item in smoke["calls"]:
+            if item["group"] == group:
+                lines.append(wire(dict(event="N06_CALL", launcher="bin/kervlo", call=item,
+                                       criteria=expectation(item["index"], arch, version, extra),
+                                       reason=rejection(item))))
+    lines.append(wire(dict(event="N06_END", finished_ns=smoke["finished_ns"], elapsed_ms=smoke["elapsed_ms"],
+                           checker=smoke["checker"], frame_received=smoke["frame_received"],
+                           frame_verified=smoke["frame_verified"], copy_verified=smoke["copy_verified"],
+                           recovered=smoke["recovered"], cleaned=smoke["cleaned"], rechecked=smoke["rechecked"],
+                           status=smoke["status"], failure=smoke["failure"], checks_passed=smoke["checks_passed"],
+                           smoke_sha256=stamp)))
+    data = b"".join(lines)
+    check_segment(data, smoke, stamp)
+    return data
+
+
+def check_segment(data, smoke, stamp):
+    """Enforce field coverage independently of the writer and file digest."""
+    rows = [json.loads(line) for line in data.splitlines()]
+    require(len(rows) == 13 and rows[0]["event"] == "N06_START" and rows[-1]["event"] == "N06_END"
+            and rows[-1]["smoke_sha256"] == stamp and
+            rows[0]["limits"] == dict(stdout=16 << 20, stderr=1 << 20, frame=256 << 10, total_ms=600000),
+            "incomplete N06 log")
+    for key in ("started_ns", "candidate", "host", "python_version", "request", "effective", "zip_sha256", "zip_verified"):
+        require(wire(rows[0][key]) == wire(smoke[key]), "missing N06 input")
+    for key in ("finished_ns", "elapsed_ms", "checker", "frame_received", "frame_verified", "copy_verified",
+                "recovered", "cleaned", "rechecked", "status", "failure", "checks_passed"):
+        require(wire(rows[-1][key]) == wire(smoke[key]), "missing N06 outcome")
+    cursor = 1
+    for group, count in enumerate((1, 2, 5), 1):
+        header = rows[cursor]
+        require(header["event"] == "N06_GROUP" and header["group"] == group
+                and header["passed"] is smoke["groups"][group - 1], "missing N06 group")
+        cursor += 1
+        for row in rows[cursor:cursor + count]:
+            index = cursor - group
+            call = smoke["calls"][index - 1]
+            require(row["event"] == "N06_CALL" and row["launcher"] == "bin/kervlo"
+                    and wire(row["call"]) == wire(call) and row["reason"] == rejection(call)
+                    and wire(row["criteria"]) == wire(expectation(index, smoke["host"]["arch"],
+                            smoke["python_version"], smoke["effective"])), "incomplete N06 call")
+            cursor += 1
 
 
 def integrated_evidence(fd, marker, value, raw):
@@ -819,8 +870,7 @@ class Command:
                 if self.phase == "smoke":
                     failed = [item for item in self.smoke["calls"] if item["result"] in ("FAIL", "BLOCKED")]
                     for item in failed[:3]:
-                        self.warning(f"N06 check {item['index']} {item['result']} | expected {item['expected']} | "
-                                     f"exit {item['process']['code']} signal {item['process']['signal']}\n")
+                        self.warning(probe_detail(item, self.smoke) + "\n")
                 source = self.smoke["candidate"]
                 host = self.smoke["host"]
                 lines.append(safe(f"Linux {host['arch']}  Python {self.smoke['python_version']}  {LOCAL_ID}"))

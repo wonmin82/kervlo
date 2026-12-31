@@ -1440,6 +1440,67 @@ except (OSError, ValueError, KeyboardInterrupt):
 ...
 """, '["dev", "verify"]', '["dev", "build"]')
 
+review(38, "dev_smoke", "matches", r"""
+...
+if index == 1:
+    ...
+    expected = f"Python {version} tomllib PASS (26 roots, 4 targets)\n".encode()
+    require(facts["catalog"] is exact(proc["stdout"], expected), "catalog stream mismatch")
+    return facts["catalog"]
+...
+if index == 3:
+    require(facts["diagnostic"] is exact(proc["stderr"], expected), "missing-recipe stream mismatch")
+elif facts["diagnostic"]:
+    require(proc["stderr"]["length"] >= len(expected) + len(b"usage: kervlo dev\n"),
+            "missing usage or diagnostic")
+...
+""", 'exact(proc["stdout"], expected)', "True")
+review(38, "dev_smoke", "exact", """
+return stream["length"] == len(data) and stream["sha256"] == sha(data)
+""", 'stream["sha256"] == sha(data)', "True")
+review(39, "dev_records", "smoke_segment", """
+validate_smoke(smoke)
+...
+for group, passed in enumerate(smoke["groups"], 1):
+    ...
+    for item in smoke["calls"]:
+        if item["group"] == group:
+            lines.append(wire(dict(event="N06_CALL", launcher="bin/kervlo", call=item,
+                                   criteria=expectation(item["index"], arch, version, extra), reason=rejection(item))))
+...
+check_segment(data, smoke, stamp)
+return data
+""", "check_segment(data, smoke, stamp)", "pass")
+review(40, "dev_smoke", "inspect_copy", """
+...
+try:
+    ...
+finally:
+    candidate.recovered &= proc.recovered
+    try:
+        calls, code = accept_frame(proc, request, candidate)
+    except (ValueError, TypeError, KeyError, IndexError, AttributeError, struct.error, RecursionError):
+        if proc.started:
+            smoke["calls"] = skipped(candidate.effective, unknown=True)
+    else:
+        smoke["calls"] = calls
+        smoke["frame_received"] = True
+        candidate.recovered &= all(item["process"]["recovered"] for item in calls)
+        if process_valid(proc.result()) and proc.returncode == code and not proc.out.data and not proc.err.data:
+            smoke["frame_verified"] = True
+            smoke["failure"] = "PROBES" if code else None
+    ...
+""", "proc.returncode == code", "True")
+review(41, "dev_smoke", "matches", """
+...
+if index == 2:
+    if "error" in facts:
+        require(set(facts) == {"error"} and facts["error"] in PLAN_ERRORS, "unknown plan failure")
+        return False
+    ...
+...
+""", 'facts["error"] in PLAN_ERRORS', "True")
+
 # These are different from the PR-R controls and from external source copies.
 freeze_controls = []
 
@@ -1533,10 +1594,22 @@ freeze_case(40, "dev_smoke", "observe", """
 ...
 if index == 2:
     ...
-    llvm = packages[-1]
-    extra = llvm["options"]["extra_target"]
-    require(type(extra) is str and extra in TARGETS, "invalid LLVM option")
-    ...
+    try:
+        ...
+        llvm = packages[-1]
+        ...
+        if "extra_target" not in llvm["options"]:
+            return dict(error="TARGET_MISSING")
+        extra = llvm["options"]["extra_target"]
+        if type(extra) is not str:
+            return dict(error="TARGET_TYPE")
+        if extra not in TARGETS:
+            return dict(error="TARGET_INVALID")
+        ...
+    except KeyError:
+        return dict(error="FIELD_MISSING")
+    except (TypeError, IndexError):
+        return dict(error="FIELD_TYPE")
 ...
 """, 'llvm["options"]["extra_target"]', 'llvm["options"].get("extra_target", "")')
 freeze_case(40, "dev_smoke", "matches", """
@@ -1550,14 +1623,24 @@ freeze_case(32, "dev_smoke", "observe", r"""
 ...
 expected = diagnostic(index, arch, argv).encode()
 lines = err.splitlines()
-return dict(diagnostic=bool(lines and lines[-1] == expected and err.endswith(b"\n")
-                            and (len(lines) == 1 if index == 3 else
-                                 sum(b": error:" in line for line in lines) == 1)))
+if index == 3:
+    return dict(diagnostic=err == expected + b"\n")
+usage = lines[:-1]
+matched = bool(usage and lines[-1] == expected and err.endswith(b"\n")
+               and sum(b": error:" in line for line in lines) == 1
+               and usage[0].startswith(b"usage: kervlo ")
+               and all(line.startswith(b" ") for line in usage[1:])
+               and all(re.fullmatch(rb"[ -~]+", line) for line in usage)
+               and (b"--all" if index >= 7 else b"dev") in err[:-len(expected)-1])
+return dict(diagnostic=matched)
 """, "lines[-1] == expected", "True")
 freeze_case(31, "dev_smoke", "validate_calls", """
 require(type(calls) is list and len(calls) == 8, "incomplete smoke checks")
+stopped = False
 for index, item in enumerate(calls, 1):
-    expected = row(index, item["process"], item["facts"], extra)
+    proc = item["process"]
+    expected = row(index, proc, item["facts"], extra, arch, version)
+    ...
     require(identity_hash(item) == identity_hash(expected), "inconsistent smoke result")
 return [all(item["result"] == "PASS" for item in calls if item["group"] == group) for group in (1, 2, 3)]
 """, "len(calls) == 8", "True")
@@ -1566,12 +1649,13 @@ freeze_case(31, "dev_smoke", "accept_frame", """
 require(proc.control.eof and magic == b"N061" and HEADER.size + size == len(data) <= FRAME, "invalid frame")
 value = decode(data[HEADER.size:])
 calls = value["calls"]
-groups = validate_calls(calls, candidate.effective)
+groups = validate_calls(calls, candidate.effective, candidate.host["arch"], sys.version.split()[0])
+...
 code = 0 if all(groups) else 1
 ...
-require(identity_hash(value) == identity_hash(expected) and proc.returncode == code, "checker disagreement")
-return calls
-""", "proc.returncode == code", "True")
+require(identity_hash(value) == identity_hash(expected), "invalid checker response")
+return calls, code
+""", "identity_hash(value) == identity_hash(expected)", "True")
 freeze_case(41, "dev_smoke", "row", """
 ...
 return dict(index=index, group=group, argv=argv, expected=expected, timeout_ms=60000,
@@ -1718,7 +1802,8 @@ for index, (_, argv, _) in enumerate(PROBES, 1):
     try:
         process.run([str(root / "bin/kervlo"), *argv], root, env,
                     min(time.monotonic() + 60, deadline), lambda: None)
-        facts = observe(index, process, arch, argv)
+        if process.started:
+            facts = observe(index, process, arch, argv)
     except Exception:
         ...
     ...

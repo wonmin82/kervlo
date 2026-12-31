@@ -147,7 +147,11 @@ class Process:
                 self.elapsed = int((time.monotonic() - start) * 1000)
                 recovered = self.recovered
                 self.recovered = False
-                require(supervise(previous) == previous, "cannot restore supervision")
+                try:
+                    require(supervise(previous) == previous, "cannot restore supervision")
+                except (Exception, KeyboardInterrupt):
+                    self.reason = self.reason or "IO"
+                    raise
                 self.recovered = recovered
 
     def drain(self, child, selector, checkpoint, deadline):

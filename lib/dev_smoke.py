@@ -14,7 +14,7 @@ if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from dev_candidate import ENV, MISSING
-from dev_process import ERROR, FRAME, OUTPUT, Process, idle
+from dev_process import ERROR, FRAME, OUTPUT, Process
 from store import identity_hash, require, unique_pairs
 
 
@@ -71,6 +71,10 @@ def diagnostic(index, arch, argv):
     return "kervlo dev build: error: argument --acceptance: not allowed with argument --functional"
 
 
+PLAN_ERRORS = ("JSON_INVALID", "FIELD_MISSING", "FIELD_TYPE", "PACKAGE_ORDER", "TARGET_MISSING",
+               "TARGET_TYPE", "TARGET_INVALID", "OPTIONS_TYPE", "OPTIONS_MISSING")
+
+
 def observe(index, process, arch, argv):
     out, err = process.out.data, process.err.data
     if index == 1:
@@ -78,26 +82,55 @@ def observe(index, process, arch, argv):
         return dict(catalog=out == expected.encode(), roots=26 if out == expected.encode() else None,
                     targets=4 if out == expected.encode() else None)
     if index == 2:
-        value = decode(out)
-        packages = value["packages"]
-        names = [item["name"] for item in packages]
-        require(type(packages) is list and 5 <= len(names) <= 26 and len(names) == len(set(names))
-                and all(isinstance(name, str) and re.fullmatch("[a-z][a-z0-9-]{0,47}", name) for name in names)
-                and names == value["order"] and names[-1] == "llvm"
-                and {"cmake", "ninja", "zlib", "zstd"} <= set(names[:-1]), "wrong order")
-        llvm = packages[-1]
-        extra = llvm["options"]["extra_target"]
-        require(type(extra) is str and extra in TARGETS, "invalid LLVM option")
-        return dict(schema=type(value["schema"]) is int and value["schema"] == 1,
-                    static=value["kind"] == "static", roots=value["roots"] == ["llvm"],
-                    platform=value["platform"] == dict(os="linux", arch=arch),
-                    order=True, count=len(names), extra_target=extra,
-                    bootstrap=llvm["profile"] == "llvm-bootstrap" and llvm["stages"] == STAGES)
+        try:
+            value = decode(out)
+        except (ValueError, RecursionError):
+            return dict(error="JSON_INVALID")
+        try:
+            packages = value["packages"]
+            if type(packages) is not list or type(value["order"]) is not list:
+                return dict(error="FIELD_TYPE")
+            names = [item["name"] for item in packages]
+            if not all(type(name) is str for name in names):
+                return dict(error="FIELD_TYPE")
+            if not (5 <= len(names) <= 26 and len(names) == len(set(names))
+                    and all(re.fullmatch("[a-z][a-z0-9-]{0,47}", name) for name in names)
+                    and names == value["order"] and names[-1] == "llvm"
+                    and {"cmake", "ninja", "zlib", "zstd"} <= set(names[:-1])):
+                return dict(error="PACKAGE_ORDER")
+            llvm = packages[-1]
+            if "options" not in llvm:
+                return dict(error="OPTIONS_MISSING")
+            if type(llvm["options"]) is not dict:
+                return dict(error="OPTIONS_TYPE")
+            if "extra_target" not in llvm["options"]:
+                return dict(error="TARGET_MISSING")
+            extra = llvm["options"]["extra_target"]
+            if type(extra) is not str:
+                return dict(error="TARGET_TYPE")
+            if extra not in TARGETS:
+                return dict(error="TARGET_INVALID")
+            return dict(schema=type(value["schema"]) is int and value["schema"] == 1,
+                        static=value["kind"] == "static", roots=value["roots"] == ["llvm"],
+                        platform=value["platform"] == dict(os="linux", arch=arch),
+                        order=True, count=len(names), extra_target=extra,
+                        bootstrap=llvm["profile"] == "llvm-bootstrap" and llvm["stages"] == STAGES)
+        except KeyError:
+            return dict(error="FIELD_MISSING")
+        except (TypeError, IndexError):
+            return dict(error="FIELD_TYPE")
     expected = diagnostic(index, arch, argv).encode()
     lines = err.splitlines()
-    return dict(diagnostic=bool(lines and lines[-1] == expected and err.endswith(b"\n")
-                                and (len(lines) == 1 if index == 3 else
-                                     sum(b": error:" in line for line in lines) == 1)))
+    if index == 3:
+        return dict(diagnostic=err == expected + b"\n")
+    usage = lines[:-1]
+    matched = bool(usage and lines[-1] == expected and err.endswith(b"\n")
+                   and sum(b": error:" in line for line in lines) == 1
+                   and usage[0].startswith(b"usage: kervlo ")
+                   and all(line.startswith(b" ") for line in usage[1:])
+                   and all(re.fullmatch(rb"[ -~]+", line) for line in usage)
+                   and (b"--all" if index >= 7 else b"dev") in err[:-len(expected)-1])
+    return dict(diagnostic=matched)
 
 
 def process_valid(process):
@@ -110,6 +143,17 @@ def process_valid(process):
             (process["status"] in ("NOT_RUN", "NO_RETURN", "UNOBSERVED") and code is None and sig is None),
             "invalid exit observation")
     require(type(process["group"]) is bool, "missing process group observation")
+    status, reason = process["status"], process["reason"]
+    if status in ("NOT_RUN", "UNOBSERVED"):
+        require(not process["group"] and reason in (None, "START", "TIMEOUT"), "invalid unstarted process")
+        if reason is None:
+            require(process["elapsed_ms"] == 0 and process["recovered"] is (status == "NOT_RUN"),
+                    "false recovery observation")
+        else:
+            require(status == "NOT_RUN", "unknown process with start evidence")
+    else:
+        require(reason != "START" and (process["group"] or reason == "IO")
+                and (returned or not process["recovered"] and reason is not None), "invalid worker state")
     complete = process["group"] and process["recovered"] and returned and process["reason"] is None and sig is None
     for name, limit in (("stdout", OUTPUT), ("stderr", ERROR)):
         stream = process[name]
@@ -118,32 +162,107 @@ def process_valid(process):
             continue
         require(set(stream) == {"length", "sha256", "eof"} and type(stream["eof"]) is bool
                 and number(stream["length"], limit + 1) and valid_digest(stream["sha256"])
-                and (stream["length"] or stream["sha256"] == sha(b"")), "invalid stream")
+                and (stream["length"] == 0) == (stream["sha256"] == sha(b"")), "invalid stream")
+        if stream["length"] > limit:
+            require(not stream["eof"] and reason == "LIMIT", "unexplained output overflow")
+        if not process["group"]:
+            require(not stream["length"] and not stream["eof"], "capture without private group")
+        if reason is None:
+            require(stream["eof"] and process["recovered"], "incomplete normal return")
         complete = complete and stream["length"] <= limit and stream["eof"]
     return complete
 
 
-def matches(index, facts, extra, proc):
-    if facts is None:
+def exact(stream, data):
+    return stream["length"] == len(data) and stream["sha256"] == sha(data)
+
+
+def matches(index, facts, extra, proc, arch, version):
+    if proc["status"] in ("NOT_RUN", "UNOBSERVED"):
+        require(facts is None, "observations without a probe")
         return False
+    if facts is None:
+        require(proc["reason"] is not None, "missing observations")
+        return False
+    require(type(facts) is dict, "invalid facts")
     if index == 1:
         require(identity_hash(facts) in (identity_hash(dict(catalog=True, roots=26, targets=4)),
                                        identity_hash(dict(catalog=False, roots=None, targets=None))), "invalid counts")
+        expected = f"Python {version} tomllib PASS (26 roots, 4 targets)\n".encode()
+        require(facts["catalog"] is exact(proc["stdout"], expected), "catalog stream mismatch")
         return facts["catalog"]
     if index == 2:
+        if "error" in facts:
+            require(set(facts) == {"error"} and facts["error"] in PLAN_ERRORS, "unknown plan failure")
+            return False
         flags = {"schema", "static", "roots", "platform", "order", "bootstrap"}
         require(set(facts) == flags | {"count", "extra_target"} and all(type(facts[k]) is bool for k in flags)
+                and facts["order"] and proc["stdout"]["length"] >= 100
                 and number(facts["count"], 26) and facts["count"] >= 5 and facts["extra_target"] in TARGETS,
                 "invalid plan observation")
         return all(facts[k] for k in flags) and facts["extra_target"] == extra
     require(set(facts) == {"diagnostic"} and type(facts["diagnostic"]) is bool, "invalid diagnostic")
-    return facts["diagnostic"] and proc["stdout"]["length"] == 0 and proc["stderr"]["length"] > 0
+    expected = (diagnostic(index, arch, PROBES[index - 1][1]) + "\n").encode()
+    if index == 3:
+        require(facts["diagnostic"] is exact(proc["stderr"], expected), "missing-recipe stream mismatch")
+    elif facts["diagnostic"]:
+        require(proc["stderr"]["length"] >= len(expected) + len(b"usage: kervlo dev\n"),
+                "missing usage or diagnostic")
+    return facts["diagnostic"] and proc["stdout"]["length"] == 0
 
 
-def row(index, process, facts, extra):
+def expectation(index, arch, version, extra):
+    if index == 1:
+        return dict(python_version=version, roots=26, targets=4, catalog=True)
+    if index == 2:
+        return dict(schema=1, kind="static", roots=["llvm"], platform=dict(os="linux", arch=arch),
+                    before_llvm=["cmake", "ninja", "zlib", "zstd"], order="unique", extra_target=extra,
+                    profile="llvm-bootstrap", stages=STAGES)
+    return dict(stdout_bytes=0, usage=index > 3, diagnostic=diagnostic(index, arch, PROBES[index - 1][1]))
+
+
+def rejection(item):
+    result, proc = item["result"], item["process"]
+    if result != "FAIL":
+        return proc["reason"] or result
+    if proc["reason"]:
+        return proc["reason"]
+    if proc["signal"]:
+        return "SIGNAL"
+    if proc["code"] != item["expected"]:
+        return "EXIT"
+    if proc["elapsed_ms"] > item["timeout_ms"]:
+        return "TIMEOUT"
+    if item["index"] == 2:
+        facts = item["facts"]
+        if "error" in facts:
+            return facts["error"]
+        for flag in ("schema", "static", "roots", "platform", "order", "bootstrap"):
+            if not facts[flag]:
+                return flag.upper() + "_MISMATCH"
+        return "TARGET_MISMATCH"
+    if item["index"] == 1:
+        return "CATALOG"
+    return "STDOUT" if proc["stdout"]["length"] else "DIAGNOSTIC"
+
+
+def probe_detail(item, smoke):
+    proc = item["process"]
+    target = ""
+    if item["index"] == 2:
+        observed = (item["facts"] or {}).get("extra_target")
+        target = f" | expected extra_target={smoke['effective']!r} observed={observed!r}"
+    return (f"N06 check {item['index']} {item['result']} {rejection(item)} | expected {item['expected']} | "
+            f"{proc['status']} exit {proc['code']} signal {proc['signal']}{target}")
+
+
+def row(index, process, facts, extra, arch, version):
     group, argv, expected = PROBES[index - 1]
     valid = process_valid(process)
-    observed = matches(index, facts, extra, process)
+    observed = matches(index, facts, extra, process, arch, version)
+    if process["reason"] == "LIMIT":
+        require(process["stdout"]["length"] > OUTPUT or process["stderr"]["length"] > ERROR,
+                "unproven probe overflow")
     success = (valid and process["code"] == expected and observed and process["elapsed_ms"] <= 60000
                and (expected != 0 or process["stdout"]["length"] > 0))
     result = "PASS" if success else "FAIL"
@@ -158,13 +277,19 @@ def skipped(extra, unknown=False):
     proc = Process().result()
     if unknown:
         proc.update(status="UNOBSERVED", recovered=False)
-    return [row(index, proc, None, extra) for index in range(1, len(PROBES) + 1)]
+    return [row(index, proc, None, extra, None, None) for index in range(1, len(PROBES) + 1)]
 
 
-def validate_calls(calls, extra):
+def validate_calls(calls, extra, arch, version):
     require(type(calls) is list and len(calls) == 8, "incomplete smoke checks")
+    stopped = False
     for index, item in enumerate(calls, 1):
-        expected = row(index, item["process"], item["facts"], extra)
+        proc = item["process"]
+        expected = row(index, proc, item["facts"], extra, arch, version)
+        if stopped:
+            require(expected["result"] == "NOT_RUN", "probe after stop")
+        if proc["reason"] or not proc["recovered"] or proc["status"] == "NOT_RUN":
+            stopped = True
         require(identity_hash(item) == identity_hash(expected), "inconsistent smoke result")
     return [all(item["result"] == "PASS" for item in calls if item["group"] == group) for group in (1, 2, 3)]
 
@@ -187,13 +312,14 @@ def checker():
         try:
             process.run([str(root / "bin/kervlo"), *argv], root, env,
                         min(time.monotonic() + 60, deadline), lambda: None)
-            facts = observe(index, process, arch, argv)
+            if process.started:
+                facts = observe(index, process, arch, argv)
         except Exception:
             pass  # Only fixed observations and process facts leave this process.
-        calls[index - 1] = row(index, process.result(), facts, extra)
+        calls[index - 1] = row(index, process.result(), facts, extra, arch, sys.version.split()[0])
         if not process.recovered or process.reason or time.monotonic() >= deadline:
             break
-    groups = validate_calls(calls, extra)
+    groups = validate_calls(calls, extra, arch, sys.version.split()[0])
     code = 0 if all(groups) else 1
     payload = json.dumps(dict(request=request, head=head, tree=tree, arch=arch, extra=extra,
                               calls=calls, groups=groups, code=code), allow_nan=False).encode()
@@ -210,12 +336,15 @@ def accept_frame(proc, request, candidate):
     require(proc.control.eof and magic == b"N061" and HEADER.size + size == len(data) <= FRAME, "invalid frame")
     value = decode(data[HEADER.size:])
     calls = value["calls"]
-    groups = validate_calls(calls, candidate.effective)
+    groups = validate_calls(calls, candidate.effective, candidate.host["arch"], sys.version.split()[0])
+    require(calls[0]["result"] != "NOT_RUN" and
+            all(item["result"] != "UNOBSERVED" for item in calls), "empty checker response")
+    require(sum(item["process"]["elapsed_ms"] for item in calls) <= proc.elapsed, "invalid probe times")
     code = 0 if all(groups) else 1
     expected = dict(request=request, head=candidate.head, tree=candidate.tree, arch=candidate.host["arch"],
                     extra=candidate.effective, groups=groups, calls=calls, code=code)
-    require(identity_hash(value) == identity_hash(expected) and proc.returncode == code, "checker disagreement")
-    return calls
+    require(identity_hash(value) == identity_hash(expected), "invalid checker response")
+    return calls, code
 
 
 def inspect_copy(candidate, work, proc, smoke):
@@ -234,17 +363,21 @@ def inspect_copy(candidate, work, proc, smoke):
                   request, candidate.host["arch"], candidate.effective, candidate.head, candidate.tree,
                   str(candidate.deadline)], copy, dict(ENV, HOME=str(home)), candidate.deadline,
                  candidate.checkpoint, frame=True)
-        smoke["calls"] = accept_frame(proc, request, candidate)
-        require(process_valid(proc.result()) and not proc.out.data and not proc.err.data,
-                "unexpected checker termination")
-        smoke["frame_verified"] = True
-        smoke["failure"] = "PROBES"
-        require(all(validate_calls(smoke["calls"], candidate.effective)), "unexpected CLI response")
-        smoke["failure"] = None
     finally:
         candidate.recovered &= proc.recovered
-        if proc.started and all(item["result"] == "NOT_RUN" for item in smoke["calls"]):
-            smoke["calls"] = skipped(candidate.effective, unknown=True)
+        try:
+            calls, code = accept_frame(proc, request, candidate)
+        except (ValueError, TypeError, KeyError, IndexError, AttributeError, struct.error, RecursionError):
+            if proc.started:
+                smoke["calls"] = skipped(candidate.effective, unknown=True)
+        else:
+            smoke["calls"] = calls
+            smoke["frame_received"] = True
+            candidate.recovered &= all(item["process"]["recovered"] for item in calls)
+            if (process_valid(proc.result()) and proc.returncode == code and
+                    not proc.out.data and not proc.err.data):
+                smoke["frame_verified"] = True
+                smoke["failure"] = "PROBES" if code else None
         if candidate.recovered:
             candidate.check_source(copy)
             smoke["copy_verified"] = True
@@ -254,7 +387,8 @@ def execute(candidate):
     started = time.monotonic()
     candidate.deadline = started + candidate.remaining
     proc = Process()
-    smoke = dict(version=1, candidate=candidate.revision, host=candidate.host, python=sys.executable,
+    smoke = dict(version=2, started_ns=candidate.started_ns, frame_received=False,
+                 candidate=candidate.revision, host=candidate.host, python=sys.executable,
                  python_version=sys.version.split()[0], request=candidate.request, effective=candidate.effective,
                  zip_sha256=None, zip_verified=False, frame_verified=False, copy_verified=False, cleaned=False,
                  rechecked=False, calls=skipped(candidate.effective), failure="ARCHIVE")
@@ -268,43 +402,92 @@ def execute(candidate):
     except (Exception, KeyboardInterrupt):
         smoke["failure"] = smoke["failure"] or "CLEANUP"
     try:
-        idle()
+        candidate.check_idle()
+        require(candidate.recovered, "worker recovery uncertain")
         candidate.recheck()
         smoke["rechecked"] = True
     except (Exception, KeyboardInterrupt):
         smoke["failure"] = smoke["failure"] or "CANDIDATE"
-    smoke["groups"] = validate_calls(smoke["calls"], candidate.effective)
     smoke["checks_passed"] = sum(item["result"] == "PASS" for item in smoke["calls"])
     smoke["checker"] = proc.result()
+    smoke["groups"] = call_groups(smoke)
     smoke["recovered"] = candidate.recovered
     smoke["elapsed_ms"] = int((600 - candidate.remaining + time.monotonic() - started) * 1000)
-    if time.monotonic() >= candidate.deadline:
+    smoke["finished_ns"] = time.time_ns()
+    if smoke["elapsed_ms"] >= 600000:
         smoke["failure"] = smoke["failure"] or "TIMEOUT"
     candidate.deadline = None
-    smoke["status"] = ("PASS" if smoke["failure"] is None else
-                       "BLOCKED" if smoke["failure"] == "ARCHIVE" or not proc.started and
-                       smoke["failure"] == "CHECKER" else "FAIL")
+    smoke["status"] = verdict(smoke)
     return smoke
+
+
+def verdict(smoke):
+    if smoke["failure"] is None:
+        return "PASS"
+    if (smoke["failure"] == "ARCHIVE" or
+            smoke["failure"] == "CHECKER" and smoke["checker"]["status"] == "NOT_RUN" or
+            smoke["failure"] == "PROBES" and smoke["calls"][0]["result"] == "BLOCKED"):
+        return "BLOCKED"
+    return "FAIL"
+
+
+def call_groups(smoke):
+    calls = smoke["calls"]
+    if not smoke["frame_received"]:
+        expected = skipped(smoke["effective"], unknown=smoke["checker"]["status"] != "NOT_RUN")
+        require(identity_hash(calls) == identity_hash(expected), "probes without frame")
+        return [False] * 3
+    groups = validate_calls(calls, smoke["effective"], smoke["host"]["arch"], smoke["python_version"])
+    require(calls[0]["result"] != "NOT_RUN" and all(item["result"] != "UNOBSERVED" for item in calls),
+            "unobserved checker response")
+    return groups
 
 
 def validate_smoke(smoke):
     arch = smoke["host"]["arch"]
-    require(set(smoke) == {"version", "candidate", "host", "python", "python_version", "request", "effective",
+    require(set(smoke) == {"version", "started_ns", "finished_ns", "frame_received", "candidate", "host", "python", "python_version", "request", "effective",
                            "zip_sha256", "zip_verified", "frame_verified", "copy_verified", "cleaned", "rechecked",
                            "calls", "failure", "groups", "checker", "recovered", "elapsed_ms", "status", "checks_passed"}
             and set(smoke["host"]) == {"os", "arch"}
             and re.fullmatch(r"3\.[0-9]+\.[a-zA-Z0-9.+-]+", smoke["python_version"])
-            and all(type(smoke[k]) is bool for k in ("zip_verified", "frame_verified", "copy_verified", "cleaned",
+            and all(type(smoke[k]) is bool for k in ("zip_verified", "frame_received", "frame_verified", "copy_verified", "cleaned",
                                                       "rechecked", "recovered"))
             and (smoke["zip_sha256"] is None or valid_digest(smoke["zip_sha256"])), "invalid smoke fields")
-    require(type(smoke["version"]) is int and smoke["version"] == 1 and arch in ("x86_64", "arm64")
+    require(type(smoke["version"]) is int and smoke["version"] == 2 and arch in ("x86_64", "arm64")
             and smoke["host"]["os"] == "Linux" and Path(smoke["python"]).is_absolute()
             and smoke["request"] in TARGETS and smoke["effective"] ==
             ("" if smoke["request"] == ("X86" if arch == "x86_64" else "AArch64") else smoke["request"])
             and number(smoke["elapsed_ms"], 2**63 - 1), "invalid smoke inputs")
     checker = smoke["checker"]
     valid = process_valid(checker)
-    groups = validate_calls(smoke["calls"], smoke["effective"])
+    groups = call_groups(smoke)
+    source = smoke["candidate"]
+    require(set(source) == {"head", "tree", "dirty"} and source["dirty"] is False
+            and re.fullmatch("[a-f0-9]{40}([a-f0-9]{24})?", source["head"])
+            and len(source["head"]) == len(source["tree"]) and re.fullmatch("[a-f0-9]+", source["tree"])
+            and all(number(smoke[key], 2**63 - 1) for key in ("started_ns", "finished_ns")),
+            "invalid source or clock")
+    started = checker["status"] != "NOT_RUN"
+    received = smoke["frame_received"]
+    verified = (received and valid and checker["code"] == (0 if all(groups) else 1)
+                and not checker["stdout"]["length"] and not checker["stderr"]["length"])
+    recovered = checker["recovered"] and (not received or all(row["process"]["recovered"] for row in smoke["calls"]))
+    require(smoke["status"] == verdict(smoke)
+            and smoke["frame_verified"] is verified and (not received or started and checker["group"])
+            and (smoke["zip_verified"] or not started and checker["reason"] is None)
+            and (not smoke["zip_verified"] or checker["reason"] is not None or started or not smoke["copy_verified"])
+            and (not smoke["zip_verified"] or valid_digest(smoke["zip_sha256"]))
+            and (not smoke["copy_verified"] or smoke["zip_verified"] and recovered)
+            and (recovered or not smoke["cleaned"] and not smoke["recovered"])
+            and (not smoke["rechecked"] or smoke["recovered"])
+            and sum(row["process"]["elapsed_ms"] for row in smoke["calls"]) <= checker["elapsed_ms"]
+            and checker["elapsed_ms"] <= smoke["elapsed_ms"], "inconsistent supervision")
+    failure = ("ARCHIVE" if smoke["zip_sha256"] is None else
+               "ZIP" if not smoke["zip_verified"] or checker["status"] == "NOT_RUN" and checker["reason"] is None else
+               "CHECKER" if not verified else "PROBES" if not all(groups) else
+               "COPY" if not smoke["copy_verified"] else "CLEANUP" if not smoke["cleaned"] else
+               "CANDIDATE" if not smoke["rechecked"] else "TIMEOUT" if smoke["elapsed_ms"] >= 600000 else None)
+    require(smoke["failure"] == failure, "inconsistent smoke phase")
     require(number(smoke["checks_passed"], 8)
             and smoke["checks_passed"] == sum(item["result"] == "PASS" for item in smoke["calls"])
             and identity_hash(groups) == identity_hash(smoke["groups"]) and checker["status"] != "UNOBSERVED"
@@ -328,8 +511,7 @@ def standalone(candidate):
         rejected = [item for item in smoke["calls"] if item["result"] in ("FAIL", "BLOCKED")]
         print("Affected checks", len(rejected) if rejected else "unknown", file=sys.stderr)
         for item in rejected[:3]:
-            print("Check", item["index"], item["result"], "expected", item["expected"],
-                  "exit", item["process"]["code"], "signal", item["process"]["signal"], file=sys.stderr)
+            print(probe_detail(item, smoke), file=sys.stderr)
         return 1
     print("HEAD", candidate.head)
     print("Tree", candidate.tree)

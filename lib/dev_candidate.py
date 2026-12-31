@@ -84,6 +84,7 @@ class Candidate:
                 different_roots(root, managed)
                 require(not self.temporary.is_relative_to(managed), "temporary storage inside managed root")
         self.check_idle()
+        self.started_ns = time.time_ns()
         self.deadline = time.monotonic() + 600
         require(self.git("rev-parse", "--show-toplevel") == os.fsencode(root) + b"\n",
                 "launcher is outside the Git root")
