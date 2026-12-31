@@ -12,6 +12,8 @@ from store import ID, VERSION, build_provenance, identity_hash, matches, require
 from test_contracts import CONTRACTS, FIXTURES
 
 
+INSTALL_STATES = ("NOT_RUN", "RUNNING", "PASS", "FAIL", "SKIPPED", "INTERRUPTED")
+CASE_STATES = ("PASS", "FAIL", "NOT_RUN", "UNAVAILABLE", "INTERRUPTED")
 CASES = {f"{package}/{key}": fixture for fixture, (package, key, *_) in CONTRACTS.items()}
 FUNCTIONAL = {label for label, fixture in CASES.items() if FIXTURES[fixture].minimum == "functional"}
 LOCAL_ID = "n07-linux-local"
@@ -118,7 +120,7 @@ def installations(run, report, packages, helpers):
     builds = {}
     roots = set()
     completed = 0
-    counts = dict.fromkeys(("NOT_RUN", "RUNNING", "PASS", "FAIL", "SKIPPED", "INTERRUPTED"), 0)
+    counts = dict.fromkeys(INSTALL_STATES, 0)
     attempted = 0
     for row in report["results"]:
         name = row["package"]
@@ -345,6 +347,64 @@ def saved_exclusions(run, report):
                 and ("confirmed_labels" not in tests or tests["confirmed_labels"] == sorted(labels)),
                 "unverified exclusion summary")
     return labels
+
+
+def observed_row(row, role):
+    """Identify reportable outcomes without treating unresolved rows as failures."""
+    if (not isinstance(row, dict) or not isinstance(row.get("package"), str)
+            or not re.fullmatch("[a-z][a-z0-9-]*", row["package"]) or "status" not in row):
+        return False
+    status = row["status"]
+    if role == "test":
+        return (isinstance(row.get("id"), str) and re.fullmatch("[a-z0-9-]+", row["id"]) is not None
+                and status in CASE_STATES)
+    return status in INSTALL_STATES and status != "RUNNING" and (role == "install" or status != "SKIPPED")
+
+
+def history_resolved(run, report):
+    """Check every producer row separately from the proof of individual exclusions."""
+    primary = run["planned_builds"]
+    skipped = run["policy_exclusions"]
+    rows = report["results"]
+    require(type(rows) is list and len(rows) == len(primary) + len(skipped)
+            and len({row["package"] for row in rows}) == len(rows), "incomplete installation history")
+    resolved = True
+    for index, (row, item) in enumerate(zip(rows, [*primary, *skipped], strict=True)):
+        require(row["package"] == item["package"] and type(row["child_started"]) is bool
+                and (row["status"] == "SKIPPED") == (index >= len(primary))
+                and (index >= len(primary) or row["version"] == item["version"]), "wrong installation identity")
+        if row["status"] == "RUNNING":
+            resolved = False
+        else:
+            require(observed_row(row, "install"), "invalid installation status")
+    if "tests" not in run:
+        return resolved
+
+    plan, tests = run["tests"], report["tests"]
+    auxiliary = tests["auxiliary_installs"]
+    require(type(auxiliary) is dict and auxiliary.keys() <= set(plan["auxiliary"]) & set(plan["tools"]),
+            "unexpected auxiliary history")
+    for name, row in auxiliary.items():
+        require(row["package"] == name and type(row["child_started"]) is bool
+                and matches(VERSION, row["version"]), "wrong auxiliary identity")
+        if row["status"] == "RUNNING":
+            resolved = False
+        else:
+            require(observed_row(row, "auxiliary"), "invalid auxiliary status")
+
+    require(type(tests["cases"]) is list, "invalid case history")
+    for row, entry, level in zip(tests["cases"], plan["cases"], plan["levels"], strict=True):
+        require(row["run_id"] == run["run_id"] and row["level"] == level
+                and (row["package"], row["id"]) == tuple(entry[:2]), "wrong case identity")
+        if row["status"] is None:
+            require(row["reason"] == "unresolved test result" and "event" not in row, "invalid unresolved case")
+            resolved = False
+            continue
+        require(observed_row(row, "test") and integer(row["schema"], 1) and row["event"] == "terminal"
+                and row["fixture"] == entry[3] and type(row["cleanup"]) is bool, "invalid terminal case")
+        if plan["schema"] == 2:
+            require(type(row["attempted"]) is bool, "invalid attempt history")
+    return resolved
 
 
 def terminal_results(run, plan, tests, planned, helpers, builds, receipts, local, denied):

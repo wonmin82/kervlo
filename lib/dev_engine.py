@@ -19,7 +19,7 @@ from build_diagnostics import FD_KEY, diagnostic_result, exclusive_file, file_in
 from dev_records import Command, inode, installation_detail, revision, safe
 from dev_runs import new_run
 from local_report import digest
-from test_verdicts import registry_identity, standard_plan
+from test_verdicts import INSTALL_STATES as STATES, registry_identity, standard_plan
 from host_tools import SYSTEM_PATH
 from source import AUDIT_METER, audit_checkpoint
 from test_install import CHANNEL, compare_inputs, delivery, failed_counts, read_installation, receipt, snapshot
@@ -31,7 +31,6 @@ from store import (GENERATION, MARKER, cache_snapshot, directory, identity_hash,
 
 RUN_ERRORS = (OSError, ValueError, RuntimeError, subprocess.SubprocessError)
 ATTEMPT_ERRORS = (KeyboardInterrupt, *RUN_ERRORS)
-STATES = ("NOT_RUN", "RUNNING", "PASS", "FAIL", "SKIPPED", "INTERRUPTED")
 OUTPUT_GRACE = 2
 CLEANUP_GRACE = 20
 CHUNK_SIZE = 64 * 1024

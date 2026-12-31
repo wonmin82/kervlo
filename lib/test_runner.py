@@ -14,11 +14,11 @@ from store import NAME, UID, identity_hash, require, same_directory, unique_pair
 from test_contracts import (FIXTURES, Authorization, TestContext, intersect_permissions,
                             valid_grant, validate_case)
 from test_policy import SYSTEM_POLICY, policy_bytes
+from test_verdicts import CASE_STATES as STATES
 from test_runtime import LIMITS, Mismatch, Runtime, Unavailable, Unsafe, check, command, guard, workspace
 
 
 PUBLIC_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.+-]{0,127}")
-STATES = ("PASS", "FAIL", "NOT_RUN", "UNAVAILABLE", "INTERRUPTED")
 
 
 class Denied(Exception):

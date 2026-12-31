@@ -13,7 +13,7 @@ import time
 from build_diagnostics import redact, child_directory, exclusive_file, file_info, regular_file, save_file
 from local_report import UNBOUND, check_digest, digest, read_json, report_local
 from store import identity_hash, lookup, require
-from test_verdicts import LOCAL_ID, saved_exclusions
+from test_verdicts import LOCAL_ID, history_resolved, observed_row, saved_exclusions
 
 
 def safe(value):
@@ -378,14 +378,10 @@ def failures(report, confirmed):
                        (tests.get("cases", []), "test")):
         if not isinstance(rows, list):
             continue
-        usable = [item for item in rows if isinstance(item, dict) and "package" in item and "status" in item]
+        usable = [item for item in rows if observed_row(item, role)]
         for row in sorted(usable, key=lambda item: item.get("status") == "NOT_RUN" and not item.get("runner_error")):
             package = row["package"]
             if row["status"] in ("PASS", "SKIPPED") and not row.get("runner_error") and row.get("cleanup", True) is True:
-                continue
-            if not (isinstance(package, str) and re.fullmatch("[a-z][a-z0-9-]*", package)) or (
-                    role == "test" and not (isinstance(row.get("id"), str) and re.fullmatch("[a-z0-9-]+", row["id"]))):
-                yield "Unverified target, log unavailable", "summary.txt"
                 continue
             target = package
             path = "logs/" + package + ".log"
@@ -404,17 +400,21 @@ def failures(report, confirmed):
 
 def failure_lines(fd, run, report, phase, reason, *, trusted, guide):
     confirmed = None
+    resolved = None
     if trusted and report:
         try:
             confirmed = saved_exclusions(run, report)
+            resolved = history_resolved(run, report)
         except (AttributeError, KeyError, IndexError, TypeError, ValueError, OverflowError, OSError):
-            pass  # Keep every finding visible when a precise count is unavailable.
+            pass  # Retain already proven exclusions even if the remaining rows are incomplete.
     findings = list(failures(report, confirmed or set())) if report else []
     detail = reason or report.get("reason")
     if isinstance(detail, str) and detail:
         yield safe(redact(f"{phase or 'engine'}: {detail}"))[:240]
-    if confirmed is None:
+    if resolved is None:
         yield "Affected unknown (incomplete or inconsistent saved evidence)"
+    elif not resolved:
+        yield "Affected unknown (unresolved results)"
     else:
         yield f"Affected {len(findings)}"
     for detail, path in findings[:3]:
