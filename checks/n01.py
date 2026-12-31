@@ -1166,4 +1166,8 @@ check(contains(modules["kervlo"], 'sys.argv[1:2] == ["dev"] or (sys.argv[1:2] ==
       "developer parent and installation child must use the same source loader")
 requires("test_install.check_loaded_engine", "loaded and all(engine.get(name) == stamp for name, stamp in loaded.items())")
 sequence("dev_engine.run_engine", "check_planning", "verify_plan", "command_state.raw_writer")
+check(contains(modules["kervlo"], 'EngineLoader(__name__, __file__).exec_module(sys.modules[__name__])')
+      and contains(function("kervlo.main"), '"lib/kervlo.py" in LOADED')
+      and contains(function("test_install.check_loaded_engine"), '"lib/kervlo.py" in loaded'),
+      "both developer dispatchers must bind their own compiled source")
 print("PR #30 measured imports, preflight and final authority continuity")

@@ -158,6 +158,7 @@ def receive(stream, limit=4096):
 
 
 def check_loaded_engine(loaded, engine):
+    require("lib/kervlo.py" in loaded, "unmeasured child entry point")
     require(loaded and all(engine.get(name) == stamp for name, stamp in loaded.items()),
             "loaded child engine changed")
 

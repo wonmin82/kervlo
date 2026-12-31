@@ -23,7 +23,9 @@ from pathlib import Path
 
 # Record the exact bytes compiled for developer runs, even with stale bytecode
 # caches. Other commands keep the normal importer.
-LOADED = {}
+# The initial interpreter pass is only a bootstrap. Re-enter through
+# get_code before any project import so the dispatcher itself is pinned.
+LOADED = globals().get("LOADED", {})
 if sys.argv[1:2] == ["dev"] or (sys.argv[1:2] == ["install"] and "KERVLO_DEV_SOCKET" in os.environ):
     import hashlib
     import importlib.machinery as machinery
@@ -46,6 +48,12 @@ if sys.argv[1:2] == ["dev"] or (sys.argv[1:2] == ["install"] and "KERVLO_DEV_SOC
                     return spec
             return None
 
+    if __name__ == "__main__" and not LOADED:
+        try:
+            EngineLoader(__name__, __file__).exec_module(sys.modules[__name__])
+        except (ImportError, OSError, SyntaxError, ValueError):
+            sys.exit("kervlo: cannot load developer entry point")
+        sys.exit("kervlo: developer entry point returned")
     sys.meta_path.insert(sys.meta_path.index(machinery.PathFinder), EngineFinder)
 
 from source import audit_checkpoint
@@ -1730,9 +1738,12 @@ class CommandParser(argparse.ArgumentParser):
         # Keep trusted usage formatting separate from the single argument error line.
         # argparse can report a value as a positional error before it
         # reports the unknown credential option that preceded that value.
+        options = [arg for arg in sys.argv[1:] if arg.startswith("-") and arg != "--"]
         sensitive = any(len(arg) > 1024 or not arg.isprintable() or re.search(CREDENTIAL_DETAIL, arg)
-                        for arg in sys.argv[1:] if arg.startswith("-"))
-        if (sensitive or len(message) > 1024 or not message.isprintable() or "RUN_ID=" in message
+                        for arg in options)
+        unknown = any(arg.partition("=")[0] not in self._option_string_actions for arg in options)
+        if (sensitive or (unknown and not message.startswith("unrecognized arguments: "))
+                or len(message) > 1024 or not message.isprintable() or "RUN_ID=" in message
                 or re.search(CREDENTIAL_DETAIL, message)
                 or (message.startswith("unrecognized arguments: ") and not re.fullmatch(
                     r"unrecognized arguments: --?[A-Za-z][A-Za-z-]{0,47}", message))):
@@ -1924,6 +1935,7 @@ def main(stop):
             stop.check()
         else:
             args.engine = engine_digests(ROOT)
+        require("lib/kervlo.py" in LOADED, "unmeasured developer entry point")
         require(LOADED and all(args.engine.get(name) == stamp for name, stamp in LOADED.items()),
                 "loaded engine changed, start a new run")
         if args.action == "smoke":

@@ -170,6 +170,9 @@ def check_build_phase(row):
 
 
 def check_saved_counts(run, row, auxiliary):
+    # Shared by the independent reader and history for both stores.
+    require("unverified_reply" not in row or ("cleanup_confirmed" not in row and "build" not in row
+            and row.get("receipt_status") != "PASS"), "conflicting receipt evidence")
     if auxiliary:
         recipes = row["inputs"]["recipes"]
         require(type(recipes) is dict and row["package"] in recipes, "missing auxiliary catalog")
@@ -980,6 +983,50 @@ def historical_exclusions(run):
     return exclusions(run["tests"]["policy"]) if not names or len(names) == 26 else set()
 
 
+class UnmeteredReceipts(dict):
+    """In-memory view for the pre-receipt-meter writer. Never read from JSON."""
+
+
+def historical_view(run, report):
+    """Adapt early single-root v1 for display only, without changing either original."""
+    plan, tests = run.get("tests", {}), report.get("tests", {})
+    if (plan.get("schema") != 1 or "policy_source" in plan or "entrypoint" in run
+            or any("attempted" in item for item in tests.get("cases", []))):
+        return report
+    auxiliary, rows = tests["auxiliary_installs"], report["results"]
+    tools = tests["tools"]
+    if "runner_errors" not in tests:
+        # Receipt status, receipt meters and the error list arrived together.
+        # A completed build must still pass every provenance and count check.
+        require(all("receipt_status" not in item for item in [*rows, *auxiliary.values()])
+                and {"primary_receipt", "auxiliary_receipt"}.isdisjoint(tests.get("integrity_audits", {})),
+                "mixed receipt generations")
+        def result(item):
+            return dict(item, receipt_status="PASS") if "build" in item else item
+
+        rows = [result(item) for item in rows]
+        auxiliary = {name: result(item) for name, item in auxiliary.items()}
+        error = tests["runner_error"]
+        tests = UnmeteredReceipts(tests, auxiliary_installs=auxiliary, runner_errors=[] if error is None else [error])
+    else:
+        tests = dict(tests)
+    if tools and all("available" not in tool for tool in tools):
+        converted = []
+        for tool in tools:
+            ref = tool["installation"]
+            available = ref["build_id"] is not None
+            fields = {"name", "reason", "installation"}
+            if available:
+                fields.update(("source", "patches"))
+            require(tool.keys() == fields, "mixed tool generations")
+            item = dict(tool, available=available)
+            if available and tool["name"] in auxiliary:
+                item["receipt"] = ref
+            converted.append(item)
+        tests["tools"] = converted
+    return dict(report, results=rows, tests=tests)
+
+
 def check_partial_audits(plan, report, auxiliary, available):
     """Only credit audits required by the observed prefix of a stopped journal."""
     tests = report["tests"]
@@ -993,6 +1040,8 @@ def check_partial_audits(plan, report, auxiliary, available):
     require(type(meters) is dict, "invalid audit history")
     bounds = {}
     for phase, rows in (("primary_receipt", report["results"]), ("auxiliary_receipt", auxiliary.values())):
+        if isinstance(tests, UnmeteredReceipts):
+            continue
         receipts = [row["receipt_status"] for row in rows if "receipt_status" in row]
         bounds[phase] = receipts.count("PASS"), len(receipts)
 
@@ -1175,6 +1224,19 @@ def check_case_transitions(report, available, helpers):
             require(reference == expected and (phase == "selection" or tool in available), "wrong case tool")
 
 
+def check_denial_targets(loss, grants):
+    """Only a failed host lookup can leave the current map entirely absent."""
+    initial = {grant[0]: grant[1] for grant in grants}
+    current = loss["current"]
+    require(initial and len(initial) == len(grants) and loss["initial"] == initial
+            and type(current) is dict and (current.keys() == initial.keys()
+            or not current and loss["reason"] == "dedicated host permission lost"),
+            "wrong denial scopes")
+    require(all(value is None or type(value) is str and (
+        not value or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.+-]{0,127}", value))
+        for value in current.values()), "invalid public denial targets")
+
+
 def check_denial_reason(row, tests):
     # Selection retains the public diagnostic. Denied raised during
     # authorization or use passes through the runner's header redaction.
@@ -1217,6 +1279,7 @@ def check_denial_observations(run, report):
         check_denial_reason(row, report["tests"])
         loss = row["first_denial"]
         if legacy and loss is not None and loss["phase"] == "planning":
+            check_denial_targets(loss, entry[4])
             # Individual v1 exemptions have their own stricter comparison.
             require(row["phase"] == "selection" and row["status"] == "NOT_RUN"
                     and loss["policy"] == plan["policy"] and type(loss["checked"]) in (float, int)
@@ -1238,6 +1301,7 @@ def check_denial_observations(run, report):
                     and type(loss["reason"]) is str and loss["reason"]
                     and loss["initial"] == {grant[0]: grant[1] for grant in entry[4]}
                     and type(loss["current"]) is dict, "invalid later denial")
+            check_denial_targets(loss, entry[4])
             # An earlier check can block a pending case, including during
             # another case. It cannot then enter setup or execution.
             if row["phase"] == "selection":

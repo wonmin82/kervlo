@@ -21,7 +21,7 @@ from removal import cleanup_plan, retained
 from store import (GENERATION, MARKER, UID, Store, directory, identity_hash, lookup, opened_directory,
                    require, same_directory)
 from test_verdicts import (CASES, LOCAL_ID, LOCAL_MIRROR_ID, check_report_activity, check_run_binding,
-                           copied_inputs, full_request, implicit_receipt, registry_identity)
+                           copied_inputs, full_request, historical_view, implicit_receipt, registry_identity)
 
 
 LOGS = "kervlo-test-logs"
@@ -403,7 +403,9 @@ def show(pair, operation):
             summary = record(fd, "summary.json")
             require(run["run_id"] == summary["run_id"] == root.name, "wrong run")
             if pair.legacy and state == "INDETERMINATE":
-                legacy_pair(run, summary, root.name)
+                view = historical_view(run, summary)
+                legacy_pair(run, view, root.name)
+                summary = view
                 state = summary["status"]
     except (ValueError, OSError, TypeError, KeyError, AttributeError, IndexError, OverflowError) as error:
         detail = ("legacy originals" if pair.legacy else "complete.json") + " / " + damage(error)
@@ -740,12 +742,16 @@ def check_scope(pair, fd, entries, logs, *, retry=False, recovery=None):
                 "inconsistent command evidence")
     tests = summary.get("tests", {})
     auxiliary = tests.get("auxiliary_installs", {})
+    diagnostics = [summary.get("runner_error"), summary.get("reason"),
+                   tests.get("runner_error"), *tests.get("runner_errors", [])]
     for row in [*summary["results"], *auxiliary.values()]:
-        diagnostic = row.get("runner_error") or ""
-        require(type(row["child_started"]) is bool and (not row["child_started"] or row.get("cleanup_confirmed") is True)
-                and type(diagnostic) is str and not any(fragment in diagnostic for fragment in (
-                    "worker cleanup may be incomplete", "child worker cleanup unconfirmed",
-                    "cannot establish child input integrity or worker cleanup")), "worker cleanup unconfirmed")
+        require(type(row["child_started"]) is bool and (not row["child_started"] or row.get("cleanup_confirmed") is True),
+                "worker cleanup unconfirmed")
+        diagnostics.append(row.get("runner_error"))
+    for diagnostic in diagnostics:
+        require(diagnostic is None or type(diagnostic) is str and not any(fragment in diagnostic for fragment in (
+            "worker cleanup may be incomplete", "child worker cleanup unconfirmed", "auxiliary worker cleanup unconfirmed",
+            "cannot establish child input integrity or worker cleanup")), "worker cleanup unconfirmed")
     if "tests" in run:
         # A shortened list, including an empty replacement, cannot prove cleanup.
         cases = tests["cases"]

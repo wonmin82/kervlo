@@ -280,6 +280,7 @@ if command == "dev":
         stop.check()
     else:
         args.engine = engine_digests(ROOT)
+    require("lib/kervlo.py" in LOADED, "unmeasured developer entry point")
     require(LOADED and all(args.engine.get(name) == stamp for name, stamp in LOADED.items()),
             "loaded engine changed, start a new run")
     if args.action == "smoke":
@@ -2099,9 +2100,12 @@ with selectors.DefaultSelector() as selector:
             ...
 """, "log.write(data)", "pass")
 review(72, "kervlo", "error", r"""
+options = [arg for arg in sys.argv[1:] if arg.startswith("-") and arg != "--"]
 sensitive = any(len(arg) > 1024 or not arg.isprintable() or re.search(CREDENTIAL_DETAIL, arg)
-                for arg in sys.argv[1:] if arg.startswith("-"))
-if (sensitive or len(message) > 1024 or not message.isprintable() or "RUN_ID=" in message
+                for arg in options)
+unknown = any(arg.partition("=")[0] not in self._option_string_actions for arg in options)
+if (sensitive or (unknown and not message.startswith("unrecognized arguments: "))
+        or len(message) > 1024 or not message.isprintable() or "RUN_ID=" in message
         or re.search(CREDENTIAL_DETAIL, message)
         or (message.startswith("unrecognized arguments: ") and not re.fullmatch(
             r"unrecognized arguments: --?[A-Za-z][A-Za-z-]{0,47}", message))):
@@ -2449,7 +2453,7 @@ except (OSError, RuntimeError):
 
 handoff = Path("docs/dev-verification.md").read_text(encoding="utf-8")
 latest = max(map(int, re.findall(r"^\| PR-R([0-9]+) \|", handoff, re.M)))
-check(latest >= 116 and f"PR-R01–PR-R{latest} below" in handoff.split("###", 1)[0],
+check(latest >= 117 and f"PR-R01–PR-R{latest} below" in handoff.split("###", 1)[0],
       "PR-R85 approval coverage")
 
 review(86, "test_verdicts", "observed_row", """
@@ -2559,9 +2563,12 @@ if not text.isprintable() or re.search(CREDENTIAL_DETAIL, text):
 return safe(redact(text))[:240]
 """, "re.search(CREDENTIAL_DETAIL, text)", "False")
 review(89, "kervlo", "error", r"""
+options = [arg for arg in sys.argv[1:] if arg.startswith("-") and arg != "--"]
 sensitive = any(len(arg) > 1024 or not arg.isprintable() or re.search(CREDENTIAL_DETAIL, arg)
-                for arg in sys.argv[1:] if arg.startswith("-"))
-if (sensitive or len(message) > 1024 or not message.isprintable() or "RUN_ID=" in message
+                for arg in options)
+unknown = any(arg.partition("=")[0] not in self._option_string_actions for arg in options)
+if (sensitive or (unknown and not message.startswith("unrecognized arguments: "))
+        or len(message) > 1024 or not message.isprintable() or "RUN_ID=" in message
         or re.search(CREDENTIAL_DETAIL, message)
         or (message.startswith("unrecognized arguments: ") and not re.fullmatch(
             r"unrecognized arguments: --?[A-Za-z][A-Za-z-]{0,47}", message))):
@@ -3262,12 +3269,16 @@ check_saved_receipts(run, report)
 """, 'not {"unconfirmed case cleanup", "unconfirmed cleanup"}.intersection(errors)', "True")
 review(106, "dev_runs", "check_scope", """
 ...
+diagnostics = [summary.get("runner_error"), summary.get("reason"),
+               tests.get("runner_error"), *tests.get("runner_errors", [])]
 for row in [*summary["results"], *auxiliary.values()]:
-    diagnostic = row.get("runner_error") or ""
-    require(type(row["child_started"]) is bool and (not row["child_started"] or row.get("cleanup_confirmed") is True)
-            and type(diagnostic) is str and not any(fragment in diagnostic for fragment in (
-                "worker cleanup may be incomplete", "child worker cleanup unconfirmed",
-                "cannot establish child input integrity or worker cleanup")), "worker cleanup unconfirmed")
+    require(type(row["child_started"]) is bool and (not row["child_started"] or row.get("cleanup_confirmed") is True),
+            "worker cleanup unconfirmed")
+    diagnostics.append(row.get("runner_error"))
+for diagnostic in diagnostics:
+    require(diagnostic is None or type(diagnostic) is str and not any(fragment in diagnostic for fragment in (
+        "worker cleanup may be incomplete", "child worker cleanup unconfirmed", "auxiliary worker cleanup unconfirmed",
+        "cannot establish child input integrity or worker cleanup")), "worker cleanup unconfirmed")
 ...
 """, '"child worker cleanup unconfirmed"', '"other error"')
 review(109, "dev_records", "commit", """
@@ -3587,6 +3598,7 @@ for row, entry in zip(report["tests"]["cases"], plan["cases"], strict=True):
     check_denial_reason(row, report["tests"])
     loss = row["first_denial"]
     if legacy and loss is not None and loss["phase"] == "planning":
+        check_denial_targets(loss, entry[4])
         require(row["phase"] == "selection" and row["status"] == "NOT_RUN"
                 and loss["policy"] == plan["policy"] and type(loss["checked"]) in (float, int)
                 and 0 < loss["checked"] and (reason == loss["reason"]
@@ -3681,6 +3693,7 @@ else:
 """, '65 if full else len({(entry[0], entry[3]) for entry in run["tests"]["cases"]})', 'total')
 
 review(5, "test_install", "check_loaded_engine", """
+require("lib/kervlo.py" in loaded, "unmeasured child entry point")
 require(loaded and all(engine.get(name) == stamp for name, stamp in loaded.items()),
         "loaded child engine changed")
 """, "engine.get(name) == stamp", "True")
@@ -3835,6 +3848,8 @@ require(type(started) is int and type(completed) is int and 0 <= completed <= st
         and started - completed <= 1, "impossible serial build counts")
 """, "started - completed <= 1", "completed <= started")
 review(94, "test_verdicts", "check_saved_counts", """
+require("unverified_reply" not in row or ("cleanup_confirmed" not in row and "build" not in row
+        and row.get("receipt_status") != "PASS"), "conflicting receipt evidence")
 if auxiliary:
     recipes = row["inputs"]["recipes"]
     require(type(recipes) is dict and row["package"] in recipes, "missing auxiliary catalog")
@@ -3980,6 +3995,7 @@ review(97, "test_verdicts", "check_denial_observations", """
 for row, entry in zip(report["tests"]["cases"], plan["cases"], strict=True):
     ...
     if legacy and loss is not None and loss["phase"] == "planning":
+        check_denial_targets(loss, entry[4])
         require(row["phase"] == "selection" and row["status"] == "NOT_RUN"
                 and loss["policy"] == plan["policy"] and type(loss["checked"]) in (float, int)
                 and 0 < loss["checked"] and (reason == loss["reason"]
@@ -4008,6 +4024,8 @@ return {**self.policy.selection(self.tests), "auxiliary": list(self.auxiliary),
                          for name in self.tests.tools}}
 """, "list(self.auxiliary)", 'list(self.inputs["recipes"])')
 review(94, "test_verdicts", "check_saved_counts", """
+require("unverified_reply" not in row or ("cleanup_confirmed" not in row and "build" not in row
+        and row.get("receipt_status") != "PASS"), "conflicting receipt evidence")
 if auxiliary:
     ...
     nodes = run["tests"]["auxiliary"]
@@ -4112,6 +4130,7 @@ for row, entry in zip(report["tests"]["cases"], plan["cases"], strict=True):
     check_denial_reason(row, report["tests"])
     loss = row["first_denial"]
     if legacy and loss is not None and loss["phase"] == "planning":
+        check_denial_targets(loss, entry[4])
         require(row["phase"] == "selection" and row["status"] == "NOT_RUN"
                 and loss["policy"] == plan["policy"] and type(loss["checked"]) in (float, int)
                 and 0 < loss["checked"] and (reason == loss["reason"]
@@ -4127,6 +4146,7 @@ for row, entry in zip(report["tests"]["cases"], plan["cases"], strict=True):
                 and type(loss["reason"]) is str and loss["reason"]
                 and loss["initial"] == {grant[0]: grant[1] for grant in entry[4]}
                 and type(loss["current"]) is dict, "invalid later denial")
+        check_denial_targets(loss, entry[4])
         ...
     elif row["phase"] == "selection" and not legacy_selection_stop(report, row, primary[row["package"]]):
         ...
@@ -4182,9 +4202,12 @@ for option in ("--password", "--token", "--api-key", "--header"):
 for option in ("--al", "--fun", "--ac", "--all", "--functional", "--acceptance"):
     check(not re.search(credential_detail, option), "lost smoke option error")
 review(89, "kervlo", "error", r"""
+options = [arg for arg in sys.argv[1:] if arg.startswith("-") and arg != "--"]
 sensitive = any(len(arg) > 1024 or not arg.isprintable() or re.search(CREDENTIAL_DETAIL, arg)
-                for arg in sys.argv[1:] if arg.startswith("-"))
-if (sensitive or len(message) > 1024 or not message.isprintable() or "RUN_ID=" in message
+                for arg in options)
+unknown = any(arg.partition("=")[0] not in self._option_string_actions for arg in options)
+if (sensitive or (unknown and not message.startswith("unrecognized arguments: "))
+        or len(message) > 1024 or not message.isprintable() or "RUN_ID=" in message
         or re.search(CREDENTIAL_DETAIL, message)
         or (message.startswith("unrecognized arguments: ") and not re.fullmatch(
             r"unrecognized arguments: --?[A-Za-z][A-Za-z-]{0,47}", message))):
@@ -4232,6 +4255,95 @@ if "unverified_reply" in row:
     check_saved_counts(run, dict(row, new_builds=reply["completed"], completed_builds=reply["completed"]), auxiliary)
 ...
 """, 'not accepted and row["child_started"] and "cleanup_confirmed" not in row and type(reply) is dict and reply.keys() == {"completed", "cleanup_claimed"} and reply["cleanup_claimed"] is True and type(reply["completed"]) is int and (not auxiliary or reply["completed"] > 0)', "True")
+
+# A positional conversion error need not contain the unknown option.
+review(89, "kervlo", "error", """
+options = [arg for arg in sys.argv[1:] if arg.startswith("-") and arg != "--"]
+...
+unknown = any(arg.partition("=")[0] not in self._option_string_actions for arg in options)
+if (sensitive or (unknown and not message.startswith("unrecognized arguments: "))
+        or len(message) > 1024 or not message.isprintable() or "RUN_ID=" in message
+        or re.search(CREDENTIAL_DETAIL, message)
+        or (message.startswith("unrecognized arguments: ") and not re.fullmatch(
+            r"unrecognized arguments: --?[A-Za-z][A-Za-z-]{0,47}", message))):
+    message = "invalid arguments (unsafe or oversized detail omitted)"
+...
+""", 'arg.partition("=")[0] not in self._option_string_actions', 'False')
+review(116, "test_verdicts", "check_saved_counts", """
+require("unverified_reply" not in row or ("cleanup_confirmed" not in row and "build" not in row
+        and row.get("receipt_status") != "PASS"), "conflicting receipt evidence")
+...
+""", '"unverified_reply" not in row', 'True')
+review(97, "test_verdicts", "check_denial_targets", r"""
+initial = {grant[0]: grant[1] for grant in grants}
+current = loss["current"]
+require(initial and len(initial) == len(grants) and loss["initial"] == initial
+        and type(current) is dict and (current.keys() == initial.keys()
+        or not current and loss["reason"] == "dedicated host permission lost"),
+        "wrong denial scopes")
+require(all(value is None or type(value) is str and (
+    not value or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.+-]{0,127}", value))
+    for value in current.values()), "invalid public denial targets")
+""", 'current.keys() == initial.keys()', "True")
+review(106, "dev_runs", "check_scope", """
+...
+diagnostics = [summary.get("runner_error"), summary.get("reason"),
+               tests.get("runner_error"), *tests.get("runner_errors", [])]
+for row in [*summary["results"], *auxiliary.values()]:
+    ...
+    diagnostics.append(row.get("runner_error"))
+for diagnostic in diagnostics:
+    ...
+...
+""", 'summary.get("runner_error")', "None")
+review(117, "test_verdicts", "historical_view", """
+plan, tests = run.get("tests", {}), report.get("tests", {})
+if (plan.get("schema") != 1 or "policy_source" in plan or "entrypoint" in run
+        or any("attempted" in item for item in tests.get("cases", []))):
+    return report
+...
+if "runner_errors" not in tests:
+    require(all("receipt_status" not in item for item in [*rows, *auxiliary.values()])
+            and {"primary_receipt", "auxiliary_receipt"}.isdisjoint(tests.get("integrity_audits", {})),
+            "mixed receipt generations")
+    ...
+else:
+    tests = dict(tests)
+if tools and all("available" not in tool for tool in tools):
+    converted = []
+    for tool in tools:
+        ref = tool["installation"]
+        available = ref["build_id"] is not None
+        fields = {"name", "reason", "installation"}
+        if available:
+            fields.update(("source", "patches"))
+        require(tool.keys() == fields, "mixed tool generations")
+        item = dict(tool, available=available)
+        if available and tool["name"] in auxiliary:
+            item["receipt"] = ref
+        converted.append(item)
+    tests["tools"] = converted
+return dict(report, results=rows, tests=tests)
+""", 'tool.keys() == fields', "True")
+review(117, "dev_runs", "show", """
+...
+try:
+    if not pair.legacy and state == "INDETERMINATE":
+        ...
+    else:
+        ...
+        if pair.legacy and state == "INDETERMINATE":
+            view = historical_view(run, summary)
+            legacy_pair(run, view, root.name)
+            summary = view
+            state = summary["status"]
+except (ValueError, OSError, TypeError, KeyError, AttributeError, IndexError, OverflowError) as error:
+    ...
+...
+""", "historical_view(run, summary)", "summary")
+uses = [(module, method.name) for module, tree in modules.items()
+        for method in ast.walk(tree) if isinstance(method, ast.FunctionDef) and calls_to(method, "historical_view")]
+check(uses == [("dev_runs", "show")], "PR-R117 compatibility view outside history")
 
 # These are different from the PR-R controls and from external source copies.
 freeze_controls = []
@@ -4285,6 +4397,7 @@ if command == "dev":
         stop.check()
     else:
         args.engine = engine_digests(ROOT)
+    require("lib/kervlo.py" in LOADED, "unmeasured developer entry point")
     require(LOADED and all(args.engine.get(name) == stamp for name, stamp in LOADED.items()),
             "loaded engine changed, start a new run")
     if args.action == "smoke":
@@ -4539,9 +4652,15 @@ require(complete["summary_attempted"] is False and activity["recovered"] is True
 check(len(freeze_controls) == 22, "missing integrated source controls")
 check(suite(modules["kervlo"], """
 ...
-LOADED = {}
+LOADED = globals().get("LOADED", {})
 if sys.argv[1:2] == ["dev"] or (sys.argv[1:2] == ["install"] and "KERVLO_DEV_SOCKET" in os.environ):
     ...
+    if __name__ == "__main__" and not LOADED:
+        try:
+            EngineLoader(__name__, __file__).exec_module(sys.modules[__name__])
+        except (ImportError, OSError, SyntaxError, ValueError):
+            sys.exit("kervlo: cannot load developer entry point")
+        sys.exit("kervlo: developer entry point returned")
     sys.meta_path.insert(sys.meta_path.index(machinery.PathFinder), EngineFinder)
 ...
 """), "R30 load measured sources for all developer execution modes")
