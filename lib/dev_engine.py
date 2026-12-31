@@ -1,11 +1,11 @@
 """Run regular installs sequentially in a private test HOME."""
 
-import codecs
 import contextlib
 import datetime
 import hashlib
 import json
 import os
+import re
 import secrets
 import selectors
 import shutil
@@ -104,6 +104,45 @@ def publish_reports(fd, files, validate, checkpoint, *, retain=False):
             raise
 
 
+class ProgressMirror:
+    """Recognize complete progress records. Never copy arbitrary child text."""
+
+    def __init__(self):
+        self.partial = b""
+        self.omitted = False
+
+    @staticmethod
+    def describe_line(line):
+        if not line or not line.isascii():
+            return None
+        # Only bounded counters and fixed labels may leave the private log.
+        if re.fullmatch(rb"Plan: [0-9]{1,4} identities \| [0-9]{1,4} required \| [0-9]{1,4} reusable \| [0-9]{1,4} new", line):
+            return line.decode("ascii")
+        if re.fullmatch(rb"reuse [a-z][a-z0-9-]* [^ ]+ [a-f0-9]{64}", line):
+            return "Reusing an existing build"
+        if re.fullmatch(rb"build [a-z][a-z0-9-]*:[a-f0-9]{64} stage [a-z0-9-]+", line):
+            return "Starting build stage"
+        progress = re.fullmatch(rb"\[([0-9]{1,7})/([0-9]{1,7})\] [ -~]+", line)
+        if progress and 0 < int(progress[1]) <= int(progress[2]):
+            return f"Build step {int(progress[1])}/{int(progress[2])}"
+        return None
+
+    def feed(self, data, *, final=False):
+        # Reads are capped by CHUNK_SIZE. Discard oversized lines through the delimiter.
+        parts = data.split(b"\n")
+        for index, part in enumerate(parts):
+            if self.partial is not None:
+                self.partial = self.partial + part if len(self.partial) + len(part) <= 4096 else None
+            if index == len(parts) - 1 and not final:
+                break
+            if self.partial != b"":
+                detail = self.describe_line(self.partial)
+                if detail or not self.omitted:
+                    yield detail or "[private output omitted]"
+                self.omitted = detail is None
+            self.partial = b""
+
+
 class Interruption:
     def __init__(self):
         self.signal = None
@@ -126,12 +165,14 @@ class Interruption:
         if self.signal is not None:
             raise KeyboardInterrupt
 
-    def console(self, value):
+    def console(self, mirror, data, *, final=False):
         self.mirroring = True
         try:
             self.check()
-            if self.full and value:
-                report_warning("  " + safe(value) + "\n")
+            if self.full:
+                for detail in mirror.feed(data, final=final):
+                    self.check()
+                    report_warning("  " + safe(detail) + "\n")
         finally:
             self.mirroring = False
 
@@ -228,12 +269,12 @@ def install_child(command, env, cwd, log, stop, check_paths, result, started, di
         normal_exit = None
         interrupted = False
         with child.stdout as output:
-            decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+            progress = ProgressMirror()
 
             def mirror(data):
                 log.write(data)
                 log.flush()
-                stop.console(decoder.decode(data))
+                stop.console(progress, data)
 
             try:
                 channel.close()
@@ -260,7 +301,7 @@ def install_child(command, env, cwd, log, stop, check_paths, result, started, di
                         pump(selector, mirror, 0.2)
                     else:
                         time.sleep(0.2)
-                stop.console(decoder.decode(b"", final=True))
+                stop.console(progress, b"", final=True)
             except ATTEMPT_ERRORS as failure:
                 # Poll before asking the child to stop. Its subsequent status is not an install outcome.
                 normal_exit = child.poll()

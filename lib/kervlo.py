@@ -59,7 +59,8 @@ from build_diagnostics import ERRORS as DIAGNOSTIC_ERRORS, UNCHANGED, FailureDia
 from dev_runs import history, retain_home, run_id, worker_leases
 from dev_candidate import Candidate
 from dev_smoke import standalone
-from dev_engine import Interruption, discard_failed_output, run_engine
+from dev_engine import Interruption, discard_failed_output, report_warning, run_engine
+from dev_records import safe
 from test_install import child_channel, prepare
 from test_runner import Policy
 from test_verdicts import LOCAL_ID
@@ -1722,8 +1723,17 @@ def validate_targets(parser, args):
     args.targets = targets
 
 
+class CommandParser(argparse.ArgumentParser):
+    def error(self, message):
+        # Keep trusted usage formatting separate from the single argument error line.
+        if len(message) > 1024 or not message.isprintable() or "RUN_ID=" in message:
+            message = "invalid arguments (unsafe or oversized detail omitted)"
+        report_warning(self.format_usage() + f"{self.prog}: error: {safe(redact(message))}\n")
+        self.exit(2)
+
+
 def arguments():
-    parser = argparse.ArgumentParser(
+    parser = CommandParser(
         prog="kervlo",
         description="Build reviewed source pins into independent prefixes and activate selected commands.",
         epilog="NAME selects a package. NAME:BUILD-ID selects an exact installed build by the full lowercase "
@@ -2366,16 +2376,27 @@ def cli():
     return result
 
 
+def flush_outputs():
+    # A second failed flush at interpreter shutdown would replace the exit with 120.
+    for stream in (sys.stderr, sys.stdout):
+        if stream is not None:
+            try:
+                stream.flush()
+            except (OSError, ValueError, KeyboardInterrupt):
+                discard_failed_output(stream)
+
+
 if __name__ == "__main__":
     os.umask(0o077)
     signal.signal(signal.SIGTERM, interrupted)
     try:
         sys.exit(cli())
     except KeyboardInterrupt:
-        print("kervlo: interrupted", file=sys.stderr)
+        report_warning("kervlo: interrupted\n")
         sys.exit(130)
     except (ValueError, OSError, subprocess.SubprocessError, tarfile.TarError, RuntimeError) as error:
-        from dev_records import safe
         detail = safe(error) if sys.argv[1:2] == ["dev"] else str(error)
-        print("kervlo: " + detail, file=sys.stderr)
+        report_warning("kervlo: " + detail + "\n")
         sys.exit(1)
+    finally:
+        flush_outputs()

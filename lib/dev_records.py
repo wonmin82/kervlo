@@ -639,6 +639,14 @@ def failure_lines(fd, run, report, phase, reason, *, trusted, guide, bound=False
         yield ("See " + safe(name)) if status == "verified" else (safe(name) + " " + status)
 
 
+def policy_expiry(epoch):
+    try:
+        expiry = datetime.datetime.fromtimestamp(epoch, datetime.timezone.utc)
+        return expiry.strftime("%Y-%m-%dT%H:%M:%SZ")
+    except (OverflowError, OSError, ValueError):
+        return f"{epoch} UTC epoch"
+
+
 def columns(stream):
     try:
         return max(1, os.get_terminal_size(stream.fileno()).columns - 1)
@@ -956,8 +964,7 @@ class Command:
                 host = self.smoke["host"]
                 lines.append(safe(f"Linux {host['arch']}  Python {self.smoke['python_version']}  {LOCAL_ID}"))
                 if self.initial:
-                    expiry = datetime.datetime.fromtimestamp(self.initial["tests"]["expires"], datetime.timezone.utc)
-                    lines.append("Policy expiry  " + expiry.strftime("%Y-%m-%dT%H:%M:%SZ"))
+                    lines.append("Policy expiry  " + policy_expiry(self.initial["tests"]["expires"]))
                 lines.append(f"Local Git  {source['head'][:9]}  Tree {source['tree'][:9]}  CLEAN at entry")
                 groups = sum(self.smoke["groups"])
                 checks = sum(item["result"] == "PASS" for item in self.smoke["calls"])

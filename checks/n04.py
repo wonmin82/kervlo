@@ -1986,6 +1986,87 @@ self.reading = True
 ...
 """, "not self.integrated", "True")
 
+review(68, "kervlo", "flush_outputs", """
+for stream in (sys.stderr, sys.stdout):
+    if stream is not None:
+        try:
+            stream.flush()
+        except (OSError, ValueError, KeyboardInterrupt):
+            discard_failed_output(stream)
+""", "discard_failed_output(stream)", "pass")
+review(71, "dev_engine", "console", r"""
+self.mirroring = True
+try:
+    self.check()
+    if self.full:
+        for detail in mirror.feed(data, final=final):
+            self.check()
+            report_warning("  " + safe(detail) + "\n")
+finally:
+    self.mirroring = False
+""", "mirror.feed(data, final=final)", "data")
+review(71, "dev_engine", "feed", r"""
+parts = data.split(b"\n")
+for index, part in enumerate(parts):
+    if self.partial is not None:
+        self.partial = self.partial + part if len(self.partial) + len(part) <= 4096 else None
+    if index == len(parts) - 1 and not final:
+        break
+    if self.partial != b"":
+        detail = self.describe_line(self.partial)
+        if detail or not self.omitted:
+            yield detail or "[private output omitted]"
+        self.omitted = detail is None
+    self.partial = b""
+""", "self.describe_line(self.partial)", "self.partial")
+review(71, "dev_engine", "install_child", """
+with selectors.DefaultSelector() as selector:
+    ...
+    with child.stdout as output:
+        progress = ProgressMirror()
+        def mirror(data):
+            log.write(data)
+            log.flush()
+            stop.console(progress, data)
+        try:
+            ...
+            stop.console(progress, b"", final=True)
+        except ATTEMPT_ERRORS as failure:
+            ...
+        finally:
+            ...
+""", "log.write(data)", "pass")
+review(72, "kervlo", "error", r"""
+if len(message) > 1024 or not message.isprintable() or "RUN_ID=" in message:
+    message = "invalid arguments (unsafe or oversized detail omitted)"
+report_warning(self.format_usage() + f"{self.prog}: error: {safe(redact(message))}\n")
+self.exit(2)
+""", "not message.isprintable()", "False")
+review(76, "dev_records", "policy_expiry", """
+try:
+    expiry = datetime.datetime.fromtimestamp(epoch, datetime.timezone.utc)
+    return expiry.strftime("%Y-%m-%dT%H:%M:%SZ")
+except (OverflowError, OSError, ValueError):
+    return f"{epoch} UTC epoch"
+""", "OverflowError", "TypeError")
+
+review(71, "dev_engine", "describe_line", r"""
+if not line or not line.isascii():
+    return None
+if re.fullmatch(rb"Plan: [0-9]{1,4} identities \| [0-9]{1,4} required \| [0-9]{1,4} reusable \| [0-9]{1,4} new", line):
+    return line.decode("ascii")
+if re.fullmatch(rb"reuse [a-z][a-z0-9-]* [^ ]+ [a-f0-9]{64}", line):
+    return "Reusing an existing build"
+if re.fullmatch(rb"build [a-z][a-z0-9-]*:[a-f0-9]{64} stage [a-z0-9-]+", line):
+    return "Starting build stage"
+progress = re.fullmatch(rb"\[([0-9]{1,7})/([0-9]{1,7})\] [ -~]+", line)
+if progress and 0 < int(progress[1]) <= int(progress[2]):
+    return f"Build step {int(progress[1])}/{int(progress[2])}"
+return None
+""", 'return f"Build step {int(progress[1])}/{int(progress[2])}"', 'return line.decode("ascii")')
+check(len(calls_to(function("kervlo", "arguments"), "CommandParser")) == 1, "PR-R72 parser dispatch")
+check(len(calls_to(function("dev_records", "display"), "policy_expiry")) == 1, "PR-R76 expiry rendering")
+
 # These are different from the PR-R controls and from external source copies.
 freeze_controls = []
 
@@ -5280,11 +5361,14 @@ if __name__ == "__main__":
     try:
         sys.exit(cli())
     except KeyboardInterrupt:
-        ...
+        report_warning("kervlo: interrupted\\n")
         sys.exit(130)
     except (ValueError, OSError, subprocess.SubprocessError, tarfile.TarError, RuntimeError) as error:
         ...
+        report_warning("kervlo: " + detail + "\\n")
         sys.exit(1)
+    finally:
+        flush_outputs()
 """), "CLI must exit with the protected command result")
 dispatches = calls_to(function("kervlo", "main"), "run_engine")
 check(len(dispatches) == 2 and all(any(k.arg == "stop" and ast.unparse(k.value) == "stop"
