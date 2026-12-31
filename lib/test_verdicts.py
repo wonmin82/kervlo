@@ -276,7 +276,8 @@ def copied_inputs(run, report):
     # Only the test plan is replaced by a result. Other inputs are copied
     # unchanged, including fields added by a later producer.
     return (("tests" in run) == ("tests" in report)
-            and all(identity_hash(run[key]) == identity_hash(report[key]) for key in run if key != "tests"))
+            and all(key in report and identity_hash(run[key]) == identity_hash(report[key])
+                    for key in run if key != "tests"))
 
 
 def check_registry(run, report):
@@ -579,7 +580,8 @@ def check_child_result(row, interrupted):
     status = row["status"]
     require(row["child_started"] is (status not in ("SKIPPED", "NOT_RUN")), "child activity mismatch")
     if not row["child_started"]:
-        require("completion" not in row and "exit_code" not in row, "unstarted child returned")
+        require({"completion", "exit_code", "started_at", "finished_at", "cleanup_confirmed",
+                 "receipt_status", "prefix", "build"}.isdisjoint(row), "unstarted child returned")
         return
     code = row["exit_code"]
     if status in ("PASS", "FAIL"):
@@ -643,6 +645,34 @@ def history_resolved(run, report):
     for level, group in counts.items():
         check_counts(tests["counts"][level], group, "summary.tests.counts." + level)
     return all(group["unresolved"] == 0 for group in counts.values())
+
+
+def check_report_activity(run, report):
+    """Do not use a damaged start flag to waive a worker recovery check."""
+    stopped = stopped_children(run, report)
+    if report["status"] != "PASS":
+        check_install_totals(run, report)
+        return
+    require(not stopped and history_resolved(run, report), "unresolved successful report")
+    auxiliary = report.get("tests", {}).get("auxiliary_installs", {})
+    require(report["runner_error"] is None and all(
+        row.get("runner_error") is None and (row["status"] == "SKIPPED" or
+        (row["status"] == "PASS" and row["cleanup_confirmed"] is True and row["receipt_status"] == "PASS"))
+        for row in [*report["results"], *auxiliary.values()]), "inconsistent successful installations")
+    if "tests" not in run:
+        return
+    confirmed, uncertain = saved_exclusions(run, report)
+    tests = report["tests"]
+    require(tests.get("runner_error") is None and not uncertain
+            and tests["passed"] + len(confirmed) == tests["planned"]
+            and all(row["cleanup"] is True and row.get("runner_error") is None
+                    and row["status"] == ("NOT_RUN" if row["package"] + "/" + row["id"] in confirmed else "PASS")
+                    for row in tests["cases"]), "inconsistent successful cases")
+    if tests["schema"] == 2:
+        required = tests["planned"] - len(confirmed)
+        require(identity_hash(tests["policy_result"]) == identity_hash(
+            dict(status="PASS", required=required, passed=required, excluded=len(confirmed))),
+            "inconsistent historical policy result")
 
 
 def terminal_results(run, plan, tests, planned, helpers, builds, receipts, local, denied):

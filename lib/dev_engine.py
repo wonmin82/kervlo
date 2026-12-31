@@ -17,7 +17,7 @@ from pathlib import Path
 
 from build_diagnostics import FD_KEY, diagnostic_result, exclusive_file, file_info, json_payload, redact, regular_file, save_file
 from dev_records import Command, inode, installation_detail, record, revision, safe
-from dev_runs import new_run
+from dev_runs import new_run, signature
 from local_report import digest
 from test_verdicts import INSTALL_STATES as STATES, registry_identity, standard_plan
 from host_tools import SYSTEM_PATH
@@ -417,10 +417,12 @@ class Evidence:
         self.logs[name] = fd, stamp
         return writer
 
-    def append(self, name, stream, payload):
+    def append(self, name, stream, payload, *, publication=None):
         stamp, data = self.files.setdefault(name, (os.fstat(stream.fileno()), bytearray()))
         require(os.path.samestat(stamp, os.fstat(stream.fileno())), "changed run evidence writer")
-        stream.write(payload)
+        require(stream.write(payload) == len(payload), "short evidence write")
+        if publication is not None:
+            publication.publishing = name, "flush"
         stream.flush()
         data.extend(payload)
 
@@ -890,7 +892,7 @@ def run_engine(root, home, host, args, overrides, recipes, plan, excluded, host_
                     command_state.handoff = True
                 command_state.phase = "publication"
                 with command_state.raw_writer("run.json", "run.json") as stream:
-                    evidence.append("run.json", stream, json_line(initial))
+                    evidence.append("run.json", stream, json_line(initial), publication=command_state)
                 command_state.publishing = "run.json", "recheck"
                 stamp = digest(json_line(initial))
                 record(run_fd, "run.json", stamp)
@@ -913,11 +915,13 @@ def run_engine(root, home, host, args, overrides, recipes, plan, excluded, host_
                         diagnostics_fd = diagnostic_dirs.enter_context(opened_directory(
                             path, parent_fd=run_fd, expected=directory(path, private=True)))
                         validate_diagnostics(run, diagnostics_fd)
+                        command_state.host_entries["diagnostics"] = signature(os.fstat(diagnostics_fd))
                         observed = host_details(env, stop.check)
                         stop.check()
                         validate()
                         validate_diagnostics(run, diagnostics_fd)
-                        save_file(diagnostics_fd, "host.json", json_payload(observed))
+                        saved = save_file(diagnostics_fd, "host.json", json_payload(observed))
+                        command_state.host_entries["diagnostics/host.json"] = signature(saved)
                         host_diagnostics.update(status="partial" if observed["warnings"] else "complete",
                                                 path="diagnostics/host.json", warnings=observed["warnings"])
                     except RUN_ERRORS as error:

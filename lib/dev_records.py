@@ -18,7 +18,7 @@ from dev_process import ERROR, FRAME, OUTPUT
 from dev_smoke import MODE, execute, expectation, fingerprint, probe_detail, rejection, validate_smoke
 from local_report import UNBOUND, check_digest, digest, read_json, report_local
 from store import identity_hash, lookup, require
-from test_verdicts import (LOCAL_ID, check_registry, check_run_binding, copied_inputs, history_resolved,
+from test_verdicts import (LOCAL_ID, check_registry, check_report_activity, check_run_binding, copied_inputs, history_resolved,
                            observed_row, saved_digest, saved_exclusions, stopped_children)
 
 
@@ -515,6 +515,7 @@ def validate_result(fd, marker, completion, *, exact=False, guide=None, bound=No
                 require(wire(run["tests"][key]) == wire(summary["tests"][key]), "summary.json tests mismatch")
             if selected["test_schema"] == 2:
                 check_run_binding(run, summary["tests"])
+        check_report_activity(run, summary)
         if bound is not None:
             # Keep these exact originals for diagnostics if a later file check fails.
             bound.update(raw)
@@ -719,6 +720,7 @@ class Command:
         self.originals = {}
         self.publishing = self.publication_failure = None
         self.writers = {}
+        self.host_entries = {}
         self.created = {}
         self.guide = {}
         self.text_identity = None
@@ -888,7 +890,7 @@ class Command:
             self.code = value["code"]
             return
         self.validate()
-        value.update(created=self.created, log_index=log_index(self.fd, self.created))
+        value.update(created=self.created, log_index=log_index(self.fd, self.created), host_entries=self.host_entries)
         if self.integrated:
             handoff = stage(0 if self.handoff else code if self.phase == "handoff" else None,
                             self.handoff or self.phase == "handoff")

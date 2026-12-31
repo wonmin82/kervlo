@@ -19,7 +19,8 @@ from local_report import read_json
 from removal import cleanup_plan, retained
 from store import (GENERATION, MARKER, UID, Store, directory, identity_hash, lookup, opened_directory,
                    require, same_directory)
-from test_verdicts import CASES, LOCAL_ID, LOCAL_MIRROR_ID, check_run_binding, copied_inputs, full_request, registry_identity
+from test_verdicts import (CASES, LOCAL_ID, LOCAL_MIRROR_ID, check_report_activity, check_run_binding,
+                           copied_inputs, full_request, registry_identity)
 
 
 LOGS = "kervlo-test-logs"
@@ -102,6 +103,7 @@ def legacy_pair(run, summary, identifier):
             and all(wire(run[key]) == wire(summary[key]) for key in
                     ("execution_fingerprint", "source_fingerprint", "started_at", "planned_builds"))
             and ("tests" in run) == ("tests" in summary), "legacy mismatch")
+    check_report_activity(run, summary)
     if "tests" in run:
         for item in (run, summary):
             require(type(item["tests"]["schema"]) is int and
@@ -284,12 +286,14 @@ def remainder(pair, operation, *, recovered=None):
 
 
 def damage(error):
-    if isinstance(error, OSError) and error.filename:
-        return type(error).__name__ + " checking " + safe(Path(error.filename).name)[:80]
+    if isinstance(error, OSError):
+        return type(error).__name__ + " checking evidence"
     if isinstance(error, KeyError):
-        return safe("missing " + str(error))[:100]
+        return "missing required evidence field"
     if isinstance(error, ValueError):
-        return safe(error)[:140]
+        if re.fullmatch(r"(?:run\.json|summary\.json|summary\.txt|verify\.log) (?:missing|changed or unsafe)", str(error)):
+            return str(error)
+        return "invalid or inconsistent evidence"
     return type(error).__name__ + " while checking required evidence"
 
 
@@ -400,7 +404,7 @@ def show(pair, operation):
             if pair.legacy and state == "INDETERMINATE":
                 legacy_pair(run, summary, root.name)
                 state = summary["status"]
-    except (ValueError, OSError, TypeError, KeyError, AttributeError) as error:
+    except (ValueError, OSError, TypeError, KeyError, AttributeError, IndexError, OverflowError) as error:
         detail = ("legacy originals" if pair.legacy else "complete.json") + " / " + damage(error)
         for value, name in ((run, "run.json"), (summary, "summary.json")):
             if name in bound:
@@ -443,7 +447,7 @@ def show(pair, operation):
         if pair.env_fd is not None:
             print(safe(f"Environment {pair.environment}"))
         tests = summary.get("tests")
-        if not pair.legacy and pair.marker["schema"] == 2 and state not in ("PASS", "FAIL", "INTERRUPTED"):
+        if state not in ("PASS", "FAIL", "INTERRUPTED"):
             tests = None  # Unbound policy counts do not establish activity.
         outcome = summary.get("status")
         print("Raw outcome", outcome if outcome in ("PASS", "FAIL", "INTERRUPTED") else "unavailable")
@@ -486,7 +490,7 @@ def inspect_history(home, identifier, args):
             outside(home)
             try:
                 return manual(pair, args)
-            except (KeyError, TypeError, AttributeError, IndexError, EOFError) as error:
+            except (KeyError, TypeError, AttributeError, IndexError, EOFError, OverflowError) as error:
                 raise ValueError("invalid removal evidence or missing approval") from error
         try:
             pair.inspect(diagnostic=True)
@@ -553,11 +557,21 @@ def private_directory(path):
     # whose lock or ownership markers may already have been removed.
     return re.fullmatch(
         r"(?:auxiliary-[a-z][a-z0-9-]*/)?home(?:/\.local/kervlo"
-        r"(?:/state(?:/staging)?|/packages(?:/[^/]+)?|/profiles)?"
-        r"|/\.cache/kervlo(?:/downloads|/work)?)?", path) is not None
+        r"(?:/state(?:/staging(?:/stage-[a-z0-9_]{8})?)?|/packages(?:/[^/]+(?:/[^/]+)?)?|/profiles)?"
+        r"|/\.cache/kervlo(?:/downloads|/work(?:/work-[a-z0-9_]{8})?)?)?", path) is not None
 
 
-def inventory(fd, *, logs=False):
+def check_directory_mode(info, key, modes, partial):
+    if modes is None:
+        return  # Older journals still require private roots on every open.
+    mode = stat.S_IMODE(info.st_mode)
+    approved = modes[key]
+    # An interrupted descent may already have added owner write.
+    require(type(approved) is int and (mode == approved or partial and mode == approved | stat.S_IWUSR),
+            "directory permissions changed after approval")
+
+
+def inventory(fd, *, logs=False, capture=None, approved=None, partial=False):
     """Pin every removable entry. Never descend through a link or across a device."""
     device = os.fstat(fd).st_dev
     entries = {}
@@ -570,6 +584,9 @@ def inventory(fd, *, logs=False):
             require(info.st_uid == UID and info.st_dev == device, "foreign removal entry")
             if stat.S_ISDIR(mode):
                 require(not mode & 0o7022, "unsafe directory")
+                if capture is not None:
+                    capture[path] = stat.S_IMODE(mode)
+                check_directory_mode(info, path, approved, partial)
                 with child_directory(parent, name, private=private_directory(path)) as child:
                     require(os.path.samestat(info, os.fstat(child)), "replaced directory")
                     visit(child, path + "/")
@@ -580,6 +597,14 @@ def inventory(fd, *, logs=False):
             entries[path] = signature(info)
     visit(fd, "")
     return entries
+
+
+def check_host_entries(complete, entries):
+    names = {"diagnostics", "diagnostics/host.json"}
+    saved = complete.get("host_entries", {})
+    require(type(saved) is dict and saved.keys() <= names and (not saved or "diagnostics" in saved)
+            and wire(saved) == wire({key: entries[key] for key in names & entries.keys()}),
+            "unverified host diagnostics")
 
 
 def check_initial_only(pair, complete, run, entries, logs, retry):
@@ -599,7 +624,7 @@ def check_initial_only(pair, complete, run, entries, logs, retry):
                  all("logs/" + name + ".log" in created for name in packages[:count])), "unknown install scope")
     if logs:
         files = files_for_early(pair, pair.cleaned()) | {"run.json"} | created.keys()
-        require(files <= entries.keys() <= files | {"diagnostics", "diagnostics/host.json"}
+        require(entries.keys() == files | complete.get("host_entries", {}).keys()
                 and all(info[2] == (stat.S_IFDIR if name in ("logs", "diagnostics") else stat.S_IFREG)
                         for name, info in entries.items()), "unrecognized initial evidence")
     else:
@@ -653,6 +678,8 @@ def check_scope(pair, fd, entries, logs, *, retry=False, recovery=None):
         complete = record(pair.fd, "complete.json")
         if not deleting_logs or not logs or not complete["originals"]:
             originals = validate_result(pair.fd, pair.marker, complete)
+            if logs and ("host_entries" in complete or set(originals) == {"run.json"}):
+                check_host_entries(complete, entries)
             if pair.marker["schema"] == 2:
                 require(complete["smoke"]["recovered"] is True and complete["smoke"]["cleaned"] is True
                         and complete["installs"]["recovered"] is True and complete["workers_recovered"] is True,
@@ -830,7 +857,8 @@ def lock_remainders(pair, entries):
         lock(fd, True)
 
 
-def remove_tree(parent, name, expected, entries, checkpoint, legacy=False, after_homes=None, env_pair=None):
+def remove_tree(parent, name, expected, entries, checkpoint, legacy=False, after_homes=None, env_pair=None,
+                *, modes=None, resume=False):
     """Use only enumerated names and re-open every directory relative to a pinned parent."""
     def descend(fd, prefix, only=None):
         def priority(item):
@@ -854,12 +882,14 @@ def remove_tree(parent, name, expected, entries, checkpoint, legacy=False, after
             if stat.S_ISDIR(before.st_mode):
                 with child_directory(fd, child, private=private_directory(key)) as held:
                     require(os.path.samestat(before, os.fstat(held)), "directory changed")
+                    check_directory_mode(os.fstat(held), key, modes, resume)
                     if not before.st_mode & stat.S_IWUSR and os.listdir(held):
                         os.fchmod(held, stat.S_IMODE(before.st_mode) | stat.S_IWUSR)
                     descend(held, key + "/")
                 current = os.stat(child, dir_fd=fd, follow_symlinks=False)
                 require(os.path.samestat(before, current) and current.st_uid == UID
                         and not current.st_mode & (0o7077 if private_directory(key) else 0o7022), "path changed")
+                check_directory_mode(current, key, modes, True)
                 home = env_pair is not None and key == "home"
                 if home and env_pair.environment / "home" in env_pair.anchors:
                     held_home = env_pair.anchors[env_pair.environment / "home"]
@@ -898,9 +928,10 @@ def removal_plan(pair, operation):
         if logs and operation == "clean":
             # Retained logs are checked separately and never enter the deletion set.
             continue
-        entries = inventory(fd, logs=logs)
+        modes = {}
+        entries = inventory(fd, logs=logs, capture=modes)
         early = check_scope(pair, fd, entries, logs)
-        scope = dict(root=inode(os.fstat(fd)), entries=entries)
+        scope = dict(root=inode(os.fstat(fd)), entries=entries, modes=modes)
         if not pair.legacy and pair.marker["schema"] == 2:
             complete = record(pair.fd, "complete.json")
             require(complete["workers_recovered"] is True, "missing worker proof")
@@ -1023,7 +1054,7 @@ def recheck(pair, plan, *, partial=True):
             require(not lookup(path), "unexpected run entry")
         elif path.parent.name in plan["scopes"]:
             scope = plan["scopes"][path.parent.name]
-            current = inventory(fd, logs=path == pair.logs)
+            current = inventory(fd, logs=path == pair.logs, approved=scope.get("modes"), partial=partial)
             if plan["phase"] == "logs" and pair.legacy:
                 require(not any(key == "home" or key.endswith("/home") for key in current), "legacy home remains")
             if path == pair.logs and plan["phase"] == "environment":
@@ -1116,7 +1147,8 @@ def apply(pair, plan, checkpoint, resume=False, verify=None):
             # the independent worker and ownership records after the prompt.
             check_scope(pair, fd, inventory_names[path], False, retry=True, recovery=plan if resume else None)
         remove_tree(pair.parents[path.parent], path.name, scope["root"], scope["entries"], checkpoint,
-                    pair.legacy, after_homes, pair if path == pair.environment and not pair.legacy else None)
+                    pair.legacy, after_homes, pair if path == pair.environment and not pair.legacy else None,
+                    modes=scope.get("modes"), resume=resume)
         if path == pair.environment:
             pair.env_fd = None
             pair.anchors.pop(pair.environment, None)

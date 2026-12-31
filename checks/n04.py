@@ -378,7 +378,7 @@ try:
         if pair.legacy and state == "INDETERMINATE":
             ...
             state = summary["status"]
-except (ValueError, OSError, TypeError, KeyError, AttributeError) as error:
+except (ValueError, OSError, TypeError, KeyError, AttributeError, IndexError, OverflowError) as error:
     ...
     detail = ("legacy originals" if pair.legacy else "complete.json") + " / " + damage(error)
     ...
@@ -472,6 +472,8 @@ if not pair.legacy and lookup(pair.logs / "complete.json"):
     complete = record(pair.fd, "complete.json")
     if not deleting_logs or not logs or not complete["originals"]:
         originals = validate_result(pair.fd, pair.marker, complete)
+        if logs and ("host_entries" in complete or set(originals) == {"run.json"}):
+            check_host_entries(complete, entries)
         if pair.marker["schema"] == 2:
             require(complete["smoke"]["recovered"] is True and complete["smoke"]["cleaned"] is True
                     and complete["installs"]["recovered"] is True and complete["workers_recovered"] is True, "worker or copy recovery unconfirmed")
@@ -1341,7 +1343,7 @@ try:
         ...
     else:
         ...
-except (ValueError, OSError, TypeError, KeyError, AttributeError) as error:
+except (ValueError, OSError, TypeError, KeyError, AttributeError, IndexError, OverflowError) as error:
     ...
     for value, name in ((run, "run.json"), (summary, "summary.json")):
         if name in bound:
@@ -2356,7 +2358,8 @@ for path, fd in ((pair.environment, pair.env_fd), (pair.logs, pair.fd)):
     elif path == pair.environment and not pair.legacy:
         check_scope(pair, fd, inventory_names[path], False, retry=True, recovery=plan if resume else None)
     remove_tree(pair.parents[path.parent], path.name, scope["root"], scope["entries"], checkpoint,
-                pair.legacy, after_homes, pair if path == pair.environment and not pair.legacy else None)
+                pair.legacy, after_homes, pair if path == pair.environment and not pair.legacy else None,
+                modes=scope.get("modes"), resume=resume)
     ...
 ...
 """, "check_scope(pair, pair.fd, inventory(pair.fd, logs=True), True, retry=True, recovery=plan)", "pass")
@@ -2402,7 +2405,7 @@ except (OSError, RuntimeError):
 
 handoff = Path("docs/dev-verification.md").read_text(encoding="utf-8")
 latest = max(map(int, re.findall(r"^\| PR-R([0-9]+) \|", handoff, re.M)))
-check(latest >= 102 and f"PR-R01–PR-R{latest} below" in handoff.split("###", 1)[0],
+check(latest >= 105 and f"PR-R01–PR-R{latest} below" in handoff.split("###", 1)[0],
       "PR-R85 approval coverage")
 
 review(86, "test_verdicts", "observed_row", """
@@ -2627,7 +2630,8 @@ return "kervlo dev build: error: argument --acceptance: not allowed with argumen
 
 review(92, "test_verdicts", "copied_inputs", """
 return (("tests" in run) == ("tests" in report)
-        and all(identity_hash(run[key]) == identity_hash(report[key]) for key in run if key != "tests"))
+        and all(key in report and identity_hash(run[key]) == identity_hash(report[key])
+                for key in run if key != "tests"))
 """, 'key != "tests"', 'key not in ("tests", "host")')
 review(92, "dev_runs", "legacy_pair", """
 for item in (run, summary):
@@ -2669,7 +2673,8 @@ review(94, "test_verdicts", "check_child_result", """
 status = row["status"]
 require(row["child_started"] is (status not in ("SKIPPED", "NOT_RUN")), "child activity mismatch")
 if not row["child_started"]:
-    require("completion" not in row and "exit_code" not in row, "unstarted child returned")
+    require({"completion", "exit_code", "started_at", "finished_at", "cleanup_confirmed",
+             "receipt_status", "prefix", "build"}.isdisjoint(row), "unstarted child returned")
     return
 code = row["exit_code"]
 if status in ("PASS", "FAIL"):
@@ -2838,7 +2843,8 @@ directory_rule, = [ast.literal_eval(n.args[0]) for n in ast.walk(function("dev_r
 for home in ("home", "auxiliary-cmake/home"):
     check(all(re.fullmatch(directory_rule, home + suffix) for suffix in
               ("", "/.local/kervlo", "/.local/kervlo/state/staging", "/.local/kervlo/packages/llvm",
-               "/.cache/kervlo/downloads")) and not re.fullmatch(directory_rule, home + "/.local/kervlo/packages/llvm/id/bin"),
+               "/.cache/kervlo/downloads", "/.local/kervlo/packages/llvm/id",
+               "/.local/kervlo/state/staging/stage-abcd1234", "/.cache/kervlo/work/work-abcd1234")) and not re.fullmatch(directory_rule, home + "/.local/kervlo/packages/llvm/id/bin"),
           "PR-R99 private store boundaries and ordinary installed directories")
 review(100, "kervlo", "job_count", """
 if not re.fullmatch(r"[0-9]{1,4}", value) or not 1 <= int(value) <= MAX_JOBS:
@@ -2887,6 +2893,84 @@ with regular_file(fd, "verify.log") as stream:
             "verification log changed while reading")
     return info
 """, "after.st_ctime_ns == info.st_ctime_ns", "True")
+
+review(95, "dev_engine", "append", """
+...
+require(stream.write(payload) == len(payload), "short evidence write")
+if publication is not None:
+    publication.publishing = name, "flush"
+stream.flush()
+data.extend(payload)
+""", 'publication.publishing = name, "flush"', "pass")
+review(99, "dev_runs", "check_directory_mode", """
+if modes is None:
+    return
+mode = stat.S_IMODE(info.st_mode)
+approved = modes[key]
+require(type(approved) is int and (mode == approved or partial and mode == approved | stat.S_IWUSR),
+        "directory permissions changed after approval")
+""", "mode == approved", "True")
+review(103, "test_verdicts", "check_report_activity", """
+stopped = stopped_children(run, report)
+if report["status"] != "PASS":
+    check_install_totals(run, report)
+    return
+require(not stopped and history_resolved(run, report), "unresolved successful report")
+...
+if "tests" not in run:
+    return
+confirmed, uncertain = saved_exclusions(run, report)
+tests = report["tests"]
+require(tests.get("runner_error") is None and not uncertain
+        and tests["passed"] + len(confirmed) == tests["planned"]
+        and all(row["cleanup"] is True and row.get("runner_error") is None
+                and row["status"] == ("NOT_RUN" if row["package"] + "/" + row["id"] in confirmed else "PASS")
+                for row in tests["cases"]), "inconsistent successful cases")
+...
+""", "check_install_totals(run, report)", "pass")
+review(103, "dev_runs", "legacy_pair", """
+...
+check_report_activity(run, summary)
+if "tests" in run:
+    ...
+""", "check_report_activity(run, summary)", "pass")
+review(103, "dev_records", "validate_result", """
+...
+if "summary.json" in raw:
+    ...
+    check_report_activity(run, summary)
+    if bound is not None:
+        bound.update(raw)
+...
+""", "check_report_activity(run, summary)", "pass")
+review(104, "dev_runs", "damage", r"""
+if isinstance(error, OSError):
+    return type(error).__name__ + " checking evidence"
+if isinstance(error, KeyError):
+    return "missing required evidence field"
+if isinstance(error, ValueError):
+    if re.fullmatch(r"(?:run\.json|summary\.json|summary\.txt|verify\.log) (?:missing|changed or unsafe)", str(error)):
+        return str(error)
+    return "invalid or inconsistent evidence"
+return type(error).__name__ + " while checking required evidence"
+""", 'return "missing required evidence field"', "return str(error)")
+review(105, "dev_runs", "check_host_entries", """
+names = {"diagnostics", "diagnostics/host.json"}
+saved = complete.get("host_entries", {})
+require(type(saved) is dict and saved.keys() <= names and (not saved or "diagnostics" in saved)
+        and wire(saved) == wire({key: entries[key] for key in names & entries.keys()}),
+        "unverified host diagnostics")
+""", "names & entries.keys()", "saved.keys()")
+review(105, "dev_runs", "check_initial_only", """
+...
+if logs:
+    files = files_for_early(pair, pair.cleaned()) | {"run.json"} | created.keys()
+    require(entries.keys() == files | complete.get("host_entries", {}).keys()
+            and all(info[2] == (stat.S_IFDIR if name in ("logs", "diagnostics") else stat.S_IFREG)
+                    for name, info in entries.items()), "unrecognized initial evidence")
+else:
+    ...
+""", 'complete.get("host_entries", {}).keys()', '{"diagnostics", "diagnostics/host.json"}')
 
 # These are different from the PR-R controls and from external source copies.
 freeze_controls = []
@@ -4613,7 +4697,7 @@ with contextlib.ExitStack() as stack:
                 command_state.handoff = True
             command_state.phase = "publication"
             with command_state.raw_writer("run.json", "run.json") as stream:
-                evidence.append("run.json", stream, json_line(initial))
+                evidence.append("run.json", stream, json_line(initial), publication=command_state)
             command_state.publishing = "run.json", "recheck"
             stamp = digest(json_line(initial))
             record(run_fd, "run.json", stamp)
@@ -5720,7 +5804,7 @@ sequence("test_runner", "summary", "if item is None:", "'status': None", "cases.
          "'schema': 2 if plan.level == 'acceptance' else 1")
 sequence("dev_engine", "run_engine", "selection = json.loads(json_line(request.selection()))",
          "options, selection)", "initial['tests'] = selection", "run_fingerprint = identity_hash(initial)",
-         "evidence.append('run.json', stream, json_line(initial))", "tests = extended(", "finalize_run(")
+         "evidence.append('run.json', stream, json_line(initial), publication=command_state)", "tests = extended(", "finalize_run(")
 
 start = len(follow_up)
 contract("test_verdicts", "full_request", "return not names or set(names) == PACKAGES", [
@@ -6503,7 +6587,13 @@ for method, statement, change in (
 sequence("dev_runs", "manual", "lock(pair.env_fd, True)", "read_plan(pair)", "recover(pair, plan, acquire=True)",
          "if args.dry_run:", "if not args.yes:", "apply(pair, plan,")
 sequence("dev_runs", "check_store", "stack.enter_context(store.locked(True))", "store.active()", "cleanup_plan(store)")
-sequence("dev_runs", "removal_plan", "inventory(fd", "check_scope(", "plan_binding(plan)")
+sequence("dev_runs", "removal_plan", "capture=modes", "check_scope(", "modes=modes", "plan_binding(plan)")
+sequence("dev_runs", "recheck", "approved=scope.get('modes')", "partial=partial")
+sequence("dev_runs", "remove_tree", "check_directory_mode(os.fstat(held)", "os.fchmod(", "check_directory_mode(current")
+sequence("dev_engine", "run_engine", "command_state.host_entries['diagnostics']", "saved = save_file(",
+         "command_state.host_entries['diagnostics/host.json'] = signature(saved)")
+sequence("build_diagnostics", "save_file", "file_info(fd, name, stream)", "return os.fstat(stream.fileno())")
+sequence("dev_records", "commit", "host_entries=self.host_entries", "validate_result(")
 sequence("dev_runs", "apply", "recheck(", "inventory(fd", "checkpoint()", "persist(", "recheck(",
          "inventory(fd", "== inventory_names[path]", "verify()", "remove_tree(")
 sequence("dev_runs", "remove_tree", "item == 'lock'", "return 6", "signature(before)", "os.unlink(")

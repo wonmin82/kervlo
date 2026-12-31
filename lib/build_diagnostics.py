@@ -143,6 +143,7 @@ def save_file(fd, name, content):
             stream.write(content)
             stream.flush()
             file_info(fd, name, stream)
+            return os.fstat(stream.fileno())
         except OSError:
             # Remove only our incomplete output. The reader still treats a missing manifest as incomplete.
             with contextlib.suppress(OSError, ValueError):
