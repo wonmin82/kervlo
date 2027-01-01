@@ -1,5 +1,7 @@
 # Developer verification handoff
 
+> **Historical acceptance record for [Epic #9](https://github.com/wonmin82/kervlo/issues/9) and [PR #30](https://github.com/wonmin82/kervlo/pull/30).** The original approval gates, two consecutive reviews, 30 regression groups, 48 output combinations and 159 supplemental rows applied to that migration. The checklists and NOT RUN labels below reflect the handoff at that time. They impose no recurring PR requirements and grant no execution or cleanup permission. Follow [AGENTS.md §4](../AGENTS.md#4-verification) for current work.
+
 [Issue #29 v1.5](https://github.com/wonmin82/kervlo/issues/29) includes [#32 output policy C](https://github.com/wonmin82/kervlo/issues/32) in draft [PR #30](https://github.com/wonmin82/kervlo/pull/30). Keep static checks, separately approved isolated regressions and native evidence distinct. All runtime items below are **NOT RUN**. Keep earlier #15 and #16 results with their original commits. No native result belongs to #28.
 
 ## Approval gates
