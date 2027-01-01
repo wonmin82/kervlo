@@ -24,13 +24,17 @@ Repository implementation does not authorize actual package builds, deployment, 
 
 ## 4. Verification
 
-Initial implementation and integration are **static verification only**. Use already available tools for local verification, including `bash -n`, `zsh -n` if relevant, ShellCheck and `git diff --check`. Review recipe and source metadata, dependency graphs, CMake options, architecture, path safety, failure handling, portability and documentation. GitHub-hosted CI runners may install missing tools required by the static workflow from the runner's package repositories. Official docs and release metadata may be read. Do not download Kervlo build sources or dependencies, configure, compile or install packages, execute package/CLI/runtime fixtures, launch services, deploy or benchmark. Git operations and static-check tools are permitted within authorized scope.
+Keep implementation, integration and ordinary CI static. Use available local tools. GitHub-hosted runners may install missing static tools from runner package repositories. Official documentation and release metadata may be read. Report conflicting CI before triggering it.
 
-Record exact commands, SHA/tree, actual pass/fail/skip/unavailable/not-run and reasons. Distinguish static code implementation from demonstrated runtime behavior. Missing tools are limitations, not passing results. No fabricated evidence, suppressed failures, or weakening mandatory CI/merge conditions. If an existing CI would execute prohibited checks, report the conflict before triggering it. Future native verification requires explicit authorization. Never test actual user resources.
+Review the full diff under §7, then focus on changes and their impact. Check affected contracts and material failures. Reuse coverage, retire migration checks and preserve safety-critical ordering. Avoid duplicate tests, fixed review rounds and checks tied to private names, code shape, incidental counts, historical snapshots or prose.
 
-Verify the Android Repo launcher signature during recipe registration and updates, and record the evidence and exact artifact checksum. Installation checks the pinned SHA-256 for every source.
+Without explicit authorization, do not fetch build inputs, configure, build or install packages, import or execute the product, run fixtures, launch services, deploy or benchmark. Never test real user resources.
 
-Keep approved security and safety rules, user-data protections, verification scope, local software-installation limits, required features, completion criteria, and Git and PR permissions in force. Obtain explicit user authorization for policy changes in these areas. Documentation corrections may align wording with the approved behavior.
+Record exact commands, SHA/tree, results and reasons for gaps once. Cite prior evidence at its original revision. Separate static and runtime results. Never fabricate evidence, hide failures or weaken required checks.
+
+Verify the Android Repo launcher signature at registration and updates. Record evidence and exact artifact checksums. Verify every source’s pinned SHA-256 at installation.
+
+Preserve safety, user data, verification scope, installation limits, required features, completion criteria and Git/PR permissions. Policy changes require explicit user authorization.
 
 ## 5. Git workflow
 
