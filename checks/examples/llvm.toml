@@ -1,0 +1,99 @@
+schema = 1
+
+[package]
+version = "23.1.7"
+
+[source]
+url = "https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.7/llvm-project-23.1.7.src.tar.xz"
+sha256 = "dad1251bcc0b96000c6dc68097b571b7de9794cb77c30c0adbd35d297de6923c"
+provenance = "https://api.github.com/repos/llvm/llvm-project/releases/assets/819417139"
+
+[update]
+url = "https://api.github.com/repos/llvm/llvm-project/releases/latest"
+pattern = '^llvmorg-([0-9]+\.[0-9]+\.[0-9]+)$'
+
+[dependencies]
+build = ["cmake", "ninja"]
+runtime = ["zlib", "zstd"]
+
+[build]
+system = "cmake"
+generator = "ninja"
+profile = "llvm-bootstrap"
+source_dir = "llvm"
+
+[build.options]
+projects = ["clang", "clang-tools-extra", "lld", "polly", "lldb"]
+runtimes = ["compiler-rt", "libunwind", "libcxxabi", "libcxx", "openmp"]
+assertions = false
+tests = false
+examples = false
+benchmarks = false
+lto = false
+
+[platform.macos.build.options]
+use_system_debugserver = true
+
+[exports]
+bin = [
+    "clang", "clang++", "clangd", "clang-format", "clang-tidy",
+    "llvm-ar", "llvm-nm", "llvm-objdump", "llvm-readelf", "llvm-strip",
+    "llvm-symbolizer", "lld", "ld.lld", "ld64.lld", "lld-link", "wasm-ld",
+    "llvm-config", "llvm-cov", "llvm-profdata", "llvm-as", "llvm-dis",
+    "llvm-dwarfdump", "llvm-size", "llvm-objcopy", "opt", "llc", "lldb",
+]
+
+[platform.macos.exports]
+append_bin = ["kervlo-clang-libc++"]
+
+[platform.linux.exports]
+append_bin = ["lldb-server", "kervlo-clang-libc++"]
+
+[[tests]]
+id = "compile-c"
+level = "functional"
+probe = "project"
+fixture = "clang-add"
+expect = { exit_code = 0, stdout = "30\n" }
+
+[[tests]]
+id = "compile-cxx"
+level = "functional"
+probe = "project"
+fixture = "clang-cxx"
+
+[[tests]]
+id = "private-cxx"
+level = "acceptance"
+probe = "project"
+fixture = "llvm-private-cxx"
+
+[[tests]]
+id = "openmp"
+level = "acceptance"
+probe = "project"
+fixture = "llvm-openmp"
+
+[[tests]]
+id = "toolchain"
+level = "acceptance"
+probe = "project"
+fixture = "llvm-tools"
+
+[[tests]]
+id = "runtimes"
+level = "acceptance"
+probe = "project"
+fixture = "llvm-runtimes"
+
+[[tests]]
+id = "lldb-launch"
+level = "acceptance"
+probe = "debugger"
+fixture = "lldb-break-step"
+
+[[tests]]
+id = "lldb-attach"
+level = "acceptance"
+probe = "debugger"
+fixture = "lldb-attach-detach"

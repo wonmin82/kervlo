@@ -8,6 +8,7 @@ import stat
 import sys
 
 from store import (
+    GENERATION,
     ID, MARKER, checked, directory, exists, inspect_scratch, lookup, matches, public, purge, ref, require,
     require_cleaner, writable_directory,
 )
@@ -76,27 +77,41 @@ def removal_scratch(store, path, outcomes=None):
         raise
 
 
+@contextlib.contextmanager
+def removal_step(label, path, index, total):
+    try:
+        yield
+    except (OSError, ValueError, RuntimeError, KeyboardInterrupt):
+        with contextlib.suppress(OSError):
+            print(f"{label}: {index} completed, interrupted at {path} (inspect for partial changes), "
+                  f"{total - index - 1} not attempted", file=sys.stderr)
+        raise
+
+
 def release_history(store, active, profiles=None, *, report=False):
     if profiles is None:
         profiles = retained(store)
-    for profile in profiles:
-        if profile == active:
-            continue
-        require(store.active() == active, "active profile changed while releasing rollback history")
-        store.profile(profile)
-        path = store.profiles / profile
-        with removal_scratch(store, path) as scratch:
-            path.rename(scratch / "profile")
-        if report:
-            print(f"released rollback profile {profile}", flush=True)
+    inactive = [profile for profile in profiles if profile != active]
+    for index, profile in enumerate(inactive):
+        with removal_step("rollback history", profile, index, len(inactive)):
+            store.guard_write()
+            require(store.active() == active, "active profile changed while releasing rollback history")
+            store.profile(profile)
+            path = store.profiles / profile
+            with removal_scratch(store, path) as scratch:
+                store.guard_write()
+                path.rename(scratch / "profile")
+            if report:
+                print(f"released rollback profile {profile}", flush=True)
     print("released inactive rollback profiles")
 
 
 def cleanup_plan(store):
+    store.structure()
     targets = []
     preserved = []
     scopes = [(store.state / "staging", "stage")]
-    if store.cache is not None and exists(store.cache):
+    if store.cache_state is not None and store.cache_state[1] is not None:
         preserved.extend(path for path in sorted(store.cache.iterdir())
                          if path.name not in (MARKER, "downloads", "work"))
         scopes += [(store.cache / "downloads", None), (store.cache / "work", "work")]
@@ -121,24 +136,26 @@ def cleanup_plan(store):
     return targets, preserved
 
 
-def clear_cleanup_targets(targets, *, report=False):
-    for path, role, expected in targets:
-        writable_directory(path.parent, expected.st_dev)
-        info = checked(path, stat.S_ISREG if role is None else stat.S_ISDIR, private=True)
-        require(os.path.samestat(info, expected), f"cleanup target changed after planning: {path}")
-        if role is None:
-            path.unlink()
-        else:
-            purge(path, role, expected)
-        if report:
-            print(f"cleared {path}", flush=True)
+def clear_cleanup_targets(store, targets, *, report=False):
+    for index, (path, role, expected) in enumerate(targets):
+        with removal_step("cleanup", path, index, len(targets)):
+            writable_directory(path.parent, expected.st_dev)
+            info = checked(path, stat.S_ISREG if role is None else stat.S_ISDIR, private=True)
+            require(os.path.samestat(info, expected), f"cleanup target changed after planning: {path}")
+            store.guard_write()
+            if role is None:
+                path.unlink()
+            else:
+                purge(store, path, role, expected)
+            if report:
+                print(f"cleared {path}", flush=True)
 
 
 def clean(store):
     targets, preserved = cleanup_plan(store)
     for item in preserved:
         print(f"preserved unrecognized cleanup entry: {item}", file=sys.stderr)
-    clear_cleanup_targets(targets)
+    clear_cleanup_targets(store, targets)
     print("cleaned verified scratch data and download cache")
 
 
@@ -295,7 +312,7 @@ def execute_removal(store, args, operation, mode, bulk, reset, names, exact_targ
     cleanup = []
     if args.command == "purge":
         cleanup, preserved = cleanup_plan(store)
-        for parent, expected in ((store.root, {MARKER, "active", "packages", "profiles", "state"}),
+        for parent, expected in ((store.root, {MARKER, GENERATION, "active", "packages", "profiles", "state"}),
                                  (store.state, {"lock", "staging"})):
             preserved.extend(path for path in sorted(parent.iterdir()) if path.name not in expected)
         blocked.extend(f"unrecognized entry will be preserved: {path}; see usage.md for recovery"
@@ -340,12 +357,14 @@ def execute_removal(store, args, operation, mode, bulk, reset, names, exact_targ
         print("removal cancelled; no changes made", file=sys.stderr)
         return 1
 
-    step = "profile switch"
+    step = "post-confirmation store check"
     removed = []
     current = None
     outcomes = {}
     try:
+        store.guard_write()
         if deactivate:
+            step = "profile switch"
             active = store.activate([], active)
             print(f"active profile {active} is empty", flush=True)
         if history:
@@ -358,7 +377,8 @@ def execute_removal(store, args, operation, mode, bulk, reset, names, exact_targ
             current = build
             prefix = store.prefix(build)
             step = f"remove {exact(build)} at {prefix}"
-            store.record(build)
+            store.guard_write()
+            store.record(build, verify=True)
             with removal_scratch(store, prefix, outcomes) as scratch:
                 store.stage_removal(build, scratch, expected_roots[build])
             removed.append(build)
@@ -366,7 +386,7 @@ def execute_removal(store, args, operation, mode, bulk, reset, names, exact_targ
             print(f"removed {exact(build)}", flush=True)
         if args.command == "purge":
             step = "cache and scratch cleanup"
-            clear_cleanup_targets(cleanup, report=True)
+            clear_cleanup_targets(store, cleanup, report=True)
             remaining, preserved = cleanup_plan(store)
             require(not (remaining or preserved), "cache or scratch entries remain after purge")
         if reset:
@@ -386,6 +406,7 @@ def report_removal_failure(store, step, builds, removed, current, outcomes, deac
     lines = [f"removal stopped during {step}. Completed changes remain in effect."]
     if deactivate:
         with contextlib.suppress(OSError, ValueError, RuntimeError):
+            store.guard_write()
             active = store.active()
             if active and not store.profile(active)[1]:
                 lines.append(f"  active profile {active} is empty")

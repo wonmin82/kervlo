@@ -7,13 +7,14 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import stat
 import sys
 import tempfile
 import uuid
 from pathlib import Path
 
-from source import digest
+from source import audit_checkpoint, digest, https, stream_digest, valid_input_path
 
 
 NAME = re.compile(r"[a-z][a-z0-9-]{0,47}\Z")
@@ -23,6 +24,8 @@ PROFILE = re.compile(r"[0-9a-f]{32}\Z")
 EXPORT = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.+-]*\Z")
 MAN = re.compile(r"share/man/man([1-9][a-z]?)/[A-Za-z0-9][A-Za-z0-9_.+-]*\.\1(?:\.gz)?\Z")
 BUILD_DIR = re.compile(rf"({VERSION.pattern[:-2]})-({ID.pattern[:-2]})\Z")
+GENERATION = ".kervlo-generation"
+FORMAT = b"kervlo store 1\n"
 MARKER = ".kervlo-owner"
 RECORD = ".kervlo.json"
 UID = os.getuid()
@@ -154,6 +157,7 @@ def marker(path, role, *, fd=None):
             require(same_entry(opened, checked(flag, stat.S_ISREG, fd=fd)), f"directory marker changed: {flag}")
     require(content == f"kervlo 1 {role}\n".encode(),
             f"unrecognized directory marker: {path}")
+    return info
 
 
 def mark(path, role):
@@ -161,37 +165,37 @@ def mark(path, role):
         stream.write(f"kervlo 1 {role}\n")
 
 
-def managed_root(parent, create, role):
-    return claim_root(parent, create, role)[0]
+def marker_stamp(info):
+    return observed_entry(info), info.st_ctime_ns, info.st_mtime_ns
 
 
-def claim_root(parent, create, role):
-    """Return the managed root and whether this call created it.
-
-    Only a missing entry counts as absent. Permission and other lookup errors propagate. A root that another
-    process created concurrently is validated as existing state and never adopted as this call's creation.
-    """
-    root = parent / "kervlo"
-    if lookup(parent) is None and not create:
-        return root, False
-    directory(parent, create)
-    created = False
-    if create and lookup(root) is None:
-        try:
-            root.mkdir(mode=0o700)
-        except FileExistsError:
-            pass
-        else:
-            created = True
-            mark(root, role)
-    if lookup(root) is not None:
-        directory(root, private=True)
-        try:
-            marker(root, role)
-        except FileNotFoundError as error:
-            raise ValueError(f"missing {role} marker in {root}: initialization is incomplete or the directory "
-                             "is not managed; see usage.md for recovery") from error
-    return root, created
+def cache_snapshot(root, *, create=False):
+    """Only pending installations may initialize a missing cache. Absence is a pinned state."""
+    parent = root.parent
+    with boundary(root):
+        if lookup(parent) is None and not create:
+            return None, None, None
+        parent_info = directory(parent, create)
+        with opened_directory(parent, expected=parent_info) as parent_fd:
+            initial = lookup(root, parent_fd)
+            if initial is None and not create:
+                require(same_directory(parent, parent_fd), "cache parent changed")
+                return observed_entry(parent_info), None, None
+            if initial is None:
+                require(same_directory(parent, parent_fd), "cache parent changed before creation")
+                os.mkdir(root.name, 0o700, dir_fd=parent_fd)
+            info = checked(root, stat.S_ISDIR, private=True, fd=parent_fd)
+            require(initial is None or same_entry(initial, info), "cache root changed")
+            with opened_directory(root, parent_fd=parent_fd, expected=info) as fd:
+                if initial is None:
+                    require(same_directory(parent, parent_fd) and same_directory(root, fd) and not os.listdir(fd),
+                            "new cache changed before marking")
+                    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+                    with os.fdopen(os.open(MARKER, flags, 0o600, dir_fd=fd), "wb") as stream:
+                        stream.write(b"kervlo 1 cache\n")
+                owner = marker(root, "cache", fd=fd)
+                require(same_directory(parent, parent_fd) and same_directory(root, fd), "cache path changed")
+                return observed_entry(parent_info), observed_entry(info), marker_stamp(owner)
 
 
 def unique_pairs(pairs):
@@ -223,8 +227,7 @@ def ref(value):
 
 
 def exports(value):
-    require(isinstance(value, dict) and set(value) in ({"bin", "man", "helpers"},
-                                                       {"bin", "man", "helpers", "wrappers"}), "invalid exports")
+    require(isinstance(value, dict) and set(value) == {"bin", "man", "helpers", "wrappers"}, "invalid exports")
     for key, pattern in (("bin", EXPORT), ("man", MAN), ("helpers", EXPORT), ("wrappers", EXPORT)):
         entries = value.get(key, [])
         require(isinstance(entries, list) and all(matches(pattern, entry) for entry in entries)
@@ -318,10 +321,85 @@ def external_requirements(value):
     return value
 
 
+def validate_identity(identity):
+    name = identity["name"]
+    host = identity["host"]
+    external = external_requirements(identity["external"])
+    require(not {"python", "python-embed"} <= set(external), "ambiguous Python runtime")
+    for field in ("engine", "patches"):
+        values = identity[field]
+        require(isinstance(values, dict) and all(
+            valid_input_path(key) and matches(ID, value)
+            for key, value in values.items()), f"invalid {field} digests")
+    require({"bin/kervlo", "lib/kervlo.py"} <= identity["engine"].keys()
+            and matches(ID, identity["recipe"]) and identity["signature"] is None
+            and isinstance(identity["source"], list) and identity["source"], "invalid source identity")
+    require(matches(NAME, name), "invalid identity package")
+    for index, source in enumerate(identity["source"]):
+        field = f"{name}.source[{index}]"
+        require(isinstance(source, list) and len(source) == 2 and matches(ID, source[1]),
+                f"{field}: invalid source reference")
+        https(source[0], field)
+
+    def strings(value):
+        return isinstance(value, list) and len(value) == 2 and all(isinstance(v, str) and v for v in value)
+
+    def absolute(value):
+        return isinstance(value, str) and Path(value).is_absolute() and ".." not in Path(value).parts
+
+    keys = {"os", "arch", "python"}
+    require(host.get("os") in ("Linux", "Darwin") and host.get("arch") in ("arm64", "x86_64")
+            and strings(host.get("python")) and absolute(host["python"][0]), "invalid platform")
+    require("tools" in host or "python" in external, "missing native toolchain or file launcher")
+    if "python" in external:
+        require(external["python"]["launcher"] == f"bin/{name}", "incorrect launcher target")
+    if "tools" in host:
+        fields = {"sdk", "sdk_version", "abi", "host_release", "compiler_target"}
+        keys.update(fields, {"tools", "compiler", "tool_digests"})
+        tools = {"cc", "cxx", "ld", "ar", "ranlib", "nm"}
+        require(all(isinstance(host.get(k), str) for k in fields) and strings(host.get("compiler"))
+                and isinstance(host["tools"], dict) and isinstance(host.get("tool_digests"), dict)
+                and set(host["tools"]) == set(host["tool_digests"]) == tools
+                and all(absolute(host["tools"][k]) and matches(ID, host["tool_digests"][k]) for k in tools),
+                "invalid native toolchain")
+    if "python-embed" in external:
+        keys.add("python_embed")
+        spec, embed = external["python-embed"], host.get("python_embed")
+        require(isinstance(embed, dict) and set(embed) == {
+            "library", "checksum", "header", "platform_header", "config", "prefix"}
+            and host["python"] == [spec["file"]["path"], spec["version"]] and host["arch"] == spec["arch"]
+            and embed["library"] == spec["library"]["path"] and embed["checksum"] == spec["library"]["sha256"]
+            and embed["prefix"] == spec["prefix"] and absolute(embed["config"])
+            and all(matches(ID, embed[key]) for key in ("header", "platform_header")), "invalid embedding inputs")
+    if name == "openssl" and host["os"] == "Linux":
+        keys.add("openssldir")
+        require(host.get("openssldir") in ("/etc/pki/tls", "/etc/ssl"), "invalid Linux openssldir")
+    options = identity["options"]
+    if name == "llvm":
+        extra = "X86" if host["arch"] == "arm64" else "AArch64"
+        require(options in ({"extra_target": ""}, {"extra_target": extra}), "invalid LLVM options")
+        if host["os"] == "Linux":
+            keys.add("gcc_installation")
+            gcc = host.get("gcc_installation")
+            machine = "aarch64" if host["arch"] == "arm64" else "x86_64"
+            required = {"libgcc.a", "cc1", "cc1plus", "libstdc++.so", "crtbegin.o", "crtbeginS.o",
+                        "crtend.o", "crtendS.o", "crt1.o", "Scrt1.o", "crti.o", "crtn.o", "vector", "c++config.h"}
+            require(isinstance(gcc, dict) and set(gcc) == {"directory", "release", "driver_target", "inputs"}
+                    and absolute(gcc["directory"]) and isinstance(gcc["release"], str)
+                    and re.fullmatch(r"[0-9]+(?:\.[0-9]+){1,2}", gcc["release"])
+                    and gcc["driver_target"] == f"{machine}-unknown-linux-gnu" and isinstance(gcc["inputs"], dict)
+                    and set(gcc["inputs"]) == required and all(isinstance(v, dict) and set(v) == {"path", "resolved", "sha256"}
+                    and absolute(v["path"]) and absolute(v["resolved"]) and matches(ID, v["sha256"])
+                    for v in gcc["inputs"].values()), "invalid GCC installation")
+    else:
+        require(options == {}, "unexpected build options")
+    require(set(host) == keys, "unexpected platform inputs")
+
+
 def build_provenance(value):
     require(isinstance(value, dict) and set(value) == {"tools", "sdk", "jobs", "link_jobs"},
             "invalid build provenance")
-    require(isinstance(value["tools"], dict) and all(
+    require(isinstance(value["tools"], dict) and "python" in value["tools"] and all(
         isinstance(entry, dict) and set(entry) == {"path", "version"} and isinstance(entry["path"], str)
         and Path(entry["path"]).is_absolute() and isinstance(entry["version"], str)
         for entry in value["tools"].values()), "invalid provenance tools")
@@ -349,13 +427,14 @@ def walk(path):
     device = path.lstat().st_dev
     for parent, dirs, files in os.walk(path, followlinks=False, onerror=raise_error):
         for name in sorted(dirs + files):
+            audit_checkpoint("walk")
             child = Path(parent) / name
             info = child.lstat()
             require(info.st_dev == device and info.st_uid == UID, f"external or unowned entry: {child}")
             yield child, info
 
 
-def inventory(root, *, seal=False):
+def inventory(root, *, sealing_store=None):
     directory(root)
     result = {}
     directories = []
@@ -378,16 +457,18 @@ def inventory(root, *, seal=False):
         kind = stat.S_ISDIR if stat.S_ISDIR(info.st_mode) else stat.S_ISREG
         checked(path, kind)
         mode = stat.S_IMODE(info.st_mode) & ~0o222
-        require(seal or not info.st_mode & 0o222, f"writable published entry: {path}")
+        require(sealing_store is not None or not info.st_mode & 0o222, f"writable published entry: {path}")
         if kind is stat.S_ISDIR:
             directories.append((path, mode))
             result[relative] = ["dir", mode]
         else:
             result[relative] = ["file", mode, digest(path)]
-            if seal:
+            if sealing_store is not None:
+                sealing_store.guard_write()
                 path.chmod(mode)
-    if seal:
+    if sealing_store is not None:
         for path, mode in reversed(directories):
+            sealing_store.guard_write()
             path.chmod(mode)
     return result
 
@@ -445,7 +526,7 @@ def opened_scratch(path, role, expected=None):
             yield parent_fd, fd, info, scratch_marker(fd, path, role, info.st_dev)
 
 
-def scratch_contents(fd, path, device, *, planned=None, root=False):
+def scratch_contents(fd, path, device, *, planned=None, store=None, root=False):
     """Inspect or remove the same entries through verified directory descriptors."""
     names = set(os.listdir(fd))
     if root:
@@ -453,6 +534,7 @@ def scratch_contents(fd, path, device, *, planned=None, root=False):
     if planned is not None:
         require(names == planned.keys(), f"scratch contents changed during cleanup: {path}")
         if stat.S_IMODE(os.fstat(fd).st_mode) != MOVABLE_ROOT:
+            store.guard_write()
             os.fchmod(fd, MOVABLE_ROOT)
     entries = {}
     for name in sorted(names):
@@ -461,15 +543,17 @@ def scratch_contents(fd, path, device, *, planned=None, root=False):
         info = scratch_entry(fd, child, device, expected)
         if stat.S_ISDIR(info.st_mode):
             with opened_directory(child, parent_fd=fd, expected=info) as child_fd:
-                children = scratch_contents(child_fd, child, device, planned=subtree)
+                children = scratch_contents(child_fd, child, device, planned=subtree, store=store)
                 if planned is not None:
                     scratch_entry(fd, child, device, os.fstat(child_fd))
+                    store.guard_write()
                     os.rmdir(name, dir_fd=fd)
         else:
             require(any(kind(info.st_mode) for kind in (stat.S_ISREG, stat.S_ISLNK, stat.S_ISFIFO, stat.S_ISSOCK)),
                     f"unsupported scratch entry type: {child}")
             children = None
             if planned is not None:
+                store.guard_write()
                 os.unlink(name, dir_fd=fd)
         if planned is None:
             entries[name] = (info, children)
@@ -483,19 +567,24 @@ def inspect_scratch(path, role):
         return info
 
 
-def purge(path, role, expected):
+def purge(store, path, role, expected):
     """Remove an inspected scratch tree without following its links."""
     try:
         with opened_scratch(path, role, expected) as (parent_fd, fd, info, flag):
             entries = scratch_contents(fd, path, info.st_dev, root=True)
             scratch_entry(parent_fd, path, info.st_dev, info)
-            scratch_contents(fd, path, info.st_dev, planned=entries, root=True)
+            store.guard_write()
+            scratch_contents(fd, path, info.st_dev, planned=entries, store=store, root=True)
             scratch_entry(parent_fd, path, info.st_dev, os.fstat(fd))
             scratch_entry(fd, path / MARKER, info.st_dev, flag)
             # The marker remains until all payload has been removed.
             require(set(os.listdir(fd)) == {MARKER}, f"scratch payload remains: {path}")
+            store.guard_write()
             os.unlink(MARKER, dir_fd=fd)
+            store.guard_write()
             os.rmdir(path.name, dir_fd=parent_fd)
+    except StoreBoundary:
+        raise
     except KeyboardInterrupt:
         print(f"scratch cleanup interrupted at {path}; see usage.md for recovery", file=sys.stderr)
         raise
@@ -523,7 +612,14 @@ def active_target(link, fd=None):
     return token(PROFILE, value[len("profiles/"):], "active profile ID"), info
 
 
-def public_snapshot(home):
+def check_public_generation(snapshot, root_id, stamp):
+    # A valid mode or parent change must not conceal a rewrite on the same root inode.
+    previous = snapshot[1]
+    if previous is not None and root_id is not None and previous[:2] == root_id[:2]:
+        require(snapshot[2] == stamp, "store markers changed during shellenv")
+
+
+def public_snapshot(home, snapshot):
     """Run one read-only check from HOME through the public profile directories.
 
     Each directory is opened relative to its validated parent and held with its first validated stat.
@@ -584,7 +680,8 @@ def public_snapshot(home):
                 return consistent()
             root_fd = hold(root, local_fd, private=True)
             current = root / MARKER
-            marker(root, "store", fd=root_fd)
+            with boundary(root):
+                check_public_generation(snapshot, observed_entry(os.fstat(root_fd)), generation(root, root_fd))
             link = root / "active"
             if absent(link, root_fd):
                 return consistent()
@@ -601,6 +698,8 @@ def public_snapshot(home):
             share_fd = hold(selected / "share", profile_fd)
             hold(selected / "share" / "man", share_fd)
             return consistent()
+        except StoreBoundary:
+            raise
         except (OSError, ValueError) as error:
             # Retry only when the recorded state has visibly changed. Otherwise the error is stable.
             failure = error
@@ -617,52 +716,386 @@ def public_paths(home):
     """Return the stable public paths after a lock-free, point-in-time check of existing managed state."""
     link = home / ".local" / "kervlo" / "active"
     paths = (link / "bin", link / "share" / "man")
-    # Every attempt applies the shared managed_root policy, then repeats it through descriptors from HOME.
+    # Every attempt applies the store generation policy, then repeats it through descriptors from HOME.
     for _ in range(3):
-        managed_root(home / ".local", False, "store")
-        if public_snapshot(home):
-            return paths
+        snapshot = store_snapshot(home / ".local")
+        with boundary(link.parent):
+            stable = public_snapshot(home, snapshot)
+            final = store_snapshot(home / ".local")
+            check_public_generation(snapshot, final[1], final[2])
+            if stable and snapshot == final:
+                return paths
     raise ValueError(f"managed paths changed during each validation attempt: {home / '.local'}; "
-                     "retry after the profile switch")
+                     "retry after the managed paths stop changing")
+
+
+class StoreBoundary(ValueError):
+    """A rejected root must not trigger diagnostic writes."""
+
+
+@contextlib.contextmanager
+def boundary(root):
+    try:
+        yield
+    except StoreBoundary:
+        raise
+    except (OSError, ValueError, RuntimeError) as error:
+        raise StoreBoundary(f"store rejected at {root}: {error}. Preserve it unchanged and install afresh "
+                            "in a separate empty root under a different safe HOME.") from error
+
+
+def generation(root, fd):
+    flag = root / GENERATION
+    info = checked(flag, stat.S_ISREG, private=True, fd=fd)
+    with os.fdopen(os.open(GENERATION, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd), "rb") as stream:
+        require(same_entry(info, os.fstat(stream.fileno())) and stream.read(64) == FORMAT
+                and same_entry(info, checked(flag, stat.S_ISREG, private=True, fd=fd)),
+                f"unknown, corrupt or replaced store generation: {flag}")
+    owner = marker(root, "store", fd=fd)
+    # Directories change during normal use. Neither marker should ever be rewritten.
+    return tuple(marker_stamp(item) for item in (info, owner))
+
+
+def initialize_store(root, parent_fd, fd):
+    # Serialize even when two installers find the same empty directory.
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    created = {}
+
+    def check():
+        require(same_directory(root.parent, parent_fd) and same_directory(root, fd)
+                and same_entry(directory(root, private=True), os.fstat(fd))
+                and set(os.listdir(fd)) == set(created)
+                and all(same_entry(info, checked(root / name, kind, private=True, fd=fd))
+                        for name, (info, kind) in created.items()), f"store changed during initialization: {root}")
+
+    def flag(name, content):
+        check()
+        with os.fdopen(os.open(name, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW,
+                               0o600, dir_fd=fd), "wb") as stream:
+            stream.write(content)
+            created[name] = os.fstat(stream.fileno()), stat.S_ISREG
+
+    flag(MARKER, b"kervlo 1 store\n")
+    for name in ("state", "packages", "profiles"):
+        check()
+        os.mkdir(name, 0o700, dir_fd=fd)
+        created[name] = checked(root / name, stat.S_ISDIR, private=True, fd=fd), stat.S_ISDIR
+    with opened_directory(root / "state", parent_fd=fd, expected=created["state"][0]) as state:
+        check()
+        require(not os.listdir(state), "unexpected initial store state")
+        os.mkdir("staging", 0o700, dir_fd=state)
+        staging = checked(root / "state/staging", stat.S_ISDIR, private=True, fd=state)
+        check()
+        lock = os.open("lock", os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=state)
+        try:
+            def complete():
+                check()
+                marker(root, "store", fd=fd)
+                require(sorted(os.listdir(state)) == ["lock", "staging"]
+                        and same_entry(os.fstat(lock), checked(root / "state/lock", stat.S_ISREG,
+                                                               private=True, fd=state)),
+                        "unexpected initial store state")
+                for name, parent, expected in (("packages", fd, created["packages"][0]),
+                                               ("profiles", fd, created["profiles"][0]),
+                                               ("state/staging", state, staging)):
+                    with opened_directory(root / name, parent_fd=parent, expected=expected) as child:
+                        require(not os.listdir(child), f"unexpected initial contents: {name}")
+
+            complete()
+            flag(GENERATION, FORMAT)
+            complete()
+        finally:
+            os.close(lock)
+
+
+def observed_entry(info):
+    return None if info is None else (info.st_dev, info.st_ino, info.st_mode, info.st_uid)
+
+
+def store_snapshot(parent, *, create=False, allow_empty=False, expected=None):
+    root = parent / "kervlo"
+    with boundary(root):
+        directory(parent.parent)
+        require(parent.parent.resolve(strict=True) == parent.parent, "unsafe HOME path")
+        if expected is not None:
+            require(expected == store_snapshot(parent, allow_empty=True), "store changed since request validation")
+        if lookup(parent) is None and not create:
+            return (None, None, None)
+        directory(parent, create)
+        with opened_directory(parent) as parent_fd:
+            initial = lookup(root, parent_fd)
+            parent_id = observed_entry(os.fstat(parent_fd))
+            if expected is not None:
+                require((expected[0] is None or expected[0] == parent_id)
+                        and expected[1] == observed_entry(initial), "store replaced during setup")
+            if initial is None:
+                if not create:
+                    return (parent_id, None, None)
+                require(same_directory(parent, parent_fd), "store parent changed")
+                os.mkdir(root.name, 0o700, dir_fd=parent_fd)
+            info = checked(root, stat.S_ISDIR, private=True, fd=parent_fd)
+            require(initial is None or same_entry(initial, info), "store root replaced")
+            with opened_directory(root, parent_fd=parent_fd, expected=info) as fd:
+                empty = not os.listdir(fd)
+                require(initial is not None or empty, "new store is no longer empty")
+                if expected is not None:
+                    require(empty == (expected[2] is None), "store contents changed during setup")
+                if empty and create:
+                    initialize_store(root, parent_fd, fd)
+                    print(f"initialized store {root}", file=sys.stderr)
+                elif empty and allow_empty:
+                    return (parent_id, observed_entry(info), None)
+                stamp = generation(root, fd)
+                require(same_directory(parent, parent_fd) and same_directory(root, fd), "store path replaced")
+                if expected is not None and expected[2] is not None:
+                    require(expected[2] == stamp, "generation marker replaced")
+                return (parent_id, observed_entry(info), stamp)
+
+
+@contextlib.contextmanager
+def defer_download_interrupts():
+    """Deliver one cancellation after publication, only if the operation succeeded."""
+    pending = False
+
+    def request(_signum, _frame):
+        nonlocal pending
+        pending = True
+
+    with contextlib.ExitStack() as restore:
+        for signum in (signal.SIGINT, signal.SIGTERM):
+            # Register restoration before changing either handler, including partial setup.
+            restore.callback(signal.signal, signum, signal.getsignal(signum))
+            signal.signal(signum, request)
+        yield
+    if pending:
+        raise KeyboardInterrupt
+
+
+@contextlib.contextmanager
+def download_stream(handle, path, mode):
+    """Close the unbuffered descriptor even on setup failure, preserving any transfer exception."""
+    original = None
+    try:
+        with os.fdopen(handle, mode, buffering=0, closefd=False) as stream:
+            yield stream
+    except BaseException as error:
+        original = error
+        raise
+    finally:
+        try:
+            os.close(handle)
+        except (OSError, KeyboardInterrupt) as problem:
+            if original is None:
+                raise
+            with contextlib.suppress(OSError, KeyboardInterrupt):
+                print(f"could not close download {path}: {problem}", file=sys.stderr)
 
 
 class Store:
-    def __init__(self, home, *, create=False, cache=False):
+    def __init__(self, home, *, create=False, cache=False, expected=None):
         self.home = home
-        # Only install passes create. An existing root, including one a concurrent process just made, is never
-        # treated as this process's creation.
-        self.root, self.created = claim_root(home / ".local", create, "store")
-        self.cache = managed_root(home / ".cache", False, "cache") if cache else None
+        self._held = None
+        self._scope = None
+        self._roots = {}
+        self._downloads = None
+        self.rejected = False
+        self.root = home / ".local" / "kervlo"
+        self.snapshot = store_snapshot(self.root.parent, create=create, expected=expected)
+        self.cache = home / ".cache" / "kervlo" if cache else None
+        self.cache_state = cache_snapshot(self.cache) if cache else None
         self.state = self.root / "state"
         self.packages = self.root / "packages"
         self.profiles = self.root / "profiles"
 
+    def prepare_cache(self):
+        self.guard_write()
+        require(self.cache is None, "cache already registered")
+        root = self.home / ".cache" / "kervlo"
+        self.cache_state = cache_snapshot(root, create=True)
+        self.cache = root
+        self.guard_write()
+        work = root / "work"
+        directory(work, True, private=True)
+        writable_directory(work)
+        # Pin downloads once, before any package starts. The lock scope owns the descriptor.
+        path = root / "downloads"
+        with self.download_boundary(path):
+            initial = directory(path, True, private=True)
+            require(same_entry(initial, writable_directory(path)), f"cache directory changed: {path}")
+            fd = self._scope.enter_context(opened_directory(path, parent_fd=self._roots[root], expected=initial))
+            self._downloads = (fd, initial)
+        self.guard_write()
+
+    @contextlib.contextmanager
+    def download_boundary(self, path):
+        try:
+            with boundary(path):
+                self.guard_write()
+                yield
+        except StoreBoundary:
+            self.reject()
+            raise
+
+    def check_download(self, path, stream, expected, *, stable=False):
+        """Allow a transfer to change size and timestamps, never the selected file or its access policy."""
+        with self.download_boundary(path):
+            fd, _ = self._downloads
+            current = entry_policy(path, os.fstat(stream.fileno()), stat.S_ISREG, private=True)
+            named = checked(path, stat.S_ISREG, private=True, fd=fd)
+            require(same_entry(expected, current) and same_entry(current, named),
+                    f"download file replaced: {path}")
+            if stable:
+                require(current.st_size == expected.st_size and current.st_mtime_ns == expected.st_mtime_ns
+                        and current.st_ctime_ns == expected.st_ctime_ns, f"download changed during hashing: {path}")
+            return current
+
+    def verify_download(self, path, stream, expected, checksum):
+        before = self.check_download(path, stream, expected)
+        stream.seek(0)
+        actual = stream_digest(stream)
+        verified = self.check_download(path, stream, before, stable=True)
+        if actual != checksum:
+            if path.name == checksum:
+                raise ValueError(f"cache checksum mismatch: {path}. Run kervlo clean and retry.")
+            raise ValueError(f"download checksum mismatch: {path}")
+        return verified
+
+    def finish_download(self, temporary, target, stream, verified):
+        # link() cannot clobber a competing destination. The only allowed transient pair
+        # consists of exactly these two names for the still-open, verified private file.
+        fd, _ = self._downloads
+        with self.download_boundary(target):
+            current = os.fstat(stream.fileno())
+            require(same_entry(verified, current) and current.st_nlink == 2
+                    and current.st_size == verified.st_size and current.st_mtime_ns == verified.st_mtime_ns,
+                    f"download changed during publication: {target}")
+            for path in (target, temporary):
+                named = lookup(path, fd)
+                require(named is not None and named.st_nlink == 2 and same_entry(current, named),
+                        f"download link changed: {path}")
+            os.unlink(temporary.name, dir_fd=fd)
+        self.check_download(target, stream, verified)
+
+    @contextlib.contextmanager
+    def download(self, checksum):
+        """Yield a verified hit or an exclusive transfer stream. Never re-adopt a temporary name."""
+        token(ID, checksum, "source digest")
+        self.guard_write()
+        require(self._downloads is not None, "downloads were not prepared under this lock")
+        fd, _ = self._downloads
+        target = self.cache / "downloads" / checksum
+        flags = os.O_NOFOLLOW | os.O_NONBLOCK
+        if lookup(target, fd) is not None:
+            with self.download_boundary(target):
+                expected = checked(target, stat.S_ISREG, private=True, fd=fd)
+                handle = os.open(target.name, os.O_RDONLY | flags, dir_fd=fd)
+            with download_stream(handle, target, "rb") as stream:
+                self.verify_download(target, stream, expected, checksum)
+            yield target, None
+            return
+
+        temporary = target.with_name(".part-" + uuid.uuid4().hex[:8])
+        self.guard_write()
+        handle = os.open(temporary.name, os.O_RDWR | os.O_CREAT | os.O_EXCL | flags, 0o600, dir_fd=fd)
+        with download_stream(handle, temporary, "r+b") as stream, contextlib.ExitStack() as publication:
+            with self.download_boundary(temporary):
+                initial = os.fstat(handle)
+            try:
+                self.check_download(temporary, stream, initial)
+                yield target, stream
+                verified = self.verify_download(temporary, stream, initial, checksum)
+                # Exit outside both exception handlers, after the last single-link check.
+                publication.enter_context(defer_download_interrupts())
+                self.check_download(temporary, stream, verified, stable=True)
+                os.link(temporary.name, target.name, src_dir_fd=fd, dst_dir_fd=fd, follow_symlinks=False)
+            except StoreBoundary:
+                with contextlib.suppress(OSError, KeyboardInterrupt):
+                    print(f"download stopped, last temporary path {temporary}, state unknown", file=sys.stderr)
+                raise
+            except BaseException as original:
+                try:
+                    self.check_download(temporary, stream, initial)
+                    os.unlink(temporary.name, dir_fd=fd)
+                except StoreBoundary as violation:
+                    with contextlib.suppress(OSError, KeyboardInterrupt):
+                        print(f"download cleanup stopped at {temporary}: {violation}", file=sys.stderr)
+                    raise original from violation
+                except (OSError, KeyboardInterrupt) as problem:
+                    with contextlib.suppress(OSError, KeyboardInterrupt):
+                        print(f"could not clean download {temporary}: {problem}", file=sys.stderr)
+                raise
+            # No failure cleanup or retry may touch the temporary name after publication.
+            try:
+                self.finish_download(temporary, target, stream, verified)
+            except (StoreBoundary, OSError, KeyboardInterrupt):
+                with contextlib.suppress(OSError, KeyboardInterrupt):
+                    print(f"download publication interrupted, inspect {temporary} and {target}", file=sys.stderr)
+                raise
+
+    def check_root(self, root, snapshot):
+        """Reuse a directory descriptor only within locked(). Re-read named entries and marker bytes."""
+        parent_id, root_id, stamp = snapshot
+        if parent_id is None:
+            require(lookup(root.parent) is None, f"unexpected parent appeared: {root.parent}")
+            return
+        parent = directory(root.parent)
+        require(observed_entry(parent) == parent_id, f"managed parent changed: {root.parent}")
+        if root_id is None:
+            require(lookup(root) is None, f"unexpected managed root appeared: {root}")
+            return
+        named = directory(root, private=True)
+        require(observed_entry(named) == root_id, f"managed root changed: {root}")
+        if root not in self._roots:
+            self._roots[root] = self._scope.enter_context(opened_directory(root, expected=named))
+        fd = self._roots[root]
+        require(same_entry(named, os.fstat(fd)), f"managed directory descriptor changed: {root}")
+        if root == self.root:
+            require(stamp and generation(root, fd) == stamp, "store generation or owner marker changed")
+        else:
+            require(marker_stamp(marker(root, "cache", fd=fd)) == stamp,
+                    f"cache owner marker replaced or rewritten: {root}")
+        require(same_entry(parent, directory(root.parent)) and same_entry(named, directory(root, private=True)),
+                f"managed path changed during inspection: {root}")
+
     def required_paths(self):
         return (self.state, self.packages, self.profiles, self.state / "staging")
 
-    def initialize(self):
-        """Create the managed paths of a root this process created, without adopting any existing entry."""
-        try:
-            for path in self.required_paths():
-                path.mkdir(mode=0o700)
-            # Create the lock last so that a concurrent command cannot lock a partly created store.
-            os.close(os.open(self.state / "lock", os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600))
-        except FileExistsError as error:
-            raise ValueError(f"unexpected entry during store initialization: {error.filename}; inspect the store "
-                             "before retrying, see usage.md for store recovery") from error
-        self.created = False
-        print(f"initialized store {self.root}", file=sys.stderr)
-
     def structure(self):
-        """Validate the managed store paths. Missing paths of an existing store are never recreated."""
-        directory(self.root, private=True)
-        marker(self.root, "store")
-        for path in self.required_paths():
-            try:
-                directory(path, private=True)
-            except FileNotFoundError as error:
-                raise ValueError(f"incomplete or damaged store: missing {path}; Kervlo does not recreate managed "
-                                 "store paths, see usage.md for store recovery") from error
+        """Check the original lock, even after a blocking prompt. Never reopen it."""
+        try:
+            with boundary(self.root):
+                require(self._scope is not None and not self.rejected, "inactive store inspection")
+                directory(self.home)
+                require(self.home.resolve(strict=True) == self.home, "unsafe HOME path")
+                self.check_root(self.root, self.snapshot)
+                if self.cache is not None:
+                    self.check_root(self.cache, self.cache_state)
+                if self._downloads is not None:
+                    downloads_fd, pinned = self._downloads
+                    named = directory(self.cache / "downloads", private=True)
+                    require(same_entry(pinned, named) and same_entry(named, os.fstat(downloads_fd)),
+                            f"downloads directory changed: {self.cache}")
+                entries = tuple(observed_entry(directory(path, private=True)) for path in self.required_paths())
+                if self._held is not None:
+                    fd, expected, initial, _ = self._held
+                    current = os.fstat(fd)
+                    named = checked(self.state / "lock", stat.S_ISREG, private=True)
+                    require(initial == entries and current.st_nlink == 1 and same_entry(expected, current)
+                            and same_entry(current, named), "store directory or held lock replaced")
+                return entries
+        except StoreBoundary:
+            self.reject()
+            raise
+
+    def reject(self):
+        # A later cleanup must not resume even if someone puts the old path back.
+        self.rejected = True
+        self._held = None
+
+    def guard_write(self):
+        with boundary(self.root):
+            require(self._held is not None and self._held[3], "no valid exclusive store lock")
+            self.structure()
 
     @contextlib.contextmanager
     def locked(self, write):
@@ -670,29 +1103,39 @@ class Store:
 
         An absent store yields False without creating anything. Callers decide whether absence is an error.
         """
-        if lookup(self.root) is None:
-            require(not self.created, f"store root disappeared during initialization: {self.root}")
+        if self.rejected:
+            raise StoreBoundary("cannot relock a rejected store")
+        if self.snapshot[1] is None:
+            with boundary(self.root):
+                require(lookup(self.root) is None, "store appeared during lookup")
             yield False
             return
-        if self.created:
-            self.initialize()
-        self.structure()
-        flags = os.O_NOFOLLOW | os.O_NONBLOCK | (os.O_RDWR if write else os.O_RDONLY)
-        try:
-            fd = os.open(self.state / "lock", flags)
-        except FileNotFoundError as error:
-            raise ValueError(f"incomplete or damaged store: missing lock {self.state / 'lock'}; Kervlo does not "
-                             "recreate an existing store lock, see usage.md for store recovery") from error
-        with os.fdopen(fd, "rb") as stream:
-            info = os.fstat(stream.fileno())
-            require(stat.S_ISREG(info.st_mode) and info.st_uid == UID and info.st_nlink == 1
-                    and stat.S_IMODE(info.st_mode) == 0o600, "unsafe store lock")
+        require(self._scope is None, "store lock already in use")
+        with contextlib.ExitStack() as scope:
+            self._scope = scope
             try:
-                fcntl.flock(stream, (fcntl.LOCK_EX if write else fcntl.LOCK_SH) | fcntl.LOCK_NB)
-            except BlockingIOError as error:
-                raise ValueError("store is busy; retry after the other command exits") from error
-            self.structure()
-            yield True
+                with boundary(self.root):
+                    initial = self.structure()
+                    lock = self.state / "lock"
+                    expected = checked(lock, stat.S_ISREG, private=True)
+                    require(stat.S_IMODE(expected.st_mode) == 0o600, "unsafe lock mode")
+                    flags = os.O_NOFOLLOW | os.O_NONBLOCK | (os.O_RDWR if write else os.O_RDONLY)
+                    fd = os.open(lock, flags)
+                    scope.callback(os.close, fd)
+                    info = os.fstat(fd)
+                    require(same_entry(expected, info) and info.st_nlink == 1, "unsafe store lock")
+                try:
+                    fcntl.flock(fd, (fcntl.LOCK_EX if write else fcntl.LOCK_SH) | fcntl.LOCK_NB)
+                except BlockingIOError as error:
+                    raise ValueError("store is busy; retry after the other command exits") from error
+                self._held = (fd, expected, initial, write)
+                self.structure()
+                yield True
+            finally:
+                self._held = None
+                self._downloads = None
+                self._roots.clear()
+                self._scope = None
 
     def prefix(self, build):
         name, version, build_id = ref(list(build))
@@ -712,10 +1155,8 @@ class Store:
                 f"unexpected installation record mode: {prefix}")
         entry = data(prefix / RECORD)
         require(isinstance(entry, dict) and type(entry.get("schema")) is int
-                and entry["schema"] in (1, 2), f"unknown installation schema: {prefix}")
-        keys = {"schema", "build", "identity", "exports", "files"}
-        if entry["schema"] == 2:
-            keys.add("provenance")
+                and entry["schema"] == 2, f"unknown installation schema: {prefix}")
+        keys = {"schema", "build", "identity", "exports", "files", "provenance"}
         require(set(entry) == keys and ref(entry["build"]) == build
                 and isinstance(entry["files"], dict), f"invalid installation record: {prefix}")
         identity = entry["identity"]
@@ -725,34 +1166,35 @@ class Store:
             "options", "runtime", "build_only", "prefix_root", "exports", "signature",
         }
         require(isinstance(identity, dict) and type(identity.get("schema")) is int
-                and identity["schema"] in ((3, 4) if entry["schema"] == 2 else (1, 2)),
-                f"unknown build identity schema: {prefix}")
-        schema = identity["schema"]
-        if entry["schema"] == 2:
-            identity_keys.add("external")
-            build_provenance(entry["provenance"])
-        if schema == 4:
-            identity_keys.add("optional_interpreters")
+                and identity["schema"] == 4, f"unknown build identity schema: {prefix}")
+        identity_keys.update(("external", "optional_interpreters"))
+        build_provenance(entry["provenance"])
         require(set(identity) == identity_keys
                 and isinstance(identity["host"], dict)
                 and identity["name"] == build[0]
                 and identity["version"] == build[1] and identity["prefix_root"] == str(self.root)
                 and identity_hash(identity) == build[2], f"invalid installation identity: {prefix}")
-        if schema in (3, 4):
-            external_requirements(identity["external"])
-        if schema in (2, 3, 4):
-            options = identity["options"]
-            require(isinstance(options, dict) and (options == {} if build[0] != "llvm"
-                    else set(options) == {"extra_target"} and options["extra_target"] in ("", "X86", "AArch64")),
-                    f"invalid build options: {prefix}")
+        validate_identity(identity)
+        seen = {build[0]}
         for key in ("runtime", "build_only"):
             require(isinstance(identity[key], list), f"invalid dependency records: {prefix}")
             dependencies = [ref(item) for item in identity[key]]
-            require(len({item[0] for item in dependencies}) == len(dependencies),
+            names = {item[0] for item in dependencies}
+            require(not names & seen and len(names) == len(dependencies),
                     f"ambiguous recorded dependency: {prefix}")
+            seen.update(names)
         require(exports(entry["exports"]) == identity["exports"], f"exports differ from build identity: {prefix}")
-        if schema == 4:
-            optional_interpreters(identity["optional_interpreters"], entry["exports"])
+        optional_interpreters(identity["optional_interpreters"], entry["exports"])
+        for path, item in entry["files"].items():
+            audit_checkpoint("record")
+            require(path and not {"", ".", ".."}.intersection(path.split("/")) and path != RECORD
+                    and isinstance(item, list) and len(item) >= 2 and (
+                        (item[0] == "link" and len(item) == 2 and isinstance(item[1], str)
+                         and item[1] and not Path(item[1]).is_absolute())
+                        or (type(item[1]) is int and 0 <= item[1] <= 0o555 and not item[1] & 0o222 and (
+                            (item[0] == "dir" and len(item) == 2)
+                            or (item[0] == "file" and len(item) == 3 and matches(ID, item[2]))))),
+                    f"invalid inventory item: {path}")
         if verify:
             self.export_targets(prefix, entry["exports"], package=build[0])
             require(inventory(prefix) == entry["files"], f"installation inventory has changed: {prefix}")
@@ -760,29 +1202,60 @@ class Store:
 
     def publish(self, image, build):
         prefix = self.prefix(build)
-        directory(prefix.parent, private=True)
-        with opened_directory(image) as fd:
-            os.fchmod(fd, MOVABLE_ROOT)
-            self._read_installation(image, build, verify=False)
+        parent = directory(prefix.parent, private=True)
+        staging = directory(image.parent)
+        location = image
+
+        def check_target(path, fd, destination=None):
+            self.guard_write()
             try:
-                require(not exists(prefix), f"installation prefix appeared while building: {prefix}")
-                require(same_directory(image, fd), f"staged installation directory changed: {image}")
+                with boundary(self.root):
+                    require(same_entry(parent, directory(prefix.parent, private=True))
+                            and same_entry(staging, directory(image.parent)), "publication parent replaced")
+                    require(same_entry(directory(path), os.fstat(fd)), f"publication target changed: {path}")
+                    if destination is not None:
+                        require(lookup(destination) is None, f"publication destination appeared: {destination}")
+            except StoreBoundary:
+                self.reject()
+                raise
+
+        with opened_directory(image) as fd:
+            try:
+                check_target(image, fd)
+                os.fchmod(fd, MOVABLE_ROOT)
+                self._read_installation(image, build, verify=False)
+                check_target(image, fd, prefix)
                 image.rename(prefix)
+                location = prefix
                 require(same_directory(prefix, fd), f"installation directory changed during publication: {prefix}")
                 self._read_installation(prefix, build, verify=True)
+                check_target(prefix, fd)
                 os.fchmod(fd, SEALED_ROOT)
                 require(same_directory(prefix, fd), f"installation directory changed before verification: {prefix}")
                 self.record(build)
-            except BaseException:
-                # A signal can arrive immediately after rename, before control returns to Python.
-                if same_directory(prefix, fd):
-                    try:
+                check_target(prefix, fd)
+            except StoreBoundary:
+                with contextlib.suppress(OSError):
+                    print(f"publication stopped, last known location {location}, integrity unknown", file=sys.stderr)
+                raise
+            except BaseException as original:
+                # A signal may arrive between rename and the assignment to location.
+                try:
+                    self.guard_write()
+                    if location == prefix or same_directory(prefix, fd):
+                        check_target(prefix, fd, image)
                         os.fchmod(fd, MOVABLE_ROOT)
-                        require(not exists(image), f"staging path reappeared: {image}")
+                        check_target(prefix, fd, image)
                         prefix.rename(image)
-                    except (OSError, ValueError) as error:
-                        raise ValueError(f"could not return installation to staging: {prefix}: {error}; "
-                                         "see usage.md for interrupted installation recovery") from error
+                    else:
+                        check_target(image, fd)
+                except StoreBoundary as violation:
+                    with contextlib.suppress(OSError):
+                        print(f"recovery stopped for {image} and {prefix}: {violation}", file=sys.stderr)
+                    raise original from violation
+                except (OSError, ValueError, KeyboardInterrupt) as problem:
+                    with contextlib.suppress(OSError):
+                        print(f"could not return {prefix} to staging: {problem}", file=sys.stderr)
                 raise
 
     def stage_removal(self, build, scratch, expected):
@@ -791,13 +1264,16 @@ class Store:
             info = os.fstat(fd)
             require(stat.S_IMODE(info.st_mode) == SEALED_ROOT and os.path.samestat(info, expected),
                     f"installation root changed after removal planning: {prefix}")
+            self.guard_write()
             try:
                 os.fchmod(fd, MOVABLE_ROOT)
                 require(same_directory(prefix, fd), f"installation directory changed before removal: {prefix}")
+                self.guard_write()
                 prefix.rename(scratch / "removed")
             finally:
-                if same_directory(prefix, fd) and stat.S_IMODE(os.fstat(fd).st_mode) != SEALED_ROOT:
+                if self._held and same_directory(prefix, fd) and stat.S_IMODE(os.fstat(fd).st_mode) != SEALED_ROOT:
                     try:
+                        self.guard_write()
                         os.fchmod(fd, SEALED_ROOT)
                     except OSError as error:
                         raise ValueError(f"could not restore installation protection: {prefix}: {error}; "
@@ -930,6 +1406,7 @@ class Store:
         owners = {}
         for build in builds:
             entry = self.record(build)
+            require(public(entry["exports"]), f"private profile entry: {build[0]}")
             package_links, package_helpers = self.export_targets(
                 self.prefix(build), entry["exports"], package=build[0])
             claim_exports(owners, build[0], [*package_links, *package_helpers])
@@ -946,26 +1423,36 @@ class Store:
                 or (role == "work" and self.cache is not None and parent == self.cache / "work"),
                 f"unexpected scratch parent: {parent}")
         writable_directory(parent)
+        self.guard_write()
         path = Path(tempfile.mkdtemp(prefix=f"{role}-", dir=parent))
         expected = directory(path, private=True)
+        self.guard_write()
         mark(path, role)
         original = None
         try:
             yield path
+        except StoreBoundary:
+            self.reject()
+            raise
         except BaseException as error:
             original = error
             raise
         finally:
             try:
-                purge(path, role, expected)
-            except KeyboardInterrupt:
-                if original is not None and not isinstance(original, KeyboardInterrupt):
-                    print(f"operation failed before cleanup was interrupted: {original}", file=sys.stderr)
-                raise
-            except ValueError as error:
+                if not self.rejected:
+                    self.guard_write()
+                    purge(self, path, role, expected)
+            except StoreBoundary as violation:
                 if original is None:
                     raise
-                print(f"{error}; preserving the original operation failure", file=sys.stderr)
+                with contextlib.suppress(OSError):
+                    print(f"cleanup stopped at {path}: {violation}", file=sys.stderr)
+                raise original from violation
+            except (KeyboardInterrupt, OSError, ValueError) as error:
+                if original is None:
+                    raise
+                with contextlib.suppress(OSError):
+                    print(f"{error}; preserving the original operation failure", file=sys.stderr)
 
     def switch_outcome(self, stage, profile_id):
         """Classify a failed switch from the last confirmed stage and, where needed, the observed state."""
@@ -993,6 +1480,7 @@ class Store:
             links, helpers, dirs = self.profile_entries(builds)
             with self.scratch(self.state / "staging", "stage") as scratch:
                 path = scratch / "profile"
+                self.guard_write()
                 path.mkdir()
                 for relative in sorted(dirs):
                     (path / relative).mkdir()
@@ -1009,8 +1497,10 @@ class Store:
                 (scratch / "next").symlink_to(f"profiles/{profile_id}")
                 require(self.active() == previous, "active profile changed while building")
                 stage = "publishing"
+                self.guard_write()
                 path.rename(self.profiles / profile_id)
                 stage = "published, not switched"
+                self.guard_write()
                 os.replace(scratch / "next", self.root / "active")
                 stage = "switched"
         except (OSError, ValueError, RuntimeError, KeyboardInterrupt):

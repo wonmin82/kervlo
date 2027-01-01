@@ -1,0 +1,47 @@
+schema = 1
+
+[package]
+version = "2.23.0"
+
+[source]
+url = "https://github.com/cppcheck-opensource/cppcheck/archive/refs/tags/2.23.0.tar.gz"
+sha256 = "ea25fe22db2b8570f8a08b38ffd1d669ef08428a84e64a22089e5a9c5a1d17b6"
+provenance = "https://github.com/Homebrew/homebrew-core/blob/aa2ee1a881976cdc0ee37ffe728b0e283a9359b4/Formula/c/cppcheck.rb"
+
+[update]
+url = "https://api.github.com/repos/cppcheck-opensource/cppcheck/releases/latest"
+pattern = '^([0-9]+\.[0-9]+\.[0-9]+)$'
+
+[dependencies]
+build = ["cmake"]
+runtime = ["pcre2"]
+
+[build]
+system = "cmake"
+profile = "cppcheck"
+
+[build.defines]
+HAVE_RULES = true
+BUILD_CLI = true
+BUILD_GUI = false
+BUILD_TESTS = false
+BUILD_MANPAGE = false
+USE_BUNDLED_TINYXML2 = true
+
+[exports]
+bin = ["cppcheck"]
+
+[platform.macos.exports]
+wrappers = ["cppcheck"]
+
+[[tests]]
+id = "diagnostic"
+level = "functional"
+probe = "cli"
+fixture = "cppcheck-sample"
+
+[[tests]]
+id = "rules"
+level = "acceptance"
+probe = "cli"
+fixture = "cppcheck-rules"

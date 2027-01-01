@@ -1,5 +1,7 @@
 # Kervlo
 
+**Epic #9 integration branch.** All 26 packages use TOML. See the [static evidence](docs/n05-evidence.md) and [package comparison](docs/n05-parity.md). Qualification remains pending. Use Python 3.11+ and a separate private HOME for a fresh store. Leave older stores with their original checkout and interpreter.
+
 Kervlo builds reviewed source releases as an ordinary user, installs them into independent prefixes, and exposes selected commands through a local activation profile. It uses the host compiler, SDK, linker and system ABI. A single recipe catalog supplies dependency versions, and each installed build records its exact dependency build IDs.
 
 The name **Kervlo** combines *carve* and *loom*: carving represents shaping software from source, while a loom represents weaving individual components into a cohesive environment. Together, they express the project's guiding idea: craft your own software environment.
@@ -20,7 +22,13 @@ Use `doctor` for catalog-wide diagnostics or pass package names to check the pre
 
 Kervlo chooses build jobs from visible CPU limits. Preview the detected limits and an override with `kervlo doctor llvm -j 8 --link-jobs 2`. See the [parallel build policy](docs/usage.md#parallel-builds) for container limits and override precedence.
 
-Run `kervlo build-test git repo` for a focused native install test, or `kervlo build-test` for the available catalog. Each run keeps its own HOME, installations, cache and reports. See the [build-test guide](docs/usage.md#native-build-tests).
+**Before sharing a terminal**, check [developer output](docs/usage.md#developer-build-output). `dev build` and both `dev verify` forms show raw install text on stderr when both streams are terminals. Raw text can expose credentials, paths and arguments. Keep captures private. Use `--progress=compact` for status or `--progress=full` for filtered history. Redirecting either stream selects compact by default.
+
+For official verification on an approved physical glibc Linux host, run **`./bin/kervlo dev verify --with-smoke` once** from the reviewed clean checkout. Save the exit status immediately. Built-in smoke gates one full standard installation and one independent report check. Preserve both roots for the [operator review and post-clean check](docs/dev-verification.md#accepting-evidence-under-ad57-b).
+
+For routine development, `dev verify` permits local edits and skips smoke. The separate `dev smoke` checks a clean Linux candidate offline without a run ID. Neither supplies the official integrated evidence. Use `kervlo dev runs list` and `kervlo dev runs show ID` to inspect saved results. Keep stdout separate for the assigned run ID and summary. Progress and failure details use stderr. Both roots are retained by default. Use `dev runs logs ID` to check evidence bindings. A command failure can have zero affected items. An unknown count means the saved evidence cannot establish an exact total. An unknown environment state blocks removal even when the command result is readable. Check the committed command outcome and the separate full acceptance verdict. [Verification handoff](docs/dev-verification.md).
+
+Run `kervlo dev build git repo` for a focused native install test, or `kervlo dev build` for the available catalog. Each run keeps its own HOME, installations, cache and reports. See the [developer guide](docs/usage.md#native-build-tests).
 
 Most commands accept several packages in one request. `install` and `upgrade` plan all builds together, build them one at a time and switch the active profile at most once. `NAME:BUILD-ID` selects an exact installed build by the full ID from `kervlo list`. `NAME@VERSION` is reserved and unsupported.
 

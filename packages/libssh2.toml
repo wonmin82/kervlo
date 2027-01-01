@@ -1,0 +1,39 @@
+schema = 1
+
+[package]
+version = "1.11.1"
+
+[source]
+url = "https://libssh2.org/download/libssh2-1.11.1.tar.xz"
+sha256 = "9954cb54c4f548198a7cbebad248bdc87dd64bd26185708a294b2b50771e3769"
+provenance = "https://github.com/freebsd/freebsd-ports/blob/26d1ee8df82d589fb233b27ce1e9c66de999b60d/security/libssh2/distinfo"
+
+[update]
+url = "https://api.github.com/repos/libssh2/libssh2/releases/latest"
+pattern = '^libssh2-([0-9]+\.[0-9]+\.[0-9]+)$'
+
+[dependencies]
+build = ["pkgconf"]
+runtime = ["openssl", "zlib"]
+
+[build]
+system = "autotools"
+
+[build.configure]
+with.crypto = "openssl"
+with.libssl-prefix = { dependency = "openssl" }
+with.libz = true
+with.libz-prefix = { dependency = "zlib" }
+disable = ["examples-build"]
+
+[[tests]]
+id = "session"
+level = "functional"
+probe = "consumer"
+fixture = "ssh-session"
+
+[[tests]]
+id = "sftp"
+level = "acceptance"
+probe = "transfer"
+fixture = "ssh-sftp"

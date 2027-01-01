@@ -194,39 +194,61 @@ def detect_resources(os_name):
 
 
 @dataclass(frozen=True)
+class ResourcePolicy:
+    compile: bool
+    links: bool = False
+    nested: bool = False
+
+
+@dataclass(frozen=True)
 class Parallelism:
     jobs: int
     link_jobs: int
     jobs_source: str
     link_source: str
-    warnings: list[str]
+    warnings: tuple
+    nested_jobs: Optional[int] = None
 
 
-def parallelism(resources, llvm, overrides):
+def parallelism(resources, policy, overrides):
     (jobs, jobs_source), (links, link_source) = overrides
     warnings = []
+    if not policy.compile:
+        for value, source, key in ((jobs, jobs_source, "jobs"), (links, link_source, "link jobs")):
+            if value is not None:
+                warnings.append(f"{key} from {source} do not apply to this package")
+        return Parallelism(1, 1, "not applicable", "not applicable", tuple(warnings))
     if jobs is None:
         jobs = resources.auto_jobs
         jobs_source = "auto, CPU limit" if resources.cpus is not None else "auto, CPU information unavailable"
-    if llvm:
+    if policy.links:
         if links is None:
             links, link_source = DEFAULT_LINK_JOBS, "default"
         elif links > jobs:
-            warnings.append("the LLVM link pool exceeds the stage job limit, which caps concurrent work")
+            warnings.append("the link pool exceeds the stage job limit, which caps concurrent work")
     else:
         if links is not None:
             warnings.append(f"link jobs from {link_source} do not apply to this package")
         links, link_source = DEFAULT_LINK_JOBS, "not applicable"
     if resources.cpus is not None and jobs > resources.cpus:
         warnings.append("the requested jobs exceed the detected CPU limit")
-    return Parallelism(jobs, links, jobs_source, link_source, warnings)
+    return Parallelism(jobs, links, jobs_source, link_source, tuple(warnings), 1 if policy.nested else None)
+
+
+def stage_settings(stage, settings):
+    return {"stage": stage, "jobs": settings.jobs, "link_jobs": settings.link_jobs,
+            "nested_jobs": settings.nested_jobs, "jobs_source": settings.jobs_source,
+            "link_source": settings.link_source,
+            "nested_source": "default" if settings.nested_jobs is not None else "not applicable"}
 
 
 def print_parallelism(title, value, stream):
     print(f"  {title}", file=stream)
-    llvm = value.link_source != "not applicable"
-    print(f"    {'Stage' if llvm else 'Compile'} jobs: {value.jobs} ({value.jobs_source})", file=stream)
-    if llvm:
+    links = value.link_source != "not applicable"
+    print(f"    {'Stage' if links else 'Compile'} jobs: {value.jobs} ({value.jobs_source})", file=stream)
+    if links:
         print(f"    Link jobs: {value.link_jobs} ({value.link_source})", file=stream)
+    if value.nested_jobs:
+        print(f"    Nested jobs: {value.nested_jobs} (default)", file=stream)
     for message in value.warnings:
         print(f"    Note: {message}", file=stream)

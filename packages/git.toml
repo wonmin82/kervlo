@@ -1,0 +1,67 @@
+schema = 1
+
+[package]
+version = "2.56.1"
+
+[source]
+url = "https://www.kernel.org/pub/software/scm/git/git-2.56.1.tar.xz"
+sha256 = "f0b0bf89264b9bd2e1c640363e7529643989da76281600473c50745cd34a607f"
+provenance = "https://www.kernel.org/pub/software/scm/git/sha256sums.asc"
+patches = ["cargo-worker.patch"]
+
+[[source.extra]]
+url = "https://www.kernel.org/pub/software/scm/git/git-manpages-2.56.1.tar.xz"
+sha256 = "6ea093f15745a9ac85fe1b1d4fe488413d54e68d0fcb10bab62f047f362cf6de"
+
+[update]
+url = "https://www.kernel.org/pub/software/scm/git/"
+pattern = 'git-([0-9]+\.[0-9]+\.[0-9]+)\.tar\.xz"'
+
+[dependencies]
+host = ["perl", "cargo", "rustc"]
+build = ["pkgconf"]
+runtime = ["libcurl", "expat", "zlib", "pcre2", "openssl"]
+external = ["perl"]
+
+[requirements]
+perl_min = "5.26.0"
+
+[build]
+system = "make"
+profile = "git"
+
+[exports]
+bin = ["git", "git-upload-pack", "git-receive-pack", "git-shell"]
+man = [
+    "share/man/man1/git.1",
+    "share/man/man1/git-clone.1",
+    "share/man/man1/git-config.1",
+    "share/man/man1/git-fetch.1",
+    "share/man/man1/git-push.1",
+    "share/man/man5/gitignore.5",
+    "share/man/man7/gitrevisions.7",
+]
+
+[[tests]]
+id = "commit"
+level = "functional"
+probe = "cli"
+fixture = "git-local"
+
+[[tests]]
+id = "roundtrip"
+level = "acceptance"
+probe = "cli"
+fixture = "git-bare"
+
+[[tests]]
+id = "https"
+level = "acceptance"
+probe = "transfer"
+fixture = "git-https"
+
+[[tests]]
+id = "ssh"
+level = "acceptance"
+probe = "transfer"
+fixture = "git-ssh"

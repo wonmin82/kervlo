@@ -1,0 +1,42 @@
+schema = 1
+
+[package]
+version = "8.24.0"
+
+[source]
+url = "https://github.com/curl/curl/releases/download/curl-8_24_0/curl-8.24.0.tar.xz"
+sha256 = "fc2186817a3966cc99567da5d7284bcd5ed0538d654a634f666ebeeeebe4b174"
+provenance = "https://api.github.com/repos/curl/curl/releases/assets/854168773"
+
+[update]
+url = "https://api.github.com/repos/curl/curl/releases/latest"
+pattern = '^curl-([0-9]+_[0-9]+_[0-9]+)$'
+
+[dependencies]
+host = ["perl"]
+build = ["pkgconf"]
+runtime = ["openssl", "zlib", "zstd"]
+
+[build]
+system = "autotools"
+profile = "libcurl"
+
+[build.configure]
+enable = ["shared"]
+disable = ["static", "ldap", "ldaps", "manual"]
+without = [
+    "libpsl", "libidn2", "brotli", "libssh", "libssh2",
+    "nghttp2", "nghttp3", "ngtcp2", "gssapi",
+]
+
+[[tests]]
+id = "url"
+level = "functional"
+probe = "consumer"
+fixture = "curl-url"
+
+[[tests]]
+id = "transfer"
+level = "acceptance"
+probe = "transfer"
+fixture = "curl-https"

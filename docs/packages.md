@@ -1,6 +1,10 @@
 # Packages and source pins
 
+**Epic #9 integration branch.** All 26 packages use TOML. See the [static evidence](n05-evidence.md) and [package comparison](n05-parity.md). Qualification remains pending. Use Python 3.11+ and a separate private HOME for a fresh store. Leave older stores with their original checkout and interpreter.
+
 Recipe declarations under [packages](../packages/) are the inventory of versions, SHA-256 values, dependencies and exports. Installations require reviewed pins and checksum every source, including previously cached archives. Review the release and archive type before changing a pin. Keep the release URL, digest and exact version references together in the same change.
+
+For the [official Linux handoff](dev-verification.md), use `./bin/kervlo dev verify --with-smoke` once on the approved candidate and capture the status immediately. Built-in smoke checks the catalog and LLVM plan in a verified local Git archive before any installation. The existing source, checksum, policy, toolchain and test requirements apply to the subsequent full plan. A package change requires fresh candidate evidence.
 
 ## Source provenance
 
@@ -12,7 +16,7 @@ Kervlo checks pinned SHA-256 digests at installation and on cache reuse. Maintai
 
 ### Verify the Android Repo release pin
 
-The [official 2.65 release](https://gerrit.googlesource.com/git-repo/+/refs/tags/v2.65) identifies the version. The exact [launcher](https://storage.googleapis.com/git-repo-downloads/repo-2.65) and [detached signature](https://storage.googleapis.com/git-repo-downloads/repo-2.65.asc) are published by Google. The current pin in [repo.sh](../packages/repo.sh) comes from a [fixed /e/OS image revision](https://gitlab.e.foundation/e/os/docker-lineage-cicd/-/blob/d7edbf2cdc98be2acfadcaec53759dc7ab5513ba/Dockerfile.community). This records the expected checksum for the exact URL. Maintainer OpenPGP verification of the exact launcher bytes passed on 2026-12-15. See the [Repo 2.65 maintainer verification record](#repo-265-maintainer-verification-record).
+The [official 2.65 release](https://gerrit.googlesource.com/git-repo/+/refs/tags/v2.65) identifies the version. The exact [launcher](https://storage.googleapis.com/git-repo-downloads/repo-2.65) and [detached signature](https://storage.googleapis.com/git-repo-downloads/repo-2.65.asc) are published by Google. The current pin in [repo.toml](../packages/repo.toml) comes from a [fixed /e/OS image revision](https://gitlab.e.foundation/e/os/docker-lineage-cicd/-/blob/d7edbf2cdc98be2acfadcaec53759dc7ab5513ba/Dockerfile.community). This records the expected checksum for the exact URL. Maintainer OpenPGP verification of the exact launcher bytes passed on 2026-12-15. See the [Repo 2.65 maintainer verification record](#repo-265-maintainer-verification-record).
 
 When approving a new pin, confirm the signed release and full trusted fingerprint in Google's [AOSP signing instructions](https://source.android.com/docs/setup/start/requirements). Use that published fingerprint as the trust anchor when obtaining the public key. A keyserver is a delivery mechanism. Stop and investigate any disagreement in version, fingerprint, signature or digest.
 
@@ -23,7 +27,11 @@ Run this procedure as a maintainer with existing tools in a separate, authorized
     set -eu
     umask 077
     expected_signer=8BB9AD793E8E6153AF0F9A4416530D5E920F5C65
-    expected_sha=$(sed -n 's/^sha256=//p' packages/repo.sh)
+    expected_sha=$("${KERVLO_PYTHON:-python3}" -I -S -B -c '
+import tomllib
+with open("packages/repo.toml", "rb") as stream:
+    print(tomllib.load(stream)["source"]["sha256"])
+')
     verify_dir=$(mktemp -d)
     mkdir "$verify_dir/gnupg"
     gpg --homedir "$verify_dir/gnupg" --batch --recv-keys "$expected_signer"
@@ -70,7 +78,7 @@ The values below come from the maintainer verification that the user ran and rep
 | RSA | `A34A13BE8E76BFF46A0C022DA2E75A824AAB9624` | SHA-512 |
 | EdDSA | `E1F9040D7A3F6DAFAC897CD3D3B95DA243E48A39` | SHA-512 |
 
-All three signatures chain to the trusted primary key. The DSA signing key is the primary key itself, and the RSA and EdDSA signing keys are bound to that primary key. The isolated keyring reported `TRUST_UNDEFINED`. That status reflects the keyring's trust database rather than the signature check. The primary fingerprint matched the one published in Google's AOSP instructions, which is the trust anchor for this procedure, so the warning is not a verification failure. The SHA-256 of the downloaded launcher equals the pin in [repo.sh](../packages/repo.sh).
+All three signatures chain to the trusted primary key. The DSA signing key is the primary key itself, and the RSA and EdDSA signing keys are bound to that primary key. The isolated keyring reported `TRUST_UNDEFINED`. That status reflects the keyring's trust database rather than the signature check. The primary fingerprint matched the one published in Google's AOSP instructions, which is the trust anchor for this procedure, so the warning is not a verification failure. The SHA-256 of the downloaded launcher equals the pin in [repo.toml](../packages/repo.toml).
 
 This record satisfies the R70 maintainer signature evidence for the Repo 2.65 pin under approved decision C01. The recipe version, URL, SHA-256, runtime dependencies, metadata schema, historical `signature` identity field and verification logic are unchanged. Installation still checks only the pinned SHA-256 and does not require GnuPG. Repo installation and execution, and the client's own verification during initialization and updates, are separate runtime acceptance items that remain pending.
 
@@ -120,6 +128,8 @@ The review found libproxy and c-ares opt-in, libidn2 gated by disabled IRI, and 
 
 ## LLVM bootstrap and ABI
 
+Each LLVM stage writes an `LLVM_STAGE` JSON line to the build log before launch. Compare its stage, jobs, link_jobs, nested_jobs and sources with the command and failure metadata (`build_context.stages`). CPU detection repeats per stage. With automatic limits 8, 4 and 2, expect those three job counts. Explicit -j overrides each count. Link and nested defaults remain one. Installed provenance retains only final-stage jobs and link_jobs and needs no migration.
+
 | Stage | Compiler | Linker | Work and outputs |
 | --- | --- | --- | --- |
 | 1 | Selected host GCC/G++ or Apple Clang | Native host linker | `stage-1`, installed privately in `bootstrap-1`. Builds Clang and LLD with the initial compiler-rt support needed for bootstrap. |
@@ -130,13 +140,13 @@ The CMake option arrays for Stages 2 and 3 share project, runtime, target and pa
 
 In the earlier Linux x86-64 run, Stage 1 Clang selected GCC 12 during Stage 2 configure while the host had GCC 11 libstdc++ development files. Linking the C++ probe failed with `cannot find -lstdc++`. A subsequent user report records all three stages completing before the final CRT object audit failed. The full GCC retest matrix and publication remain pending.
 
-Linux LLVM planning and `doctor llvm` query the existing native GCC/G++ pair for the target and release, selected libgcc archive and development inputs. They validate the installation directory before following individual library symlinks, check frontends, libstdc++ linker input and native executable and shared-link startup objects. A preprocessor-only dependency query validates the C++ headers and their layout. A failed check identifies the selected compilers and asks for matching development files. These checks provide no compile, link or execution evidence. [Explicit GCC selection and header layouts](https://github.com/llvm/llvm-project/blob/llvmorg-23.1.7/clang/lib/Driver/ToolChains/Gnu.cpp).
+Linux LLVM planning and `doctor llvm` query the existing native GCC/G++ pair for the target and release, selected libgcc archive and development inputs. They validate the installation directory before following individual library symlinks, check frontends, libstdc++ linker input and native executable and shared-link startup objects. The frontends must belong to the selected installation or its corresponding libexec/gcc target and version directory. The resolved libstdc++.so must be a native ELF shared object. Indirect linker scripts are unsupported because they introduce unpinned inputs. A preprocessor-only dependency query validates the C++ headers and their layout. A failed check identifies the selected compilers and asks for matching development files. These checks provide no compile, link or execution evidence. [Explicit GCC selection and header layouts](https://github.com/llvm/llvm-project/blob/llvmorg-23.1.7/clang/lib/Driver/ToolChains/Gnu.cpp).
 
 Stage 1 uses host GCC/G++ for its top-level build. On Linux all three build trees get a native-triple Clang configuration before their generated drivers are used. Both bootstrap install prefixes receive the same configuration before the next stage configures. The native `LLVM_DEFAULT_TARGET_TRIPLE` also feeds runtime and builtins ExternalProjects, which invoke the generated drivers from the parent build tree with that target. The driver consumes `--gcc-install-dir` from the configuration, preserving the existing linker, compiler flags and nested job policy. Stage 3 publishes the native configuration with the final binaries. [LLVM runtimes and builtins](https://github.com/llvm/llvm-project/blob/llvmorg-23.1.7/llvm/runtimes/CMakeLists.txt), [ExternalProject compiler selection](https://github.com/llvm/llvm-project/blob/llvmorg-23.1.7/llvm/cmake/modules/LLVMExternalProjectUtils.cmake).
 
 macOS Clang defaults to the selected Apple SDK, Apple system linker and SDK C++ headers and runtime. Linux Clang defaults to the selected native GCC development environment, host glibc, libstdc++ and system linker. The custom libc++ headers and libraries live outside default compiler lookup directories. Use the exported `kervlo-clang-libc++` driver when you want the private libc++ configuration and runtime paths. Generic `cc`, `c++`, `ld`, `ar`, `nm` and `strip` are excluded from the activation profile.
 
-The expanded development exports are `llvm-config`, `llvm-cov`, `llvm-profdata`, `llvm-as`, `llvm-dis`, `llvm-dwarfdump`, `llvm-size`, `llvm-objcopy`, `opt` and `llc`. Polly uses bundled ISL and links into LLVM tools. Stages 2 and 3 build shared CPU OpenMP under `lib` and stage 3 checks that its runtime and Clang resource header are present. The runtime subbuilds receive the host linker path in all three stages. Stages 2 and 3 pass Clang's linker selection flags explicitly. See the [OpenMP usage example](usage.md#compile-with-llvm-openmp) for the explicit user program link flags. GPU offload, libclc, optional Z3, PGO/LTO and Sphinx-generated man pages remain deferred. Linux LLDB includes the native debugger and lldb-server, with Python/Lua scripting and SWIG disabled. macOS LLDB is deferred until debugserver signing and platform debugging permissions have been verified. The old LLVM 10–13 `raw_string_ostream` workaround and the old Vim 8 manual rendering patch are outside the selected versions. Legacy Go/Python tool installers and rustup remain separate from Kervlo.
+The expanded development exports are `llvm-config`, `llvm-cov`, `llvm-profdata`, `llvm-as`, `llvm-dis`, `llvm-dwarfdump`, `llvm-size`, `llvm-objcopy`, `opt` and `llc`. Polly uses bundled ISL and links into LLVM tools. Stages 2 and 3 build shared CPU OpenMP under `lib` and stage 3 checks that its runtime and Clang resource header are present. The runtime subbuilds receive the host linker path in all three stages. Stages 2 and 3 pass Clang's linker selection flags explicitly. See the [OpenMP usage example](usage.md#compile-with-llvm-openmp) for the explicit user program link flags. GPU offload, libclc, optional Z3, PGO/LTO and Sphinx-generated man pages remain deferred. Linux exports LLDB and lldb-server. macOS now exports LLDB and requires a verified Apple debugserver for new LLVM builds. Both platforms disable LLDB Python/Lua scripting and SWIG. Run `doctor llvm` to check the developer tools on macOS. Launch and attach permissions need separate native verification. The [profile evidence](n02-evidence.md) describes selection, signing and exact reuse. The old LLVM 10–13 `raw_string_ostream` workaround and the old Vim 8 manual rendering patch are outside the selected versions. Legacy Go/Python tool installers and rustup remain separate from Kervlo.
 
 ### LLVM install-tree utilities
 
@@ -176,46 +186,50 @@ The pinned OpenMP build and driver sources define the runtime and header directo
 
 ## Add or update a recipe
 
-Create a trusted Bash file named after the package in `packages/`. Set `version`, `url`, `sha256`, `provenance`, `adapter`, `upstream` and a regular expression `tag_pattern` with a single version capture. Declare package names in `build` and `runtime`, additional system executables in `host`, and public entries in `bin`, `man` and optional `helpers`. A build-only tool must provide `bin/NAME` and is linked into the worker PATH after verification. A `wrappers` entry may select a binary export that needs an exec wrapper. The wrapper preserves arguments and invokes that exact build and command name. Private recipes leave the export arrays empty. A recipe can declare the minimum host Python version with `python_min`.
+Use one non-executable UTF-8 TOML 1.0 file in `packages/NAME.toml`. Names must match `[a-z][a-z0-9-]{0,47}` in full. Start with integer `schema = 1`. See [tmux](../packages/tmux.toml), [libssh2](../packages/libssh2.toml) and [LLVM](../packages/llvm.toml). Match the [editor schema](../schemas/recipe-v1.schema.json) and the stricter semantic checks. Keep the package version as a string. Record the exact HTTPS source, lowercase SHA-256, provenance and update URL with a single-capture version pattern. A disabled package needs a specific single-line reason and may omit an unknown digest. Declare ordered patch basenames under `source.patches` and track the files under `patches/NAME/VERSION/`.
 
-Use `external=(python)` for a generated `bin/NAME` launcher which execs the selected host Python, `external=(python-embed)` for a required shared Vim-style CPython ABI, or `external=(perl)` with `perl_min` for Git's system Perl helpers. A tool needed during both build and runtime can have a build declaration in addition to its external runtime declaration. Keep managed runtime dependencies in `runtime` and leave build-only tools in `build`. [Git's Perl requirements](https://github.com/git/git/blob/v2.56.1/INSTALL).
+Declare host commands, managed build tools providing `bin/NAME`, managed runtime dependencies and external interpreter requirements separately. Git needs host Perl and external Perl with `requirements.perl_min`. Meson and Repo use external Python, Vim uses `python-embed`. Reserve public bin, manual, wrapper and helper entries for intended exports. The engine supplies prefixes, staging paths, tool selection and command arguments through registered systems and profiles. Only supported positive configure options can reference a direct runtime prefix. Never add executable code or command strings to a recipe.
 
-Use common Make, Autotools and CMake adapters where their supported options apply. `recipe_prepare` can set adapter arguments, `recipe_build` implements bootstrap, custom and script adapters, and `recipe_finish` can arrange selected resources in the staged image. The engine supplies the source location, final prefix, DESTDIR and staging image. Put tracked patch files under `patches/NAME/VERSION/` and declare their basenames in patch order. Before extraction, the engine validates the archive namespace, case and Unicode collisions, types, modes, and final link targets. It creates directories and regular files first. Tar hard links resolve from the archive root and copy a verified regular payload. Symbolic links resolve relative to their parent and are created last. Dangling, cyclic and escaping links, entries below links, and device or other special files are rejected.
+Apply common values, then OS and then architecture overrides. An omitted array inherits its value, an explicit array replaces it and permitted `append_` fields extend it. Platform cases use only `append_tests`. Declare unique IDs and registered probes, fixtures, outcomes and test tools at both functional and acceptance levels. New behaviors require engine and static checker review. Check `kervlo recipe validate --all` and `kervlo plan NAME --json` offline in a separately authorized environment. Review the complete source inventory on Python 3.11 and the latest Python before release as described in [N05](n05-evidence.md). Update pinned comparisons explicitly when approving later catalog changes.
+
+Before extraction, the engine validates the archive namespace, case and Unicode collisions, types, modes, and final link targets. It creates directories and regular files first. Tar hard links resolve from the archive root and copy a verified regular payload. Symbolic links resolve relative to their parent and are created last. Dangling, cyclic and escaping links, entries below links, and device or other special files are rejected.
 
 Recheck the entire affected dependency graph when a pin changes. Upstream state read by `check` is metadata. It cannot change the committed pin or execute a recipe update.
 
 ### Optional interpreter declarations
 
-Declare only a known private executable script and its exact absolute host shebang target.
+Vim requires the following declaration. Only this private script may use this exception. The interpreter may be absent on the host. Omit the table for other packages.
 
-```bash
-optional_interpreters=('share/vim/vim92/tools/vim132:/bin/csh')
+```toml
+[[requirements.optional_interpreters]]
+script = "share/vim/vim92/tools/vim132"
+interpreter = "/bin/csh"
 ```
 
-The field is empty by default. Use canonical, portable file paths and one colon per entry. Paths are literal and unique, including case. The interpreter and its resolved executable must be within the standard tool directories `/usr/bin`, `/bin`, `/usr/sbin` or `/sbin`. An entry cannot name `env`, a managed or required external interpreter, a public executable or its resolved target. Every entry must match an installed regular executable script with the exact shebang path. A declaration for a missing, renamed or linked script fails the audit. For a missing host executable, the audit checks each existing path component and fails on broken links or unsafe types, ownership and permissions. Only a genuinely missing leaf yields a warning. See [the operator policy](usage.md#optional-host-interpreters) for verification and reuse behavior.
+Paths are literal and unique, including case. The interpreter and its resolved executable must be within the standard tool directories `/usr/bin`, `/bin`, `/usr/sbin` or `/sbin`. An entry cannot name `env`, a managed or required external interpreter, a public executable or its resolved target. Every entry must match an installed regular executable script with the exact shebang path. A declaration for a missing, renamed or linked script fails the audit. For a missing host executable, the audit checks each existing path component and fails on broken links or unsafe types, ownership and permissions. Only a genuinely missing leaf yields a warning. See [the operator policy](usage.md#optional-host-interpreters) for verification and reuse behavior.
 
 ## Phase 2 traceability
 
 | ID | Implementation or evidence |
 | --- | --- |
 | P2-01 | Bash entry point, native host detection, `doctor`, bootstrap and host requirements in `bin/kervlo`, `lib/kervlo.py`, and [usage](usage.md) |
-| P2-02 | Bash package declarations and worker in `packages/` and `lib/build.sh` |
+| P2-02 | TOML declarations in `packages/` and validation in `lib/recipe.py` |
 | P2-03 | HTTPS, cache verification, archive rules, source pins and patch handling in `lib/source.py`, `lib/kervlo.py` and the source provenance section above. |
 | P2-04 | Exact DAG, build identities, persisted build and runtime edges in `lib/kervlo.py` and `lib/store.py` |
-| P2-05 | Build environment, tool PATH, CMake and pkg-config controls in `lib/kervlo.py`, `lib/build.sh` and recipe flags |
-| P2-06 | Make, Autotools, CMake, bootstrap and package-specific adapters in `lib/build.sh` and `packages/` |
+| P2-05 | Build environment, tool PATH, CMake and pkg-config controls in `lib/kervlo.py`, `lib/adapters.py` and recipe flags |
+| P2-06 | Make, Autotools, CMake, bootstrap and package-specific adapters in `lib/adapters.py` and `lib/build_profiles.py` |
 | P2-07 | Owned store, identity and inventory verification, staged publication in `lib/store.py` and `lib/kervlo.py` |
 | P2-08 | Native binary architecture, loader and temporary path inspection in `lib/audit.py`, declared host runtime verification in `lib/host_tools.py` |
-| P2-09 | Export and conflict checks, profile switch and MC helper in `lib/store.py` and `packages/mc.sh` |
+| P2-09 | Export and conflict checks, profile switch and MC helper in `lib/store.py` and `packages/mc.toml` |
 | P2-10 | Lifecycle, lock, recovery and rollback retention in `lib/kervlo.py` and `lib/store.py` |
 | P2-11 | CLI argument handling, installation and command contracts in `bin/kervlo`, `lib/kervlo.py` and [usage](usage.md). The `shellenv` interface from Issue #3 uses `lib/kervlo.py` and `lib/store.py`; see its [design record](implementation-plan.md#shell-environment-interface-issue-3). |
 | P2-12 | CMake, Ninja and private dependency recipes in `packages/` |
-| P2-13 | LLVM's three-stage recipe in `packages/llvm.sh` |
+| P2-13 | LLVM's three-stage recipe in `packages/llvm.toml` |
 | P2-14 | Tool recipes in `packages/`. PCRE2 rules, Vim scripting, tmux UTF-8 support and selected LLVM features are restored. |
 | P2-15 | Ownership, links, deletion boundaries, interruption handling and recovery across the engine libraries |
 | P2-16 | [README](../README.md), [usage](usage.md), and this guide |
 | P2-17 | Local static verification results are recorded on the implementation PR at its checked revision. |
-| P2-18 | Git whitespace, Bash syntax, ShellCheck and Python syntax-only CI in [static-checks.yml](../.github/workflows/static-checks.yml). |
+| P2-18 | Git whitespace, Bash syntax, ShellCheck and isolated Python syntax, raw TOML and source contract checks in [static-checks.yml](../.github/workflows/static-checks.yml). |
 | P2-19 | Single implementation PR for [Kervlo #1](https://github.com/wonmin82/kervlo/issues/1), with [Dotfiles #47](https://github.com/wonmin82/dotfiles/issues/47) referenced. Final review, evidence consolidation and the remaining completion conditions follow the [Phase 4 completion policy](implementation-plan.md#phase-4-completion-policy-c01c12). |
 
 ## Full-catalog build milestone
@@ -361,6 +375,8 @@ On Linux, the reported MC 4.8.33 build failed to generate `mc.hlp` because the w
 
 The tmux 3.8a configure uses Autoconf's `AC_PROG_YACC` to select `bison -y`. The pinned grammar declares no Bison minimum beyond the yacc features it uses. Retest provisioned Linux and macOS Bison versions. The reported `objdump` probe was optional. Linux workers expose `readelf` and macOS artifact inspection uses native tools. [tmux configure](https://github.com/tmux/tmux/blob/3.8a/configure.ac), [tmux grammar](https://github.com/tmux/tmux/blob/3.8a/cmd-parse.y).
 
+Vim's compiler receives the workspace prefix map. Before configure, the Vim profile checks the pinned `src/Makefile` rule for `auto/pathdef.c` and filters that exact word from `all_cflags` in the version display. Every regeneration uses this rule. An unexpected generator stops the build. Loader paths remain subject to the native binary audit.
+
 Vim 9.2.1514 installs `share/vim/vim92/tools/demoserver.py` as an executable via `installtools`. The upstream script has an explicit Python 3 branch using `socketserver` and demonstrates Vim channels on localhost. Its original `/usr/bin/python` shebang triggered the reported artifact audit failure. The build pins that script to Vim's recorded Python executable. The upstream install rule also writes build-time paths into `efm_perl.pl` and `mve.awk`. The recipe replaces these exact paths with the selected host tools, keeping the original arguments and file modes before sealing and audit. [Demo source](https://github.com/vim/vim/blob/v9.2.1514/runtime/tools/demoserver.py), [Vim install rules](https://github.com/vim/vim/blob/v9.2.1514/src/Makefile).
 
 In disposable non-root Linux and macOS environments, cover a Python 3-only host and a host with a different unversioned Python. Check aliases, custom `KERVLO_PYTHON`, Vim's embedded Python and Lua, the three installed shebangs, and rejection of missing absolute or temporary interpreters. Confirm that `doctor mc` and `doctor tmux` diagnose missing Perl or Bison before a new build. Rebuild MC and check its help viewer and SFTP. Rebuild tmux and check parser generation and Unicode support. Verify all three exact builds and check reuse. These native tests remain pending.
@@ -419,11 +435,11 @@ The later logs also report an informational path in `libcurl.so.4.8.0`. Curl's v
 | R106 and R72 | Capture the actual libcurl and OpenSSL string and binary section, distinguish build diagnostics from CA or loader inputs, and test certificate/resource lookup and HTTPS after the scratch trees are removed. | Pending |
 | Downstream and prior checks | Install Repo, initialize and verify the client. The maintainer's signature evidence for Repo 2.65 is [recorded](#repo-265-maintainer-verification-record). Retain the earlier R01–R96 native cases. | Pending |
 
-### Integrated Git and build-test retest
+### Integrated Git and dev build retest
 
 The latest user log reached Git's Cargo archive and then failed to link the HTTP helpers. Git's Makefile derives library search paths from `CURLDIR` but still queries `curl-config --libs` for `CURL_LDFLAGS` and `--vernum` for the IMAP branch. With the tool absent from the worker PATH, the HTTP helper links lacked the curl flags and reported undefined symbols. The recipe verifies the exact managed curl-config artifact and its version and shared linker output before Make. Both Make phases get the managed `CURL_CONFIG`, `CURLDIR` and verified `CURL_LDFLAGS`. The pinned include path still comes from `CURLDIR`. The user's log also reported fuzz on the Cargo patch; the updated hunk uses balanced context from the pinned Makefile. No subsequent native linkage, install, activation or no-fuzz result has been observed. [Git Makefile](https://github.com/git/git/blob/v2.56.1/Makefile#L1800-L1835), [curl-config template](https://github.com/curl/curl/blob/curl-8_24_0/curl-config.in#L134-L162).
 
-On a disposable non-root host, use `kervlo doctor git`, `kervlo build-test git repo` and then `kervlo build-test` as applicable. Use the actual run HOME and `verify ... --diagnostics` for retained OpenSSL and libcurl builds. Document the checkout, platform, run ID and outputs.
+On a disposable non-root host, use `kervlo doctor git`, `kervlo dev build git repo` and then `kervlo dev build` as applicable. Use the actual run HOME and `verify ... --diagnostics` for retained OpenSSL and libcurl builds. Document the checkout, platform, run ID and outputs.
 
 | Scope | Pending native verification |
 | --- | --- |
@@ -434,21 +450,21 @@ On a disposable non-root host, use `kervlo doctor git`, `kervlo build-test git r
 
 The implementation and static checks do not establish native build completion, runtime acceptance or merge readiness. Keep applicable earlier retests on Linux and macOS ARM64 and x86-64.
 
-### CMake and build-test remediation retest
+### CMake and dev build remediation retest
 
-Run `kervlo build-test cmake` and optionally repeat with `--diagnostics` in a separate disposable run. Check bootstrap, configure, CMake, CTest and CPack publication and activation. On Linux, use `readelf -d` on the actual retained executables and check `NEEDED` for `libidn2.so.0` and other unexpected host libraries. Inspect configured OpenSSL paths and link commands, verify ordinary HTTP/HTTPS and TLS, and test the consumer path with `kervlo build-test zstd`.
+Run `kervlo dev build cmake` and optionally repeat with `--diagnostics` in a separate disposable run. Check bootstrap, configure, CMake, CTest and CPack publication and activation. On Linux, use `readelf -d` on the actual retained executables and check `NEEDED` for `libidn2.so.0` and other unexpected host libraries. Inspect configured OpenSSL paths and link commands, verify ordinary HTTP/HTTPS and TLS, and test the consumer path with `kervlo dev build zstd`.
 
 Cover failed child creation, normal nonzero exit, provenance or source failure after an observed result, replaced Store/cache roots, active interruption and interruption during both summary publications. Confirm attempt counts, durations, report and console failure handling, and the source/execution fingerprint distinction. These cases, earlier Git and Repo tests and runtime acceptance remain pending.
 
 ### Wget UUID and LLVM toolchain retests
 
-On a non-root disposable host with libuuid development files, run `kervlo build-test wget`. Check configure output, actual ELF `NEEDED` entries, HTTPS validation, FTP and ordinary download behaviors, manuals, and compressed and uncompressed WARC archives with valid record identifiers. On macOS inspect the actual SDK linkage and available UUID implementation. These runs remain pending.
+On a non-root disposable host with libuuid development files, run `kervlo dev build wget`. Check configure output, actual ELF `NEEDED` entries, HTTPS validation, FTP and ordinary download behaviors, manuals, and compressed and uncompressed WARC archives with valid record identifiers. On macOS inspect the actual SDK linkage and available UUID implementation. These runs remain pending.
 
-On Linux, run `kervlo doctor llvm` and `kervlo build-test llvm`. Capture the selected GCC/G++ and check Stage 1, Stage 2/3 compiler identification and linking, and nested builtins, compiler-rt, libc++, libc++abi, libunwind and OpenMP. Use the actual published `clang++` to observe GCC selection and includes, then build and run a small host-libstdc++ program and repeat with the private libc++ helper. Check activation links, explicit GCC overrides, target-qualified and separate cross targets, and resource lookup. Include x86-64 with older complete and newer incomplete GCC, an incomplete selected pair, mismatched compilers and native ARM64. Follow the existing Apple SDK checks on macOS ARM64 and x86-64. Preserve the earlier LLVM, Wget and Repo acceptance as pending.
+On Linux, run `kervlo doctor llvm` and `kervlo dev build llvm`. Capture the selected GCC/G++ and check Stage 1, Stage 2/3 compiler identification and linking, and nested builtins, compiler-rt, libc++, libc++abi, libunwind and OpenMP. Use the actual published `clang++` to observe GCC selection and includes, then build and run a small host-libstdc++ program and repeat with the private libc++ helper. Check activation links, explicit GCC overrides, target-qualified and separate cross targets, and resource lookup. Include x86-64 with older complete and newer incomplete GCC, an incomplete selected pair, mismatched compilers and native ARM64. Follow the existing Apple SDK checks on macOS ARM64 and x86-64. Preserve the earlier LLVM, Wget and Repo acceptance as pending.
 
 ### LLVM target-object audit retest (R180–R187)
 
-The reported three-stage build adds evidence for the previous GCC fix on one host. Publication and the full GCC, LLVM and platform acceptance matrix remain pending. In a disposable non-root environment, use `kervlo doctor llvm` and `kervlo build-test llvm` from the reviewed checkout. Record the revision, host, compiler selection, and each stage's outcome. Confirm Stage 3 publication, installed verification and activation, then require an overall `PASS` report. In the retained test HOME, verify the reported exact build with `kervlo verify llvm:BUILD-ID` and check activation and reuse. Repeat with `--diagnostics` where applicable to confirm it affects advisory output only.
+The reported three-stage build adds evidence for the previous GCC fix on one host. Publication and the full GCC, LLVM and platform acceptance matrix remain pending. In a disposable non-root environment, use `kervlo doctor llvm` and `kervlo dev build llvm` from the reviewed checkout. Record the revision, host, compiler selection, and each stage's outcome. Confirm Stage 3 publication, installed verification and activation, then require an overall `PASS` report. In the retained test HOME, verify the reported exact build with `kervlo verify llvm:BUILD-ID` and check activation and reuse. Repeat with `--diagnostics` where applicable to confirm it affects advisory output only.
 
 From a successful Linux x86-64 run with i386 CRT generation, set `clang_bin` to the actual installed executable. Define `run`, `inspect` and `common` as in the [correction retest](#llvm-elf-audit-correction-retest-issue-5), then inspect the two private objects. Each status and stderr is recorded before the output is read.
 
@@ -491,11 +507,11 @@ inspect asan "$runtime" "${common[@]}" -h -l -S -d -V -L --dyn-syms
 
 Require exit 0 and empty stderr, including absence of `Unrecognized form: 0x23`. Confirm that ELF metadata, dynamic symbols and version tables are still shown when present. If the help does not list `-wN`, this is the compatibility-mode inspection the audit performs. If any warning appears in either mode, record the version, the help capabilities, the exact artifact and the output as a blocker. This probe isolates the host tool behavior. The complete audit also checks file identity, bounds, dependencies and inventory.
 
-From the reviewed checkout on a disposable non-root native host, run `./bin/kervlo doctor llvm` and `./bin/kervlo build-test llvm --diagnostics`. Add `-j N --link-jobs N` with values appropriate for the host if needed. Save the run path printed by the CLI. Check `logs/llvm.log` for Stage 1 and Stage 2 bootstrap, the Stage 3 build and utility installation, and `summary.txt` for the LLVM and overall results. For failures, check the retained `diagnostics/llvm/metadata.json` and `diagnostics/llvm/audit.json` when present. Failure collection runs by default. The flag enables the advisory binary path scan.
+From the reviewed checkout on a disposable non-root native host, run `./bin/kervlo doctor llvm` and `./bin/kervlo dev build llvm --diagnostics`. Add `-j N --link-jobs N` with values appropriate for the host if needed. Save the run path printed by the CLI. Check `logs/llvm.log` for Stage 1 and Stage 2 bootstrap, the Stage 3 build and utility installation, and `summary.txt` for the LLVM and overall results. For failures, check the retained `diagnostics/llvm/metadata.json` and `diagnostics/llvm/audit.json` when present. Failure collection runs by default. The flag enables the advisory binary path scan.
 
 In the full Linux x86-64 test, check both CRT objects and all four shared runtimes using the [target-object retest](#llvm-target-object-audit-retest-r180r187). For the shared runtimes, confirm clean mandatory inspection and check the symbol version records and their dependency names.
 
-After publication, use the printed run directory and reported build ID with `HOME="$run/home" ./bin/kervlo verify "llvm:$build_id"`. At that build's LLVM prefix, inspect `lib/cmake/llvm/LLVMConfig.cmake` and the installed CMake exports for temporary work and staging paths. Check that `LLVM_DEFAULT_EXTERNAL_LIT` resolves under the final prefix and record whether its target exists and is executable. A missing launcher remains a limitation for consumers relying on the default even if mandatory verification passes. Confirm that the installed native utilities have no public activation links and pass the existing interpreter, loader and integration audits. Publication, installed verification and the utility checks await a native run.
+After publication, use the printed environment directory and reported build ID with `HOME="$run/home" ./bin/kervlo verify "llvm:$build_id"`. At that build's LLVM prefix, inspect `lib/cmake/llvm/LLVMConfig.cmake` and the installed CMake exports for temporary work and staging paths. Check that `LLVM_DEFAULT_EXTERNAL_LIT` resolves under the final prefix and record whether its target exists and is executable. A missing launcher remains a limitation for consumers relying on the default even if mandatory verification passes. Confirm that the installed native utilities have no public activation links and pass the existing interpreter, loader and integration audits. Publication, installed verification and the utility checks await a native run.
 
 ### LLVM ELF audit correction retest (Issue #5)
 
@@ -562,9 +578,9 @@ Record each status and stderr line count. The run that matches the audit's commo
 | Nonzero status or stderr during an audit | The audit fails with the artifact, tool, options, status and stderr lines. |
 | Failed inspection | It is not repeated with other options. Static review covers this. A logging wrapper on the system PATH of a disposable container can count invocations natively. |
 
-The reported failure occurred before publication, so no build exists to verify. Kervlo has no command to verify, resume or publish an unpublished staging image. Do not change sealed inventory, publish a failed image manually or bypass the audit. Keep retained staging data private and follow [locked scratch recovery](usage.md#recover-an-interrupted-installation-or-removal). The engine change gives later installs a new build ID, so the end-to-end case needs a full build. In a disposable non-root environment, run `./bin/kervlo doctor llvm` and `./bin/kervlo build-test llvm --diagnostics` from the reviewed checkout. Record the revision, platform, `readelf` version and help capabilities, run directory and summary.
+The reported failure occurred before publication, so no build exists to verify. Kervlo has no command to verify, resume or publish an unpublished staging image. Do not change sealed inventory, publish a failed image manually or bypass the audit. Keep retained staging data private and follow [locked scratch recovery](usage.md#recover-an-interrupted-installation-or-removal). The engine change gives later installs a new build ID, so the end-to-end case needs a full build. In a disposable non-root environment, run `./bin/kervlo doctor llvm` and `./bin/kervlo dev build llvm --diagnostics` from the reviewed checkout. Record the revision, platform, `readelf` version and help capabilities, run directory and summary.
 
-`build-test llvm` runs `install llvm` in the run's isolated HOME after building the dependencies it needs. That single install covers the build, staging audit, publication, installed audit and activation, because LLVM has public exports. Exact reuse and rollback need separate commands against the same run HOME.
+`dev build llvm` runs `install llvm` in the run's isolated HOME after building the dependencies it needs. That single install covers the build, staging audit, publication, installed audit and activation, because LLVM has public exports. Exact reuse and rollback need separate commands against the same run HOME.
 
 | Verification target | Evidence |
 | --- | --- |
@@ -572,9 +588,9 @@ The reported failure occurred before publication, so no build exists to verify. 
 | Staging audit | The same attempt. A failure reports the error in the log and keeps `diagnostics/llvm/audit.json`. |
 | Publication | The published prefix and record, shown by `HOME="$run/home" ./bin/kervlo list` |
 | Installed audit | The same attempt verifies the published build before activation. Repeat with `HOME="$run/home" ./bin/kervlo verify "llvm:$build_id"`. |
-| Exact reuse | Not part of the build-test for LLVM itself. Run `HOME="$run/home" ./bin/kervlo install llvm` again and check for `reuse llvm 23.1.7 BUILD-ID`. Use the same checkout, selected Python (`KERVLO_PYTHON`) and `KERVLO_LLVM_EXTRA_TARGET` as the build-test, or the identity differs and Kervlo builds again. |
+| Exact reuse | Not part of the dev build for LLVM itself. Run `HOME="$run/home" ./bin/kervlo install llvm` again and check for `reuse llvm 23.1.7 BUILD-ID`. Use the same checkout, selected Python (`KERVLO_PYTHON`) and `KERVLO_LLVM_EXTRA_TARGET` as the dev build, or the identity differs and Kervlo builds again. |
 | Activation | `active profile` in `logs/llvm.log` and the active row in `list` |
-| Rollback | Not part of the build-test. Run `deactivate llvm` and then `rollback llvm` with the same HOME, and check that the same build ID is active again. |
+| Rollback | Not part of the dev build. Run `deactivate llvm` and then `rollback llvm` with the same HOME, and check that the same build ID is active again. |
 
 | ID | Case | Expected result |
 | --- | --- | --- |
@@ -599,7 +615,7 @@ The reported failure occurred before publication, so no build exists to verify. 
 | A15 | Host providers and Vim's host Python library | Clean inspection with the common options. |
 | A15 | macOS Mach-O artifacts and commands | Unchanged `otool` and `lipo` inspection, with no `readelf` query. |
 | A15 | Staging, verify, exact reuse, dependency verification, activation and rollback | Same mandatory audits. |
-| A15 | Build-test failure diagnostics | `audit.json` keeps its `readelf` field, uses the common options with bounded output, and an ABI failure keeps the `i386_dependency_allowlist` rule. |
+| A15 | Developer build failure diagnostics | `audit.json` keeps its `readelf` field, uses the common options with bounded output, and an ABI failure keeps the `i386_dependency_allowlist` rule. |
 
 The follow-up review added these cases. Exercise path, permission and tool replacement cases only in a disposable container or VM, never on the user's host tools.
 
@@ -618,7 +634,7 @@ The follow-up review added these cases. Exercise path, permission and tool repla
 | R10-1 | Many unexpected names | Every name is checked. The counts precede at most 16 escaped details. |
 | R10-2 | Many repeated names | The distinct repeated names and extra entries are counted, with bounded details showing each name's entry count. |
 | R10-3 | A report over 3,584 characters | The counts remain, and the omission of later lines is stated. |
-| R10-4 | Build-test classification | `audit.json` keeps the `i386_dependency_allowlist` rule. |
+| R10-4 | Developer build classification | `audit.json` keeps the `i386_dependency_allowlist` rule. |
 
 ### Multi-package operations retest (Issue #7)
 
@@ -634,16 +650,16 @@ The unified multi-package operations of [Issue #7](https://github.com/wonmin82/k
 | Profile changes | Activate several exact builds, deactivate several packages and all packages, and roll back several packages whose candidates come from different profiles. Check rejection of a missing candidate, a damaged or cyclic history and a candidate that fails verification. Interrupt or fail the switch before publication, after publication and after the link replacement, and check each reported outcome and the retained profile. |
 | Removal | Remove several exact builds of one package and of a dependency chain in both input orders, with and without outside references and profile protection. Check `--dry-run` with and without `--yes` in every mode, the single confirmation, the unchanged prompt-free single exact removal, the lock inode and an execution failure report. |
 | Verify and doctor | Verify mixed and overlapping selectors, a missing exact build next to a covering name, a damaged record in an unrelated package, a failed shared dependency and a missing host inspection tool. Run `doctor` for several packages with an invalid plan, a failed shared dependency and a missing tool, and compare with the full `doctor`. |
-| Build-test compatibility | Run `kervlo build-test git repo` with a controlled failure and confirm the unchanged per-package install commands, diagnostics directory, metadata, checkpoints and reports. |
-| Issue #7 review fixes R21–R33 | Make a later pending build's package directory unwritable or place it on another filesystem, remove write access from cache `work` or `downloads`, and confirm that no build starts and that each failed build is reported as preflight failed while common failures name no build (MT181–MT186). Fail the reuse verification of a shared runtime dependency and check the reused, affected and not analyzed reports (MT187–MT189). With a `readelf` that lacks only the LLVM target-object options, verify LLVM with independent packages (MT190, MT191). Damage a profile older than every rollback candidate (MT192). Fail scratch cleanup after a verified build with build-test evidence collection, fail it before verification without evidence collection, and compare the reported states (MT193, MT194). Stop verify with a common failure during selector resolution and during verification and compare the counts (MT195–MT197). Disable a public and a private recipe for `install --all` (MT198). Dry-run removals with missing targets and with a corrupt record (MT199, MT200). Fail the verification of a runtime dependency shared by two requested packages during reuse and check the reported failing build, affected and partly analyzed packages (MT201, MT202). Verify `A C B` where A depends on B with a common failure at C, once with B passing and once failing (MT203, MT204). Dry-run `remove git vim --all` and exact removals without a store, with and without `--yes`, and confirm that nothing is created (MT205). |
+| Developer build compatibility | Run `kervlo dev build git repo` with a controlled failure and confirm the unchanged per-package install commands, diagnostics directory, metadata, checkpoints and reports. |
+| Issue #7 review fixes R21–R33 | Make a later pending build's package directory unwritable or place it on another filesystem, remove write access from cache `work` or `downloads`, and confirm that no build starts and that each failed build is reported as preflight failed while common failures name no build (MT181–MT186). Fail the reuse verification of a shared runtime dependency and check the reused, affected and not analyzed reports (MT187–MT189). With a `readelf` that lacks only the LLVM target-object options, verify LLVM with independent packages (MT190, MT191). Damage a profile older than every rollback candidate (MT192). Fail scratch cleanup after a verified build with dev build evidence collection, fail it before verification without evidence collection, and compare the reported states (MT193, MT194). Stop verify with a common failure during selector resolution and during verification and compare the counts (MT195–MT197). Disable a public and a private recipe for `install --all` (MT198). Dry-run removals with missing targets and with a corrupt record (MT199, MT200). Fail the verification of a runtime dependency shared by two requested packages during reuse and check the reported failing build, affected and partly analyzed packages (MT201, MT202). Verify `A C B` where A depends on B with a common failure at C, once with B passing and once failing (MT203, MT204). Dry-run `remove git vim --all` and exact removals without a store, with and without `--yes`, and confirm that nothing is created (MT205). |
 
 ### Failure diagnostics retest
 
-In an approved disposable non-root environment, run `kervlo build-test wget vim`, `kervlo build-test glib`, and `kervlo build-test llvm` as applicable. Cover both a build that passes and controlled failures of Autotools, nested CMake and Meson configure, plus a mandatory staging audit failure. Check Wget's source `config.log`, Vim's `src/auto/config.log` and the compiler/link probes inside it, separate LLVM stage and nested paths, Meson setup logs, and `audit.json` for the offending file. Check that the report and original failure code agree after scratch cleanup and that the files named in the summary still exist. Exercise an oversized log, inaccessible or unsafe file, an interrupted installation, diagnostic write failure and an early failure without configuration output. Confirm partial and unavailable evidence in the reports and continued dependency reuse after ordinary failures. Repeat with `--diagnostics` and run the complete catalog with `kervlo build-test`. These cases await native verification.
+In an approved disposable non-root environment, run `kervlo dev build wget vim`, `kervlo dev build glib`, and `kervlo dev build llvm` as applicable. Cover both a build that passes and controlled failures of Autotools, nested CMake and Meson configure, plus a mandatory staging audit failure. Check Wget's source `config.log`, Vim's `src/auto/config.log` and the compiler/link probes inside it, separate LLVM stage and nested paths, Meson setup logs, and `audit.json` for the offending file. Check that the report and original failure code agree after scratch cleanup and that the files named in the summary still exist. Exercise an oversized log, inaccessible or unsafe file, an interrupted installation, diagnostic write failure and an early failure without configuration output. Confirm partial and unavailable evidence in the reports and continued dependency reuse after ordinary failures. Repeat with `--diagnostics` and run the complete catalog with `kervlo dev build`. These cases await native verification.
 
 ### Host private-group retest (R188–R199)
 
-The initial GLib 2.90.2 build-test failed in dependency planning. GLib uses Meson as a build dependency, and Meson's `python` external runtime pins the selected CPython and its shared library. The old permission mask rejected a user-owned, regular `0775` mise Python 3.15.3 library whose GID matched the process's primary GID. Decision B introduced private-group proof. The user's follow-up reported `unsupported NSS configuration` from that policy's files-only requirement. The actual NSS provider configuration remains unconfirmed. R200–R208 supersede the private-group proof and retain the diagnostics and integrity work. [Earlier implementation and failure evidence](https://github.com/wonmin82/kervlo/issues/1#issuecomment-7671025698).
+The initial GLib 2.90.2 dev build failed in dependency planning. GLib uses Meson as a build dependency, and Meson's `python` external runtime pins the selected CPython and its shared library. The old permission mask rejected a user-owned, regular `0775` mise Python 3.15.3 library whose GID matched the process's primary GID. Decision B introduced private-group proof. The user's follow-up reported `unsupported NSS configuration` from that policy's files-only requirement. The actual NSS provider configuration remains unconfirmed. R200–R208 supersede the private-group proof and retain the diagnostics and integrity work. [Earlier implementation and failure evidence](https://github.com/wonmin82/kervlo/issues/1#issuecomment-7671025698).
 
 ### Primary-group host permission retest (R200–R208)
 
@@ -657,10 +673,10 @@ stat -L -c 'Mode: %a Owner: %u Group: %g Type: %F' "$python_prefix/lib/libpython
 id
 kervlo doctor meson
 kervlo doctor glib
-kervlo build-test glib
+kervlo dev build glib
 ```
 
-Confirm that the owner's UID and the process's primary GID match the file, and compare its mode before and after the run. Check Meson's recorded executable, standard-library marker and shared-library fingerprints. Confirm GLib publication and verify the installation from the retained test HOME. Check `kervlo doctor vim`, `kervlo doctor repo` and `kervlo build-test vim repo` for Python embedding and launcher regressions. A retest with `0755` exercises the non-group-writable path.
+Confirm that the owner's UID and the process's primary GID match the file, and compare its mode before and after the run. Check Meson's recorded executable, standard-library marker and shared-library fingerprints. Confirm GLib publication and verify the installation from the retained test HOME. Check `kervlo doctor vim`, `kervlo doctor repo` and `kervlo dev build vim repo` for Python embedding and launcher regressions. A retest with `0755` exercises the non-group-writable path.
 
 | Case | Expected result |
 | --- | --- |
@@ -670,6 +686,6 @@ Confirm that the owner's UID and the process's primary GID match the file, and c
 | Root-owned group-writable file or directory, user-owned group-writable path with a non-primary GID, or inconsistent credentials | Reject with the specific reason. A user-owned path without group write can still pass with a non-primary GID. |
 | Other owner, other-write, disallowed special file mode bits, wrong type, unsafe symlink or ancestor, missing or non-executable tool | Reject with the relevant path or component and failure reason. |
 | Group becomes shared after installation, or a recorded file/target fingerprint changes | Membership alone does not change this permission decision. A fingerprint mismatch still blocks verify, reuse, activation or rollback as applicable. |
-| Group-writable managed Store/cache or system ABI provider, or invalid inventory | Existing rejection. Preserve native ELF/Mach-O checks, the LLVM CRT rule, build-test isolation and reference-protected removal. |
+| Group-writable managed Store/cache or system ABI provider, or invalid inventory | Existing rejection. Preserve native ELF/Mach-O checks, the LLVM CRT rule, dev build isolation and reference-protected removal. |
 
 Native cases on Linux and macOS ARM64 and x86-64 remain pending. The previous LLVM and other native retests also remain pending.

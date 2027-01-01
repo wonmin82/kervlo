@@ -1,0 +1,41 @@
+schema = 1
+
+[package]
+version = "6.6"
+
+[source]
+url = "https://invisible-island.net/archives/ncurses/ncurses-6.6.tar.gz"
+sha256 = "355b4cbbed880b0381a04c46617b7656e362585d52e9cf84a67e2009b749ff11"
+provenance = "https://github.com/freebsd/freebsd-ports/blob/1826475a21dc47ed607f59a6306fced6e94b2650/devel/ncurses/distinfo"
+
+[update]
+url = "https://invisible-island.net/archives/ncurses/"
+pattern = 'ncurses-([0-9]+\.[0-9]+)\.tar\.gz"'
+
+[dependencies]
+build = ["pkgconf"]
+
+[build]
+system = "autotools"
+profile = "ncurses"
+
+[build.env]
+CFLAGS = ["-fPIC"]
+
+[build.configure]
+enable = ["widec", "pc-files"]
+with.normal = true
+without = ["shared", "debug", "ada", "cxx-binding", "tests", "manpages"]
+disable = ["db-install"]
+
+[[tests]]
+id = "terminal-db"
+level = "functional"
+probe = "consumer"
+fixture = "terminfo-lookup"
+
+[[tests]]
+id = "wide-screen"
+level = "acceptance"
+probe = "terminal"
+fixture = "ncurses-wide"

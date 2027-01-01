@@ -6,9 +6,18 @@ import subprocess
 from pathlib import Path
 
 from audit import check_elf_arch
-from host_tools import PROBE_ENV, check_host_directory, host_file, probe, resolve_host_path
+from host_tools import PROBE_ENV, check_host_directory, host_file, probe, probe_stderr, resolve_host_path
 from source import digest
 from store import require
+
+
+FRONTENDS = ("cc1", "cc1plus")
+
+
+def check_gcc_inputs(installation):
+    for name, item in installation["inputs"].items():
+        current = development_input(item["path"], name, executable=name in FRONTENDS)
+        require(current == item, f"GCC development input changed after planning: {name}")
 
 
 def development_path(value, name):
@@ -24,13 +33,15 @@ def development_input(value, name, *, readelf=None, arch=None, executable=False)
     if executable:
         host_file(resolved, executable=True)
     if readelf:
+        require(path.name == name, f"unexpected GCC input for {name}: {path}")
+        # A linker script can select arbitrary additional inputs outside the pinned set.
         with resolved.open("rb") as stream:
-            header = stream.read(4096)
-        if name.endswith(".so") and not header.startswith(b"\x7fELF"):
-            require(re.search(rb"\b(?:GROUP|INPUT)\s*\(", header),
-                    f"expected a native library or GNU linker script for {name}: {path}")
-        else:
-            check_elf_arch(path, arch, probe(readelf, "-W", "-h", str(resolved)))
+            require(stream.read(4) == b"\x7fELF", f"expected native ELF for {name}: {path}")
+        info = probe(readelf, "-W", "-h", str(resolved))
+        check_elf_arch(path, arch, info)
+        expected = "REL" if name.endswith(".o") else "DYN" if name.endswith(".so") else "(?:EXEC|DYN)"
+        require(re.search(r"^\s*Type:\s+" + expected + r"\b", info, re.M),
+                f"unexpected GCC input type for {name}: {path}")
     return {"path": str(path), "resolved": str(resolved), "sha256": digest(resolved)}
 
 
@@ -38,7 +49,7 @@ def cxx_headers(cxx, install):
     # GCC -M preprocesses stdin and writes Make dependencies instead of compiling an object.
     dependencies = subprocess.check_output(
         [cxx, "-M", "-MT", "kervlo", "-x", "c++", "-"], cwd="/", env=PROBE_ENV,
-        input="#include <vector>\n", text=True, timeout=20,
+        input="#include <vector>\n", text=True, timeout=20, stderr=probe_stderr(),
     )
     paths = [Path(path) for path in dependencies.replace("\\\n", " ").split()[1:]]
     headers = {}
@@ -102,9 +113,17 @@ def gcc_development(native, readelf):
         check_host_directory(install_real, install_real.lstat(), selected=install)
 
         inputs = {"libgcc.a": libgcc}
-        for driver, name in ((cc, "cc1"), (cxx, "cc1plus")):
+        frontend_dirs = {install_real}
+        # GCC also uses a parallel libexec/gcc/<target>/<version> hierarchy.
+        libexec = install.parents[2].parent / "libexec/gcc" / target / install.name
+        if libexec.is_dir():
+            frontend_dirs.add(resolve_host_path(libexec))
+        for driver, name in zip((cc, cxx), FRONTENDS):
             inputs[name] = development_input(probe(driver, f"-print-prog-name={name}"), name,
                                              readelf=readelf, arch=arch, executable=True)
+            frontend = Path(inputs[name]["resolved"])
+            require(frontend.name == name and frontend.parent in frontend_dirs,
+                    f"unexpected GCC frontend for {name}: {frontend}")
         for name in ("libstdc++.so", "crtbegin.o", "crtbeginS.o", "crtend.o", "crtendS.o"):
             inputs[name] = development_input(probe(cxx, f"-print-file-name={name}"), name,
                                              readelf=readelf, arch=arch)

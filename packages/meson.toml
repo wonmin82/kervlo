@@ -1,0 +1,37 @@
+schema = 1
+
+[package]
+version = "1.12.1"
+native = false
+
+[source]
+url = "https://github.com/mesonbuild/meson/releases/download/1.12.1/meson-1.12.1.tar.gz"
+sha256 = "ab0a6ca09f8ef70c564c8241fb5a23957886a0b53fb58412b5e07eaf07dba743"
+provenance = "https://api.github.com/repos/mesonbuild/meson/releases/assets/582426309"
+
+[update]
+url = "https://api.github.com/repos/mesonbuild/meson/releases/latest"
+pattern = '^([0-9]+\.[0-9]+\.[0-9]+)$'
+
+[dependencies]
+external = ["python"]
+
+[requirements]
+python_min = "3.10"
+
+[build]
+system = "files"
+profile = "python-app"
+
+[[tests]]
+id = "metadata"
+level = "functional"
+probe = "project"
+fixture = "meson-projectinfo"
+
+[[tests]]
+id = "build"
+level = "acceptance"
+probe = "project"
+fixture = "meson-ninja"
+tools = ["ninja"]

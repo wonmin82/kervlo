@@ -1,4 +1,4 @@
-"""Retain bounded, private build-test failure evidence before scratch cleanup."""
+"""Retain bounded, private dev build failure evidence before scratch cleanup."""
 
 import contextlib
 import json
@@ -11,14 +11,15 @@ import subprocess
 import sys
 import tarfile
 import time
+from resources import stage_settings
 from pathlib import Path
 
 from audit import readelf_common, readelf_tool
 from host_tools import SYSTEM_PATH, host_file
-from store import UID, CommonError, directory, opened_directory, opened_scratch, require, same_directory
+from store import UID, CommonError, StoreBoundary, directory, opened_directory, opened_scratch, require, same_directory
 
 
-FD_KEY = "KERVLO_BUILD_TEST_DIAGNOSTICS_FD"
+FD_KEY = "KERVLO_DEV_DIAGNOSTICS_FD"
 ERRORS = (OSError, ValueError, RuntimeError, subprocess.SubprocessError, tarfile.TarError)
 MAX_FILES = 64
 MAX_FILE = 2 * 1024 * 1024
@@ -26,8 +27,6 @@ MAX_BYTES = 16 * 1024 * 1024
 MAX_ENTRIES = 150_000
 MAX_DEPTH = 24
 MAX_METADATA = 128 * 1024
-CHECKPOINT_DIR = ".kervlo-diagnostics"
-CHECKPOINT_LIMIT = 32
 CHECKPOINT_BYTES = 24 * 1024
 CONFIG_FILES = {"config.log", "CMakeCache.txt", "CMakeConfigureLog.yaml", "CMakeError.log", "CMakeOutput.log",
                 "meson-log.txt", "intro-buildoptions.json"}
@@ -74,11 +73,35 @@ def file_info(fd, name, stream):
 
 
 @contextlib.contextmanager
-def exclusive_file(fd, name):
+def exclusive_file(fd, name, *, tracker=None, relative=None):
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_APPEND
-    with os.fdopen(os.open(name, flags, 0o600, dir_fd=fd), "wb") as stream:
-        file_info(fd, name, stream)
-        yield stream
+    raw = os.open(name, flags, 0o600, dir_fd=fd)
+    try:
+        if tracker is not None:
+            duplicate = relative in tracker.created
+            tracker.created[relative] = None
+            require(not duplicate, "duplicate evidence writer")
+        # Keep a single owner even if wrapping or inspecting the writer fails.
+        stream = os.fdopen(raw, "wb", closefd=False)
+        try:
+            file_info(fd, name, stream)
+            if tracker is not None:
+                tracker.track(relative, stream)
+            yield stream
+        finally:
+            try:
+                stream.close()
+            except (Exception, KeyboardInterrupt):
+                if tracker is not None:
+                    tracker.created[relative] = None
+                raise
+    finally:
+        try:
+            os.close(raw)
+        except (Exception, KeyboardInterrupt):
+            if tracker is not None:
+                tracker.created[relative] = None
+            raise
 
 
 @contextlib.contextmanager
@@ -120,6 +143,7 @@ def save_file(fd, name, content):
             stream.write(content)
             stream.flush()
             file_info(fd, name, stream)
+            return os.fstat(stream.fileno())
         except OSError:
             # Remove only our incomplete output. The reader still treats a missing manifest as incomplete.
             with contextlib.suppress(OSError, ValueError):
@@ -146,15 +170,17 @@ def clean_artifact(name, data):
 
 
 @contextlib.contextmanager
-def descended(fd, parts, *, create=False):
+def descended(fd, parts, *, create=False, observe=None):
     with contextlib.ExitStack() as stack:
-        for part in parts:
+        for index, part in enumerate(parts, 1):
             require(part not in {"", ".", ".."} and "/" not in part, "invalid diagnostic path component")
             try:
                 fd = stack.enter_context(child_directory(fd, part, create=create, private=create))
             except FileExistsError:
                 require(create, f"unexpected diagnostic directory collision: {part}")
                 fd = stack.enter_context(child_directory(fd, part, private=True))
+            if observe is not None:
+                observe("/".join(parts[:index]), fd)
         yield fd
 
 
@@ -180,7 +206,7 @@ class WorkEvidence:
                     self.warn(f"directory scan limit reached under {prefix}")
                     return
                 remaining[0] -= 1
-                if item.name in skip:
+                if item.name in skip or item.name in ("home", "tmp", "tools", "prefix"):
                     continue
                 relative = prefix / item.name
                 try:
@@ -223,10 +249,11 @@ class WorkEvidence:
         self.files.append(relative.as_posix())
         self.bytes += min(len(clean), limit)
 
-    def collect(self, work, expected):
+    def collect(self, work, expected, stage_roots):
         with opened_scratch(work, "work", expected) as (_, fd, _, _):
             # Give each LLVM stage and the source tree an independent scan budget.
-            for name in ROOTS:
+            roots = tuple(dict.fromkeys((*stage_roots, *ROOTS)))
+            for name in roots:
                 if len(self.files) >= MAX_FILES or self.bytes >= MAX_BYTES:
                     break
                 try:
@@ -241,7 +268,7 @@ class WorkEvidence:
                     self.warn(error)
             if len(self.files) < MAX_FILES and self.bytes < MAX_BYTES:
                 self.scan(fd, Path("work"), [MAX_ENTRIES],
-                          skip=(*ROOTS, "home", "tmp", "tools", "bootstrap-1", "bootstrap-2", CHECKPOINT_DIR))
+                          skip=(*roots, "home", "tmp", "tools", "bootstrap-1", "bootstrap-2"))
             require(same_directory(work, fd), f"diagnostic workspace changed: {work}")
 
 
@@ -279,24 +306,30 @@ def binary_output(command, fd):
 class FailureDiagnostics:
     def __init__(self, home, requested, version, *, install):
         self.request = (requested, version)
+        self.search_roots = ()
         self.build = None
         self.phase = None
         self.environment = None
+        self.last_command = None
         self.identity = {}
         self.audit_info = None
         self.captured = False
         self.fd = None
         self.warnings = []
-        raw = os.environ.get(FD_KEY) if install else None
+        raw = os.environ.pop(FD_KEY, None) if install else None
         if raw is None:
             return
         try:
             require(raw.isascii() and raw.isdecimal() and 3 <= int(raw) <= 1_048_576, "invalid diagnostics descriptor")
             fd = int(raw)
-            run = home.parent
+            self.run_root = home.parent
+            run = self.run_root
+            if run.name == "auxiliary-" + requested:
+                run = run.parent
+            self.environment_root = run
             require(home.name == "home" and run.parent.name == "kervlo-test-runs"
                     and re.fullmatch(r"\d{8}T\d{6}Z-[0-9a-f]{12}", run.name), "invalid diagnostics run location")
-            self.path = run / "diagnostics"
+            self.path = run.parent.parent / "kervlo-test-logs" / run.name / "diagnostics"
             self.validate(fd)
             os.set_inheritable(fd, False)
             self.fd = fd
@@ -308,11 +341,12 @@ class FailureDiagnostics:
         return self.fd is not None
 
     def validate(self, fd):
-        for path in (self.path.parent.parent, self.path.parent, self.path.parent / "home", self.path):
+        for path in (self.path.parent.parent, self.path.parent, self.environment_root.parent, self.environment_root,
+                     self.run_root, self.run_root / "home", self.path):
             directory(path, private=True)
         require(same_directory(self.path, fd), "inherited diagnostic directory was replaced")
 
-    def step(self, phase, build=UNCHANGED, identity=None, env=None, *, settings=None):
+    def step(self, phase, build=UNCHANGED, identity=None, env=None, *, settings=None, stage=None):
         """Record the phase. A different build, or None for a common stage, discards the previous build context."""
         if self.fd is None:
             return
@@ -320,8 +354,10 @@ class FailureDiagnostics:
         if build is not UNCHANGED:
             if build != self.build or build is None:
                 self.environment = None
+                self.last_command = None
                 self.identity = {}
                 self.audit_info = None
+                self.search_roots = ()
                 self.warnings = []
             self.build = build
             if build is None:
@@ -335,43 +371,40 @@ class FailureDiagnostics:
                                   ("compiler_target", "sdk", "sdk_version", "gcc_installation", "python_embed")
                                   if key in host})
             if settings:
-                self.identity["jobs"] = {"compile": settings.jobs, "link": settings.link_jobs}
+                if stage is not None:
+                    self.identity.setdefault("stages", []).append(stage_settings(stage, settings))
+                self.identity["jobs"] = {
+                    "compile": settings.jobs, "link": settings.link_jobs, "nested": settings.nested_jobs,
+                    "jobs_source": settings.jobs_source, "link_source": settings.link_source,
+                    "compile_applies": settings.jobs_source != "not applicable",
+                    "link_applies": settings.link_source != "not applicable", "warnings": settings.warnings}
 
-    def prepare_worker(self, work, env):
+    def checkpoint(self, operation, output, environment):
         if self.fd is None:
             return
+        self.last_command = None
         try:
-            with opened_scratch(work, "work") as (_, fd, _, _):
-                with child_directory(fd, CHECKPOINT_DIR, create=True, private=True):
-                    pass
-            env["KERVLO_BUILD_CHECKPOINT"] = "1"
+            value = {"phase": operation, "build_directory": str(output),
+                     "environment": {key: environment[key][:2048] for key in WORKER_KEYS if key in environment}}
+            require(len(json_payload(value)) <= CHECKPOINT_BYTES, "worker checkpoint exceeds size limit")
+            self.last_command = value
         except ERRORS as error:
-            self.warnings.append(f"worker checkpoints unavailable: {error}")
+            self.warnings.append(f"worker checkpoint unavailable: {error}")
 
     def note_audit(self, inspector, image, error):
         if self.fd is None:
             return
         relative, rule = inspector.subject
-        message = str(error)[:4096]
-        failed_check = next((name for prefix, name in (
-            ("unexpected ELF architecture:", "elf_architecture"),
-            ("unexpected ELF interpreter:", "elf_interpreter"),
-            ("unsupported ELF loader hook:", "elf_loader_hook"),
-            ("unapproved i386 target ABI dependency", "i386_dependency_allowlist"),
-        ) if message.startswith(prefix)), rule)
-        details = {"rule": failed_check, "inspection": rule, "path": relative.as_posix() if relative else None,
-                   "error": message, "host_architecture": inspector.arch, "observed_architecture": None}
-        if rule in {"llvm_i386_crt", "llvm_i386_shared", "elf", "mach_o"}:
-            details["expected_architecture"] = "i386" if rule.startswith("llvm_i386_") else inspector.arch
+        details = dict(error.details)
         self.audit_info = details
         if relative is None or rule not in {"elf", "mach_o", "llvm_i386_crt", "llvm_i386_shared"}:
             return
         try:
             # Walk from the private run, including the staging or installed prefix, without following links.
-            parts = (image / relative).relative_to(self.path.parent).parts
+            parts = (image / relative).relative_to(self.run_root).parts
             require(len(parts) <= 64, "audit diagnostic file path exceeds depth limit")
-            with opened_directory(self.path.parent) as run_fd:
-                require(os.path.samestat(os.stat("diagnostics", follow_symlinks=False, dir_fd=run_fd),
+            with opened_directory(self.run_root) as run_fd, opened_directory(self.path.parent) as evidence_fd:
+                require(os.path.samestat(os.stat("diagnostics", follow_symlinks=False, dir_fd=evidence_fd),
                                          os.fstat(self.fd)), "audit diagnostics run changed")
                 with descended(run_fd, parts[:-1]) as parent_fd, regular_file(parent_fd, parts[-1]) as stream:
                     binary_fd = stream.fileno()
@@ -403,7 +436,8 @@ class FailureDiagnostics:
         try:
             yield
         except (KeyboardInterrupt, *ERRORS) as error:
-            if self.fd is not None and not self.captured:
+            if (not isinstance(error, StoreBoundary) and not isinstance(error.__cause__, StoreBoundary)
+                    and self.fd is not None and not self.captured):
                 self.captured = True
                 try:
                     self.save(error, work, expected)
@@ -416,19 +450,17 @@ class FailureDiagnostics:
         with child_directory(self.fd, self.request[0], create=True, private=True) as fd:
             evidence = WorkEvidence(fd, self.warnings)
             interrupted = isinstance(error, KeyboardInterrupt)
-            checkpoint = None
             if expected is not None and not interrupted:
                 try:
-                    checkpoint = last_checkpoint(work, expected)
-                except ERRORS as problem:
-                    evidence.warn(f"worker checkpoint unavailable: {problem}")
-                try:
-                    evidence.collect(work, expected)
+                    evidence.collect(work, expected, self.search_roots)
                 except ERRORS as problem:
                     evidence.warn(problem)
             if self.audit_info is not None:
                 try:
-                    save_file(fd, "audit.json", json_payload(self.audit_info))
+                    audit = json_payload(self.audit_info)
+                    require(len(evidence.files) < MAX_FILES and len(audit) <= min(MAX_FILE, MAX_BYTES - evidence.bytes),
+                            "audit evidence exceeds collection budget")
+                    save_file(fd, "audit.json", audit)
                     evidence.files.append("audit.json")
                 except ERRORS as problem:
                     evidence.warn(problem)
@@ -436,12 +468,13 @@ class FailureDiagnostics:
             if interrupted:
                 status = "partial" if evidence.files else "unavailable"
                 evidence.warn("interruption curtailed worker diagnostic collection")
-            metadata = {"status": status, "failure_phase": self.phase, "collected_files": evidence.files,
+            metadata = {"stage_roots": self.search_roots, "status": status, "failure_phase": self.phase, "collected_files": evidence.files,
                         "warnings": evidence.warnings, "requested": self.request,
                         # A common host tool or interpreter failure is not the failure of the build in progress.
                         "failed_build": None if isinstance(error, CommonError) else self.build,
+                        "returncode": getattr(error, "returncode", 130 if interrupted else 1),
                         "error": str(error)[:4096] or "interrupted", "build_context": self.identity,
-                        "worker_launch_environment": self.environment, "worker_checkpoint": checkpoint}
+                        "worker_launch_environment": self.environment, "worker_checkpoint": self.last_command}
             payload = json_payload(metadata)
             require(len(payload) <= MAX_METADATA, "diagnostic metadata exceeds size limit")
             self.validate(self.fd)
@@ -453,15 +486,26 @@ def print_diagnostic_error(message):
         print(f"kervlo: failure diagnostics: {redact(message)[:1024]}", file=sys.stderr)
 
 
-def diagnostic_result(fd, name, *, interrupted=False):
+def diagnostic_result(fd, name, *, signature, interrupted=False):
+    entries = {}
+
+    def observe(relative, opened):
+        stamp = signature(os.fstat(opened))
+        require(entries.setdefault(relative, stamp) == stamp, "changed diagnostic entry")
+
     result = {"status": "unavailable", "directory": None, "collected_files": [], "warnings": [],
               "failure_phase": None}
     try:
         with child_directory(fd, name, private=True) as child:
             result["directory"] = f"diagnostics/{name}"
+            result["entries"] = entries
+            observe(".", child)
             with regular_file(child, "metadata.json") as stream:
+                observe("metadata.json", stream.fileno())
                 file_info(child, "metadata.json", stream)
                 data = stream.read(MAX_METADATA + 1)
+                file_info(child, "metadata.json", stream)
+                observe("metadata.json", stream.fileno())
             require(len(data) <= MAX_METADATA, "diagnostic metadata exceeds size limit")
             metadata = json.loads(data)
             require(isinstance(metadata, dict) and metadata.get("status") in ("complete", "partial", "unavailable"),
@@ -477,9 +521,10 @@ def diagnostic_result(fd, name, *, interrupted=False):
                 require(path.as_posix() == relative and not path.is_absolute() and
                         (path == Path("audit.json") or 2 <= len(path.parts) <= MAX_DEPTH
                          and path.parts[0] == "work" and path.name in CONFIG_FILES), "unexpected diagnostic file name")
-                with descended(child, path.parts[:-1]) as parent:
+                with descended(child, path.parts[:-1], observe=observe) as parent:
                     with regular_file(parent, path.name) as stream:
                         file_info(parent, path.name, stream)
+                        observe(relative, stream.fileno())
                 result["collected_files"].append(relative)
             result["collected_files"].append("metadata.json")
             result.update(status=metadata["status"], warnings=warnings, failure_phase=phase)
@@ -496,48 +541,3 @@ def diagnostic_result(fd, name, *, interrupted=False):
         result.update(status="partial" if interrupted and result["directory"] else "failed",
                       warnings=[redact(str(error))[:1024]])
     return result
-
-
-def last_checkpoint(work, expected):
-    with opened_scratch(work, "work", expected) as (_, fd, _, _):
-        try:
-            os.stat(CHECKPOINT_DIR, follow_symlinks=False, dir_fd=fd)
-        except FileNotFoundError:
-            return None
-        with child_directory(fd, CHECKPOINT_DIR, private=True) as checkpoints:
-            for number in range(CHECKPOINT_LIMIT, 0, -1):
-                try:
-                    with regular_file(checkpoints, f"{number}.json") as stream:
-                        data = stream.read(CHECKPOINT_BYTES + 1)
-                except FileNotFoundError:
-                    continue
-                require(len(data) <= CHECKPOINT_BYTES, "worker checkpoint exceeds size limit")
-                value = json.loads(data)
-                require(isinstance(value, dict) and value.get("phase") in
-                        ("prepare", "configure", "build", "install", "recipe", "finish")
-                        and isinstance(value.get("environment"), dict), "invalid worker checkpoint")
-                return {"phase": value["phase"], "build_directory": value.get("build_directory"),
-                        "environment": {key: value["environment"][key] for key in WORKER_KEYS
-                                        if isinstance(value["environment"].get(key), str)}}
-    return None
-
-
-def write_checkpoint(number, phase, output):
-    if not number.isascii() or not number.isdecimal() or len(number) > 2 or not 1 <= int(number) <= CHECKPOINT_LIMIT:
-        return
-    work = Path(os.environ["KERVLO_WORK"])
-    require(work.is_absolute(), "invalid worker checkpoint workspace")
-    environment = {key: os.environ[key][:2048] for key in WORKER_KEYS if key in os.environ}
-    payload = json_payload({"phase": phase, "build_directory": output, "environment": environment})
-    require(len(payload) <= CHECKPOINT_BYTES, "worker checkpoint exceeds size limit")
-    with opened_scratch(work, "work") as (_, fd, _, _):
-        with child_directory(fd, CHECKPOINT_DIR, private=True) as checkpoints:
-            save_file(checkpoints, f"{number}.json", payload)
-
-
-if __name__ == "__main__":
-    try:
-        write_checkpoint(*sys.argv[1:])
-    except (KeyError, *ERRORS) as error:
-        print_diagnostic_error(str(error))
-        sys.exit(1)

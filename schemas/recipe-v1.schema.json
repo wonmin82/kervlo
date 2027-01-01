@@ -1,0 +1,2401 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "schema": {
+      "$ref": "#/$defs/version1"
+    },
+    "package": {
+      "$ref": "#/$defs/package"
+    },
+    "source": {
+      "$ref": "#/$defs/source"
+    },
+    "update": {
+      "$ref": "#/$defs/update"
+    },
+    "dependencies": {
+      "$ref": "#/$defs/dependencies"
+    },
+    "requirements": {
+      "$ref": "#/$defs/requirements"
+    },
+    "build": {},
+    "exports": {
+      "$ref": "#/$defs/exports"
+    },
+    "tests": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/case"
+      },
+      "uniqueItems": true
+    },
+    "platform": {}
+  },
+  "required": [
+    "schema",
+    "package",
+    "source",
+    "update",
+    "build"
+  ],
+  "oneOf": [
+    {
+      "properties": {
+        "build": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "system": {
+              "const": "autotools"
+            },
+            "profile": {
+              "type": "string",
+              "enum": [
+                "default",
+                "ncurses",
+                "zlib",
+                "libcurl",
+                "mc",
+                "vim"
+              ]
+            },
+            "configure": {
+              "$ref": "#/$defs/configure"
+            },
+            "make_dir": {
+              "$ref": "#/$defs/make_dir"
+            },
+            "env": {
+              "$ref": "#/$defs/env"
+            }
+          },
+          "required": [
+            "system"
+          ]
+        },
+        "platform": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "linux": {
+              "$ref": "#/$defs/autotools_os"
+            },
+            "macos": {
+              "$ref": "#/$defs/autotools_os"
+            }
+          }
+        }
+      }
+    },
+    {
+      "properties": {
+        "build": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "system": {
+              "const": "make"
+            },
+            "profile": {
+              "type": "string",
+              "enum": [
+                "default",
+                "openssl",
+                "lua",
+                "git"
+              ]
+            }
+          },
+          "required": [
+            "system"
+          ]
+        },
+        "platform": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "linux": {
+              "$ref": "#/$defs/make_os"
+            },
+            "macos": {
+              "$ref": "#/$defs/make_os"
+            }
+          }
+        }
+      }
+    },
+    {
+      "properties": {
+        "build": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "system": {
+              "const": "cmake"
+            },
+            "profile": {
+              "type": "string",
+              "enum": [
+                "default",
+                "cppcheck"
+              ]
+            },
+            "defines": {
+              "$ref": "#/$defs/defines"
+            },
+            "source_dir": {
+              "$ref": "#/$defs/source_dir"
+            },
+            "generator": {
+              "$ref": "#/$defs/generator"
+            }
+          },
+          "required": [
+            "system"
+          ]
+        },
+        "platform": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "linux": {
+              "$ref": "#/$defs/cmake_os"
+            },
+            "macos": {
+              "$ref": "#/$defs/cmake_os"
+            }
+          }
+        }
+      }
+    },
+    {
+      "properties": {
+        "build": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "system": {
+              "const": "cmake"
+            },
+            "profile": {
+              "type": "string",
+              "enum": [
+                "llvm-bootstrap"
+              ]
+            },
+            "options": {
+              "$ref": "#/$defs/llvm"
+            },
+            "source_dir": {
+              "$ref": "#/$defs/llvm_dir"
+            },
+            "generator": {
+              "$ref": "#/$defs/ninja"
+            }
+          },
+          "required": [
+            "system",
+            "profile",
+            "generator"
+          ]
+        },
+        "platform": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "linux": {
+              "$ref": "#/$defs/llvm_os"
+            },
+            "macos": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "build": {
+                  "$ref": "#/$defs/mac_build"
+                },
+                "dependencies": {
+                  "$ref": "#/$defs/child_dependencies"
+                },
+                "exports": {
+                  "$ref": "#/$defs/child_exports"
+                },
+                "append_tests": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/$defs/case"
+                  },
+                  "uniqueItems": true
+                },
+                "arm64": {
+                  "$ref": "#/$defs/llvm_arch"
+                },
+                "x86_64": {
+                  "$ref": "#/$defs/llvm_arch"
+                }
+              },
+              "required": [
+                "build"
+              ]
+            }
+          },
+          "required": [
+            "macos"
+          ]
+        }
+      },
+      "required": [
+        "platform"
+      ]
+    },
+    {
+      "properties": {
+        "build": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "system": {
+              "const": "meson"
+            },
+            "profile": {
+              "type": "string",
+              "enum": [
+                "default"
+              ]
+            },
+            "options": {
+              "$ref": "#/$defs/meson"
+            },
+            "buildtype": {
+              "$ref": "#/$defs/release"
+            },
+            "default_library": {
+              "$ref": "#/$defs/shared"
+            },
+            "generator": {
+              "$ref": "#/$defs/ninja"
+            }
+          },
+          "required": [
+            "system",
+            "generator"
+          ]
+        },
+        "platform": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "linux": {
+              "$ref": "#/$defs/meson_os"
+            },
+            "macos": {
+              "$ref": "#/$defs/meson_os"
+            }
+          }
+        }
+      }
+    },
+    {
+      "properties": {
+        "build": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "system": {
+              "const": "bootstrap"
+            },
+            "profile": {
+              "type": "string",
+              "enum": [
+                "cmake-bootstrap",
+                "ninja-bootstrap"
+              ]
+            }
+          },
+          "required": [
+            "system",
+            "profile"
+          ]
+        },
+        "platform": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "linux": {
+              "$ref": "#/$defs/bootstrap_os"
+            },
+            "macos": {
+              "$ref": "#/$defs/bootstrap_os"
+            }
+          }
+        }
+      }
+    },
+    {
+      "properties": {
+        "build": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "system": {
+              "const": "files"
+            },
+            "profile": {
+              "type": "string",
+              "enum": [
+                "python-launcher",
+                "python-app"
+              ]
+            }
+          },
+          "required": [
+            "system",
+            "profile"
+          ]
+        },
+        "platform": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "linux": {
+              "$ref": "#/$defs/files_os"
+            },
+            "macos": {
+              "$ref": "#/$defs/files_os"
+            }
+          }
+        }
+      }
+    }
+  ],
+  "if": {
+    "properties": {
+      "package": {
+        "required": [
+          "disabled"
+        ]
+      }
+    }
+  },
+  "else": {
+    "properties": {
+      "source": {
+        "required": [
+          "sha256"
+        ]
+      }
+    }
+  },
+  "$defs": {
+    "string": {
+      "type": "string"
+    },
+    "boolean": {
+      "type": "boolean"
+    },
+    "true": {
+      "type": "boolean",
+      "const": true
+    },
+    "false": {
+      "type": "boolean",
+      "const": false
+    },
+    "version1": {
+      "type": "integer",
+      "const": 1
+    },
+    "zero": {
+      "type": "integer",
+      "const": 0
+    },
+    "kind": {
+      "type": "string",
+      "enum": [
+        "archive",
+        "file"
+      ]
+    },
+    "external": {
+      "type": "string",
+      "enum": [
+        "python",
+        "python-embed",
+        "perl"
+      ]
+    },
+    "level": {
+      "type": "string",
+      "enum": [
+        "functional",
+        "acceptance"
+      ]
+    },
+    "probe": {
+      "type": "string",
+      "enum": [
+        "consumer",
+        "cli",
+        "project",
+        "terminal",
+        "transfer",
+        "debugger"
+      ]
+    },
+    "tool": {
+      "type": "string",
+      "enum": [
+        "ninja"
+      ]
+    },
+    "stdout": {
+      "type": "string",
+      "enum": [
+        "roundtrip-ok\n",
+        "30\n"
+      ]
+    },
+    "feature": {
+      "type": "string",
+      "enum": [
+        "openssl",
+        "libevent-regress",
+        "samples",
+        "docs",
+        "shared",
+        "static",
+        "jit",
+        "pcre2grep-libz",
+        "pcre2grep-libbz2",
+        "pcre2test-libreadline",
+        "pcre2test-libedit",
+        "utf8proc",
+        "utempter",
+        "systemd",
+        "cgroups",
+        "jemalloc",
+        "sixel",
+        "examples-build",
+        "iri",
+        "nls",
+        "widec",
+        "pc-files",
+        "db-install",
+        "java",
+        "csharp",
+        "acl",
+        "ldap",
+        "ldaps",
+        "manual",
+        "vfs-sftp",
+        "vfs-undelfs"
+      ]
+    },
+    "library": {
+      "type": "string",
+      "enum": [
+        "libpsl",
+        "metalink",
+        "libuuid",
+        "shared",
+        "debug",
+        "ada",
+        "cxx-binding",
+        "tests",
+        "manpages",
+        "emacs",
+        "libidn2",
+        "brotli",
+        "libssh",
+        "libssh2",
+        "nghttp2",
+        "nghttp3",
+        "ngtcp2",
+        "gssapi",
+        "x",
+        "gpm-mouse",
+        "normal",
+        "libz",
+        "crypto",
+        "ssl",
+        "screen",
+        "search-engine",
+        "included-regex"
+      ]
+    },
+    "openssl": {
+      "type": "string",
+      "enum": [
+        "openssl"
+      ]
+    },
+    "zlib": {
+      "type": "string",
+      "enum": [
+        "zlib"
+      ]
+    },
+    "ncursesw": {
+      "type": "string",
+      "enum": [
+        "ncursesw"
+      ]
+    },
+    "glib": {
+      "type": "string",
+      "enum": [
+        "glib"
+      ]
+    },
+    "generator": {
+      "type": "string",
+      "enum": [
+        "make",
+        "ninja"
+      ]
+    },
+    "ninja": {
+      "type": "string",
+      "enum": [
+        "ninja"
+      ]
+    },
+    "release": {
+      "type": "string",
+      "enum": [
+        "release"
+      ]
+    },
+    "shared": {
+      "type": "string",
+      "enum": [
+        "shared"
+      ]
+    },
+    "disabled": {
+      "type": "string",
+      "enum": [
+        "disabled"
+      ]
+    },
+    "project": {
+      "type": "string",
+      "enum": [
+        "clang",
+        "clang-tools-extra",
+        "lld",
+        "polly",
+        "lldb"
+      ]
+    },
+    "runtime": {
+      "type": "string",
+      "enum": [
+        "compiler-rt",
+        "libunwind",
+        "libcxxabi",
+        "libcxx",
+        "openmp"
+      ]
+    },
+    "llvm_dir": {
+      "type": "string",
+      "enum": [
+        "llvm"
+      ]
+    },
+    "source_dir": {
+      "type": "string",
+      "enum": [
+        "build/cmake"
+      ]
+    },
+    "make_dir": {
+      "type": "string",
+      "enum": [
+        "gettext-runtime"
+      ]
+    },
+    "pic": {
+      "type": "string",
+      "enum": [
+        "-fPIC"
+      ]
+    },
+    "private": {
+      "type": "string",
+      "enum": [
+        "share/vim/vim92/tools/vim132"
+      ]
+    },
+    "interpreter": {
+      "type": "string",
+      "enum": [
+        "/bin/csh"
+      ]
+    },
+    "fixture": {
+      "type": "string",
+      "enum": [
+        "xml-events",
+        "xml-chunks",
+        "event-timer",
+        "event-socket-pair",
+        "ffi-add",
+        "ffi-mixed-abi",
+        "pcre2-match",
+        "pcre2-jit",
+        "pc-library",
+        "pc-deps",
+        "tmux-session",
+        "tmux-utf8",
+        "unicode-nfc",
+        "unicode-boundaries",
+        "ssh-session",
+        "ssh-sftp",
+        "wget-http",
+        "wget-https",
+        "wget-ftp",
+        "wget-warc",
+        "zstd-buffer",
+        "zstd-stream",
+        "glib-hash",
+        "glib-signals",
+        "terminfo-lookup",
+        "ncurses-wide",
+        "zlib-buffer",
+        "zlib-stream",
+        "gettext-fallback",
+        "gettext-catalog",
+        "cppcheck-sample",
+        "cppcheck-rules",
+        "meson-projectinfo",
+        "meson-ninja",
+        "repo-help",
+        "repo-verified-init",
+        "lua-arithmetic",
+        "lua-embed",
+        "openssl-digest",
+        "openssl-tls",
+        "ninja-graph",
+        "ninja-incremental",
+        "cmake-c",
+        "cmake-tools",
+        "cmake-https",
+        "curl-url",
+        "curl-https",
+        "git-local",
+        "git-bare",
+        "git-https",
+        "git-ssh",
+        "mc-view",
+        "mc-edit",
+        "mc-sftp",
+        "vim-batch",
+        "vim-embed",
+        "vim-diff",
+        "clang-add",
+        "clang-cxx",
+        "llvm-private-cxx",
+        "llvm-openmp",
+        "llvm-tools",
+        "llvm-runtimes",
+        "lldb-break-step",
+        "lldb-attach-detach"
+      ]
+    },
+    "version": {
+      "type": "string",
+      "pattern": "^[0-9][a-zA-Z0-9._-]{0,47}$"
+    },
+    "hash": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "name": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]{0,47}$"
+    },
+    "command": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_.+-]*$"
+    },
+    "manual": {
+      "type": "string",
+      "pattern": "^share/man/man([1-9][a-z]?)/[A-Za-z0-9][A-Za-z0-9_.+-]*\\.\\1(?:\\.gz)?$"
+    },
+    "patch": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*\\.patch$"
+    },
+    "url": {
+      "type": "string",
+      "pattern": "^https://[^\\s\\x00-\\x1f\\x7f]+$"
+    },
+    "python": {
+      "type": "string",
+      "pattern": "^3\\.[0-9]+$"
+    },
+    "perl": {
+      "type": "string",
+      "pattern": "^5\\.[0-9]+\\.[0-9]+$"
+    },
+    "package": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "version": {
+          "$ref": "#/$defs/version"
+        },
+        "disabled": {
+          "$ref": "#/$defs/string"
+        },
+        "native": {
+          "$ref": "#/$defs/boolean"
+        }
+      },
+      "required": [
+        "version"
+      ]
+    },
+    "source": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "url": {
+          "$ref": "#/$defs/url"
+        },
+        "sha256": {
+          "$ref": "#/$defs/hash"
+        },
+        "kind": {
+          "$ref": "#/$defs/kind"
+        },
+        "provenance": {
+          "$ref": "#/$defs/url"
+        },
+        "extra": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/extra"
+          },
+          "uniqueItems": true
+        },
+        "patches": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/patch"
+          },
+          "uniqueItems": true
+        }
+      },
+      "required": [
+        "url",
+        "provenance"
+      ],
+      "not": {
+        "required": [
+          "kind",
+          "patches"
+        ],
+        "properties": {
+          "kind": {
+            "const": "file"
+          },
+          "patches": {
+            "minItems": 1
+          }
+        }
+      }
+    },
+    "extra": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "url": {
+          "$ref": "#/$defs/url"
+        },
+        "sha256": {
+          "$ref": "#/$defs/hash"
+        }
+      },
+      "required": [
+        "url",
+        "sha256"
+      ]
+    },
+    "update": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "url": {
+          "$ref": "#/$defs/url"
+        },
+        "pattern": {
+          "$ref": "#/$defs/string"
+        }
+      },
+      "required": [
+        "url",
+        "pattern"
+      ]
+    },
+    "dependencies": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "build": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/name"
+          },
+          "uniqueItems": true
+        },
+        "host": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/name"
+          },
+          "uniqueItems": true
+        },
+        "runtime": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/name"
+          },
+          "uniqueItems": true
+        },
+        "external": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/external"
+          },
+          "uniqueItems": true
+        }
+      }
+    },
+    "requirements": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "python_min": {
+          "$ref": "#/$defs/python"
+        },
+        "perl_min": {
+          "$ref": "#/$defs/perl"
+        },
+        "optional_interpreters": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/script"
+          },
+          "uniqueItems": true
+        }
+      }
+    },
+    "script": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "script": {
+          "$ref": "#/$defs/private"
+        },
+        "interpreter": {
+          "$ref": "#/$defs/interpreter"
+        }
+      },
+      "required": [
+        "script",
+        "interpreter"
+      ]
+    },
+    "exports": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "bin": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/command"
+          },
+          "uniqueItems": true
+        },
+        "helpers": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/command"
+          },
+          "uniqueItems": true
+        },
+        "man": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/manual"
+          },
+          "uniqueItems": true
+        },
+        "wrappers": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/command"
+          },
+          "uniqueItems": true
+        }
+      }
+    },
+    "case": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/name"
+        },
+        "level": {
+          "$ref": "#/$defs/level"
+        },
+        "probe": {
+          "$ref": "#/$defs/probe"
+        },
+        "fixture": {
+          "$ref": "#/$defs/fixture"
+        },
+        "tools": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/tool"
+          },
+          "uniqueItems": true
+        },
+        "expect": {
+          "$ref": "#/$defs/expect"
+        }
+      },
+      "required": [
+        "id",
+        "level",
+        "probe",
+        "fixture"
+      ],
+      "oneOf": [
+        {
+          "properties": {
+            "fixture": {
+              "enum": [
+                "xml-events",
+                "event-timer",
+                "ffi-add",
+                "pcre2-match",
+                "unicode-nfc",
+                "ssh-session",
+                "glib-hash",
+                "terminfo-lookup",
+                "openssl-digest",
+                "curl-url"
+              ]
+            },
+            "probe": {
+              "const": "consumer"
+            },
+            "tools": {
+              "const": []
+            },
+            "expect": false
+          },
+          "required": []
+        },
+        {
+          "properties": {
+            "fixture": {
+              "enum": [
+                "xml-chunks",
+                "event-socket-pair",
+                "ffi-mixed-abi",
+                "pcre2-jit",
+                "unicode-boundaries",
+                "zstd-stream",
+                "glib-signals",
+                "zlib-stream",
+                "lua-embed",
+                "openssl-tls"
+              ]
+            },
+            "probe": {
+              "const": "consumer"
+            },
+            "tools": {
+              "const": []
+            },
+            "level": {
+              "const": "acceptance"
+            },
+            "expect": false
+          },
+          "required": []
+        },
+        {
+          "properties": {
+            "fixture": {
+              "enum": [
+                "pc-library",
+                "gettext-fallback",
+                "cppcheck-sample",
+                "repo-help",
+                "lua-arithmetic",
+                "git-local",
+                "vim-batch"
+              ]
+            },
+            "probe": {
+              "const": "cli"
+            },
+            "tools": {
+              "const": []
+            },
+            "expect": false
+          },
+          "required": []
+        },
+        {
+          "properties": {
+            "fixture": {
+              "enum": [
+                "pc-deps",
+                "gettext-catalog",
+                "cppcheck-rules",
+                "git-bare",
+                "vim-embed",
+                "vim-diff"
+              ]
+            },
+            "probe": {
+              "const": "cli"
+            },
+            "tools": {
+              "const": []
+            },
+            "level": {
+              "const": "acceptance"
+            },
+            "expect": false
+          },
+          "required": []
+        },
+        {
+          "properties": {
+            "fixture": {
+              "enum": [
+                "tmux-session",
+                "mc-view"
+              ]
+            },
+            "probe": {
+              "const": "terminal"
+            },
+            "tools": {
+              "const": []
+            },
+            "expect": false
+          },
+          "required": []
+        },
+        {
+          "properties": {
+            "fixture": {
+              "enum": [
+                "tmux-utf8",
+                "ncurses-wide",
+                "mc-edit"
+              ]
+            },
+            "probe": {
+              "const": "terminal"
+            },
+            "tools": {
+              "const": []
+            },
+            "level": {
+              "const": "acceptance"
+            },
+            "expect": false
+          },
+          "required": []
+        },
+        {
+          "properties": {
+            "fixture": {
+              "enum": [
+                "ssh-sftp",
+                "wget-https",
+                "wget-ftp",
+                "wget-warc",
+                "repo-verified-init",
+                "cmake-https",
+                "curl-https",
+                "git-https",
+                "git-ssh",
+                "mc-sftp"
+              ]
+            },
+            "probe": {
+              "const": "transfer"
+            },
+            "tools": {
+              "const": []
+            },
+            "level": {
+              "const": "acceptance"
+            },
+            "expect": false
+          },
+          "required": []
+        },
+        {
+          "properties": {
+            "fixture": {
+              "enum": [
+                "wget-http"
+              ]
+            },
+            "probe": {
+              "const": "transfer"
+            },
+            "tools": {
+              "const": []
+            },
+            "expect": false
+          },
+          "required": []
+        },
+        {
+          "properties": {
+            "fixture": {
+              "enum": [
+                "zstd-buffer",
+                "zlib-buffer"
+              ]
+            },
+            "probe": {
+              "const": "consumer"
+            },
+            "tools": {
+              "const": []
+            },
+            "expect": {
+              "properties": {
+                "stdout": {
+                  "const": "roundtrip-ok\n"
+                }
+              }
+            }
+          },
+          "required": []
+        },
+        {
+          "properties": {
+            "fixture": {
+              "enum": [
+                "meson-projectinfo",
+                "ninja-graph",
+                "cmake-c",
+                "clang-cxx"
+              ]
+            },
+            "probe": {
+              "const": "project"
+            },
+            "tools": {
+              "const": []
+            },
+            "expect": false
+          },
+          "required": []
+        },
+        {
+          "properties": {
+            "fixture": {
+              "enum": [
+                "meson-ninja"
+              ]
+            },
+            "probe": {
+              "const": "project"
+            },
+            "tools": {
+              "const": [
+                "ninja"
+              ]
+            },
+            "level": {
+              "const": "acceptance"
+            },
+            "expect": false
+          },
+          "required": [
+            "tools"
+          ]
+        },
+        {
+          "properties": {
+            "fixture": {
+              "enum": [
+                "ninja-incremental",
+                "cmake-tools",
+                "llvm-private-cxx",
+                "llvm-openmp",
+                "llvm-tools",
+                "llvm-runtimes"
+              ]
+            },
+            "probe": {
+              "const": "project"
+            },
+            "tools": {
+              "const": []
+            },
+            "level": {
+              "const": "acceptance"
+            },
+            "expect": false
+          },
+          "required": []
+        },
+        {
+          "properties": {
+            "fixture": {
+              "enum": [
+                "clang-add"
+              ]
+            },
+            "probe": {
+              "const": "project"
+            },
+            "tools": {
+              "const": []
+            },
+            "expect": {
+              "properties": {
+                "stdout": {
+                  "const": "30\n"
+                }
+              }
+            }
+          },
+          "required": []
+        },
+        {
+          "properties": {
+            "fixture": {
+              "enum": [
+                "lldb-break-step",
+                "lldb-attach-detach"
+              ]
+            },
+            "probe": {
+              "const": "debugger"
+            },
+            "tools": {
+              "const": []
+            },
+            "level": {
+              "const": "acceptance"
+            },
+            "expect": false
+          },
+          "required": []
+        }
+      ]
+    },
+    "expect": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "exit_code": {
+          "$ref": "#/$defs/zero"
+        },
+        "stdout": {
+          "$ref": "#/$defs/stdout"
+        }
+      },
+      "minProperties": 1
+    },
+    "configure": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enable": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/feature"
+          },
+          "uniqueItems": true
+        },
+        "disable": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/feature"
+          },
+          "uniqueItems": true
+        },
+        "with": {
+          "$ref": "#/$defs/with"
+        },
+        "without": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/library"
+          },
+          "uniqueItems": true
+        }
+      }
+    },
+    "with": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "crypto": {
+          "$ref": "#/$defs/openssl"
+        },
+        "libssl-prefix": {
+          "$ref": "#/$defs/sslref"
+        },
+        "libz-prefix": {
+          "$ref": "#/$defs/zref"
+        },
+        "libz": {
+          "$ref": "#/$defs/true"
+        },
+        "normal": {
+          "$ref": "#/$defs/true"
+        },
+        "ssl": {
+          "$ref": "#/$defs/openssl"
+        },
+        "included-regex": {
+          "$ref": "#/$defs/true"
+        },
+        "screen": {
+          "$ref": "#/$defs/ncursesw"
+        },
+        "search-engine": {
+          "$ref": "#/$defs/glib"
+        }
+      }
+    },
+    "sslref": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "dependency": {
+          "$ref": "#/$defs/openssl"
+        }
+      },
+      "required": [
+        "dependency"
+      ]
+    },
+    "zref": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "dependency": {
+          "$ref": "#/$defs/zlib"
+        }
+      },
+      "required": [
+        "dependency"
+      ]
+    },
+    "defines": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "EXPAT_BUILD_TOOLS": {
+          "$ref": "#/$defs/boolean"
+        },
+        "EXPAT_BUILD_TESTS": {
+          "$ref": "#/$defs/boolean"
+        },
+        "EXPAT_BUILD_EXAMPLES": {
+          "$ref": "#/$defs/boolean"
+        },
+        "EXPAT_BUILD_DOCS": {
+          "$ref": "#/$defs/boolean"
+        },
+        "EXPAT_SHARED_LIBS": {
+          "$ref": "#/$defs/boolean"
+        },
+        "BUILD_SHARED_LIBS": {
+          "$ref": "#/$defs/boolean"
+        },
+        "UTF8PROC_ENABLE_TESTING": {
+          "$ref": "#/$defs/boolean"
+        },
+        "ZSTD_BUILD_SHARED": {
+          "$ref": "#/$defs/boolean"
+        },
+        "ZSTD_BUILD_STATIC": {
+          "$ref": "#/$defs/boolean"
+        },
+        "ZSTD_BUILD_PROGRAMS": {
+          "$ref": "#/$defs/boolean"
+        },
+        "ZSTD_BUILD_TESTS": {
+          "$ref": "#/$defs/boolean"
+        },
+        "CMAKE_POSITION_INDEPENDENT_CODE": {
+          "$ref": "#/$defs/true"
+        },
+        "HAVE_RULES": {
+          "$ref": "#/$defs/true"
+        },
+        "BUILD_CLI": {
+          "$ref": "#/$defs/true"
+        },
+        "BUILD_GUI": {
+          "$ref": "#/$defs/false"
+        },
+        "BUILD_TESTS": {
+          "$ref": "#/$defs/false"
+        },
+        "BUILD_MANPAGE": {
+          "$ref": "#/$defs/false"
+        },
+        "USE_BUNDLED_TINYXML2": {
+          "$ref": "#/$defs/true"
+        }
+      }
+    },
+    "meson": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "tests": {
+          "$ref": "#/$defs/false"
+        },
+        "nls": {
+          "$ref": "#/$defs/disabled"
+        },
+        "documentation": {
+          "$ref": "#/$defs/false"
+        },
+        "man-pages": {
+          "$ref": "#/$defs/disabled"
+        },
+        "introspection": {
+          "$ref": "#/$defs/disabled"
+        },
+        "selinux": {
+          "$ref": "#/$defs/disabled"
+        },
+        "libmount": {
+          "$ref": "#/$defs/disabled"
+        },
+        "libelf": {
+          "$ref": "#/$defs/disabled"
+        },
+        "dtrace": {
+          "$ref": "#/$defs/disabled"
+        },
+        "systemtap": {
+          "$ref": "#/$defs/disabled"
+        },
+        "sysprof": {
+          "$ref": "#/$defs/disabled"
+        }
+      }
+    },
+    "llvm": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "projects": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/project"
+          },
+          "uniqueItems": true
+        },
+        "runtimes": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/runtime"
+          },
+          "uniqueItems": true
+        },
+        "assertions": {
+          "$ref": "#/$defs/false"
+        },
+        "tests": {
+          "$ref": "#/$defs/false"
+        },
+        "examples": {
+          "$ref": "#/$defs/false"
+        },
+        "benchmarks": {
+          "$ref": "#/$defs/false"
+        },
+        "lto": {
+          "$ref": "#/$defs/false"
+        }
+      }
+    },
+    "env": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "CFLAGS": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/pic"
+          },
+          "uniqueItems": true
+        }
+      }
+    },
+    "child_dependencies": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "build": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/name"
+          },
+          "uniqueItems": true
+        },
+        "host": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/name"
+          },
+          "uniqueItems": true
+        },
+        "runtime": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/name"
+          },
+          "uniqueItems": true
+        },
+        "external": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/external"
+          },
+          "uniqueItems": true
+        },
+        "append_build": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/name"
+          },
+          "uniqueItems": true
+        },
+        "append_host": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/name"
+          },
+          "uniqueItems": true
+        },
+        "append_runtime": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/name"
+          },
+          "uniqueItems": true
+        },
+        "append_external": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/external"
+          },
+          "uniqueItems": true
+        }
+      },
+      "allOf": [
+        {
+          "not": {
+            "required": [
+              "build",
+              "append_build"
+            ]
+          }
+        },
+        {
+          "not": {
+            "required": [
+              "host",
+              "append_host"
+            ]
+          }
+        },
+        {
+          "not": {
+            "required": [
+              "runtime",
+              "append_runtime"
+            ]
+          }
+        },
+        {
+          "not": {
+            "required": [
+              "external",
+              "append_external"
+            ]
+          }
+        }
+      ]
+    },
+    "child_exports": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "bin": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/command"
+          },
+          "uniqueItems": true
+        },
+        "helpers": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/command"
+          },
+          "uniqueItems": true
+        },
+        "man": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/manual"
+          },
+          "uniqueItems": true
+        },
+        "wrappers": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/command"
+          },
+          "uniqueItems": true
+        },
+        "append_bin": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/command"
+          },
+          "uniqueItems": true
+        },
+        "append_helpers": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/command"
+          },
+          "uniqueItems": true
+        },
+        "append_man": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/manual"
+          },
+          "uniqueItems": true
+        },
+        "append_wrappers": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/command"
+          },
+          "uniqueItems": true
+        }
+      },
+      "allOf": [
+        {
+          "not": {
+            "required": [
+              "bin",
+              "append_bin"
+            ]
+          }
+        },
+        {
+          "not": {
+            "required": [
+              "helpers",
+              "append_helpers"
+            ]
+          }
+        },
+        {
+          "not": {
+            "required": [
+              "man",
+              "append_man"
+            ]
+          }
+        },
+        {
+          "not": {
+            "required": [
+              "wrappers",
+              "append_wrappers"
+            ]
+          }
+        }
+      ]
+    },
+    "child_llvm": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "projects": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/project"
+          },
+          "uniqueItems": true
+        },
+        "runtimes": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/runtime"
+          },
+          "uniqueItems": true
+        },
+        "assertions": {
+          "$ref": "#/$defs/false"
+        },
+        "tests": {
+          "$ref": "#/$defs/false"
+        },
+        "examples": {
+          "$ref": "#/$defs/false"
+        },
+        "benchmarks": {
+          "$ref": "#/$defs/false"
+        },
+        "lto": {
+          "$ref": "#/$defs/false"
+        },
+        "append_projects": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/project"
+          },
+          "uniqueItems": true
+        },
+        "append_runtimes": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/runtime"
+          },
+          "uniqueItems": true
+        }
+      },
+      "allOf": [
+        {
+          "not": {
+            "required": [
+              "projects",
+              "append_projects"
+            ]
+          }
+        },
+        {
+          "not": {
+            "required": [
+              "runtimes",
+              "append_runtimes"
+            ]
+          }
+        }
+      ]
+    },
+    "child_configure": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enable": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/feature"
+          },
+          "uniqueItems": true
+        },
+        "disable": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/feature"
+          },
+          "uniqueItems": true
+        },
+        "with": {
+          "$ref": "#/$defs/with"
+        },
+        "without": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/library"
+          },
+          "uniqueItems": true
+        },
+        "append_enable": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/feature"
+          },
+          "uniqueItems": true
+        },
+        "append_disable": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/feature"
+          },
+          "uniqueItems": true
+        },
+        "append_without": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/library"
+          },
+          "uniqueItems": true
+        }
+      },
+      "allOf": [
+        {
+          "not": {
+            "required": [
+              "enable",
+              "append_enable"
+            ]
+          }
+        },
+        {
+          "not": {
+            "required": [
+              "disable",
+              "append_disable"
+            ]
+          }
+        },
+        {
+          "not": {
+            "required": [
+              "without",
+              "append_without"
+            ]
+          }
+        }
+      ]
+    },
+    "mac_options": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "projects": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/project"
+          },
+          "uniqueItems": true
+        },
+        "runtimes": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/runtime"
+          },
+          "uniqueItems": true
+        },
+        "assertions": {
+          "$ref": "#/$defs/false"
+        },
+        "tests": {
+          "$ref": "#/$defs/false"
+        },
+        "examples": {
+          "$ref": "#/$defs/false"
+        },
+        "benchmarks": {
+          "$ref": "#/$defs/false"
+        },
+        "lto": {
+          "$ref": "#/$defs/false"
+        },
+        "use_system_debugserver": {
+          "$ref": "#/$defs/true"
+        },
+        "append_projects": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/project"
+          },
+          "uniqueItems": true
+        },
+        "append_runtimes": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/runtime"
+          },
+          "uniqueItems": true
+        }
+      },
+      "required": [
+        "use_system_debugserver"
+      ],
+      "allOf": [
+        {
+          "not": {
+            "required": [
+              "projects",
+              "append_projects"
+            ]
+          }
+        },
+        {
+          "not": {
+            "required": [
+              "runtimes",
+              "append_runtimes"
+            ]
+          }
+        }
+      ]
+    },
+    "autotools_child": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "configure": {
+          "$ref": "#/$defs/child_configure"
+        },
+        "make_dir": {
+          "$ref": "#/$defs/make_dir"
+        },
+        "env": {
+          "$ref": "#/$defs/env"
+        }
+      }
+    },
+    "autotools_arch": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "build": {
+          "$ref": "#/$defs/autotools_child"
+        },
+        "dependencies": {
+          "$ref": "#/$defs/child_dependencies"
+        },
+        "exports": {
+          "$ref": "#/$defs/child_exports"
+        },
+        "append_tests": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/case"
+          },
+          "uniqueItems": true
+        }
+      }
+    },
+    "autotools_os": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "build": {
+          "$ref": "#/$defs/autotools_child"
+        },
+        "dependencies": {
+          "$ref": "#/$defs/child_dependencies"
+        },
+        "exports": {
+          "$ref": "#/$defs/child_exports"
+        },
+        "append_tests": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/case"
+          },
+          "uniqueItems": true
+        },
+        "arm64": {
+          "$ref": "#/$defs/autotools_arch"
+        },
+        "x86_64": {
+          "$ref": "#/$defs/autotools_arch"
+        }
+      }
+    },
+    "make_child": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {}
+    },
+    "make_arch": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "build": {
+          "$ref": "#/$defs/make_child"
+        },
+        "dependencies": {
+          "$ref": "#/$defs/child_dependencies"
+        },
+        "exports": {
+          "$ref": "#/$defs/child_exports"
+        },
+        "append_tests": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/case"
+          },
+          "uniqueItems": true
+        }
+      }
+    },
+    "make_os": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "build": {
+          "$ref": "#/$defs/make_child"
+        },
+        "dependencies": {
+          "$ref": "#/$defs/child_dependencies"
+        },
+        "exports": {
+          "$ref": "#/$defs/child_exports"
+        },
+        "append_tests": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/case"
+          },
+          "uniqueItems": true
+        },
+        "arm64": {
+          "$ref": "#/$defs/make_arch"
+        },
+        "x86_64": {
+          "$ref": "#/$defs/make_arch"
+        }
+      }
+    },
+    "cmake_child": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "defines": {
+          "$ref": "#/$defs/defines"
+        },
+        "source_dir": {
+          "$ref": "#/$defs/source_dir"
+        }
+      }
+    },
+    "cmake_arch": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "build": {
+          "$ref": "#/$defs/cmake_child"
+        },
+        "dependencies": {
+          "$ref": "#/$defs/child_dependencies"
+        },
+        "exports": {
+          "$ref": "#/$defs/child_exports"
+        },
+        "append_tests": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/case"
+          },
+          "uniqueItems": true
+        }
+      }
+    },
+    "cmake_os": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "build": {
+          "$ref": "#/$defs/cmake_child"
+        },
+        "dependencies": {
+          "$ref": "#/$defs/child_dependencies"
+        },
+        "exports": {
+          "$ref": "#/$defs/child_exports"
+        },
+        "append_tests": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/case"
+          },
+          "uniqueItems": true
+        },
+        "arm64": {
+          "$ref": "#/$defs/cmake_arch"
+        },
+        "x86_64": {
+          "$ref": "#/$defs/cmake_arch"
+        }
+      }
+    },
+    "llvm_child": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "options": {
+          "$ref": "#/$defs/child_llvm"
+        },
+        "source_dir": {
+          "$ref": "#/$defs/llvm_dir"
+        }
+      }
+    },
+    "llvm_arch": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "build": {
+          "$ref": "#/$defs/llvm_child"
+        },
+        "dependencies": {
+          "$ref": "#/$defs/child_dependencies"
+        },
+        "exports": {
+          "$ref": "#/$defs/child_exports"
+        },
+        "append_tests": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/case"
+          },
+          "uniqueItems": true
+        }
+      }
+    },
+    "llvm_os": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "build": {
+          "$ref": "#/$defs/llvm_child"
+        },
+        "dependencies": {
+          "$ref": "#/$defs/child_dependencies"
+        },
+        "exports": {
+          "$ref": "#/$defs/child_exports"
+        },
+        "append_tests": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/case"
+          },
+          "uniqueItems": true
+        },
+        "arm64": {
+          "$ref": "#/$defs/llvm_arch"
+        },
+        "x86_64": {
+          "$ref": "#/$defs/llvm_arch"
+        }
+      }
+    },
+    "mac_build": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "options": {
+          "$ref": "#/$defs/mac_options"
+        },
+        "source_dir": {
+          "$ref": "#/$defs/llvm_dir"
+        }
+      },
+      "required": [
+        "options"
+      ]
+    },
+    "meson_child": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "options": {
+          "$ref": "#/$defs/meson"
+        },
+        "buildtype": {
+          "$ref": "#/$defs/release"
+        },
+        "default_library": {
+          "$ref": "#/$defs/shared"
+        }
+      }
+    },
+    "meson_arch": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "build": {
+          "$ref": "#/$defs/meson_child"
+        },
+        "dependencies": {
+          "$ref": "#/$defs/child_dependencies"
+        },
+        "exports": {
+          "$ref": "#/$defs/child_exports"
+        },
+        "append_tests": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/case"
+          },
+          "uniqueItems": true
+        }
+      }
+    },
+    "meson_os": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "build": {
+          "$ref": "#/$defs/meson_child"
+        },
+        "dependencies": {
+          "$ref": "#/$defs/child_dependencies"
+        },
+        "exports": {
+          "$ref": "#/$defs/child_exports"
+        },
+        "append_tests": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/case"
+          },
+          "uniqueItems": true
+        },
+        "arm64": {
+          "$ref": "#/$defs/meson_arch"
+        },
+        "x86_64": {
+          "$ref": "#/$defs/meson_arch"
+        }
+      }
+    },
+    "bootstrap_child": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {}
+    },
+    "bootstrap_arch": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "build": {
+          "$ref": "#/$defs/bootstrap_child"
+        },
+        "dependencies": {
+          "$ref": "#/$defs/child_dependencies"
+        },
+        "exports": {
+          "$ref": "#/$defs/child_exports"
+        },
+        "append_tests": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/case"
+          },
+          "uniqueItems": true
+        }
+      }
+    },
+    "bootstrap_os": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "build": {
+          "$ref": "#/$defs/bootstrap_child"
+        },
+        "dependencies": {
+          "$ref": "#/$defs/child_dependencies"
+        },
+        "exports": {
+          "$ref": "#/$defs/child_exports"
+        },
+        "append_tests": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/case"
+          },
+          "uniqueItems": true
+        },
+        "arm64": {
+          "$ref": "#/$defs/bootstrap_arch"
+        },
+        "x86_64": {
+          "$ref": "#/$defs/bootstrap_arch"
+        }
+      }
+    },
+    "files_child": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {}
+    },
+    "files_arch": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "build": {
+          "$ref": "#/$defs/files_child"
+        },
+        "dependencies": {
+          "$ref": "#/$defs/child_dependencies"
+        },
+        "exports": {
+          "$ref": "#/$defs/child_exports"
+        },
+        "append_tests": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/case"
+          },
+          "uniqueItems": true
+        }
+      }
+    },
+    "files_os": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "build": {
+          "$ref": "#/$defs/files_child"
+        },
+        "dependencies": {
+          "$ref": "#/$defs/child_dependencies"
+        },
+        "exports": {
+          "$ref": "#/$defs/child_exports"
+        },
+        "append_tests": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/case"
+          },
+          "uniqueItems": true
+        },
+        "arm64": {
+          "$ref": "#/$defs/files_arch"
+        },
+        "x86_64": {
+          "$ref": "#/$defs/files_arch"
+        }
+      }
+    }
+  }
+}
