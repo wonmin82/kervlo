@@ -107,11 +107,52 @@ def stable(call):
                for k in call.keywords)
 
 
+def local_nodes(node):
+    # Comprehension targets and nested locals do not bind in the enclosing function.
+    yield node
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+        yield from (n for n in ast.walk(node) if isinstance(n, ast.Nonlocal))
+        for child in ast.iter_child_nodes(node):
+            if not isinstance(child, ast.stmt) and child is not node.body:
+                yield from local_nodes(child)
+        return
+    for child in ast.iter_child_nodes(node):
+        if isinstance(node, ast.comprehension) and child is node.target:
+            continue
+        if isinstance(node, ast.AnnAssign) and node.value is None and child is node.target:
+            continue
+        yield from local_nodes(child)
+
+
+def rebinds(statement, names):
+    for node in local_nodes(statement):
+        if isinstance(node, ast.Name) and node.id in names and isinstance(node.ctx, (ast.Store, ast.Del)):
+            return True
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.ExceptHandler,
+                             ast.MatchAs, ast.MatchStar)) and node.name in names:
+            return True
+        if isinstance(node, ast.alias) and (node.asname or node.name.split(".")[0]) in names:
+            return True
+        if isinstance(node, ast.MatchMapping) and node.rest in names:
+            return True
+        if isinstance(node, ast.Nonlocal) and names.intersection(node.names):
+            return True
+    return False
+
+
 def verification(node):
     # Follow the descriptor and the snapshot returned by each check, not local spellings.
+    check(len(node.args.args) == 5, "unknown download verification inputs")
     _, path, stream, expected, checksum = [a.arg for a in node.args.args]
-    (hashed, digest), = direct(node.body, "stream_digest")
-    check(arguments(digest) == [stream], "digest must read the checked stream")
+    hashes = direct(node.body, "stream_digest")
+    check(len(hashes) == 1, "missing or ambiguous stream digest")
+    hashed, digest = hashes[0]
+    check(ast.unparse(digest.func) == "stream_digest" and arguments(digest) == [stream] and not digest.keywords,
+          "digest must read the checked stream")
+    check(isinstance(hashed, ast.Assign) and len(hashed.targets) == 1 and isinstance(hashed.targets[0], ast.Name),
+          "unknown digest binding")
+    actual = result(hashed)
+    check(actual != checksum, "digest overwrites expected checksum")
     snapshots = direct(node.body, "check_download")
     before = [s for s, c in snapshots if s.lineno < hashed.lineno and arguments(c) == [path, stream, expected]]
     check(before, "missing initial descriptor check")
@@ -125,9 +166,17 @@ def verification(node):
     mismatch = [s for s in node.body if isinstance(s, ast.If) and s.lineno > hashed.lineno
                 and isinstance(s.test, ast.Compare) and isinstance(s.test.ops[0], ast.NotEq)
                 and len(s.test.ops) == 1 and {ast.unparse(s.test.left), ast.unparse(s.test.comparators[0])}
-                == {result(hashed), checksum} and any(isinstance(n, ast.Raise) for n in s.body)]
-    returns = [n for n in ast.walk(node) if isinstance(n, ast.Return)]
-    check(mismatch and returns and all(n.lineno > max(mismatch[0].end_lineno, after.lineno)
+                == {actual, checksum} and any(isinstance(n, ast.Raise) for n in s.body)]
+    check(mismatch, "reject mismatched bytes before returning")
+    protected = {checksum, stream, "stream_digest"}
+    for statement in node.body:
+        if statement is mismatch[0]:
+            break
+        check(not rebinds(statement, protected), "stream, checksum or digest rebound before comparison")
+        if statement is hashed:
+            protected.add(actual)
+    returns = [n for s in node.body for n in local_nodes(s) if isinstance(n, ast.Return)]
+    check(returns and all(n.lineno > max(mismatch[0].end_lineno, after.lineno) and n.value
           and ast.unparse(n.value) == result(after) for n in returns), "reject mismatched bytes before returning")
 
 

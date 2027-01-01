@@ -253,6 +253,53 @@ def isolated(options):
     return all(re.fullmatch("-[EsSB]+", word) for word in options) and set("".join(options)) >= set("EsSB")
 
 
+def install_argv(attempt, parents):
+    check(attempt.args, "missing install argv")
+    arg = attempt.args[0]
+    if not isinstance(arg, ast.Name):
+        return arg
+
+    # Only an assignment in an enclosing block establishes argv on every path.
+    prior = []
+    child = attempt
+    while not isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        check(child in parents, "install attempt outside a function")
+        parent = parents[child]
+        for _, block in ast.iter_fields(parent):
+            if isinstance(block, list) and child in block and isinstance(child, ast.stmt):
+                prior[:0] = block[:block.index(child)]
+        child = parent
+    definitions = [s for s in prior if isinstance(s, (ast.Assign, ast.AnnAssign))
+                   and any(isinstance(t, ast.Name) and t.id == arg.id
+                           for t in (s.targets if isinstance(s, ast.Assign) else [s.target]))]
+    check(definitions, "no unconditional install argv")
+    definition = definitions[-1]
+    check(not isinstance(definition, ast.Assign) or len(definition.targets) == 1, "aliased install argv")
+
+    # Reads and trailing arguments cannot replace the interpreter, options or script.
+    # Reject escapes as well as edits, including those in a conditional block.
+    start = definition.end_lineno, definition.end_col_offset
+    end = attempt.end_lineno, attempt.end_col_offset
+    for n in ast.walk(child):
+        if n is arg or not hasattr(n, "lineno") or not start <= (n.lineno, n.col_offset) < end:
+            continue
+        if isinstance(n, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            check(n.name != arg.id, "install argv rebound")
+        if isinstance(n, ast.MatchMapping):
+            check(n.rest != arg.id, "install argv rebound")
+        if isinstance(n, ast.alias):
+            check((n.asname or n.name.split(".")[0]) != arg.id, "install argv rebound")
+        if not isinstance(n, ast.Name) or n.id != arg.id:
+            continue
+        use = parents[n]
+        read = (isinstance(use, ast.Subscript) and isinstance(use.ctx, ast.Load)
+                or isinstance(use, ast.Call) and ast.unparse(use.func) in ("len", "tuple", "list", "repr")
+                or isinstance(use, ast.Attribute) and use.attr in ("append", "extend", "count", "index", "copy")
+                or isinstance(use, (ast.Compare, ast.FormattedValue)))
+        check(isinstance(n.ctx, ast.Load) and read, "install argv modified or escaped before attempt")
+    return definition.value
+
+
 def check_launchers(shell, engine):
     commands = [shlex.split(line, comments=True) for line in shell.replace("\\\n", " ").splitlines()
                 if line.lstrip().startswith("exec ")]
@@ -266,26 +313,29 @@ def check_launchers(shell, engine):
         start -= 1
     check(start and options[start - 1].startswith("$") and isolated(options[start:]), "CLI isolation")
     # Follow each install attempt to its argv, including the auxiliary tool path.
+    parents = {child: n for n in ast.walk(engine) for child in ast.iter_child_nodes(n)}
     attempts = [n for n in ast.walk(engine) if isinstance(n, ast.Call) and ast.unparse(n.func) == "attempt"]
-    check(attempts, "missing install launcher")
+    phases = {kw.value.value for call in attempts for kw in call.keywords
+              if kw.arg == "receipt_phase" and isinstance(kw.value, ast.Constant)}
+    check({"primary_receipt", "auxiliary_receipt"} <= phases, "missing primary or auxiliary install launcher")
     for attempt in attempts:
-        command = attempt.args[0]
-        if isinstance(command, ast.Name):
-            owners = [n for n in ast.walk(engine) if isinstance(n, ast.FunctionDef) and attempt in ast.walk(n)]
-            owner = max(owners, key=lambda n: n.lineno)
-            choices = [s.value for s in ast.walk(owner) if isinstance(s, ast.Assign) and s.lineno < attempt.lineno
-                       and any(isinstance(t, ast.Name) and t.id == command.id for t in s.targets)]
-            check(len(choices) == 1, "ambiguous install command")
-            command = choices[0]
-        check(isinstance(command, (ast.List, ast.Tuple)) and ast.unparse(command.elts[0]) == "sys.executable",
-              "child interpreter")
+        command = install_argv(attempt, parents)
+        check(isinstance(command, (ast.List, ast.Tuple)) and command.elts
+              and ast.unparse(command.elts[0]) == "sys.executable", "child interpreter")
         options = []
         for arg in command.elts[1:]:
             if not isinstance(arg, ast.Constant) or not isinstance(arg.value, str) or not arg.value.startswith("-"):
                 break
             options.append(arg.value)
-        check(isolated(options) and any(isinstance(n, ast.Constant) and n.value == "lib/kervlo.py"
-                                        for n in ast.walk(command.elts[len(options) + 1])), "child isolation")
+        check(isolated(options) and len(command.elts) > len(options) + 1, "child isolation")
+        outer = attempt
+        while parents[outer] is not engine:
+            outer = parents[outer]
+        check(isinstance(outer, ast.FunctionDef) and outer.args.args, "unknown install root")
+        root = outer.args.args[0].arg
+        script = command.elts[len(options) + 1]
+        check(ast.unparse(script) in (f"str({root} / 'lib/kervlo.py')", f"str({root} / 'lib' / 'kervlo.py')"),
+              "child entrypoint")
 
 
 def check_minimum(entry):
