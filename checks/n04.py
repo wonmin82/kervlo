@@ -66,15 +66,19 @@ def conjuncts(test):
         yield ast.unparse(test)
 
 
-def guards(owner, *operands, statements=None):
+def guard_terms(nodes):
     # Only direct checks impose requirements. Keep disjunctions and negations intact.
-    nodes = ast.walk(function(owner)) if statements is None else statements
     terms = set()
     for stmt in nodes:
         if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
             call = stmt.value
             if ast.unparse(call.func) in ("require", "guard", "check") and call.args:
                 terms.update(conjuncts(call.args[0]))
+    return terms
+
+
+def guards(owner, *operands, statements=None):
+    terms = guard_terms(ast.walk(function(owner)) if statements is None else statements)
     for operand in operands:
         expected = ast.unparse(ast.parse(operand, mode="eval").body)
         check(expected in terms, f"{owner}: missing mandatory guard for {operand}")
@@ -615,8 +619,154 @@ guards("dev_records.validate_result", "wire(completion[key]) == wire(marker[key]
        "installed == installation_logs(run, summary, created)", "created.keys() <= eligible | installed",
        'required_logs(raw.get("summary.json")) <= created.keys()', 'log_index(fd, created, guide) == completion["log_index"]')
 before("dev_records.validate_result", "check_outputs", "validate_stages", "saved_digest", "check_run_binding", "check_report_activity")
-guards("dev_records.check_log", 'inode(info) == prefix["inode"]', "after.st_ctime_ns == info.st_ctime_ns",
-       "dict(digest(stream.read(length)), inode=inode(info)) == prefix")
+
+
+def inline_with(body):
+    for stmt in body:
+        if isinstance(stmt, ast.With) and not any(calls(i.context_expr, "suppress") for i in stmt.items):
+            yield from inline_with(stmt.body)
+        elif not isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            yield stmt
+
+
+def exits(node, jumps):
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        return False
+    if isinstance(node, (ast.For, ast.While)):
+        jumps = ast.Return  # A nested loop handles its own break and continue.
+    return isinstance(node, jumps) or any(exits(child, jumps) for child in ast.iter_child_nodes(node))
+
+
+def block(body, *, scope=False):
+    # Keep only statements on this path before a possible normal return.
+    # Select child branches separately for operations specific to those branches.
+    result = []
+    jumps = (ast.Return, ast.Continue, ast.Break) if scope else ast.Return
+    for stmt in inline_with(body):
+        result.append(stmt)
+        if isinstance(stmt, (ast.Raise, ast.Continue, ast.Break)) or exits(stmt, jumps):
+            break
+    return result
+
+
+def branch(body, condition):
+    expected = set(conjuncts(ast.parse(condition, mode="eval").body))
+    return single((s for s in body if isinstance(s, ast.If) and set(conjuncts(s.test)) == expected), condition)
+
+
+def call_index(body, name):
+    return single((i for i, s in enumerate(body) if isinstance(s, ast.Expr)
+                   and isinstance(s.value, ast.Call) and ast.unparse(s.value.func) == name), name)
+
+
+def binding_index(body, name, source):
+    return single((i for i, s in enumerate(body) if isinstance(s, ast.Assign)
+                   and any(isinstance(t, ast.Name) and t.id == name for t in s.targets)
+                   and ast.unparse(s.value) == source), f"{name} from {source}")
+
+
+def log_guards():
+    owner = "dev_records.check_log"
+    body = block(function(owner).body)
+    first = binding_index(body, "info", "os.fstat(stream.fileno())")
+    last = binding_index(body, "after", "os.fstat(stream.fileno())")
+    reading = body[first + 1:last]
+    guards(owner, 'inode(info) == prefix["inode"]', "dict(digest(stream.read(length)), inode=inode(info)) == prefix",
+           statements=reading)
+    guards(owner, "after.st_size == info.st_size", "after.st_ctime_ns == info.st_ctime_ns", statements=body[last + 1:])
+    if "not exact or info.st_size == length" not in guard_terms(reading):
+        guards(owner, "info.st_size == length", statements=block(branch(reading, "exact").body))
+
+
+def removal_scopes(owner):
+    body = block(function(owner).body)
+    targets = {"(pair.environment, pair.env_fd)", "(pair.logs, pair.fd)"}
+    loop = single((s for s in body if isinstance(s, ast.For) and ast.unparse(s.target) == "(path, fd)"
+                   and isinstance(s.iter, (ast.Tuple, ast.List))
+                   and {ast.unparse(item) for item in s.iter.elts} == targets), "removal scopes")
+    return body, loop
+
+
+def recheck_guards():
+    owner = "dev_runs.recheck"
+    body, loop = removal_scopes(owner)
+    start = body[:body.index(loop)]
+    guards(owner, 'plan["binding"] == plan_binding(plan)', 'plan["run_id"] == pair.logs.name',
+           'wire(plan["marker"]) == wire(pair.marker)', statements=start)
+    recovery = branch(start, 'not pair.legacy and pair.marker["schema"] == 2')
+    completed = branch(block(recovery.body), 'lookup(pair.logs / "complete.json")')
+    guards(owner, 'complete["workers_recovered"] is True', 'identity_hash(complete) in proofs',
+           statements=block(completed.body))
+
+    missing = branch(block(loop.body, scope=True), "fd is None")
+    selected = branch(block(missing.orelse, scope=True), 'path.parent.name in plan["scopes"]')
+    scope = block(selected.body, scope=True)
+    inventory = single((i for i, s in enumerate(scope) if isinstance(s, ast.Assign)
+                        and ast.unparse(s.targets[0]) == "current" and isinstance(s.value, ast.Call)
+                        and ast.unparse(s.value.func) == "inventory" and s.value.args
+                        and ast.unparse(s.value.args[0]) == "fd"), "removal inventory")
+    checks = scope[inventory + 1:]
+    evidence = branch(checks, 'path == pair.logs and plan["phase"] == "environment"')
+    guards(owner, 'current == scope["entries"]', statements=block(evidence.body, scope=True))
+    guards(owner, 'partial or current == scope["entries"]', 'inode(os.fstat(fd)) == scope["root"]',
+           'all(wire(scope["entries"].get(k)) == wire(v) for k, v in current.items())', statements=checks)
+
+
+def apply_guards():
+    owner = "dev_runs.apply"
+    body, loop = removal_scopes(owner)
+    entries = block(loop.body)
+    prior = entries[:call_index(entries, "remove_tree")]
+    guards(owner, "not lookup(pair.environment)", statements=block(branch(prior, "path == pair.logs").body))
+    guards(owner, "read_plan(pair) == plan", "inventory(fd, logs=path == pair.logs) == inventory_names[path]",
+           statements=prior)
+    guards(owner, "read_plan(pair) == plan", statements=body[body.index(loop) + 1:call_index(body, "os.unlink")])
+
+
+def removal_guards():
+    owner = "dev_runs.remove_tree"
+    node = function(owner)
+    root = block(node.body)
+    # Identify the recursive worker by its actual invocation on the pinned root.
+    worker = single((n for n in node.body if isinstance(n, ast.FunctionDef)
+                     and any(isinstance(s, ast.Expr) and ast.unparse(s.value) == f"{n.name}(fd, '')"
+                             for s in root)), "root traversal")
+    visit = call_index(root, worker.name)
+    end = call_index(root, "os.rmdir")
+    first_visit = next(i for i, stmt in enumerate(root) if calls(stmt, worker.name))
+    guards(owner, "inode(check_removal_root(fd)) == expected", statements=root[:first_visit])
+    guards(owner, "inode(os.stat(name, dir_fd=parent, follow_symlinks=False)) == expected",
+           statements=root[visit + 1:end])
+
+    loop = single((s for s in block(worker.body) if isinstance(s, ast.For) and has(s.iter, "os.listdir(fd)")),
+                  "directory traversal")
+    entries = block(loop.body)
+    kind = branch(entries, "stat.S_ISDIR(before.st_mode)")
+    stat = "os.stat(child, dir_fd=fd, follow_symlinks=False)"
+    first = binding_index(entries, "before", stat)
+    guards(owner, "signature(before) == entries.get(key)", "before.st_uid == UID",
+           statements=entries[first + 1:entries.index(kind)])
+    directories, files = block(kind.body), block(kind.orelse)
+    recurse = call_index(directories, worker.name)
+    refreshed = binding_index(directories, "current", stat)
+    check(recurse < refreshed, "refresh directory identity after recursion")
+    guards(owner, "os.path.samestat(before, os.fstat(held))", statements=directories[:recurse])
+    rmdir, unlink = call_index(directories, "os.rmdir"), call_index(files, "os.unlink")
+    guards(owner, "os.path.samestat(before, current)", "current.st_uid == UID",
+           statements=directories[refreshed + 1:rmdir])
+    marker = branch(files[:unlink], 'not prefix and child == ("run.json" if legacy else ROLE)')
+    guards(owner, "set(os.listdir(fd)) == {child}", statements=block(marker.body))
+
+    targets = {root[end].value: ("name", "parent"), directories[rmdir].value: ("child", "fd"),
+               files[unlink].value: ("child", "fd")}
+    for call in calls(node, "rmdir") + calls(node, "unlink"):
+        check(call in targets, "removal outside verified block")
+        name, fd = targets[call]
+        check(call.args and ast.unparse(call.args[0]) == name
+              and any(k.arg == "dir_fd" and ast.unparse(k.value) == fd for k in call.keywords), "unanchored removal")
+
+
+log_guards()
 guards("dev_records.check_text", "after.st_ctime_ns == before.st_ctime_ns",
        "dict(length=after.st_size, sha256=digest.hexdigest()) == expected")
 guards("build_diagnostics.file_info", "found.st_uid == UID", "found.st_nlink == 1",
@@ -649,20 +799,12 @@ before("dev_runs.manual", "lock", "removal_plan", "input", "apply")
 guards("dev_runs.manual", "sys.stdin.isatty()", 'plan["operation"] == args.operation')
 before("dev_runs.automatic_clean", "lock", "removal_plan", "verify", "apply")
 before("dev_runs.persist", "exclusive_file", "fsync", "read_json", "publish_once", "read_plan")
-guards("dev_runs.recheck", 'plan["binding"] == plan_binding(plan)', 'plan["run_id"] == pair.logs.name',
-       'wire(plan["marker"]) == wire(pair.marker)', 'inode(os.fstat(fd)) == scope["root"]',
-       'complete["workers_recovered"] is True', 'current == scope["entries"]', 'partial or current == scope["entries"]')
+recheck_guards()
 before("dev_runs.recover", "recheck", "inventory", "lock_remainders", "check_scope", "recheck")
 before("dev_runs.apply", "recheck", "persist", "recheck", "inventory", "check_scope", "remove_tree",
        "read_plan", "unlink")
-guards("dev_runs.apply", "not lookup(pair.environment)", "read_plan(pair) == plan",
-       "inventory(fd, logs=path == pair.logs) == inventory_names[path]")
-guards("dev_runs.remove_tree", "signature(before) == entries.get(key)", "before.st_uid == UID",
-       "os.path.samestat(before, current)", "current.st_uid == UID", "set(os.listdir(fd)) == {child}",
-       "inode(check_removal_root(fd)) == expected",
-       "inode(os.stat(name, dir_fd=parent, follow_symlinks=False)) == expected")
-for c in calls(function("dev_runs.remove_tree"), "unlink") + calls(function("dev_runs.remove_tree"), "rmdir"):
-    check(any(k.arg == "dir_fd" for k in c.keywords), "unanchored removal")
+apply_guards()
+removal_guards()
 
 # Private receipts stay separate from the combined installation stream.
 before("kervlo.abort_pinned_worker", "getpgid", "killpg", "wait")
