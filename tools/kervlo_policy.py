@@ -1,22 +1,25 @@
 #!/usr/bin/env python3
-"""Prepare Linux build-test policies for a dedicated non-root account.
+"""Prepare Linux test policies for a dedicated non-root account.
 
 Use local --hours 24 for the self-contained cases, including LLDB launch
 and attach to a dedicated child. Add --install only on an authorized host.
 Without --install the tool writes a draft. It never modifies /etc, changes
 OS permissions for debugging, launches Kervlo or provisions test services.
+
+For official verification, use dev verify --with-smoke once with an approved
+existing local policy. After authorized environment cleanup, run report-local
+on the same two originals with the original Python. This offline reader checks
+the pair, including any smoke binding. Review command completion separately.
 """
 import argparse
 from datetime import datetime, timezone
 import ipaddress
 import json
 import locale
-import math
 import os
 from pathlib import Path
 import re
 import secrets
-import stat
 import subprocess
 import sys
 import time
@@ -24,15 +27,15 @@ import time
 # Use the trusted checkout's case registry, including its additional scopes.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 from host_tools import equipment_file, equipment_gpg_digest, mirror_directories
-from store import identity_hash, require, same_directory, unique_pairs
+from store import require, same_directory
 from test_contracts import FIXTURES
-from test_verdicts import (CASES, FUNCTIONAL, LOCAL_ID, LOCAL_MIRROR_ID, case_scopes, exclusions,
-                           full_request, verify_evidence, verify_plan)
+from test_verdicts import (CASES, FUNCTIONAL, LOCAL_ID, LOCAL_MIRROR_ID, case_scopes)
 from test_policy import (POLICY_LIMIT, account_directory, account_policy_path,
                          read_policy, system_policy_present)
 
 
-LOOPBACK = {"wget/download", "wget/archive"}
+from local_report import local_cases, read_json, report_local
+
 # Required operator inputs. Credentials must never be embedded in the JSON.
 NEEDED = {
     "libssh2/sftp": "host port user key fingerprint",
@@ -57,16 +60,6 @@ REPORT_FIELDS = {"host", "tests", "schema", "run_id", "planned_builds", "attempt
                  "status", "receipt_status", "cleanup_confirmed", "installation", "phase", "post_audit",
                  "cases", "first_denial", "runner_error", "runner_errors", "integrity_audits"}
 MESSAGE_LOCALE = r"[a-z]{2,3}_[A-Z]{2}\.[Uu][Tt][Ff]-?8"
-
-
-def local_cases(mirror=False):
-    # A transfer probe can be self-contained. Wget supplies its own two
-    # loopback fixtures. The other transfer cases require operator inputs.
-    allowed = {label for label, fixture in CASES.items() if FIXTURES[fixture].probe != "transfer"}
-    allowed.update(LOOPBACK)
-    if mirror:
-        allowed.add("repo/client")
-    return allowed
 
 
 def supports_locale(name, category):
@@ -216,80 +209,6 @@ def generate(profile, uid, expires, equipment):
             "dedicated": True, "expires": expires, "cases": cases}
 
 
-def read_json(path, limit, label):
-    def stamp(info):
-        return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
-
-    try:
-        before = path.lstat()
-        require(stat.S_ISREG(before.st_mode) and before.st_size <= limit,
-                f"{label}: expected a size-limited regular file")
-        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
-        with os.fdopen(os.open(path, flags), "rb") as stream:
-            opened = os.fstat(stream.fileno())
-            require(stat.S_ISREG(opened.st_mode) and stamp(opened) == stamp(before),
-                    f"{label}: file changed before reading")
-            raw = stream.read(limit + 1)
-            require(len(raw) == opened.st_size <= limit and stamp(os.fstat(stream.fileno())) == stamp(opened)
-                    and stamp(path.lstat()) == stamp(opened), f"{label}: file changed while reading")
-    except OSError:
-        raise ValueError(f"{label}: cannot read input file") from None
-
-    def invalid_constant(_):
-        raise ValueError
-
-    try:
-        record = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_pairs, parse_constant=invalid_constant)
-    except (ValueError, RecursionError):
-        raise ValueError(f"{label}: invalid UTF-8, JSON, duplicate key or excessive nesting") from None
-    require(isinstance(record, dict), f"{label}: expected JSON object")
-
-    def check_depth(value, depth):
-        require(depth <= 64, f"{label}: excessive JSON nesting")
-        if isinstance(value, float):
-            require(math.isfinite(value), f"{label}: nonfinite JSON number")
-        if isinstance(value, (dict, list)):
-            for child in value.values() if isinstance(value, dict) else value:
-                check_depth(child, depth + 1)
-
-    check_depth(record, 0)
-    return record
-
-
-def report_local(directory):
-    """Review one saved run without access to the original host."""
-    run = read_json(directory / "run.json", 16 << 20, "run.json")
-    report = read_json(directory / "summary.json", 16 << 20, "summary.json")
-    plan, tests = run["tests"], report["tests"]
-    require(plan["policy"] in (LOCAL_ID, LOCAL_MIRROR_ID) and full_request(run["requested_names"]),
-            "Expected a full local Linux acceptance run")
-    local = local_cases(plan["policy"] == LOCAL_MIRROR_ID)
-    require(set(CASES) - local == exclusions(plan["policy"]), "Unexpected local partition")
-    scope = verify_plan(run, report)
-    computed = verify_evidence(run, report, scope)
-    fields = {"policy_result", "full_acceptance", "run_fingerprint", "confirmed_exclusions"}
-    require(fields.isdisjoint(run) and fields.isdisjoint(report) and "evidence_error" not in tests
-            and fields.isdisjoint(plan) and {"denials", "authority_digest"}.isdisjoint(tests)
-            and tests["success"] is False, "Mixed report fields")
-    if plan["schema"] == 1:
-        require(fields.isdisjoint(tests) and {"denials", "authority_digest"}.isdisjoint(plan)
-                and report["status"] == "FAIL" and report["reason"] == "required test evidence incomplete",
-                "Invalid legacy result")
-        print("Historical command FAIL (exit 1) | Local review PASS")
-    else:
-        require(report["status"] == "PASS" and report["reason"] is None
-                and all(identity_hash(tests[key]) == identity_hash(value) for key, value in computed.items()),
-                "Contradictory verdict")
-        print("Command PASS (exit 0) | Policy PASS")
-    expected = len(CASES) - len(local)
-    confirmed = tests["confirmed_exclusions"] if plan["schema"] == 2 else expected
-    print(f"Local cases {tests['passed']}/{len(local)} | Initial policy exclusions NOT_RUN {confirmed}/{expected}")
-    print(f"Additional acceptance {len(local - FUNCTIONAL)}/{len(local - FUNCTIONAL)} approved "
-          f"| {len(local - FUNCTIONAL)}/{len(CASES) - len(FUNCTIONAL)} planned")
-    coverage = "INCOMPLETE" if plan["schema"] == 2 else "historically incomplete"
-    print(f"LOCAL CHECK COMPLETE | Full acceptance {coverage} {tests['passed']}/{tests['planned']}")
-
-
 def publish_policy(path, fd, raw):
     """Link a complete policy into place. Never replace a file or follow a link."""
     temp = ".build-test-" + secrets.token_hex(16)
@@ -341,8 +260,10 @@ def main():
         if (args.run_directory is None or local_opts or args.hours is not None
                 or args.equipment or args.output or args.install):
             parser.error("usage: report-local RUN_DIRECTORY")
-        report_local(args.run_directory)
-        return
+        review = report_local(args.run_directory)
+        if review.reason and sys.stderr is not None:
+            print(review.reason, file=sys.stderr)
+        return review.code
     if args.run_directory is not None or not args.hours or args.hours <= 0:
         parser.error("use --hours with a positive integer, without a run directory")
     if local_opts and args.profile != "local":
@@ -390,7 +311,7 @@ def main():
 
 if __name__ == "__main__":
     try:
-        main()
+        sys.exit(main())
     except (TypeError, IndexError, AttributeError, RecursionError, OSError, OverflowError):
         sys.exit("Policy tool error: invalid input structure, file access or lifetime")
     except KeyError as exc:

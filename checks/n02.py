@@ -65,6 +65,15 @@ def review(sources):
         BuildStage("stage-3", "stage-3", True, StageToolchain("stage-2"), "llvm"),
     )""").body[0].value
     check(structure(binding(engine, "LLVM_STAGES")) == structure(stages), "stage order")
+    smoke = trees["dev_smoke"]
+    for index, step in enumerate(binding(smoke, "STAGES").elts):
+        stage = stages.elts[index]
+        expected = dict(name=stage.args[0].value, destination="final" if stage.args[2].value else "private",
+                        toolchain=stage.args[3].args[0].value if index else "host")
+        check({key.arg: ast.literal_eval(key.value) for key in step.keywords} == expected, "smoke stage order")
+    check(len(binding(smoke, "STAGES").elts) == len(stages.elts)
+          and contains(function(smoke, "minimum_plan_bytes"), 'llvm.update(profile="llvm-bootstrap", stages=STAGES)'),
+          "smoke stage bound")
     check(contains(function(engine, "create_plan"), 'validate_llvm(recipe, inputs["os"])')
           and contains(function(engine, "plan"), 'recipe.system == "cmake"')
           and contains(function(cli, "run_stage"), "commands(context)")
@@ -278,9 +287,12 @@ boundary(False, "previous server still present after search miss")
 
 
 sources = {key: Path("lib", key + ".py").read_text() for key in
-           ("llvm_contract", "llvm_profile", "apple_server", "engine", "adapters", "audit", "gcc_tools", "kervlo", "host_tools")}
+           ("llvm_contract", "llvm_profile", "apple_server", "engine", "adapters", "audit", "gcc_tools", "kervlo", "host_tools", "dev_smoke")}
 review(sources)
 controls = (
+    ("dev_smoke", 'toolchain="stage-2"', 'toolchain="stage-1"', "smoke stage order"),
+    ("dev_smoke", 'llvm.update(profile="llvm-bootstrap", stages=STAGES)',
+     'llvm.update(profile="llvm-bootstrap", stages=[])', "smoke stage bound"),
     ("apple_server", "entry == previous.path and stat.S_ISREG(mode)", "True", "prior server walk"),
     ("apple_server", "trust(info) == stamp[0]", "identity(info) == stamp", "prior server walk"),
     ("apple_server", "identity(info) == stamp,", "True,", "prior server walk"),

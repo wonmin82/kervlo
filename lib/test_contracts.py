@@ -169,6 +169,19 @@ CONTRACTS = {
     "lldb-attach-detach": ("llvm", "lldb-attach", "acceptance", "debugger",
                             "Attach to a separate authorized test process, inspect the stack, detach, and confirm continued execution"),
 }
+# Only these fixtures can use an input before execution starts.
+INPUT_FILES = {
+    "git-ssh": ("key", "known_hosts", "wrong_hosts"),
+    "ssh-sftp": ("key",),
+    "mc-sftp": ("key", "known_hosts"),
+    "repo-verified-init": ("release_keys",),
+    "wget-https": ("ca", "wrong_ca"),
+    "cmake-https": ("ca",),
+    "git-https": ("ca",),
+    "curl-https": ("ca",),
+}
+
+
 TOOLS = {"meson-ninja": ("ninja",)}
 EXPECTED = {"zstd-buffer": "roundtrip-ok\n", "zlib-buffer": "roundtrip-ok\n", "clang-add": "30\n"}
 

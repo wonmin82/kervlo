@@ -42,36 +42,44 @@ def valid_input_path(key):
                                          for part in key.split("/")))
 
 
-def engine_digests(root):
+def engine_digests(root, *, candidate=None):
     """Hash the complete executable tree, including unused policies and fixture data."""
     if root.resolve(strict=True) != root:
-        raise ValueError(f"noncanonical engine root: {root}")
+        raise ValueError("noncanonical engine root")
     files = {}
 
     def collect(path):
         info = path.lstat()
         relative = path.relative_to(root).as_posix()
         if stat.S_ISLNK(info.st_mode) or not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode)):
-            raise ValueError(f"unsafe engine input: {path}")
+            raise ValueError("unsafe engine input")
+        if candidate is not None:
+            candidate.engine_entry(relative, info)
         if path.name in ("__pycache__", ".pytest_cache", ".mypy_cache", ".DS_Store", "docs", ".vscode") or (
                 path.name.endswith((".pyc", ".pyo", "~", ".swp", ".tmp", ".md", ".rst", ".schema.json"))):
             return
         if not valid_input_path(relative):
-            raise ValueError(f"invalid engine input path: {relative!r}")
+            raise ValueError("invalid engine input path")
         if stat.S_ISDIR(info.st_mode):
             for child in path.iterdir():
                 collect(child)
         else:
             if path.resolve(strict=True) != path or info.st_nlink != 1:
-                raise ValueError(f"unsafe engine file: {path}")
-            files[relative] = digest(path)
+                raise ValueError("unsafe engine file")
+            files[relative] = (digest(path) if candidate is None else
+                               candidate.engine_digest(path, relative, info))
             if not os.path.samestat(info, path.lstat()):
-                raise ValueError(f"engine file replaced: {path}")
+                raise ValueError("engine file replaced")
 
-    for name in ("bin", "lib", "fixtures"):
-        path = root / name
-        if name != "fixtures" or os.path.lexists(path):
-            collect(path)
+    # Preflight and receipt readers can encounter a new name between
+    # checkout checks. Filesystem exceptions can contain that name too.
+    try:
+        for name in ("bin", "lib", "fixtures"):
+            path = root / name
+            if name != "fixtures" or os.path.lexists(path):
+                collect(path)
+    except (OSError, RuntimeError):
+        raise ValueError("cannot inspect engine input") from None
     if not {"bin/kervlo", "lib/kervlo.py", "lib/build.sh"} <= files.keys():
         raise ValueError("missing engine entry point or worker")
     return dict(sorted(files.items()))

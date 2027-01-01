@@ -297,7 +297,7 @@ check(ast.unparse(entry.body[1]) == "import sys" and isinstance(entry.body[2], a
       "version gate must precede all new imports")
 check('"$python" -E -s -S -B "$directory/../lib/kervlo.py"' in Path("bin/kervlo").read_text()
       and 'sys.executable, "-E", "-s", "-S", "-B", str(root / "lib/kervlo.py")'
-      in Path("lib/build_test.py").read_text(), "isolated CLI or child command changed")
+      in Path("lib/dev_engine.py").read_text(), "isolated CLI or child command changed")
 includes("recipe", "structure", "type(value) is int", "type(value) is bool", "key[7:] not in value")
 includes("recipe", "decode", 'tomllib.loads(raw.decode("utf-8"))', 'reason.strip() not in ("", "available")',
          'unicodedata.category(c) in ("Cc", "Zl", "Zp")', "pattern.groups == 1")
@@ -362,7 +362,7 @@ check("actual[key] = location" in ast.unparse(loops[0]) and "validate_case" not 
       and "validate_case(package, case, registry)" in ast.unparse(loops[1]), "R02 duplicate ids first")
 includes("recipe", "structure", "key not in seen", "positions[i]", "seen.get(key)")
 includes("recipe", "compose", "array_sources((('', data), *layers))")
-includes("planner", "recheck", "Catalog(self.root, example=self.registry is EXAMPLE)",
+includes("planner", "recheck", "Catalog(self.root, example=self.registry is EXAMPLE, candidate=self.candidate)",
          "current.source_inputs(selected) == self.source_inputs(selected)")
 includes("planner", "source_inputs", "sha256(self.raw_recipe(name)).hexdigest()")
 check("self.load(name)[1]" not in Path("lib/planner.py").read_text(), "R04 unrelated patch reads")
@@ -530,3 +530,19 @@ check(block.index("check_keys(value, allowed, location)") < next(
 
 print(f"N03: editor schema, {len(catalog)} recipes, {len(contracts)} contracts, {len(examples)} examples, "
       f"{len(controls)} LLVM controls, public system and diagnostic checks passed")
+
+includes("kervlo", "error", 'not message.isprintable()', '"RUN_ID=" in message',
+         'safe(redact(message))', 'self.format_usage()', 'self.exit(2)')
+parser, = (node for node in entry.body if isinstance(node, ast.ClassDef) and node.name == "CommandParser")
+check([ast.unparse(base) for base in parser.bases] == ["argparse.ArgumentParser"] and
+      any(isinstance(node, ast.FunctionDef) and node.name == "error" for node in parser.body),
+      "argument diagnostics must cover inherited subparsers")
+# Only inherited execution flags may register abbreviated spellings.
+includes("kervlo", "arguments", '("--jobs", "--link-jobs", "--diagnostics")',
+         'execution.add_argument("-j", "--jobs", metavar="N", type=job_count, action=ExecutionOption)',
+         'execution.add_argument("--link-jobs", metavar="N", type=job_count, action=ExecutionOption)',
+         'sub.add_argument("-y", "--yes", action="store_true")')
+for node in ast.walk(entry):
+    if isinstance(node, ast.Call) and ast.unparse(node.func) in ("actions.add_parser", "operations.add_parser"):
+        check(any(k.arg == "allow_abbrev" and isinstance(k.value, ast.Constant) and k.value.value is False
+                  for k in node.keywords), "developer options require exact spelling by default")

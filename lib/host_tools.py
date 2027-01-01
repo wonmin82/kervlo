@@ -223,9 +223,16 @@ def mirror_directories(mirror):
     return stamps
 
 
+def probe_stderr():
+    # Python stream redirection does not change fd 2 in host tools. Only
+    # install children may send their uncaptured output to the live pipe.
+    return subprocess.DEVNULL if sys.argv[1:3] in (["dev", "build"], ["dev", "verify"]) else None
+
+
 def probe(path, *args):
     host_file(Path(path), executable=True)
-    return subprocess.check_output([path, *args], cwd="/", env=PROBE_ENV, text=True, timeout=20).strip()
+    return subprocess.check_output([path, *args], cwd="/", env=PROBE_ENV, text=True, timeout=20,
+                                   stderr=probe_stderr()).strip()
 
 
 def perl_version(path):

@@ -7,18 +7,18 @@ import secrets
 import time
 from pathlib import Path
 
-from build_diagnostics import child_directory, exclusive_file, file_info, redact, regular_file, save_file
+from build_diagnostics import child_directory, exclusive_file, file_info, redact, regular_file
 from engine import freeze
 from host_tools import equipment_file
 from store import NAME, UID, identity_hash, require, same_directory, unique_pairs
-from test_contracts import (FIXTURES, Authorization, TestContext, intersect_permissions,
+from test_contracts import (FIXTURES, INPUT_FILES, Authorization, TestContext, intersect_permissions,
                             valid_grant, validate_case)
 from test_policy import SYSTEM_POLICY, policy_bytes
+from test_verdicts import CASE_STATES as STATES
 from test_runtime import LIMITS, Mismatch, Runtime, Unavailable, Unsafe, check, command, guard, workspace
 
 
 PUBLIC_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.+-]{0,127}")
-STATES = ("PASS", "FAIL", "NOT_RUN", "UNAVAILABLE", "INTERRUPTED")
 
 
 class Denied(Exception):
@@ -31,10 +31,19 @@ class Policy:
         try:
             path, content = policy_bytes()
             return cls(path, json.loads(content.decode("utf-8"), object_pairs_hook=unique_pairs))
-        except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
-            raise ValueError("dedicated test environment not authorized by trusted host policy") from None
+        except FileNotFoundError:
+            raise ValueError("test policy absent, ask the operator for authorization") from None
+        except OSError:
+            raise ValueError("cannot access test policy, check ownership and permissions") from None
+        except (ValueError, KeyError, TypeError, AttributeError, RecursionError) as error:
+            reason = str(error) if str(error) in ("wrong policy UID", "policy expired", "dedicated account required",
+                                                  "invalid grant", "invalid test case policy") else "invalid policy format or trust"
+            raise ValueError(reason + ", contact the policy operator") from None
 
     def __init__(self, path, data):
+        require(data["uid"] == UID, "wrong policy UID")
+        require(data["dedicated"] is True, "dedicated account required")
+        require(data["expires"] > time.time(), "policy expired")
         require(set(data) == {"schema", "uid", "id", "dedicated", "expires", "cases"}
                 and type(data["schema"]) is int and data["schema"] == 1
                 and type(data["uid"]) is int and data["uid"] == UID == os.geteuid() != 0
@@ -113,18 +122,6 @@ def registry():
     return {**native, **other}
 
 
-INPUT_FILES = {
-    "git-ssh": ("key", "known_hosts", "wrong_hosts"),
-    "ssh-sftp": ("key",),
-    "mc-sftp": ("key", "known_hosts"),
-    "repo-verified-init": ("release_keys",),
-    "wget-https": ("ca", "wrong_ca"),
-    "cmake-https": ("ca",),
-    "git-https": ("ca",),
-    "curl-https": ("ca",),
-}
-
-
 def bind_equipment(runtime, equipment):
     """Read authorized inputs once. No controller reopens an operator's key or CA."""
     file_fields = {field for fields in INPUT_FILES.values() for field in fields}
@@ -169,6 +166,7 @@ class Permissions:
         self.pending = {case[:2]: case for case in plan.cases}
         self.blocked, self.reasons, self.first = set(), {}, {}
         self.lost = False
+        self.grant_expiry = None
         self.host_expires = policy.expires
         self.case_expires = {}
         self.denials = set()
@@ -202,10 +200,34 @@ class Permissions:
             self.lose_host(phase, now, current)
             raise ValueError("dedicated host permission lost")
 
+    def pin_authority(self):
+        # Keep observing the entire integrated authority after cases leave pending.
+        self.grant_expiry = {key: grant.expires for key, grant in self.policy.grants.items()}
+
+    def renew(self, current, phase, now):
+        policy = self.policy
+        try:
+            require(current.grants.keys() == policy.grants.keys() and current.equipment == policy.equipment,
+                    "authorization keys or equipment changed")
+            for key, initial in policy.grants.items():
+                latest = current.grants[key]
+                require(latest.scope == initial.scope and latest.target == initial.target
+                        and latest.granted is initial.granted, "authorization identity changed")
+                if initial.granted:
+                    require(now < self.grant_expiry[key] and now < latest.expires, "authorization lapsed")
+                    self.grant_expiry[key] = min(initial.expires, latest.expires)
+                else:
+                    require(latest == initial, "initial denial changed")
+        except ValueError:
+            self.lose_host(phase, now, current)
+            raise
+
     def observe(self, current, phase, now):
         policy = self.policy
         # Only a still-live authorization can be renewed.
         self.check_host(current, phase, now)
+        if self.grant_expiry is not None:
+            self.renew(current, phase, now)
         self.host_expires = min(policy.expires, current.expires)
         for key, case in self.pending.items():
             if key in self.blocked:
@@ -286,6 +308,7 @@ class Journal:
         self.directories = {}
 
     def validate_directories(self):
+        require(same_directory(self.environment / "tests", self.work_fd), "case parent changed")
         root = os.fstat(self.fd)
         require(same_directory(self.run / "tests", self.fd) and root.st_uid == UID
                 and not root.st_mode & 0o7077, "test directory changed")
@@ -334,8 +357,11 @@ class Journal:
         guard(len(data) <= LIMITS["log"], "case log exceeded limit")
         self.validate_directories()
         fd = self.directories[package]
-        save_file(fd, key + ".log", data)
-        info = os.stat(key + ".log", dir_fd=fd, follow_symlinks=False)
+        with exclusive_file(fd, key + ".log", tracker=self.tracker, relative=f"tests/{package}/{key}.log") as stream:
+            guard(stream.write(data) == len(data), "short case log")
+            stream.flush()
+            file_info(fd, key + ".log", stream)
+            info = os.fstat(stream.fileno())
         self.logs[package, key] = info, data
 
     def check_log(self, package, key):
@@ -519,7 +545,7 @@ def run_case(case, installed, tools, permissions, verify, validate, stop):
     observations = []
     runtime = None
     tool_refs = {name: reference(tools.get(name)) for name in fixture.tools}
-    path = journal.run / "tests" / (".case-" + secrets.token_hex(8))
+    path = journal.environment / "tests" / (".case-" + secrets.token_hex(8))
 
     def recheck():
         boundary = "after" if active else "before"
@@ -563,7 +589,7 @@ def run_case(case, installed, tools, permissions, verify, validate, stop):
             phase = "setup"
             journal.emit("start", case, installation=identity, tools=tool_refs, fixture=declaration["fixture"])
             active, cleaned = True, False
-            with workspace(journal.fd, path) as (fd, anchors, inputs):
+            with workspace(journal.work_fd, path) as (fd, anchors, inputs):
                 runtime = Runtime(context, installation, declaration["fixture"], equipment, fd,
                                   anchors, inputs, deadline, before_use, stop)
                 observations = runtime.observations
@@ -635,7 +661,7 @@ def run_case(case, installed, tools, permissions, verify, validate, stop):
 
 
 def run_tests(run, run_fd, plan, policy, installed, primary, verify, install_aux, validate, stop, runner_error,
-              results, handles, journals):
+              results, handles, journals, environment, environment_fd):
     journal = Journal(run, None, None)
     journal.refs = {name: reference(installed.get(name)) for name in plan.targets}
     # Receipts were validated at child exit. On a global stop, retain them
@@ -658,8 +684,13 @@ def run_tests(run, run_fd, plan, policy, installed, primary, verify, install_aux
             fd = os.dup(original)
             handles.callback(os.close, fd)
         journal.fd = fd
+        journal.environment = environment
+        with child_directory(environment_fd, "tests", create=True, private=True) as work:
+            journal.work_fd = os.dup(work)
+            handles.callback(os.close, journal.work_fd)
         try:
-            with exclusive_file(fd, "events.jsonl") as events:
+            with exclusive_file(fd, "events.jsonl", tracker=stop.command, relative="tests/events.jsonl") as events:
+                journal.tracker = stop.command
                 journal.events = events
                 journal.stamp = os.fstat(events.fileno())
                 for name in plan.targets:
@@ -700,8 +731,9 @@ def dispatch(journal, plan, policy, installed, primary, verify, install_aux, val
         except Exception as error:
             if not journal.error:
                 journal.fail("tool preparation error: " + failure(error))
-    for case in plan.cases:
+    for ordinal, case in enumerate(plan.cases, 1):
         try:
+            stop.progress(case[2]["level"] + " " + case[0] + "/" + case[1], ordinal, len(plan.cases))
             run_case(case, installed, tools, permissions, verify, validate, stop)
             permissions.pending.pop(case[:2])
         except (Exception, KeyboardInterrupt):

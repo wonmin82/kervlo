@@ -6,7 +6,7 @@ import subprocess
 from pathlib import Path
 
 from audit import check_elf_arch
-from host_tools import PROBE_ENV, check_host_directory, host_file, probe, resolve_host_path
+from host_tools import PROBE_ENV, check_host_directory, host_file, probe, probe_stderr, resolve_host_path
 from source import digest
 from store import require
 
@@ -49,7 +49,7 @@ def cxx_headers(cxx, install):
     # GCC -M preprocesses stdin and writes Make dependencies instead of compiling an object.
     dependencies = subprocess.check_output(
         [cxx, "-M", "-MT", "kervlo", "-x", "c++", "-"], cwd="/", env=PROBE_ENV,
-        input="#include <vector>\n", text=True, timeout=20,
+        input="#include <vector>\n", text=True, timeout=20, stderr=probe_stderr(),
     )
     paths = [Path(path) for path in dependencies.replace("\\\n", " ").split()[1:]]
     headers = {}

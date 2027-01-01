@@ -19,7 +19,7 @@ from pathlib import Path
 
 from source import AUDIT_METER, audit_checkpoint
 from engine import python_launcher
-from host_tools import PROBE_ENV, SYSTEM_PATH, host_file, optional_host_absent
+from host_tools import PROBE_ENV, SYSTEM_PATH, host_file, optional_host_absent, probe_stderr
 from llvm_contract import ALIASES, LIBCXX_CONFIG, libcxx_launcher, llvm_commands
 from store import BUILD_DIR, NAME, SYSTEM_TOOL_DIRS, UID, CommonError, checked, confined, inside, lookup, require, walk
 
@@ -55,7 +55,7 @@ READELF_REQUIRED = ("-W", "-h", "-l", "-d", "-V")
 LLVM_TARGET_READELF = ("-t", "-S", "-L", "--dyn-syms")
 # Capabilities of each verified readelf file identity seen by this process.
 READELF_TOOLS = {}
-# Keep a whole audit error inside the 4,096-character excerpt that build-test diagnostics retain.
+# Keep a whole audit error inside the 4,096-character excerpt that dev build diagnostics retain.
 MESSAGE_LIMIT = 3584
 # In the C locale, each of these displays prints its heading or an explicit absence notice.
 READELF_DISPLAYS = {
@@ -65,15 +65,36 @@ READELF_DISPLAYS = {
 }
 
 
+PARENT_AUDIT = ContextVar("parent_audit_warning", default=None)
+
+
+@contextmanager
+def parent_audit_warnings(forward):
+    """Limit developer rechecks to fixed warnings outside the live install pipe."""
+    token = PARENT_AUDIT.set(forward)
+    try:
+        yield
+    finally:
+        PARENT_AUDIT.reset(token)
+
+
+def audit_warning(label, message):
+    forward = PARENT_AUDIT.get()
+    if forward is None:
+        print(message, file=sys.stderr)
+    else:
+        forward(f"Warning: {label}\n")
+
+
 def inspection_command(command, *, capture_output=False, **options):
+    # Required stderr observations (e.g. readelf) still participate in the verdict.
+    stderr = subprocess.PIPE if capture_output else probe_stderr()
     if AUDIT_METER.get() is None:
-        return subprocess.run(command, stdout=subprocess.PIPE,
-                              stderr=subprocess.PIPE if capture_output else None, **options)
+        return subprocess.run(command, stdout=subprocess.PIPE, stderr=stderr, **options)
     audit_checkpoint("tool launch")
     timeout = options.pop("timeout", None)
     deadline = time.monotonic() + timeout if timeout is not None else None
-    child = subprocess.Popen(command, stdout=subprocess.PIPE,
-                             stderr=subprocess.PIPE if capture_output else None, **options)
+    child = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=stderr, **options)
     try:
         while True:
             audit_checkpoint("tool wait")
@@ -629,7 +650,10 @@ def warning_text(build, script, interpreter):
 def interpreter_warning(message):
     stream = sys.stderr
     if stream is not None:
-        print(message, file=stream, flush=True)
+        try:
+            print(message, file=stream, flush=True)
+        except (OSError, ValueError):
+            return  # Keep console errors separate from observation and receipt errors.
 
 
 @contextmanager
@@ -797,7 +821,7 @@ class Audit:
                         continue
                     problem = f"{file} needs ELF version {name} from {needed}; {provider} does not define it"
                     if weak:
-                        print(f"kervlo: weak requirement: {problem}", file=sys.stderr)
+                        audit_warning("unmet weak ELF version requirement", f"kervlo: weak requirement: {problem}")
                     else:
                         raise ValueError(problem)
 
@@ -950,8 +974,8 @@ class Audit:
                 if path not in self.script_tools:
                     self.check_host_interpreter(path, file)
             else:
-                print(f"kervlo: /usr/bin/env interpreter depends on the user's PATH or options: {file}",
-                      file=sys.stderr)
+                audit_warning("script interpreter depends on PATH or options",
+                              f"kervlo: /usr/bin/env interpreter depends on the user's PATH or options: {file}")
 
     def inspect_text(self, file, relative, forbidden, *, script, optional):
         for number, raw in enumerate(file.read_bytes().splitlines(), 1):

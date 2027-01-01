@@ -1,4 +1,4 @@
-"""Retain bounded, private build-test failure evidence before scratch cleanup."""
+"""Retain bounded, private dev build failure evidence before scratch cleanup."""
 
 import contextlib
 import json
@@ -19,7 +19,7 @@ from host_tools import SYSTEM_PATH, host_file
 from store import UID, CommonError, StoreBoundary, directory, opened_directory, opened_scratch, require, same_directory
 
 
-FD_KEY = "KERVLO_BUILD_TEST_DIAGNOSTICS_FD"
+FD_KEY = "KERVLO_DEV_DIAGNOSTICS_FD"
 ERRORS = (OSError, ValueError, RuntimeError, subprocess.SubprocessError, tarfile.TarError)
 MAX_FILES = 64
 MAX_FILE = 2 * 1024 * 1024
@@ -73,11 +73,35 @@ def file_info(fd, name, stream):
 
 
 @contextlib.contextmanager
-def exclusive_file(fd, name):
+def exclusive_file(fd, name, *, tracker=None, relative=None):
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_APPEND
-    with os.fdopen(os.open(name, flags, 0o600, dir_fd=fd), "wb") as stream:
-        file_info(fd, name, stream)
-        yield stream
+    raw = os.open(name, flags, 0o600, dir_fd=fd)
+    try:
+        if tracker is not None:
+            duplicate = relative in tracker.created
+            tracker.created[relative] = None
+            require(not duplicate, "duplicate evidence writer")
+        # Keep a single owner even if wrapping or inspecting the writer fails.
+        stream = os.fdopen(raw, "wb", closefd=False)
+        try:
+            file_info(fd, name, stream)
+            if tracker is not None:
+                tracker.track(relative, stream)
+            yield stream
+        finally:
+            try:
+                stream.close()
+            except (Exception, KeyboardInterrupt):
+                if tracker is not None:
+                    tracker.created[relative] = None
+                raise
+    finally:
+        try:
+            os.close(raw)
+        except (Exception, KeyboardInterrupt):
+            if tracker is not None:
+                tracker.created[relative] = None
+            raise
 
 
 @contextlib.contextmanager
@@ -119,6 +143,7 @@ def save_file(fd, name, content):
             stream.write(content)
             stream.flush()
             file_info(fd, name, stream)
+            return os.fstat(stream.fileno())
         except OSError:
             # Remove only our incomplete output. The reader still treats a missing manifest as incomplete.
             with contextlib.suppress(OSError, ValueError):
@@ -145,15 +170,17 @@ def clean_artifact(name, data):
 
 
 @contextlib.contextmanager
-def descended(fd, parts, *, create=False):
+def descended(fd, parts, *, create=False, observe=None):
     with contextlib.ExitStack() as stack:
-        for part in parts:
+        for index, part in enumerate(parts, 1):
             require(part not in {"", ".", ".."} and "/" not in part, "invalid diagnostic path component")
             try:
                 fd = stack.enter_context(child_directory(fd, part, create=create, private=create))
             except FileExistsError:
                 require(create, f"unexpected diagnostic directory collision: {part}")
                 fd = stack.enter_context(child_directory(fd, part, private=True))
+            if observe is not None:
+                observe("/".join(parts[:index]), fd)
         yield fd
 
 
@@ -289,16 +316,20 @@ class FailureDiagnostics:
         self.captured = False
         self.fd = None
         self.warnings = []
-        raw = os.environ.get(FD_KEY) if install else None
+        raw = os.environ.pop(FD_KEY, None) if install else None
         if raw is None:
             return
         try:
             require(raw.isascii() and raw.isdecimal() and 3 <= int(raw) <= 1_048_576, "invalid diagnostics descriptor")
             fd = int(raw)
-            run = home.parent
+            self.run_root = home.parent
+            run = self.run_root
+            if run.name == "auxiliary-" + requested:
+                run = run.parent
+            self.environment_root = run
             require(home.name == "home" and run.parent.name == "kervlo-test-runs"
                     and re.fullmatch(r"\d{8}T\d{6}Z-[0-9a-f]{12}", run.name), "invalid diagnostics run location")
-            self.path = run / "diagnostics"
+            self.path = run.parent.parent / "kervlo-test-logs" / run.name / "diagnostics"
             self.validate(fd)
             os.set_inheritable(fd, False)
             self.fd = fd
@@ -310,7 +341,8 @@ class FailureDiagnostics:
         return self.fd is not None
 
     def validate(self, fd):
-        for path in (self.path.parent.parent, self.path.parent, self.path.parent / "home", self.path):
+        for path in (self.path.parent.parent, self.path.parent, self.environment_root.parent, self.environment_root,
+                     self.run_root, self.run_root / "home", self.path):
             directory(path, private=True)
         require(same_directory(self.path, fd), "inherited diagnostic directory was replaced")
 
@@ -369,10 +401,10 @@ class FailureDiagnostics:
             return
         try:
             # Walk from the private run, including the staging or installed prefix, without following links.
-            parts = (image / relative).relative_to(self.path.parent).parts
+            parts = (image / relative).relative_to(self.run_root).parts
             require(len(parts) <= 64, "audit diagnostic file path exceeds depth limit")
-            with opened_directory(self.path.parent) as run_fd:
-                require(os.path.samestat(os.stat("diagnostics", follow_symlinks=False, dir_fd=run_fd),
+            with opened_directory(self.run_root) as run_fd, opened_directory(self.path.parent) as evidence_fd:
+                require(os.path.samestat(os.stat("diagnostics", follow_symlinks=False, dir_fd=evidence_fd),
                                          os.fstat(self.fd)), "audit diagnostics run changed")
                 with descended(run_fd, parts[:-1]) as parent_fd, regular_file(parent_fd, parts[-1]) as stream:
                     binary_fd = stream.fileno()
@@ -454,15 +486,26 @@ def print_diagnostic_error(message):
         print(f"kervlo: failure diagnostics: {redact(message)[:1024]}", file=sys.stderr)
 
 
-def diagnostic_result(fd, name, *, interrupted=False):
+def diagnostic_result(fd, name, *, signature, interrupted=False):
+    entries = {}
+
+    def observe(relative, opened):
+        stamp = signature(os.fstat(opened))
+        require(entries.setdefault(relative, stamp) == stamp, "changed diagnostic entry")
+
     result = {"status": "unavailable", "directory": None, "collected_files": [], "warnings": [],
               "failure_phase": None}
     try:
         with child_directory(fd, name, private=True) as child:
             result["directory"] = f"diagnostics/{name}"
+            result["entries"] = entries
+            observe(".", child)
             with regular_file(child, "metadata.json") as stream:
+                observe("metadata.json", stream.fileno())
                 file_info(child, "metadata.json", stream)
                 data = stream.read(MAX_METADATA + 1)
+                file_info(child, "metadata.json", stream)
+                observe("metadata.json", stream.fileno())
             require(len(data) <= MAX_METADATA, "diagnostic metadata exceeds size limit")
             metadata = json.loads(data)
             require(isinstance(metadata, dict) and metadata.get("status") in ("complete", "partial", "unavailable"),
@@ -478,9 +521,10 @@ def diagnostic_result(fd, name, *, interrupted=False):
                 require(path.as_posix() == relative and not path.is_absolute() and
                         (path == Path("audit.json") or 2 <= len(path.parts) <= MAX_DEPTH
                          and path.parts[0] == "work" and path.name in CONFIG_FILES), "unexpected diagnostic file name")
-                with descended(child, path.parts[:-1]) as parent:
+                with descended(child, path.parts[:-1], observe=observe) as parent:
                     with regular_file(parent, path.name) as stream:
                         file_info(parent, path.name, stream)
+                        observe(relative, stream.fileno())
                 result["collected_files"].append(relative)
             result["collected_files"].append("metadata.json")
             result.update(status=metadata["status"], warnings=warnings, failure_phase=phase)

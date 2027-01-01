@@ -1,6 +1,6 @@
 """Kervlo command dispatch and build planning."""
 
-# Both the shell launcher and build-test children arrive here with -E -s -S -B.
+# Both the shell launcher and dev build children arrive here with -E -s -S -B.
 import sys
 
 if sys.version_info[0] != 3 or sys.version_info[:2] < (3, 11):
@@ -21,6 +21,41 @@ import tarfile
 import time
 from pathlib import Path
 
+# Record the exact bytes compiled for developer runs, even with stale bytecode
+# caches. Other commands keep the normal importer.
+# The initial interpreter pass is only a bootstrap. Re-enter through
+# get_code before any project import so the dispatcher itself is pinned.
+LOADED = globals().get("LOADED", {})
+if sys.argv[1:2] == ["dev"] or (sys.argv[1:2] == ["install"] and "KERVLO_DEV_SOCKET" in os.environ):
+    import hashlib
+    import importlib.machinery as machinery
+
+    class EngineLoader(machinery.SourceFileLoader):
+        def get_code(self, fullname):
+            data = self.get_data(self.path)
+            LOADED["lib/" + Path(self.path).name] = hashlib.sha256(data).hexdigest()
+            return self.source_to_code(data, self.path)
+
+    class EngineFinder:
+        @staticmethod
+        def find_spec(fullname, path, target=None):
+            if path is None:
+                spec = machinery.PathFinder.find_spec(fullname, [str(Path(__file__).parent)])
+                if spec and isinstance(spec.loader, machinery.SourcelessFileLoader):
+                    raise ImportError("developer module has no source")
+                if spec and isinstance(spec.loader, machinery.SourceFileLoader):
+                    spec.loader = EngineLoader(fullname, spec.origin)
+                    return spec
+            return None
+
+    if __name__ == "__main__" and not LOADED:
+        try:
+            EngineLoader(__name__, __file__).exec_module(sys.modules[__name__])
+        except (ImportError, OSError, SyntaxError, ValueError):
+            sys.exit("kervlo: cannot load developer entry point")
+        sys.exit("kervlo: developer entry point returned")
+    sys.meta_path.insert(sys.meta_path.index(machinery.PathFinder), EngineFinder)
+
 from source import audit_checkpoint
 from apple_server import select_server
 from build_profiles import finish_install
@@ -31,13 +66,18 @@ from engine import LLVM_STAGES, BuildContext, BuildIdentity, Paths, freeze, prov
 from audit import (LLVM_TARGET_READELF, READELF_REQUIRED, Audit, VerifiedBuild, audit_policy, check_readelf, output,
                    interpreter_warnings, readelf_common, readelf_missing, readelf_tool)
 from build_diagnostics import ERRORS as DIAGNOSTIC_ERRORS, UNCHANGED, FailureDiagnostics, redact
-from build_test import Interruption, discard_failed_output, run_build_test
+from dev_runs import history, retain_home, run_id, worker_leases
+from dev_candidate import Candidate
+from dev_smoke import standalone
+from dev_engine import Interruption, discard_failed_output, report_warning, run_engine
+from dev_records import CREDENTIAL_DETAIL, failure_detail, safe
 from test_install import child_channel, prepare
 from test_runner import Policy
+from test_verdicts import LOCAL_ID
 from gcc_tools import check_gcc_inputs, gcc_development
 from host_tools import (SYSTEM_PATH, capture_runtime, check_fingerprint, checked_tool_digest, embedding_abi, fingerprint,
                         host_directory, host_file,
-                        openssl_directory, perl_version, probe, python_library,
+                        openssl_directory, perl_version, probe, probe_stderr, python_library,
                         runtime_context, verify_external)
 from llvm_profile import driver_configs, finish_stage
 from removal import PRIVATE_NOTICE, clean, exact_build, release_history, remove_installations, select_exact
@@ -112,7 +152,7 @@ def host_platform():
 def toolchain(host, *, fingerprint=True, timeout=None, env=None):
     def inspect(*command):
         return subprocess.check_output(command, text=True, encoding="utf-8", errors="replace",
-                                       timeout=timeout, env=env).strip()
+                                       timeout=timeout, env=env, stderr=probe_stderr()).strip()
 
     if host["os"] == "Darwin":
         xcrun = system_tool("xcrun")
@@ -150,7 +190,7 @@ def toolchain(host, *, fingerprint=True, timeout=None, env=None):
             "python": [sys.executable, platform.python_version()]}
 
 
-def build_test_host(host, overrides, plan, environment, checkpoint, resources_by_name):
+def developer_host(host, overrides, plan, environment, checkpoint, resources_by_name):
     details = {**host, "kernel_version": platform.release(), "python": [sys.executable, platform.python_version()],
                "os_version": None, "toolchain": None, "linker_version": None, "native_job_settings": None,
                "warnings": []}
@@ -331,7 +371,7 @@ def check_updates(recipes):
 
 def job_count(value):
     if not re.fullmatch(r"[0-9]{1,4}", value) or not 1 <= int(value) <= MAX_JOBS:
-        raise argparse.ArgumentTypeError(f"expected an integer from 1 to {MAX_JOBS}, got {value!r}")
+        raise argparse.ArgumentTypeError(f"expected an integer from 1 to {MAX_JOBS}")
     return int(value)
 
 
@@ -408,7 +448,7 @@ LINUX_STATE = rb"[DISRTtXZUWIKxP][<NLsl+]*"
 def process_snapshot(target=None):
     selection = ["-ax"] if target is None else ["-p", str(target)]
     table = subprocess.check_output([system_tool("ps"), *selection, "-o", "uid=,pid=,ppid=,pgid=,stat="],
-                                    env={"LC_ALL": "C", "PATH": SYSTEM_PATH}, timeout=2)
+                                    env={"LC_ALL": "C", "PATH": SYSTEM_PATH}, timeout=2, stderr=probe_stderr())
     seen = set()
     for row in table.splitlines():
         uid, pid, parent, group, state = row.split()
@@ -548,7 +588,8 @@ def spawn(command, environment, work, store, progress):
         if deferred:
             raise KeyboardInterrupt
         require(signal.getsignal(signal.SIGCHLD) == signal.SIG_DFL, "cannot pin worker leader")
-        child = subprocess.Popen(command, env=environment, cwd=work, start_new_session=True)
+        child = subprocess.Popen(command, env=environment, cwd=work, start_new_session=True,
+                                 pass_fds=worker_leases(store.home))
         exited = False
         try:
             if hasattr(os, "waitid") and hasattr(os, "WNOWAIT"):
@@ -1468,7 +1509,7 @@ def requirements(name, package, host, plan):
     return paths, rust
 
 
-def doctor(host, names, overrides):
+def doctor(host, names, overrides, *, candidate=None):
     """Report prerequisites for the catalog, or for the named packages and their dependencies only.
 
     A root whose plan is invalid fails without blocking independent roots. A failed check marks every root
@@ -1529,7 +1570,7 @@ def doctor(host, names, overrides):
         for graph in root_graphs.values():
             selected.update(graph)
     else:
-        recipes = catalog(host)
+        recipes = catalog(host, index=Catalog(ROOT, candidate=candidate))
         roots = []
         for item_name, item in recipes.items():
             if "disabled" in item:
@@ -1692,8 +1733,46 @@ def validate_targets(parser, args):
     args.targets = targets
 
 
+def count_diagnostic(parser, message):
+    """Reconstruct only a registered limit error, never a piece of argv."""
+    detail = f"expected an integer from 1 to {MAX_JOBS}"
+    for action in parser._actions:
+        if action.type is job_count and message == str(argparse.ArgumentError(action, detail)):
+            return f"argument --{action.dest.replace('_', '-')}: {detail}"
+    return None
+
+
+class CommandParser(argparse.ArgumentParser):
+    def error(self, message):
+        # Keep trusted usage formatting separate from the single argument error line.
+        # argparse can report a value as a positional error before it
+        # reports the unknown credential option that preceded that value.
+        options = [arg for arg in sys.argv[1:] if arg.startswith("-") and arg != "--"]
+        sensitive = any(len(arg) > 1024 or not arg.isprintable() or re.search(CREDENTIAL_DETAIL, arg)
+                        for arg in options)
+        unknown = any(arg.partition("=")[0] not in self._option_string_actions for arg in options)
+        fixed = count_diagnostic(self, message)
+        if fixed is not None:
+            message = fixed
+        elif (sensitive or (unknown and not message.startswith("unrecognized arguments: "))
+                or len(message) > 1024 or not message.isprintable() or "RUN_ID=" in message
+                or re.search(CREDENTIAL_DETAIL, message)
+                or (message.startswith("unrecognized arguments: ") and not re.fullmatch(
+                    r"unrecognized arguments: --(?:al|fun|ac)", message))):
+            message = "invalid arguments (unsafe or oversized detail omitted)"
+        report_warning(self.format_usage() + f"{self.prog}: error: {safe(redact(message))}\n")
+        self.exit(2)
+
+
+def progress_mode(value):
+    # argparse's choices diagnostic would quote an arbitrary argument.
+    if value not in ("compact", "full", "raw"):
+        raise argparse.ArgumentTypeError("expected compact, full or raw")
+    return value
+
+
 def arguments():
-    parser = argparse.ArgumentParser(
+    parser = CommandParser(
         prog="kervlo",
         description="Build reviewed source pins into independent prefixes and activate selected commands.",
         epilog="NAME selects a package. NAME:BUILD-ID selects an exact installed build by the full lowercase "
@@ -1724,7 +1803,6 @@ def arguments():
     metavars = {"activate": "NAME:BUILD-ID", "remove": "TARGET", "verify": "SELECTOR"}
     for command, help_text in {
         "list": "list recipe, installed and active versions",
-        "build-test": "run sequential installs in a fresh test HOME and retain results",
         "doctor": "inspect build and runtime prerequisites for the catalog or the named packages",
         "check": "read upstream release metadata without changing Kervlo state",
         "install": "build or reuse reviewed pins in one plan, then activate the requested public packages once",
@@ -1756,12 +1834,6 @@ def arguments():
             child.add_argument("targets", metavar=metavars.get(command, "NAME"), nargs="*")
             child.epilog = ("NAME selects a package. NAME:BUILD-ID selects an exact installed build by its full "
                             "lowercase 64-character ID from list. NAME@VERSION is reserved and unsupported.")
-        if command == "build-test":
-            child.add_argument("names", metavar="NAME", nargs="*")
-            child.add_argument("--all", action="store_true", help="include all enabled packages, including private ones")
-            levels = child.add_mutually_exclusive_group()
-            levels.add_argument("--functional", dest="level", action="store_const", const="functional")
-            levels.add_argument("--acceptance", dest="level", action="store_const", const="acceptance")
         if command in ALL_COMMANDS:
             child.add_argument("--all", action="store_true", help={
                 "install": "select every enabled recipe with public exports and the dependencies it requires",
@@ -1770,10 +1842,10 @@ def arguments():
                 "remove": "with NAME, remove every build of each package; alone, reset all installations",
                 "verify": "verify every installed build",
             }[command])
-        if command in ("install", "upgrade", "verify", "activate", "rollback", "deactivate", "build-test"):
+        if command in ("install", "upgrade", "verify", "activate", "rollback", "deactivate"):
             child.add_argument("--diagnostics", action="store_true",
                                help="scan native binaries for advisory path references")
-        if command in ("install", "upgrade", "doctor", "build-test"):
+        if command in ("install", "upgrade", "doctor"):
             child.add_argument("-j", "--jobs", metavar="N", type=job_count,
                                help="override general compile jobs or LLVM's total stage job limit")
             child.add_argument("--link-jobs", metavar="N", type=job_count,
@@ -1786,23 +1858,89 @@ def arguments():
             child.add_argument("--dry-run", action="store_true", help="print the read-only removal plan and stop")
             child.add_argument("-y", "--yes", action="store_true",
                                help="skip the confirmation of a removal of several builds or a reset")
-    # Preserve argparse abbreviations for the pre-existing resource and diagnostic options.
-    if sys.argv[1:2] == ["build-test"]:
-        for argument in sys.argv[2:]:
-            if argument == "--":
-                break
-            option = argument.partition("=")[0]
-            if option.startswith("--") and any(new.startswith(option) and new != option
-                                                for new in ("--all", "--functional", "--acceptance")):
-                children["build-test"].error("spell out --all, --functional and --acceptance")
+    parser.epilog += "\n\nDeveloper tools\n  dev  isolated builds, verification and history"
+    parser.formatter_class = argparse.RawDescriptionHelpFormatter
+    dev = commands.add_parser("dev", allow_abbrev=False, description="Developer tools")
+    actions = dev.add_subparsers(dest="action")
+    build = actions.add_parser("build", allow_abbrev=False, help="install all enabled public and private packages by default",
+                               usage="%(prog)s [NAME ... | --all] (default: all enabled public and private)\n"
+                                     "       %(prog)s [NAME ... | --all] [--functional | --acceptance] [options]")
+    build.add_argument("names", metavar="NAME", nargs="*")
+    build.add_argument("--all", action="store_true")
+    levels = build.add_mutually_exclusive_group()
+    for level in ("functional", "acceptance"):
+        levels.add_argument("--" + level, dest="level", action="store_const", const=level)
+    smoke = actions.add_parser("smoke", allow_abbrev=False, help="check a clean local Linux candidate offline")
+    smoke.set_defaults(names=[])
+    verify = actions.add_parser("verify", allow_abbrev=False, help="verify the full standard local Linux plan")
+    verify.set_defaults(level="acceptance", names=[])
+    supplied = []
+
+    class ExecutionOption(argparse.Action):
+        def __call__(self, parser, namespace, values, option_string=None):
+            if self.dest == "progress" and namespace.progress not in (None, values):
+                parser.error("conflicting --progress values")
+            supplied.append(self.dest)
+            setattr(namespace, self.dest, True if self.nargs == 0 else values)
+
+    mode = verify.add_mutually_exclusive_group()
+    mode.add_argument("--with-smoke", action="count", default=0,
+                      help="require built-in Linux smoke before installation and retain both roots")
+    mode.add_argument("--clean-on-success", action="store_true", help="remove the routine environment after success")
+    # Only the inherited resource and diagnostic flags accepted unique prefixes.
+    for execution in (build, verify):
+        for option in ("--jobs", "--link-jobs", "--diagnostics"):
+            prefixes = [option[:end] for end in range(3, len(option))]
+            options = {"nargs": 0} if option == "--diagnostics" else {"type": job_count}
+            execution.add_argument(*prefixes, dest=option[2:].replace("-", "_"), default=argparse.SUPPRESS,
+                                   help=argparse.SUPPRESS, action=ExecutionOption, **options)
+        execution.add_argument("-j", "--jobs", metavar="N", type=job_count, action=ExecutionOption)
+        execution.add_argument("--link-jobs", metavar="N", type=job_count, action=ExecutionOption)
+        execution.add_argument("--diagnostics", action=ExecutionOption, nargs=0, default=False,
+                               help="add advisory binary path scans")
+        execution.add_argument("--progress", metavar="{compact,full,raw}", type=progress_mode, action=ExecutionOption,
+                               help="choose compact status, full filtered history or raw live install output on stderr "
+                                    "(default: raw when stdout and stderr are both TTYs, compact otherwise)")
+        execution.epilog = (
+            "Raw output can expose credentials, paths and command arguments, including on recorded terminals, "
+            "shared tmux or SSH sessions, CI with a PTY and redirected stderr. Keep raw captures private. "
+            "Use --progress=compact or --progress=full when sharing. Warnings and diagnostics use stderr. "
+            "Read the final summary separately on stdout. After allocation it includes one Run line on a "
+            "terminal or one RUN_ID= line otherwise."
+        )
+    runs = actions.add_parser("runs", allow_abbrev=False, help="inspect or remove a retained run")
+    operations = runs.add_subparsers(dest="operation")
+    for operation in ("list", "show", "logs", "clean", "purge"):
+        sub = operations.add_parser(operation, allow_abbrev=False)
+        if operation != "list":
+            sub.add_argument("id", type=run_id)
+        if operation in ("clean", "purge"):
+            sub.add_argument("--dry-run", action="store_true")
+            sub.add_argument("-y", "--yes", action="store_true")
+    # Help exits during parsing, even if other, unsupported arguments are present.
+    if sys.argv[1:3] == ["dev", "smoke"] and sys.argv[3:] not in ([], ["-h"], ["--help"]):
+        smoke.error("dev smoke accepts only -h or --help")
     args = parser.parse_args()
-    if args.command == "build-test" and args.all and args.names:
-        children["build-test"].error("--all cannot be combined with names")
+    if args.command == "dev":
+        if not args.action or (args.action == "runs" and not args.operation):
+            (runs if args.action else dev).print_help()
+            parser.exit()
+        if args.action == "runs":
+            if any(re.fullmatch("-y{2,}", value) for value in sys.argv[3:]):
+                runs.error("use exactly -y or --yes")
+            return args
+        if args.action == "verify" and args.with_smoke > 1:
+            verify.error("specify --with-smoke only once")
+        if args.action == "verify" and args.with_smoke and len(supplied) != len(set(supplied)):
+            verify.error("specify each execution option only once")
+        children["dev"] = build
+        if args.action == "build" and args.all and args.names:
+            build.error("--all cannot be combined with names")
     if args.command in TARGET_COMMANDS:
         validate_targets(children[args.command], args)
     if args.command == "recipe" and bool(args.names) == args.all:
         validate.error("specify names or --all")
-    if args.command in ("recipe", "plan", "build-test"):
+    if args.command in ("recipe", "plan", "dev"):
         seen = set()
         for name in args.names:
             if not matches(NAME, name):
@@ -1814,10 +1952,29 @@ def arguments():
 
 
 def main(stop):
-    require(os.geteuid() != 0 and os.geteuid() == os.getuid(), "run as an ordinary user")
     args = arguments()
+    require(os.geteuid() != 0 and os.geteuid() == os.getuid(), "run as an ordinary user")
     command = args.command
-    policy = Policy.load() if command == "build-test" and args.level else None
+    if command == "dev" and args.action == "runs":
+        return history(mode_safe_home(), args)
+    if command == "dev" and args.action == "build":
+        # A rejected selector must never reach account or system policy lookup.
+        require(not os.path.isfile(os.environ.get("HOME", "")), "invalid build home")
+    if command == "dev":
+        args.loaded = LOADED
+        if args.action == "smoke" or getattr(args, "with_smoke", False):
+            args.candidate = Candidate(ROOT, args, stop.check, report_warning)
+            args.engine = args.candidate.engine
+            stop.check()
+        else:
+            args.engine = engine_digests(ROOT)
+        require("lib/kervlo.py" in LOADED, "unmeasured developer entry point")
+        require(LOADED and all(args.engine.get(name) == stamp for name, stamp in LOADED.items()),
+                "loaded engine changed, start a new run")
+        if args.action == "smoke":
+            result = standalone(args.candidate)
+            stop.check()
+            return result
     if command in ("recipe", "plan"):
         write_stdout(offline(ROOT, args).encode("utf-8"))
         return 0
@@ -1826,27 +1983,40 @@ def main(stop):
         write_stdout(shellenv(mode_safe_home()).encode("ascii"))
         return 0
     host = host_platform()
-    overrides = job_overrides(args) if command in ("install", "upgrade", "doctor", "build-test") else None
+    overrides = job_overrides(args) if command in ("install", "upgrade", "doctor", "dev") else None
     if command == "doctor":
         return doctor(host, [name for name, _ in args.targets], overrides)
     if command == "check":
         return check_updates(catalog(host))
     home = mode_safe_home()
-    if command not in ("build-test", "install-cli"):
+    if command != "dev":
+        retain_home(home)
+    if command not in ("dev", "install-cli"):
         args.store_snapshot = store_snapshot(home / ".local", allow_empty=command == "install")
-    if command == "build-test":
+    if command == "dev":
+        if args.action == "verify":
+            require(host["os"] == "Linux" and host["arch"] in ("arm64", "x86_64"),
+                    "verify requires Linux and the standard local policy")
+            with open(os.devnull, "w") as sink, contextlib.redirect_stdout(sink), contextlib.redirect_stderr(sink):
+                require(doctor(host, [], overrides, candidate=getattr(args, "candidate", None)) == 0,
+                        "host preflight failed, inspect kervlo doctor")
+
+        stop.check()
+        policy = Policy.load() if args.level else None
         if policy is not None:
+            require(args.action != "verify" or policy.identifier == LOCAL_ID, "standard local policy required")
             plan, excluded, request = prepare(ROOT, host, args, policy, llvm_extra_target(host), verify_builds)
-            return run_build_test(ROOT, home, host, args, overrides, None, plan, excluded,
-                                  lambda env, checkpoint: build_test_host(host, overrides, plan, env, checkpoint,
+            stop.check()
+            return run_engine(ROOT, home, host, args, overrides, None, plan, excluded,
+                                  lambda env, checkpoint: developer_host(host, overrides, plan, env, checkpoint,
                                                                           request.resources), stop=stop, request=request)
         recipes = catalog(host, args.names, llvm_extra_target(host))
         excluded = {name: item for name, item in recipes.items() if "disabled" in item} if not args.names else {}
         targets = args.names or [name for name in recipes if name not in excluded]
         plan = dependency_order(targets, recipes.get)
-        require(plan, "build-test has no executable targets")
-        return run_build_test(ROOT, home, host, args, overrides, recipes, plan, excluded,
-                              lambda env, checkpoint: build_test_host(host, overrides, plan, env, checkpoint,
+        require(plan, "dev build has no executable targets")
+        return run_engine(ROOT, home, host, args, overrides, recipes, plan, excluded,
+                              lambda env, checkpoint: developer_host(host, overrides, plan, env, checkpoint,
                                   {name: recipes.plans[name].policy for name in plan}), stop=stop)
     if command == "install-cli":
         install_cli(home)
@@ -1894,7 +2064,7 @@ def install_packages(args, home, host, overrides):
             roots = public_roots(recipes)
         else:
             available(recipes, roots)
-    # Build-test evidence belongs to one explicitly named install. Other requests keep console reports only.
+    # Developer build evidence belongs to one explicitly named install. Other requests keep console reports only.
     single = not args.all and len(roots) == 1
     failure = FailureDiagnostics(home, roots[0] if single else None, recipes[roots[0]]["version"] if single else None,
                                  install=command == "install" and single)
@@ -1907,7 +2077,7 @@ def install_packages(args, home, host, overrides):
             check_build_python()
         try:
             child_target = roots[0] if command == "install" and single else None
-            with child_channel(ROOT, child_target, progress) as child:
+            with child_channel(ROOT, child_target, progress, LOADED) as child:
                 return update_packages(args, home, host, recipes, roots, overrides, failure, progress, child)
         except (KeyboardInterrupt, *DIAGNOSTIC_ERRORS) as error:
             progress.report_failure(error)
@@ -2242,18 +2412,42 @@ def cli():
     stop = Interruption()
     result = None
     try:
+        if sys.argv[1:3] in (["dev", "smoke"], ["dev", "verify"]):
+            signal.signal(signal.SIGINT, stop.receive)
+            signal.signal(signal.SIGTERM, stop.receive)
         with interpreter_warnings():
-            result = main(stop)
+            try:
+                result = main(stop)
+                if result == 0 and stop.published is False and sys.stdout is not None:
+                    sys.stdout.flush()
+            finally:
+                if stop.published is False:
+                    stop.check()
             # Keep the stream used while leaving the warning context.
             stream = sys.stderr
         if stop.published and stream is not None:
             stream.flush()
     except (OSError, ValueError, KeyboardInterrupt):
-        # Only the warning context's final output can fail after main returns.
+        # Directory and lock contexts can fail after the command published
+        # its result but before main returned to this frame.
+        if result is None and stop.published:
+            report_warning("kervlo: post-completion resource cleanup failed\n")
+            return stop.command.code
         if result is None or not stop.published:
+            stop.check()
             raise
         discard_failed_output(stream)
     return result
+
+
+def flush_outputs():
+    # A second failed flush at interpreter shutdown would replace the exit with 120.
+    for stream in (sys.stderr, sys.stdout):
+        if stream is not None:
+            try:
+                stream.flush()
+            except (OSError, ValueError, KeyboardInterrupt):
+                discard_failed_output(stream)
 
 
 if __name__ == "__main__":
@@ -2262,8 +2456,11 @@ if __name__ == "__main__":
     try:
         sys.exit(cli())
     except KeyboardInterrupt:
-        print("kervlo: interrupted", file=sys.stderr)
+        report_warning("kervlo: interrupted\n")
         sys.exit(130)
     except (ValueError, OSError, subprocess.SubprocessError, tarfile.TarError, RuntimeError) as error:
-        print(f"kervlo: {error}", file=sys.stderr)
+        detail = failure_detail(str(error)) if sys.argv[1:2] == ["dev"] else str(error)
+        report_warning("kervlo: " + detail + "\n")
         sys.exit(1)
+    finally:
+        flush_outputs()

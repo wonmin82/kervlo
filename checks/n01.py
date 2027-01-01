@@ -192,8 +192,14 @@ check(contains(abi, 'os.path.samefile(sys.executable, spec["file"]["resolved"])'
       "pinned Python aliases and static metadata")
 print("R04 pinned ABI and verified aliases")
 
-digest = function("build_test.execution_digest")
-initial, extension, result = digest.body
+digest = function("test_verdicts.execution_digest")
+versions, filter_options, initial, extension, result = digest.body
+check(contains(versions, "type(version) is int and version in (1, 2)") and
+      ast.dump(filter_options) == ast.dump(ast.parse(
+          'if version == 2:\n'
+          '    require(type(options["diagnostics"]) is bool, "invalid diagnostics option")\n'
+          '    options = {key: value for key, value in options.items() if key != "diagnostics"}').body[0]),
+      "only version 2 excludes diagnostic presentation")
 check(contains(initial, '{"source": source, "names": names, "plan": planned, "exclusions": exclusions, '
                         '"options": options}') and initial.targets[0].id == "inputs"
       and isinstance(extension, ast.If) and expression("tests is not None") == ast.dump(extension.test)
@@ -201,8 +207,8 @@ check(contains(initial, '{"source": source, "names": names, "plan": planned, "ex
       and ast.dump(extension.body[0]) == ast.dump(ast.parse('inputs["selection"] = tests').body[0])
       and isinstance(result, ast.Return) and ast.dump(result.value) == expression("identity_hash(inputs)"),
       "ordinary execution must hash just the original five fields")
-check(len(calls(function("build_test.run_build_test"), "execution_digest")[0].args) == 5,
-      "ordinary build-test must use the default fingerprint")
+check(len(calls(function("dev_engine.run_engine"), "execution_digest")[0].args) == 5,
+      "ordinary dev build must use the default fingerprint")
 print("R05 default and extended digest payloads")
 
 check(contains(function("test_contracts.selection"), "(g.scope, g.target, g.granted, g.expires)"),
@@ -358,11 +364,11 @@ check(not calls(plan, "sorted") and contains(plan, 'exclusions.append((package, 
       and any(isinstance(n, ast.ListComp) and contains(n.generators[0].iter, "self.cases")
               and contains(n.elt, "(g.scope, g.target, g.granted, g.expires)")
               for n in ast.walk(function("test_contracts.selection")))
-      and len(calls(function("build_test.run_build_test"), "request.selection")) == 1
-      and contains(function("build_test.run_build_test"), "json.loads(json_line(request.selection()))")
-      and ast.unparse(calls(function("build_test.run_build_test"), "execution_digest")[1].args[-1]) == "selection",
+      and len(calls(function("dev_engine.run_engine"), "request.selection")) == 1
+      and contains(function("dev_engine.run_engine"), "json.loads(json_line(request.selection()))")
+      and ast.unparse(calls(function("dev_engine.run_engine"), "execution_digest")[1].args[-1]) == "selection",
       "ordered case permissions must reach the extended digest")
-runner = function("build_test.run_build_test")
+runner = function("dev_engine.run_engine")
 check(statements(runner, "selection = json.loads(json_line(request.selection()))",
                  "execution_fingerprint = execution_digest(source_fingerprint, args.names, planned_builds,"
                  " exclusions, options, selection)")
@@ -370,10 +376,13 @@ check(statements(runner, "selection = json.loads(json_line(request.selection()))
       and statements(function("test_runner.selection"),
                      'denials[f"{pkg}/{key}"] = dict(reason=loss["reason"], phase=loss["phase"], '
                      'policy=loss["policy"], initial=dict(loss["initial"]), current=dict(loss["current"]))')
-      and contains(function("test_verdicts.verify_plan"),
-                   'identity_hash(dict(source=run["source_fingerprint"], names=run["requested_names"], '
-                   'plan=run["planned_builds"], exclusions=run["policy_exclusions"], '
-                   'options=run["options"], selection=plan))'),
+      and statements(function("test_verdicts.verify_plan"), "verify_identity(run, report)")
+      and statements(function("test_verdicts.verify_identity"), "digest = saved_digest(run, report)")
+      and contains(function("test_verdicts.history_level"), "saved_digest(run, report)")
+      and statements(function("test_verdicts.saved_digest"),
+                     'return execution_digest(run["source_fingerprint"], run["requested_names"], '
+                     'run["planned_builds"], run["policy_exclusions"], run["options"], '
+                     'run.get("tests"), version=version)'),
       "PR #28 R01: use one stable selection for hashing, persistence and review")
 print("R15 functional phase, acceptance phase and first-use tool order")
 
@@ -680,7 +689,7 @@ check(len(restore.items) == 1 and ast.dump(restore.items[0].context_expr) == exp
       "defer_download_interrupts: restore before successful cancellation delivery")
 print("R20 deferred publication cancellation and restoration")
 
-paths = next(n for n in modules["build_test"].body if isinstance(n, ast.ClassDef) and n.name == "TestStorePaths")
+paths = next(n for n in modules["dev_engine"].body if isinstance(n, ast.ClassDef) and n.name == "TestStorePaths")
 observe_paths = next(n for n in paths.body if isinstance(n, ast.FunctionDef) and n.name == "validate")
 grace = branch(observe_paths, "active and root not in self.markers")
 check(statements(paths, "self.markers = {}")
@@ -693,12 +702,13 @@ check(statements(paths, "self.markers = {}")
       and contains(observe_paths, "snapshot[:2] == (self.directories[parent], self.directories[root])")
       and not any(isinstance(n, ast.Subscript) and isinstance(n.ctx, ast.Store) and contains(n, "self.markers")
                   for n in ast.walk(paths)), "pin both marker snapshots at first observation")
-child = function("build_test.install_child")
+child = function("dev_engine.install_child")
 spawn_scope = next(n for n in child.body if isinstance(n, ast.With))
 spawn_index = next(i for i, n in enumerate(spawn_scope.body) if calls(n, "subprocess.Popen"))
-attempt = function("build_test.attempt")
-runner = function("build_test.run_build_test")
-check(contains(spawn_scope.body[spawn_index - 2], "validate()")
+attempt = function("dev_engine.attempt")
+runner = function("dev_engine.run_engine")
+check(statements(spawn_scope, "stop.command.install_entered = True", "validate()", "stop.check()")
+      and contains(spawn_scope.body[spawn_index - 2], "validate()")
       and contains(spawn_scope.body[spawn_index - 1], "stop.check()")
       and contains(branch(child, "now >= next_validation"), "validate(active=normal_exit is None)")
       and contains(attempt, "storage.validate(active=active)")
@@ -1131,3 +1141,33 @@ requires("host_tools.live_configuration", "stdlib in resolved.parents", "disk_ab
 requires("host_tools.read_configuration", "host_file(path) == resolved", "os.path.samestat(info, current)",
          "info.st_ctime_ns == current.st_ctime_ns")
 print("R10: request-scoped CPython configuration sources and final comparison")
+
+# PR #30. Trace the compiled bytes into the engine snapshot and both digest checks.
+loader = function("kervlo.get_code")
+check(statements(loader, "data = self.get_data(self.path)",
+                 'LOADED["lib/" + Path(self.path).name] = hashlib.sha256(data).hexdigest()',
+                 "return self.source_to_code(data, self.path)")
+      and statements(function("kervlo.find_spec"), "spec.loader = EngineLoader(fullname, spec.origin)")
+      and calls(modules["kervlo"], "sys.meta_path.insert")[0].lineno <
+      next(n.lineno for n in modules["kervlo"].body if isinstance(n, ast.ImportFrom) and n.module == "source"),
+      "load developer modules from measured bytes before importing the reader")
+requires("dev_engine.run_engine", 'inputs["engine"] == args.engine', 'args.engine.get(name) == stamp')
+sequence("kervlo.main", "engine_digests", "doctor", "Policy.load", "prepare", "run_engine")
+sequence("dev_engine.run_engine", "request.selection", "standard_plan", "new_run", "verify_plan", "attempt")
+sequence("dev_records.review", "self.compare", "self.validate", "report_local")
+sequence("dev_records.commit", "self.compare", "validate_result", "self.stop.check", "publish_once")
+sequence("dev_engine.publication_authority", "authorize", "min", "policy.now")
+sequence("dev_records.before_completion", "self.publication_authority", "signal.sigpending", "self.stop.check")
+sequence("dev_candidate.extract", "archive.open", "blob", "target.flush", "os.fchmod", "os.link", "self.check_source")
+requires("dev_records.check_text", "before.st_size == left <= 16 << 20", "after.st_ctime_ns == before.st_ctime_ns")
+sequence("dev_runs.legacy_pair", "legacy_identity", "check_run_binding")
+check(contains(modules["kervlo"], 'sys.argv[1:2] == ["dev"] or (sys.argv[1:2] == ["install"] and "KERVLO_DEV_SOCKET" in os.environ)')
+      and contains(function("kervlo.install_packages"), "child_channel(ROOT, child_target, progress, LOADED)"),
+      "developer parent and installation child must use the same source loader")
+requires("test_install.check_loaded_engine", "loaded and all(engine.get(name) == stamp for name, stamp in loaded.items())")
+sequence("dev_engine.run_engine", "check_planning", "verify_plan", "command_state.raw_writer")
+check(contains(modules["kervlo"], 'EngineLoader(__name__, __file__).exec_module(sys.modules[__name__])')
+      and contains(function("kervlo.main"), '"lib/kervlo.py" in LOADED')
+      and contains(function("test_install.check_loaded_engine"), '"lib/kervlo.py" in loaded'),
+      "both developer dispatchers must bind their own compiled source")
+print("PR #30 measured imports, preflight and final authority continuity")

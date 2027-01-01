@@ -246,6 +246,12 @@ def review(raw, system, arch):
           f"catalog totals: {totals}")
     check(len(graph(catalog, catalog)) == len(catalog), "incomplete graph")
     check(graph(catalog, ["llvm"]) == ["openssl", "cmake", "ninja", "zlib", "zstd", "llvm"], "LLVM plan")
+    minimum, = (node for node in tree("dev_smoke").body if isinstance(node, ast.FunctionDef)
+                and node.name == "minimum_plan_bytes")
+    names, = (node.value for node in minimum.body if isinstance(node, ast.Assign)
+              and ast.unparse(node.targets[0]) == "names")
+    required = [item.value for item in names.elts if isinstance(item, ast.Constant)]
+    check(required == graph(catalog, ["llvm"])[-5:] and len(catalog) == 26, "smoke plan names")
     chain = graph(catalog, ["repo"])
     check(chain.index("libcurl") < chain.index("git") < chain.index("repo"), "Repo consumer order")
     auxiliary = [tool for d in catalog.values() for case in d["tests"] for tool in case.get("tools", [])]
@@ -264,14 +270,23 @@ def check_cutover():
         check(not re.search(r"\b(?:describe|recipe_(?:build|prepare|finish))\b|packages/|\\0", text),
               f"legacy shell dispatch in {path}")
     for path in Path("lib").rglob("*.py"):
-        for node in ast.walk(ast.parse(path.read_bytes())):
+        tree = ast.parse(path.read_bytes())
+        git_records = None
+        if path == Path("lib/dev_candidate.py"):
+            listing, = (n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "listing")
+            # Only the top-level loop over Git's z-terminated tree records may split on NUL.
+            loop, = (n for n in listing.body if isinstance(n, ast.For))
+            git_records = loop.iter
+            check(ast.dump(git_records) == ast.dump(ast.parse(r'output[:-1].split(b"\0")', mode="eval").body),
+                  "wrong Git tree record boundary")
+        for node in ast.walk(tree):
             if isinstance(node, ast.Constant) and isinstance(node.value, str):
                 check(not node.value.endswith(".sh") or node.value in ("build.sh", "lib/build.sh", "libexec/mc/mc-wrapper.sh"),
                       f"unexpected shell path in {path}")
                 check(node.value not in ("recipe_build", "recipe_prepare", "recipe_finish", "describe"),
                       f"legacy command in {path}")
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "split":
-                check(not any(isinstance(arg, ast.Constant) and arg.value in ("\0", b"\0") for arg in node.args),
+                check(node is git_records or not any(isinstance(arg, ast.Constant) and arg.value in ("\0", b"\0") for arg in node.args),
                       f"NUL metadata in {path}")
 
 

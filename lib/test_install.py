@@ -1,6 +1,7 @@
 """Bind a successful single-package child to its exact, audited installation."""
 
 import contextlib
+from collections.abc import Mapping
 from dataclasses import dataclass
 from hashlib import sha256
 import json
@@ -13,14 +14,15 @@ from planner import Catalog, resolve
 from source import engine_digests
 from store import NAME, optional_interpreters, Store, identity_hash, public, ref, require, token, unique_pairs
 from test_contracts import test_plan
+from test_verdicts import check_build_counts
 
 
-CHANNEL = "KERVLO_BUILD_TEST_SOCKET"
+CHANNEL = "KERVLO_DEV_SOCKET"
 
 
 def snapshot(root, index, nodes):
     recipes, patches = index.source_inputs(nodes)
-    return {"engine": engine_digests(root), "recipes": recipes, "patches": patches}
+    return {"engine": engine_digests(root, candidate=index.candidate), "recipes": recipes, "patches": patches}
 
 
 @dataclass(frozen=True)
@@ -32,6 +34,7 @@ class Request:
     nodes: tuple
     inputs: dict
     audit: object
+    candidate: object
 
     def selection(self):
         return {**self.policy.selection(self.tests), "auxiliary": list(self.auxiliary),
@@ -40,27 +43,34 @@ class Request:
                                  for name in self.tests.tools}}
 
     def compare(self, root):
-        compare_inputs(root, self.inputs)
+        compare_inputs(root, self.inputs, candidate=self.candidate)
 
 
-def compare_inputs(root, inputs):
+def compare_inputs(root, inputs, *, candidate=None):
     """Rehash the full index, engine and pinned patches without repeating TOML validation."""
-    index = Catalog(root)
+    index = Catalog(root, candidate=candidate)
     recipes, _ = index.source_inputs(())
-    require(recipes == inputs["recipes"] and engine_digests(root) == inputs["engine"],
-            "build-test inputs changed")
+    require(recipes == inputs["recipes"] and engine_digests(root, candidate=candidate) == inputs["engine"],
+            "dev build inputs changed")
     for path, digest in inputs["patches"].items():
-        require(sha256(index.read(Path(path))).hexdigest() == digest, "build-test patch changed")
+        require(sha256(index.read(Path(path))).hexdigest() == digest, "dev build patch changed")
 
 
 def prepare(root, host, args, policy, extra_target, audit):
-    index = Catalog(root)
+    candidate = getattr(args, "candidate", None)
+    index = Catalog(root, candidate=candidate)
     target = ("macos" if host["os"] == "Darwin" else "linux", host["arch"])
     roots = args.names or index.names()
     graph = resolve(index, target, roots, validate=not args.names, extra_target=extra_target)
+    if getattr(args, "with_smoke", False):
+        llvm = graph.primary.get("llvm")
+        require(llvm is not None and isinstance(llvm.options, Mapping)
+                and type(llvm.options.get("extra_target")) is str, "missing or invalid prepared LLVM target")
+        args.prepared_target = llvm.options["extra_target"]
+        require(args.prepared_target == args.candidate.effective, "prepared LLVM target changed")
     primary = {name: node.recipe.declaration for name, node in graph.primary.items()}
     selected = [name for name in primary if name in roots]
-    require(selected, "build-test has no executable targets")
+    require(selected, "dev build has no executable targets")
     tests = test_plan(selected, args.level, {name: primary[name]["tests"] for name in selected}, policy.grants)
     policy.watch(tests)
     auxiliary = {}
@@ -80,7 +90,7 @@ def prepare(root, host, args, policy, extra_target, audit):
                 for name, reason in graph.disabled.items()}
     nodes = tuple(dict.fromkeys((*primary, *auxiliary)))
     resources = {name: node.policy for name, node in graph.primary.items()}
-    request = Request(policy, tests, resources, auxiliary, nodes, snapshot(root, index, nodes), audit)
+    request = Request(policy, tests, resources, auxiliary, nodes, snapshot(root, index, nodes), audit, candidate)
     request.compare(root)
     return primary, excluded, request
 
@@ -123,7 +133,7 @@ class ChildReply:
             log.write((warning_text(build, script, interpreter) + "\n").encode("utf-8"))
             log.flush()
             warn_interpreter(build, script, interpreter)
-        require(len(self.pending) <= 8192, "oversized build-test reply")
+        require(len(self.pending) <= 8192, "oversized dev build reply")
 
     def message(self):
         require(self.closed and len(self.pending) <= 4096, "missing or oversized installation receipt")
@@ -140,17 +150,24 @@ def receive(stream, limit=4096):
         if not chunk:
             break
         data.extend(chunk)
-        require(len(data) <= limit, "oversized build-test message")
+        require(len(data) <= limit, "oversized dev build message")
     try:
         return json.loads(data, object_pairs_hook=unique_pairs)
     except (ValueError, RecursionError):
-        raise ValueError("missing or invalid build-test message") from None
+        raise ValueError("missing or invalid dev build message") from None
+
+
+def check_loaded_engine(loaded, engine):
+    require("lib/kervlo.py" in loaded, "unmeasured child entry point")
+    require(loaded and all(engine.get(name) == stamp for name, stamp in loaded.items()),
+            "loaded child engine changed")
 
 
 class Child:
     """An inherited socket supplies constraints only. Never select a path or command from it."""
 
-    def __init__(self, channel, root, name):
+    def __init__(self, channel, root, name, loaded):
+        self.loaded = loaded
         self.channel = channel
         self.root = root
         self.name = name
@@ -173,6 +190,7 @@ class Child:
                 self.inputs = current
             else:
                 compare_inputs(self.root, self.inputs)
+            check_loaded_engine(self.loaded, self.inputs["engine"])
         except (OSError, ValueError, RuntimeError):
             self.integrity_failed = True
             raise
@@ -199,19 +217,20 @@ class Child:
             self.channel.shutdown(socket.SHUT_WR)
 
 
-def failed_counts(stream, result):
+def failed_counts(stream, result, limit):
     message = stream.message()
     require(isinstance(message, dict) and set(message) == {"started", "completed", "integrity_failed", "cleanup_confirmed"}
             and type(message["cleanup_confirmed"]) is bool
             and type(message["integrity_failed"]) is bool
             and type(message["started"]) is int and type(message["completed"]) is int
             and 0 <= message["completed"] <= message["started"], "invalid failed installation counts")
+    check_build_counts(message["started"], message["completed"], limit)
     result.update(new_builds=message["started"], completed_builds=message["completed"],
                   integrity_failed=message["integrity_failed"], cleanup_confirmed=message["cleanup_confirmed"])
 
 
 @contextlib.contextmanager
-def child_channel(root, single, progress):
+def child_channel(root, single, progress, loaded):
     raw = os.environ.pop(CHANNEL, None)
     if raw is None:
         yield None
@@ -222,7 +241,7 @@ def child_channel(root, single, progress):
         require(channel.family == socket.AF_UNIX and channel.type == socket.SOCK_STREAM
                 and not channel.getsockname() and not channel.getpeername(), "expected local socket pair")
         channel.settimeout(2)
-        child = Child(channel, root, single)
+        child = Child(channel, root, single, loaded)
         try:
             child.compare()
             with interpreter_warnings(forward=child.warning):
@@ -268,13 +287,27 @@ def read_installation(home, build, host, request):
         return Installation(home, build, store.prefix(build), profile, record, deps, host)
 
 
-def receipt(stream, home, result, package, request):
+def confirmation(stream, result, package):
     message = stream.message()
     require(isinstance(message, list) and len(message) == 3 and message[2] is True,
             "invalid child receipt or unconfirmed cleanup")
     build, count = ref(message[0]), message[1]
     require(build[:2] == (result["package"], package["version"]) and type(count) is int and count >= 0,
             "wrong child receipt")
+    return build, count
+
+
+def observe_confirmation(stream, result, package, limit, auxiliary):
+    """An EOF before interruption is evidence of a claim, never of a verified installation."""
+    with contextlib.suppress(ValueError, TypeError):
+        _, count = confirmation(stream, result, package)
+        check_build_counts(count, count, limit)
+        if not auxiliary or count > 0:
+            result["unverified_reply"] = dict(completed=count, cleanup_claimed=True)
+
+
+def receipt(stream, home, result, package, request):
+    build, count = confirmation(stream, result, package)
     store = Store(home)
     with store.locked(False) as present:
         require(present, "missing child store")
