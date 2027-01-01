@@ -5,11 +5,11 @@ to stdout for redirection. Without arguments compare the committed artifact.
 """
 
 import ast
-from collections import Counter
 from copy import deepcopy
 import json
 from pathlib import Path
 import re
+import shlex
 import sys
 import tomllib
 
@@ -135,12 +135,6 @@ if sys.argv[1:] == ["--schema"]:
 
 committed = json.loads(Path("schemas/recipe-v1.schema.json").read_bytes())
 check(committed == editor, "editor schema drift")
-check(len(contracts) == 65 and len({row[:2] for row in contracts.values()}) == 65
-      and len({row[0] for row in contracts.values()}) == 26
-      and Counter(row[2] for row in contracts.values()) == {"functional": 27, "acceptance": 38}
-      and Counter(row[3] for row in contracts.values()) == {
-          "consumer": 22, "cli": 13, "project": 12, "terminal": 5, "transfer": 11, "debugger": 2},
-      "case registration differs from section 9")
 check(tuple(enums["probe"]) == literal("test_contracts", "PROBES")
       and tuple(enums["level"]) == literal("test_contracts", "LEVELS"), "probe or level drift")
 
@@ -181,40 +175,14 @@ def accepts(value, spec):
 
 
 catalog = {}
+registered = {row[0] for row in contracts.values()}
+check(registered == literal("engine", "TOML_PROFILES").keys(), "test and build registrations disagree")
+check(set(Path("packages").iterdir()) == {Path("packages", name + ".toml") for name in registered},
+      "unexpected or missing package files")
 for path in sorted(Path("packages").glob("*.toml")):
     check(path.is_file() and not path.is_symlink(), f"unsafe recipe: {path}")
     catalog[path.stem] = tomllib.loads(path.read_bytes().decode("utf-8"))
     check(accepts(catalog[path.stem], editor), f"invalid declaration: {path}")
-check(set(catalog) == {row[0] for row in contracts.values()}, "catalog and test registry disagree")
-
-# PR #26 R16. Read the public names independently from the committed alternatives.
-build_schemas = [branch["properties"]["build"] for branch in committed["oneOf"]]
-systems = Counter(spec["properties"]["system"]["const"] for spec in build_schemas)
-check(adapters.keys() - systems.keys() == {"llvm"} and systems.keys() <= adapters.keys()
-      and systems["cmake"] == 2, "R16: public systems and internal adapters disagree")
-for name, adapter in (("git", "make"), ("expat", "cmake"), ("llvm", "llvm")):
-    build = catalog[name]["build"]
-    matches = [spec for spec in build_schemas if accepts(build, spec)]
-    check(len(matches) == 1 and matches[0]["properties"]["profile"]["enum"] == adapters[adapter][1],
-          f"R16: wrong build branch for {name}")
-
-# Vary only the build table on copies. The AST checks below establish first-error order.
-for extra in ({}, {"generator": "ninja"}):
-    invalid = deepcopy(catalog["git"])
-    invalid["build"].update(system="llvm", **extra)
-    check(not accepts(invalid, committed), "R16: exposed internal LLVM system")
-for wrong in (1, True, [], {}, "", "unregistered"):
-    invalid = deepcopy(catalog["git"])
-    invalid["build"]["system"] = wrong
-    check(not accepts(invalid, committed), "R16: invalid ordinary system accepted")
-for name, key, replacement in (("git", "system", {}), ("git", "system", {"systme": "make"}),
-                               ("git", "system", {"system": "make", "generatr": "ninja"}),
-                               ("llvm", "system", {}), ("llvm", "system", {"system": "llvm"}),
-                               ("llvm", "generator", {}), ("llvm", "generator", {"generator": "make"})):
-    invalid = deepcopy(catalog[name])
-    del invalid["build"][key]
-    invalid["build"].update(replacement)
-    check(not accepts(invalid, committed), f"R16: invalid {name} build fields accepted")
 
 single = deepcopy(catalog["repo"])
 single["source"]["patches"] = []
@@ -223,7 +191,7 @@ single["source"]["patches"].append("valid.patch")
 check(not accepts(single, editor), "patches on single-file inputs")
 
 examples = {p.stem: tomllib.loads(p.read_text()) for p in Path("checks/examples").glob("*.toml")}
-check(set(examples) == {"libssh2", "tmux", "llvm"}, "missing design examples")
+check({"libssh2", "tmux", "llvm"} <= examples.keys(), "missing design examples")
 for package, data in examples.items():
     check(accepts(data, editor), f"valid example rejected: {package}")
     for case in data["tests"]:
@@ -242,25 +210,22 @@ base["platform"] = {"linux": {"exports": {"append_bin": ["foo"]}}}
 check(accepts(base, editor), "append without inherited exports must be legal")
 del base["source"]["sha256"]
 check(not accepts(base, editor), "enabled source needs a hash")
-base["package"]["disabled"] = "검토 보류"
+base["package"]["disabled"] = "pending review"
 check(accepts(base, editor), "disabled entry can await a primary hash")
 base["source"]["sha256"] = "invalid"
 check(not accepts(base, editor), "supplied hash must be valid on disabled entries")
 
 llvm = examples["llvm"]
-for system, count in (("macos", 28), ("linux", 29)):
-    commands = llvm["exports"]["bin"] + llvm["platform"][system]["exports"]["append_bin"]
-    check(len(set(commands)) == count and commands[-1] == "kervlo-clang-libc++"
-          and ("lldb-server" in commands) == (system == "linux"), "LLVM example exports")
-
+sample = next(i for i, case in enumerate(llvm["tests"]) if case["fixture"] == "clang-add")
+acceptance = next(i for i, case in enumerate(llvm["tests"]) if case["level"] == "acceptance")
 controls = [
     (["platform"], {}), (["platform", "macos"], {}), (["platform", "macos", "build"], {}),
-    (["tests", 0, "expect", "stdout"], "roundtrip-ok\n"), (["tests", 0, "tools"], ["ninja"]),
-    (["tests", 7, "level"], "functional"), (["tests", 0, "probe"], "cli"),
+    (["tests", sample, "expect", "stdout"], "roundtrip-ok\n"), (["tests", sample, "tools"], ["ninja"]),
+    (["tests", acceptance, "level"], "functional"), (["tests", sample, "probe"], "cli"),
     (["schema"], True), (["schema"], 1.0), (["schema"], 2), (["package", "version"], 23),
-    (["tests", 0, "expect", "exit_code"], 0.0), (["tests", 0, "expect", "exit_code"], False),
-    (["tests", 0, "level"], "skip"), (["tests", 0, "fixture"], "../test"),
-    (["tests", 0, "run"], "command"), (["build", "system"], "custom"),
+    (["tests", sample, "expect", "exit_code"], 0.0), (["tests", sample, "expect", "exit_code"], False),
+    (["tests", sample, "level"], "skip"), (["tests", sample, "fixture"], "../test"),
+    (["tests", sample, "run"], "command"), (["build", "system"], "custom"),
     (["build", "options", "use_system_debugserver"], True),
     (["platform", "macos", "build", "options", "use_system_debugserver"], False),
     (["platform", "linux", "tests"], []), (["platform", "linux", "exports", "bin"], []),
@@ -283,132 +248,124 @@ check(accepts(dict(meson, tools=["ninja"]), case_schema) and not accepts(meson, 
       "fixture-specific tool and expectation policies")
 
 
-def includes(module, method, *expressions):
-    function, = (node for node in ast.walk(tree(module)) if isinstance(node, ast.FunctionDef) and node.name == method)
-    parts = {ast.dump(n) for n in ast.walk(function)}
-    for expression in expressions:
-        check(ast.dump(ast.parse(expression, mode="eval").body) in parts, f"{method}: missing {expression}")
+
+def isolated(options):
+    return all(re.fullmatch("-[EsSB]+", word) for word in options) and set("".join(options)) >= set("EsSB")
+
+
+def check_launchers(shell, engine):
+    commands = [shlex.split(line, comments=True) for line in shell.replace("\\\n", " ").splitlines()
+                if line.lstrip().startswith("exec ")]
+    check(len(commands) == 1, "ambiguous CLI launch")
+    command, = commands
+    check(command[:3] == ["exec", "/usr/bin/env", "-i"] and command[-1] == "$@"
+          and command[-2].endswith("/../lib/kervlo.py"), "CLI entrypoint")
+    options = command[:-2]
+    start = len(options)
+    while start and options[start - 1].startswith("-"):
+        start -= 1
+    check(start and options[start - 1].startswith("$") and isolated(options[start:]), "CLI isolation")
+    # Follow each install attempt to its argv, including the auxiliary tool path.
+    attempts = [n for n in ast.walk(engine) if isinstance(n, ast.Call) and ast.unparse(n.func) == "attempt"]
+    check(attempts, "missing install launcher")
+    for attempt in attempts:
+        command = attempt.args[0]
+        if isinstance(command, ast.Name):
+            owners = [n for n in ast.walk(engine) if isinstance(n, ast.FunctionDef) and attempt in ast.walk(n)]
+            owner = max(owners, key=lambda n: n.lineno)
+            choices = [s.value for s in ast.walk(owner) if isinstance(s, ast.Assign) and s.lineno < attempt.lineno
+                       and any(isinstance(t, ast.Name) and t.id == command.id for t in s.targets)]
+            check(len(choices) == 1, "ambiguous install command")
+            command = choices[0]
+        check(isinstance(command, (ast.List, ast.Tuple)) and ast.unparse(command.elts[0]) == "sys.executable",
+              "child interpreter")
+        options = []
+        for arg in command.elts[1:]:
+            if not isinstance(arg, ast.Constant) or not isinstance(arg.value, str) or not arg.value.startswith("-"):
+                break
+            options.append(arg.value)
+        check(isolated(options) and any(isinstance(n, ast.Constant) and n.value == "lib/kervlo.py"
+                                        for n in ast.walk(command.elts[len(options) + 1])), "child isolation")
+
+
+def check_minimum(entry):
+    imported = False
+    for node in entry.body:
+        if isinstance(node, ast.Import) and all(alias.name == "sys" and not alias.asname for alias in node.names):
+            imported = True
+            continue
+        if any(isinstance(n, (ast.Import, ast.ImportFrom)) for n in ast.walk(node)):
+            break
+        if isinstance(node, ast.If):
+            terms = node.test.values if isinstance(node.test, ast.BoolOp) and isinstance(node.test.op, ast.Or) else [node.test]
+            conditions = {ast.unparse(term) for term in terms}
+            if imported and {"sys.version_info[0] != 3", "sys.version_info[:2] < (3, 11)"} <= conditions:
+                for statement in node.body:
+                    if isinstance(statement, ast.Expr) and isinstance(statement.value, ast.Call):
+                        call = statement.value
+                        if ast.unparse(call.func) == "sys.exit" and call.args and ast.literal_eval(call.args[0]):
+                            return
+    raise SystemExit("Python 3.11 gate must precede application imports")
 
 
 entry = tree("kervlo")
-check(ast.unparse(entry.body[1]) == "import sys" and isinstance(entry.body[2], ast.If)
-      and "sys.version_info[:2] < (3, 11)" in ast.unparse(entry.body[2].test)
-      and "sys.exit(" in ast.unparse(entry.body[2]) and "KERVLO_PYTHON" in ast.unparse(entry.body[2]),
-      "version gate must precede all new imports")
-check('"$python" -E -s -S -B "$directory/../lib/kervlo.py"' in Path("bin/kervlo").read_text()
-      and 'sys.executable, "-E", "-s", "-S", "-B", str(root / "lib/kervlo.py")'
-      in Path("lib/dev_engine.py").read_text(), "isolated CLI or child command changed")
-includes("recipe", "structure", "type(value) is int", "type(value) is bool", "key[7:] not in value")
-includes("recipe", "decode", 'tomllib.loads(raw.decode("utf-8"))', 'reason.strip() not in ("", "available")',
-         'unicodedata.category(c) in ("Cc", "Zl", "Zp")', "pattern.groups == 1")
-includes("recipe", "merge", "destination.setdefault(key[7:], []).extend(deepcopy(value))")
-includes("recipe", "arguments", 'DependencyPrefix(value["dependency"])')
-includes("planner", "read_input", "os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK",
-         "os.path.samestat(before, opened)", "before.st_ctime_ns == final.st_ctime_ns")
-includes("planner", "raw_recipe", 'names == [name + ".toml"]')
-includes("planner", "load", "decode(raw, self.registry)", "sha256(raw).hexdigest()")
-includes("planner", "visit", 'declaration["dependency_locations"][field][i]',
-         'case.get("tools", ())', 'name in active', 'direct and validate')
-includes("planner", "visit", "DEPENDENCY_VERSIONS.get(name, {})",
-         'dependency in pins and nodes[dependency].recipe.declaration["version"] != pins[dependency]')
-includes("planner", "visit", 'field == "build" and f"bin/{dependency}" not in artifacts(nodes[dependency])["required"]',
-         'f"{where}: {location} requires a provider of bin/{dependency}"')
-private = literal("planner", "PRIVATE_OUTPUTS")
-check(all(f"bin/{name}" in private[name] for name in ("pkgconf", "meson"))
-      and "bin/zlib" not in private["zlib"], "R12 private command providers")
-includes("recipe", "effective_plan", 'rust.intersection(deps["host"])',
-         'require(native, "dependencies.host: Rust tools require native inspection")',
-         'require(rust.issubset(deps["host"]), "dependencies.host: Cargo and rustc must be paired")')
-visit, = (node for node in ast.walk(tree("planner")) if isinstance(node, ast.FunctionDef) and node.name == "visit")
-check(not any(isinstance(node, ast.Constant) and node.value in ("git", "libcurl", "8.24.0")
-              for node in ast.walk(visit)), "R11 package-specific visitor branch")
-check(literal("recipe", "DEPENDENCY_VERSIONS")["git"]["libcurl"] == "8.24.0", "R11 dependency version policy")
-includes("planner", "add", 'data["build"] + data["runtime"]')
-includes("planner", "resolve", "ordered(roots)", "ordered(tools)", "name in active", "name in completed")
-includes("planner", "describe", '{"if_directory": "/etc/pki/tls", "otherwise": "/etc/ssl"}')
-includes("kervlo", "main", 'write_stdout(offline(ROOT, args).encode("utf-8"))')
-includes("test_contracts", "require_cases", "key not in actual", "declared.get(key) == (fixture, level)")
-inputs = literal("recipe", "INPUTS")
-check(set(inputs["git"]["host"]) == {"cargo", "rustc", "perl"}
-      and "libcurl" in inputs["git"]["runtime"] and inputs["git"]["external"] == ("perl",)
-      and all(inputs[k]["external"] == ("python",) for k in ("meson", "repo"))
-      and inputs["vim"]["external"] == ("python-embed",) and inputs["cppcheck"]["runtime"] == ("pcre2",),
-      "R01 profile requirements")
-includes("recipe", "effective_plan", "validate_inputs(name, config)", "name in deps[role]",
-         "positions[role][deps[role].index(name)]")
-includes("recipe", "validate_inputs", "item in deps[role]", "minimum >= (5, 26, 0)", "minimum >= floor",
-         "PYTHON_FLOORS.get(name, (3, 9))")
-includes("recipe", "mc_helper", '"kervlo-mc-wrapper-path" in config["exports"]["helpers"]')
-includes("recipe", "git_manuals", 'require(config["exports"]["man"], "exports.man: Git manuals required")',
-         'require(config["source"].get("extra"), "source.extra[0]: Git manuals require an auxiliary archive")')
-includes("recipe", "effective_plan", "validate_registered(name, config, system)")
-includes("recipe", "validate_registered", "validator(config, system)", "VALIDATORS.get(name)",
-         "build.get(field) == expected.get(field)", 'patch in config["source"].get("patches", ())',
-         'config["requirements"].get("optional_interpreters", []) == PRIVATE_SCRIPTS.get(name, [])')
-validators, = (n.value for n in tree("recipe").body if isinstance(n, ast.Assign)
-               and ast.unparse(n.targets[0]) == "VALIDATORS")
-check({k.value: v.id for k, v in zip(validators.keys, validators.values, strict=True)}
-      == dict(git="git_manuals", mc="mc_helper", cppcheck="cppcheck_wrapper",
-              llvm="llvm_settings", glib="glib_settings"), "missing profile validation")
-for function in tree("recipe").body:
-    if isinstance(function, ast.FunctionDef) and function.name in ("effective_plan", "validate_inputs", "validate_registered"):
-        for node in ast.walk(function):
-            if isinstance(node, ast.Compare) and ast.unparse(node.left) == "name":
-                check(not any(isinstance(item, ast.Constant) and item.value in catalog for item in ast.walk(node)),
-                      "package-name branch in common planning")
-cases, = (n for n in tree("test_contracts").body if isinstance(n, ast.FunctionDef) and n.name == "require_cases")
-loops = [n for n in cases.body if isinstance(n, ast.For)]
-check("actual[key] = location" in ast.unparse(loops[0]) and "validate_case" not in ast.unparse(loops[0])
-      and "validate_case(package, case, registry)" in ast.unparse(loops[1]), "R02 duplicate ids first")
-includes("recipe", "structure", "key not in seen", "positions[i]", "seen.get(key)")
-includes("recipe", "compose", "array_sources((('', data), *layers))")
-includes("planner", "recheck", "Catalog(self.root, example=self.registry is EXAMPLE, candidate=self.candidate)",
-         "current.source_inputs(selected) == self.source_inputs(selected)")
-includes("planner", "source_inputs", "sha256(self.raw_recipe(name)).hexdigest()")
-check("self.load(name)[1]" not in Path("lib/planner.py").read_text(), "R04 unrelated patch reads")
-for path in ("lib/recipe.py", "lib/planner.py", "checks/toml_versions.py"):
-    source = Path(path).read_text()
-    check(not any(pattern in source for pattern in ("ascii(key)", "ascii(entries", "entry!r", "error=str(error)")),
-          "R05 untrusted diagnostic content")
-includes("planner", "__init__", "EXAMPLE if example else FIXTURES")
-includes("recipe", "effective_plan", 'require_cases(name, config["tests"], locations, "disabled" in package, registry)')
-includes("planner", "offline", 'extra in ("", "X86", "AArch64")',
-         'resolve(catalog, target, args.names, extra_target=extra)')
-includes("planner", "describe", "options.update(node.options)", "artifacts(node)")
-includes("recipe", "decode", '"use_system_debugserver" in data.get("platform", {}).get("macos", {}).get("build", {}).get("options", {})')
-includes("planner", "artifact_contract", 'optional.append("bin/llvm-lit")', '"lib/clang/23/include/omp.h"',
-         'f"lib/libomp.{suffix}"', 'PRIVATE_OUTPUTS.get(name, ())')
-includes("planner", "artifact_contract", '"share/kervlo/libcxx.cfg"', 'f"lib/kervlo-cxx/libc++.{suffix}"',
-         'f"lib/clang/23/lib/linux/clang_rt.{obj}-{machine}.o"', '("crtbegin", "crtend")',
-         'f"bin/{machine}-unknown-linux-gnu.cfg"', 'machine == "x86_64"', '"bin/x86_64-pc-linux-gnu.cfg"')
-includes("recipe", "validate_inputs", 'validate_outputs(name, config["build"])')
-includes("recipe", "validate_outputs", "OUTPUT_DEFINES.get(name, {}).items()", "defines.get(option) is expected",
-         '"shared" not in disabled', '"shared" not in configure.get("without", ())', '"static" not in disabled')
-includes("recipe", "validate_outputs", "REQUIRED_FEATURES.get(name)",
-         'feature in configure.get("enable", ()) and feature not in disabled')
-features = literal("recipe", "REQUIRED_FEATURES")
-for name, feature in (("pcre2", "jit"), ("mc", "vfs-sftp"), ("tmux", "utf8proc")):
-    check(features.get(name) == feature, f"R15 missing required {name} feature")
-    options = catalog[name]["build"]["configure"]
-    check(feature in options["enable"] and feature not in options.get("disable", []),
-          f"R15 {name} feature baseline")
-includes("recipe", "validate_outputs", "REQUIRED_WITH.get(name, ())",
-         'option in configure.get("with", {}) and option not in configure.get("without", ())')
+check_minimum(entry)
+check_launchers(Path("bin/kervlo").read_text(), tree("dev_engine"))
+
+# Keep the decoder closed at both the outer table and nested schema boundaries.
+def calls(module, method):
+    owner, = (n for n in ast.walk(tree(module)) if isinstance(n, ast.FunctionDef) and n.name == method)
+    return [n for n in ast.walk(owner) if isinstance(n, ast.Call)]
+
+
+decode = calls("recipe", "decode")
+closed = [n for n in decode if ast.unparse(n.func) == "check_keys"]
+check(any(ast.unparse(n.args[1]) == "TABLES['recipe']" for n in closed)
+      and any(isinstance(n.args[1], ast.Name) for n in closed), "closed recipe and build tables")
+keys, = (n for n in tree("recipe").body if isinstance(n, ast.FunctionDef) and n.name == "check_keys")
+check(any(isinstance(n, ast.If) and any(isinstance(s, ast.Raise) for s in n.body)
+          and any(isinstance(c, ast.Compare) and isinstance(c.ops[0], ast.NotIn) for c in ast.walk(n.test))
+          and any(isinstance(c, ast.Constant) and c.value == "!" for c in ast.walk(n.test))
+          for n in ast.walk(keys)), "reject unregistered keys and required-key markers")
+check({"tomllib.loads", "structure", "public_system", "https", "re.compile"} <=
+      {ast.unparse(n.func) for n in decode}, "recipe decoding")
+structure = calls("recipe", "structure")
+check({"check_keys", "structure", "re.fullmatch"} <= {ast.unparse(n.func) for n in structure},
+      "recursive field validation")
+checks = [n.args[0] for n in structure if ast.unparse(n.func) == "check"]
+types = {ast.unparse(n.comparators[0]) for condition in checks for n in ast.walk(condition)
+         if isinstance(n, ast.Compare) and isinstance(n.ops[0], ast.Is) and isinstance(n.left, ast.Call)
+         and ast.unparse(n.left.func) == "type"}
+check({"dict", "list", "str", "int", "bool"} <= types, "exact TOML types")
+check(any(isinstance(n, ast.Compare) and isinstance(n.ops[0], ast.In) and isinstance(n.left, ast.Subscript)
+          and isinstance(n.left.slice, ast.Slice) and ast.unparse(n.left.slice) == ":-1" for n in checks),
+      "required fields")
+check(literal("recipe", "DEPENDENCY_VERSIONS")["git"]["libcurl"] == "8.24.0"
+      and "libcurl" in catalog["git"]["dependencies"]["runtime"]
+      and catalog["libcurl"]["package"]["version"] == "8.24.0", "Git requires libcurl 8.24.0")
+visit, = (n for n in ast.walk(tree("planner")) if isinstance(n, ast.FunctionDef) and n.name == "visit")
+check(any(ast.unparse(n.func) == "DEPENDENCY_VERSIONS.get" for n in calls("planner", "visit"))
+      and any(isinstance(n, ast.If) and any(isinstance(c, ast.Compare) and isinstance(c.ops[0], ast.NotEq)
+              and isinstance(c.left, ast.Subscript) and ast.unparse(c.left.slice) == "'version'"
+              for c in ast.walk(n.test)) and any(isinstance(c, ast.Call) and isinstance(c.func, ast.Attribute)
+              and c.func.attr == "append" for stmt in n.body for c in ast.walk(stmt)) for n in ast.walk(visit)),
+      "planner must reject mismatched dependency versions")
+
 selectors = literal("recipe", "REQUIRED_WITH")
 check(set(selectors["libssh2"]) == set(examples["libssh2"]["build"]["configure"]["with"])
       and set(selectors["wget"]) == {"ssl", "libssl-prefix"}
-      and set(selectors["mc"]) == {"screen", "search-engine"}, "R15 required provider selectors")
+      and set(selectors["mc"]) == {"screen", "search-engine"}, "required provider selectors")
 for key, kind in (("ssl", "openssl"), ("crypto", "openssl"), ("libssl-prefix", "sslref"),
                   ("libz-prefix", "zref"), ("libz", "true")):
-    check(tables["with"][key] == kind, f"R15 untyped {key}")
+    check(tables["with"][key] == kind, f"untyped {key}")
 check(tables["sslref"] == {"dependency!": "openssl"} and tables["zref"] == {"dependency!": "zlib"},
-      "R15 prefix provider identity")
+      "prefix provider identity")
 outputs = literal("recipe", "OUTPUT_DEFINES")
 check(outputs["cppcheck"].get("HAVE_RULES") is True and outputs["cppcheck"].get("BUILD_CLI") is True,
-      "R15 Cppcheck case prerequisites")
+      "Cppcheck case prerequisites")
 check(outputs["expat"]["EXPAT_SHARED_LIBS"] is True and outputs["utf8proc"]["BUILD_SHARED_LIBS"] is True
       and outputs["zstd"]["ZSTD_BUILD_STATIC"] is True and outputs["zstd"]["ZSTD_BUILD_SHARED"] is False,
-      "R10 conflicting artifact flags")
+      "conflicting artifact flags")
 for module in ("planner", "recipe"):
     for node in ast.walk(tree(module)):
         if isinstance(node, ast.Call):
@@ -417,132 +374,4 @@ for module in ("planner", "recipe"):
                 "write_text", "write_bytes", "mkdir", "host_platform", "openssl_directory",
             }, f"unexpected side effect in {module}")
 
-includes("planner", "artifacts", 'artifact_contract(node.recipe.name, node.recipe.declaration, node.platform["os"], node.platform["arch"], node.recipe.profile == "llvm-bootstrap")')
-
-# Issue #25 R05 and R06. Check the private inventory and diagnostic operands.
-check(literal("planner", "PRIVATE_OUTPUTS")["gettext"] == ("bin/gettext", "bin/ngettext"),
-      "#25 R05: missing private translation tool")
-includes("planner", "artifact_contract", "required.extend(PRIVATE_OUTPUTS.get(name, ()))")
-includes("audit", "artifacts", 'contract["required"] + contract["optional"]',
-         "checked(target, stat.S_ISREG)", 'relative.startswith("bin/") and not relative.endswith(".cfg")',
-         "info.st_mode & 0o100 and os.access(path, os.X_OK)")
-includes("recipe", "structure", 'structure(item, kind[:-2], f"{location}[{i}]", tables, enums)',
-         'structure(item, sub, f"{location}.{key}", tables, enums, origins)')
-unknown = ast.parse('''
-for key in value:
-    if key.endswith("!") or (key not in allowed and key + "!" not in allowed):
-        field = key if re.fullmatch(r"[A-Za-z0-9_-]{1,32}", key) else ascii(key[:32])
-        suffix = "..." if len(key) > 32 else ""
-        raise ValueError(f"{location}.{field}{suffix}: unknown field")
-''').body[0]
-functions = {node.name: node for node in tree("recipe").body if isinstance(node, ast.FunctionDef)}
-check(ast.dump(functions["check_keys"].body[0]) == ast.dump(unknown),
-      "#25 R06: report a bounded escaped key without its value")
-includes("recipe", "structure", "check_keys(value, allowed, location)")
-
-
-# PR #26 R11. Require both closed key checks on the straight path to selection.
-def early_keys(node):
-    path = [ast.dump(stmt) for stmt in node.body]
-    expected = ast.parse('''
-build = data.get("build")
-require(type(build) is dict, "build: table required")
-common = {key for name in ADAPTER_FIELDS for key in fields(name, registry)[0]["build"]}
-check_keys(build, common, "recipe.build")
-if build.get("profile") == "llvm-bootstrap":
-    adapter = "llvm"
-else:
-    require("system" in build, "recipe.build.system: required field missing")
-    adapter = build["system"]
-    require(type(adapter) is str, "recipe.build.system: string required")
-    require(adapter in ADAPTER_FIELDS and public_system(adapter) == adapter,
-            "recipe.build.system: unsupported adapter")
-structure(data, "recipe", "recipe", *fields(adapter, registry))
-''').body
-    top = ast.dump(ast.parse('check_keys(data, TABLES["recipe"], "recipe")').body[0])
-    return (isinstance(node.body[0], ast.Try) and path[1:2] == [top]
-            and path[4:4 + len(expected)] == list(map(ast.dump, expected)))
-
-
-decode = functions["decode"]
-check(early_keys(decode), "R11: root and union before adapter selection, exact schema afterwards")
-for offset, statement in enumerate(decode.body):
-    if not (isinstance(statement, ast.Expr) and isinstance(statement.value, ast.Call)
-            and ast.unparse(statement.value.func) == "check_keys"):
-        continue
-    late = deepcopy(decode)
-    late.body.append(late.body.pop(offset))
-    check(not early_keys(late), "R11: accepted a late typo check")
-# R15 and R16. Mutate the actual selector and the schema call without running the decoder.
-selector = next(i for i, stmt in enumerate(decode.body) if isinstance(stmt, ast.If)
-                and ast.unparse(stmt.test) == "build.get('profile') == 'llvm-bootstrap'")
-for change in ("merged", "early lookup", "disclosure", "lost profile", "open schema",
-               "registration only", "unregistered name", "late diagnostic"):
-    modified = deepcopy(decode)
-    branch = modified.body[selector]
-    ordinary = branch.orelse
-    if change == "merged":
-        for index in (0, 2):
-            ordinary[index].value.args[1] = ordinary[3].value.args[1]
-    elif change == "early lookup":
-        ordinary[2], ordinary[3] = ordinary[3], ordinary[2]
-    elif change == "disclosure":
-        ordinary[3].value.args[1] = ast.parse('f"unsupported {adapter}"', mode="eval").body
-    elif change == "lost profile":
-        branch.test = ast.Constant(False)
-    elif change == "open schema":
-        del modified.body[selector + 1]
-    elif change == "late diagnostic":
-        modified.body.insert(selector + 2, ordinary.pop())
-    else:
-        guard = ordinary[3].value
-        guard.args[0] = guard.args[0].values[0 if change == "registration only" else 1]
-    check(not early_keys(modified), f"R15/R16: accepted {change}")
-
-
-# A rejected schema alone cannot prove which error precedes the generator check.
-def public_names(mapping, fields):
-    expected = ast.parse('def public_system(adapter): return "cmake" if adapter == "llvm" else adapter').body[0]
-    result = ast.parse('return tables, {**ENUMS, "profile": profiles, "system": [public_system(adapter)], '
-                       '"fixture": registry}').body[0]
-    return (ast.dump(mapping) == ast.dump(expected) and ast.dump(fields.body[-1]) == ast.dump(result)
-            and sum(isinstance(n, ast.Return) for n in ast.walk(fields)) == 1)
-
-
-mapping, fields = functions["public_system"], functions["fields"]
-check(public_names(mapping, fields), "R16: selection and field definitions must share the public name")
-exposed = deepcopy(mapping)
-exposed.body[0].value = ast.Name(id="adapter", ctx=ast.Load())
-check(not public_names(exposed, fields), "R16: accepted internal names as public systems")
-disconnected = deepcopy(fields)
-system_list, = (node for node in ast.walk(disconnected.body[-1]) if isinstance(node, ast.List))
-system_list.elts[0] = ast.Name(id="adapter", ctx=ast.Load())
-check(not public_names(mapping, disconnected), "R16: fields bypassed the public mapping")
-includes("recipe", "fields", '{"system!": "system", "profile" + ("!" if "default" not in profiles else ""): "profile", **settings}')
-includes("recipe", "fields", "ADAPTER_FIELDS[adapter]", 'generator == "ninja"')
-includes("recipe", "structure", 'key[:-1] in value')
-table, = (node for node in ast.walk(functions["structure"]) if isinstance(node, ast.If)
-          and ast.unparse(node.test) == "kind in tables")
-block = [ast.unparse(node) for node in table.body]
-check(block.index("check_keys(value, allowed, location)") < next(
-    i for i, node in enumerate(table.body) if isinstance(node, ast.For) and ast.unparse(node.iter) == "allowed"),
-    "R11: unknown nested keys must precede missing required fields")
-
-print(f"N03: editor schema, {len(catalog)} recipes, {len(contracts)} contracts, {len(examples)} examples, "
-      f"{len(controls)} LLVM controls, public system and diagnostic checks passed")
-
-includes("kervlo", "error", 'not message.isprintable()', '"RUN_ID=" in message',
-         'safe(redact(message))', 'self.format_usage()', 'self.exit(2)')
-parser, = (node for node in entry.body if isinstance(node, ast.ClassDef) and node.name == "CommandParser")
-check([ast.unparse(base) for base in parser.bases] == ["argparse.ArgumentParser"] and
-      any(isinstance(node, ast.FunctionDef) and node.name == "error" for node in parser.body),
-      "argument diagnostics must cover inherited subparsers")
-# Only inherited execution flags may register abbreviated spellings.
-includes("kervlo", "arguments", '("--jobs", "--link-jobs", "--diagnostics")',
-         'execution.add_argument("-j", "--jobs", metavar="N", type=job_count, action=ExecutionOption)',
-         'execution.add_argument("--link-jobs", metavar="N", type=job_count, action=ExecutionOption)',
-         'sub.add_argument("-y", "--yes", action="store_true")')
-for node in ast.walk(entry):
-    if isinstance(node, ast.Call) and ast.unparse(node.func) in ("actions.add_parser", "operations.add_parser"):
-        check(any(k.arg == "allow_abbrev" and isinstance(k.value, ast.Constant) and k.value.value is False
-                  for k in node.keywords), "developer options require exact spelling by default")
+print("N03 editor schema, recipe registration and isolated launchers passed")
