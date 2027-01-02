@@ -9,6 +9,7 @@ import stat
 import sys
 from types import MappingProxyType
 
+import console
 from engine import OPENSSL_TARGETS
 from test_contracts import EXAMPLE, FIXTURES
 from recipe import DEPENDENCY_VERSIONS, SHARED_LIBRARIES, TARGETS, decode, effective_plan
@@ -302,20 +303,26 @@ def render(roots, target, primary, machine):
     if machine:
         return json.dumps({"schema": 1, "kind": "static", "platform": {"os": target[0], "arch": target[1]},
                            "roots": roots, "order": list(primary), "packages": packages}) + "\n"
-    lines = [f"PLAN  {' '.join(roots)}  static  {'/'.join(target)}", "ORDER  " + " → ".join(primary)]
+    items = [("Request", " ".join(roots)), ("Target", "/".join(target)),
+             ("Order", " -> ".join(primary)), ("Scope", "Static plan. Reuse has not been checked.")]
     for item in packages:
-        name, options = item["name"], item["options"]
-        lines.append(f"PACKAGE  {name} {item['version']}  {item['system']}  profile={item['profile']}  "
-                     f"generator={item['generator'] or '-'}")
-        if "openssldir_rule" in options:
-            lines.append("RULE  openssl  --openssldir  /etc/pki/tls if directory, otherwise /etc/ssl")
+        items.extend([None, ("Package", "{name} {version}".format(**item)),
+                      ("Adapter", f"{item['system']}   {item['profile']}   {item['generator'] or '-'}")])
+        if "openssldir_rule" in item["options"]:
+            items.append(("Rule", "OpenSSL uses /etc/pki/tls if present, otherwise /etc/ssl"))
         for key, values in item["dependencies"].items():
-            lines.append(f"{key.upper()}  {' '.join(values)}")
-        lines.append("OPTIONS  " + json.dumps(options))
-        lines.append("STAGES  " + json.dumps(item["stages"]))
-        lines.append("ARTIFACTS  " + json.dumps(item["artifacts"]))
-        lines.append("EXPORT  " + "  ".join(export_destinations(item["exports"])))
-    return "\n".join(lines) + "\n"
+            items.append((key.capitalize(), " ".join(values) or "None"))
+        for key in ("options", "stages", "artifacts"):
+            items.append((key.capitalize(), json.dumps(item[key])))
+        items.extend(("Export", path, "copy") for path in export_destinations(item["exports"]))
+    return console.screen("Planning", items, sys.stdout)
+
+
+class MissingRecipe(ValueError):
+    def __init__(self, name, target):
+        self.items = [("Error", "Recipe not found"), ("Target", "/".join(target)),
+                      ("Path", f"packages/{name}.toml"), None, ("Next", "kervlo list", "copy")]
+        super().__init__("Recipe not found")
 
 
 def offline(root, args):
@@ -327,6 +334,9 @@ def offline(root, args):
         catalog = Catalog(root)
         extra = os.environ.get("KERVLO_LLVM_EXTRA_TARGET", "")
         require(extra in ("", "X86", "AArch64"), "KERVLO_LLVM_EXTRA_TARGET must be X86 or AArch64")
+        for name in args.names:
+            if name not in catalog.entries:
+                raise MissingRecipe(name, target)
         result = resolve(catalog, target, args.names, extra_target=extra)
         catalog.recheck()
         return render(args.names, target, result.primary, args.json)
@@ -349,5 +359,7 @@ def offline(root, args):
         catalog.recheck()
     except (OSError, RuntimeError, ValueError) as error:
         raise ValueError(f"{parser} FAIL: {error}") from error
-    return f"{parser} PASS ({len(roots)} roots, {len(TARGETS)} targets)\n" + "".join(
-        f"{name} disabled: {reason}\n" for name, reason in disabled.items())
+    items = [("Parser", f"Python {sys.version.split()[0]}   tomllib"),
+             ("Pass", f"{len(roots)} roots   {len(TARGETS)} targets")]
+    items.extend(("Disabled", f"{name}   {reason}") for name, reason in disabled.items())
+    return console.screen("Recipes", items, sys.stdout)

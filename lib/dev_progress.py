@@ -12,24 +12,11 @@ import stat
 import sys
 import time
 
-from engine import LLVM_STAGES
+import console
+from events import ERRORS, Protocol
 
 
 STREAM_ERRORS = (AttributeError, OSError, OverflowError, RuntimeError, TypeError, ValueError)
-
-
-def is_terminal(stream):
-    try:
-        return stream.isatty() is True
-    except STREAM_ERRORS:
-        return False
-
-
-def columns(stream):
-    try:
-        return max(1, os.get_terminal_size(stream.fileno()).columns - 1)
-    except STREAM_ERRORS:
-        return 79
 
 
 def timed_write(fd, block):
@@ -192,12 +179,11 @@ class Sink:
 
 
 class RawMirror:
-    """Escape controls, retaining only an incomplete UTF-8 character and ID lookahead."""
+    """Escape controls and carry unfinished UTF-8 and CRLF boundaries across reads."""
 
     def __init__(self, sink):
         self.sink = sink
         self.decoder = codecs.getincrementaldecoder("utf-8")("replace")
-        self.tail = ""
         self.cr = self.unfinished = False
 
     def tick(self):
@@ -212,15 +198,14 @@ class RawMirror:
             text = text[:-1]
         text = text.replace("\r\n", "\n").replace("\r", "\n")
         # Visible escapes cannot act as CSI, OSC, backspace or bidi controls.
-        text = self.tail + "".join(c if c == "\n" or c.isprintable() else ascii(c)[1:-1] for c in text)
-        text = text.replace("RUN_ID=", "RUN ID ")
-        text = re.sub(r"Run (?=[0-9]{8}T[0-9]{6}Z-[a-f0-9]{12})", "ID: ", text)
-        # No ID prefix crosses LF. Flush complete lines immediately.
-        end = len(text) if final else max(text.rfind("\n") + 1, len(text) - 32)
-        self.tail = text[end:]
-        output = text[:end]
-        if end:
-            self.unfinished = text[end - 1] != "\n"
+        # Prefix every logical raw line, including lines crossing read boundaries.
+        # Whitespace and arbitrary control sequences cannot cancel a visible prefix.
+        output = ""
+        for line in text.splitlines(keepends=True):
+            if not self.unfinished:
+                output += "| "
+            output += "".join(c if c == "\n" or c.isprintable() else ascii(c)[1:-1] for c in line)
+            self.unfinished = not line.endswith("\n")
         if final and self.unfinished:
             output += "\n"
             self.unfinished = False
@@ -233,9 +218,10 @@ class Progress:
     def __init__(self, started, selection, plan):
         self.started = started
         self.plan = plan
-        self.stdout_tty = is_terminal(sys.stdout)
-        self.terminal = self.stdout_tty and is_terminal(sys.stderr)
-        self.mode = selection or ("raw" if self.terminal else "compact")
+        self.stdout_tty = console.OUT
+        self.terminal = console.INTERACTIVE
+        self.mode = console.progress_mode(selection)
+        self.next_update = 0
         self.sink = Sink()
         self.next_counter = 0
         self.overwrite = False
@@ -245,7 +231,10 @@ class Progress:
         if self.mode == "raw":
             self.raw = RawMirror(self.sink)
             return self.raw
-        return ProgressMirror(self, package, ordinal, home)
+        try:
+            return ProgressMirror(self, package, ordinal, home)
+        except ERRORS:
+            return QuietMirror(self)
 
     def end_child(self):
         # Also finish a partial line on the interruption/cleanup path.
@@ -254,30 +243,21 @@ class Progress:
             self.raw = None
         self.clear()
 
-    def line(self, text, ordinal=None, *, short=None):
-        seconds = int(time.monotonic() - self.started)
-        clock = f"{seconds // 3600:02}:{seconds // 60 % 60:02}:{seconds % 60:02}"
+    def line(self, text, ordinal=None, *, label="Stage"):
+        self.clear()
         prefix = f"[{ordinal[0]}/{ordinal[1]}] " if ordinal else ""
-        line = f"{prefix}{text} | {clock}"
-        if self.terminal and self.mode == "compact":
-            width = columns(sys.stderr)
-            if len(line) > width and short:
-                line = short + " " + clock if len(short) + len(clock) < width else short
-            self.sink.write("\r" + line[:width].ljust(width))
-            self.overwrite = True
-        else:
-            self.sink.write(line + "\n")
+        self.sink.write(console.rows([(label, prefix + text)], sys.stderr) + "\n")
 
     def parent(self, text, number=None, total=None):
-        if self.mode != "full" and number is None and not text.startswith("Policy "):
-            return
-        if text.startswith("Installing ") and self.mode == "raw":
-            return
-        self.line(text, (number, total) if number else None, short=text.removeprefix("Installing "))
+        self.line(text, (number, total) if number else None)
 
     def clear(self):
         if self.overwrite:
-            self.sink.write("\r" + " " * columns(sys.stderr) + "\r")
+            w = console.width(sys.stderr)
+            if w and w >= self.overwrite:
+                self.sink.write("\r" + " " * (self.overwrite - 1) + "\r")
+            else:
+                self.sink.write("\n")
             self.overwrite = False
 
     def warning(self, message):
@@ -309,214 +289,104 @@ def nested_build(line):
     return False
 
 
-class ProgressMirror:
-    """Recognize complete ASCII records in one installation's dependency closure."""
+class QuietMirror:
+    """Optional detail could not be initialized. Keep draining the mandatory stream."""
 
-    def __init__(self, display, package, ordinal, home):
-        self.work = re.escape(home + "/.cache/kervlo/work/") + r"(work-[a-z0-9_]{8})/"
-        self.display, self.package, self.ordinal = display, package, ordinal
-        self.full = display.mode == "full"
-        self.partial = b""
-        self.targets = {}
-        pending = [package]
-        while pending:
-            name = pending.pop()
-            if name not in self.targets:
-                item = self.targets[name] = display.plan[name]
-                pending.extend(item["build"] + item["runtime"])
-        self.index = 0
-        self.total = None
-        self.target = None
-        self.reset()
-
-    def reset(self):
-        if self.target:
-            self.display.clear()
-        self.target = self.identity = self.stage = self.generator = None
-        self.scratch = None
-        self.label = ""
-        self.invocation = False
-        self.count = self.shown = None
-        self.refresh = 0
-
-    def status(self, detail="", *, transition=False):
-        now = time.monotonic()
-        if not self.full and not transition:
-            if self.display.terminal:
-                if now < self.refresh:
-                    return
-            elif self.count is None or self.shown == self.count or now < self.display.next_counter:
-                return
-        target = self.target or self.package
-        short = target
-        text = "Installing " + target
-        if self.label:
-            text += " | " + self.label
-            short += " " + self.label
-        if self.count:
-            done, total = self.count
-            tenths = min(1000 if done == total else 999, (done * 1000 + total // 2) // total)
-            value = f"{done}/{total} ({tenths // 10}.{tenths % 10}%)"
-            text += " | Ninja " + value
-            short += " " + value
-        if detail:
-            text += " | " + detail
-        self.display.line(text, self.ordinal, short=short)
-        self.shown = self.count
-        if self.display.terminal:
-            self.refresh = now + 0.25
-        elif not self.full and self.count is not None:
-            # Redirected counts share a deadline across every install child.
-            self.display.next_counter = now + 30
-
-    def tick(self):
-        with self.display.sink.batch():
-            if not self.full and self.stage:
-                self.status()
-
-    def end_invocation(self):
-        self.invocation = False
-        self.count = None
-        if self.shown and not self.full and self.display.terminal:
-            self.status(transition=True)
-
-    def describe_line(self, line):
-        if not line.isprintable():
-            self.end_invocation()
-            return
-        if re.search(r"(?i)\bwarning(?:\s|:|$)", line):
-            message = "Warning: build diagnostic for " + (self.target or self.package)
-            if self.full:
-                self.display.line(message, self.ordinal)
-            else:
-                self.display.warning(message + "\n")
-
-        # A child may print prose with the same prefixes as the installer.
-        # Only validated transitions replace the target and its stage sequence.
-        if line.startswith("reuse "):
-            match = re.fullmatch(r"reuse ([a-z][a-z0-9-]*) ([^ ]+) [a-f0-9]{64}", line)
-            if match:
-                self.end_invocation()
-                if self.total is None and match[1] in self.targets and match[2] == self.targets[match[1]]["version"]:
-                    self.display.line("Reuse " + match[1], self.ordinal)
-            return
-        if line.startswith("Plan:"):
-            plan = re.fullmatch(r"Plan: ([0-9]{1,4}) identities \| ([0-9]{1,4}) required \| "
-                                r"([0-9]{1,4}) reusable \| ([0-9]{1,4}) new", line)
-            if plan:
-                self.end_invocation()
-                identities, required, reused, new = map(int, plan.groups())
-                if self.total is None and identities == len(self.targets) and 0 < required == reused + new <= identities:
-                    self.total = new
-                    if self.full:
-                        self.display.line(f"Plan: {identities} identities | {required} required | "
-                                          f"{reused} reusable | {new} new", self.ordinal)
-            return
-        # A complete installer header takes precedence over Ninja. A Ninja
-        # action can itself start with "new build", so let other lines through.
-        header = re.fullmatch(r"\[([1-9][0-9]{0,3})/([1-9][0-9]{0,3})\] new build "
-                              r"([a-z][a-z0-9-]*):([a-f0-9]{64}) \(([^ ]+)\)", line)
-        if header is not None:
-            if (header[3] in self.targets and header[5] == self.targets[header[3]]["version"]
-                    and self.index + 1 == int(header[1]) <= int(header[2]) == self.total):
-                self.reset()
-                self.index += 1
-                self.target, self.identity = header[3], header[4]
-                self.label = "" if self.target == "llvm" else "Build"
-                self.status(transition=True)
-            else:
-                self.end_invocation()
-            return
-        marker = re.fullmatch(r"build ([a-z][a-z0-9-]*):([a-f0-9]{64}) stage ([a-z0-9-]+)", line)
-        if marker is not None:
-            if (marker[1], marker[2]) != (self.target, self.identity):
-                self.end_invocation()
-                return
-            build = self.targets[self.target]["config"]["build"]
-            llvm = self.target == "llvm" and build.get("profile") == "llvm-bootstrap"
-            stages = tuple(stage.name for stage in LLVM_STAGES) if llvm else ("build",)
-            index = stages.index(self.stage) + 1 if self.stage else 0
-            if index >= len(stages) or marker[3] != stages[index]:
-                self.end_invocation()
-                return
-            self.stage = stages[index]
-            self.label = f"Stage {index + 1}/{len(stages)}" if llvm else "Build"
-            self.generator = build["system"] if build.get("generator") == "ninja" else None
-            self.invocation = False
-            self.count = self.shown = None
-            self.status(transition=True)
-            return
-        if self.stage:
-            self.activity(line)
-
-    def activity(self, line):
-        # The adapter builds after CMake writes this stage's build files.
-        # Meson invokes Ninja with -C. Neither a stage nor the package name
-        # alone proves that a counter belongs to this invocation.
-        cmake = line.startswith("-- Build files have been written to: ")
-        meson = line.startswith("ninja: Entering directory ")
-        if cmake or meson:
-            self.end_invocation()
-            # Only the direct stage output under this child's work root
-            # can start progress. All LLVM stages share one scratch directory.
-            prefix = "-- Build files have been written to: " if cmake else "ninja: Entering directory `"
-            notice = re.fullmatch(re.escape(prefix) + self.work + re.escape(self.stage) + ("" if cmake else "'"), line)
-            if (notice and self.generator == ("cmake" if cmake else "meson")
-                    and self.scratch in (None, notice[1])):
-                self.scratch = notice[1]
-                self.invocation = True
-                # Never re-arm on nested or repeated notices in this stage.
-                self.generator = None
-            if self.full:
-                self.status("Configure" if cmake else "Compile")
-            return
-        # describe_line already reported the warning. Ninja can continue.
-        if line.startswith("ninja: warning: "):
-            return
-        if line.startswith(("ninja:", "-- Install", "Installing ", "FAILED:", "-- Configuring ")):
-            self.end_invocation()
-        # Bracketed prose is common. Only a numeric ordinal can suggest
-        # a conflicting counter, including zero or oversized values.
-        if self.invocation and re.match(r"\[[0-9]+/[0-9]+\]", line):
-            match = re.fullmatch(r"\[([1-9][0-9]{0,6})/([1-9][0-9]{0,6})\] (.+)", line)
-            if not match:
-                self.end_invocation()
-                return
-            done, total = int(match[1]), int(match[2])
-            if (done > total or (self.count and (done <= self.count[0] or total != self.count[1]))
-                    or (not self.count and done != 1)):
-                self.end_invocation()
-                return
-            self.count = done, total
-            activity = match[3]
-            detail = "Compile" if activity.startswith(("Building ", "Compiling ")) else (
-                "Link" if activity.startswith("Linking ") else "")
-            self.status(detail if self.full else "")
-            if done == total or nested_build(activity):
-                self.end_invocation()
-        elif self.invocation and nested_build(line):
-            self.end_invocation()
-        elif self.full:
-            for prefix, label in (("-- Configuring ", "Configure"), ("checking ", "Configure"),
-                                  ("Compiling ", "Compile"), ("Building C", "Compile"), ("Linking ", "Link")):
-                if line.startswith(prefix):
-                    self.status(label)
-                    break
+    def __init__(self, display):
+        self.display = display
 
     def feed(self, data, *, final=False):
-        # A read is bounded by CHUNK_SIZE. Skip an oversized or incomplete
-        # record through its delimiter, including an unterminated EOF tail.
-        with self.display.sink.batch():
-            parts = data.split(b"\n")
-            for index, part in enumerate(parts):
-                if self.partial is not None:
-                    self.partial = self.partial + part if len(self.partial) + len(part) <= 4096 else None
-                if index == len(parts) - 1:
-                    break
-                if self.partial and self.partial.isascii():
-                    self.describe_line(self.partial.decode("ascii"))
-                elif self.partial != b"":
-                    self.end_invocation()
-                self.partial = b""
-            if final:
-                self.partial = b""
+        pass
+
+    def tick(self):
+        self.display.sink.drain()
+
+
+class ProgressMirror:
+    """The combined byte stream is log-only. Only validated v1 records update detail."""
+
+    def __init__(self, display, package, ordinal, home):
+        self.display, self.package, self.ordinal = display, package, ordinal
+        self.protocol = Protocol(package, display.plan)
+        self.count = self.shown = None
+
+    def reset(self):
+        self.display.clear()
+        self.count = self.shown = None
+
+    def feed(self, data, *, final=False):
+        if final:
+            self.reset()
+
+    def fallback(self):
+        elapsed = console.elapsed(time.monotonic() - self.display.started)
+        self.display.line(f"{self.package}   Elapsed {elapsed}", self.ordinal, label="Build")
+
+    def event(self, obj):
+        name, kind = obj["package"], obj["kind"]
+        if kind == "counter":
+            self.count = obj["done"], obj["total"]
+            self.tick()
+            return
+        self.reset()
+        if kind == "end":
+            return
+        if kind == "plan":
+            text = "{required} required   {new} new   {reused} reused".format(**obj)
+            label = "Plan"
+        elif kind == "stage":
+            label = "Stage"
+            text = name
+            if name == "llvm":
+                text += f"   {self.protocol.position}/3   " + (
+                    "Bootstrap compiler", "Self-hosted compiler", "Final compiler")[self.protocol.position - 1]
+            if self.display.mode == "full":
+                text += f"   Jobs {obj['jobs']}   Link {obj['link_jobs']}"
+        elif kind == "warning":
+            label, text = "Warn", f"{name}   {obj['type']} warnings   {obj['count']}"
+        elif kind == "invocation":
+            label, text = obj["phase"].capitalize(), name
+        else:
+            label, text = ("Reuse" if kind == "reuse" else "Build"), name
+        self.display.line(text, self.ordinal if kind == "start" else None, label=label)
+
+    def tick(self):
+        d = self.display
+        if not d.sink.batching:
+            d.sink.drain()
+        if not self.count:
+            return
+        now = time.monotonic()
+        done, total = self.count
+        percent = 100 if done == total else min(99.9, 100 * done / total)
+        package = self.protocol.target
+        stage = f" Stage {self.protocol.position}/3" if package == "llvm" else ""
+        ordinal = f"[{self.ordinal[0]}/{self.ordinal[1]}] "
+        clock = console.elapsed(now - d.started)
+        target = package + stage
+        counter = f"Ninja {done}/{total}  {percent:.1f}%"
+        base = ordinal + target + "  " + counter
+        w = console.width(sys.stderr)
+        budget = (w or 80) - 1 - (14 if (w or 80) >= 60 else 10)
+        choices = (base + "  Elapsed " + clock, base + "  " + clock, base,
+                   target + "  " + counter, target + " " + counter.replace("  ", " "),
+                   target + f"  Ninja {percent:.1f}%")
+        fit = next((text for text in choices if len(text) <= budget), None)
+        if d.mode == "full":
+            d.line(fit or choices[-1], label="Build")
+            self.count = None
+            return
+        if d.terminal and w and w >= 40 and fit:
+            if now < d.next_update:
+                return
+            d.clear()
+            prefix = ("    " if w >= 60 else "  ") + console.paint("Build", "36")
+            d.sink.write("\r" + prefix + ("     " if w >= 60 else "   ") + fit)
+            d.overwrite = w
+            d.next_update = now + .25
+        else:
+            d.clear()
+            if self.count != self.shown and now >= d.next_counter:
+                d.line(fit or choices[-1], label="Build")
+                self.shown = self.count
+                d.next_counter = now + 30

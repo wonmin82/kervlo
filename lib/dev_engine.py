@@ -16,6 +16,8 @@ from pathlib import Path
 
 from audit import interpreter_warnings, parent_audit_warnings
 from build_diagnostics import FD_KEY, diagnostic_result, exclusive_file, file_info, json_payload, redact, regular_file, save_file
+import console
+import events
 from dev_progress import Sink
 from dev_records import Command, inode, installation_detail, receipt_problem, record, revision, safe
 from dev_runs import new_run, signature
@@ -157,6 +159,10 @@ def pump(selector, sink, timeout):
             data = os.read(key.fd, CHUNK_SIZE)
         except BlockingIOError:
             continue
+        except OSError:
+            if not isinstance(key.data, events.Receiver):
+                raise
+            data = b""
         if key.data is not None:
             try:
                 key.data(data)
@@ -167,6 +173,10 @@ def pump(selector, sink, timeout):
             sink(data)
         if not data:
             selector.unregister(key.fd)
+
+
+def required_streams(selector):
+    return any(not isinstance(k.data, events.Receiver) for k in selector.get_map().values())
 
 
 def stop_child(child, selector, log, stop, progress):
@@ -194,7 +204,7 @@ def stop_child(child, selector, log, stop, progress):
 
     while time.monotonic() < deadline:
         if child.poll() is not None:
-            if not selector.get_map():
+            if not required_streams(selector):
                 return outcome()
             if exit_deadline is None:
                 exit_deadline = time.monotonic() + OUTPUT_GRACE
@@ -225,7 +235,7 @@ def add_runner_error(result, error):
 
 def install_child(command, env, cwd, log, stop, check_paths, result, started, diagnostics_fd,
                   channel, reply, authorize=None):
-    with selectors.DefaultSelector() as selector:
+    with contextlib.ExitStack() as stack, selectors.DefaultSelector() as selector:
         stop.check()
         pass_fds = ()
         if diagnostics_fd is not None:
@@ -240,11 +250,15 @@ def install_child(command, env, cwd, log, stop, check_paths, result, started, di
                 authorize()
 
         progress = stop.command.display_progress.child(result["package"], stop.ordinal, env["HOME"])
+        pipe = events.Pipe(stack, progress, selector)
+        env = {**env, **pipe.env}
+        pass_fds += pipe.pass_fds
         stop.command.install_entered = True
         validate()
         stop.check()
         child = subprocess.Popen(command, cwd=cwd, env=env, stdin=subprocess.DEVNULL, pass_fds=pass_fds,
                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
+        pipe.close_writer()
         start = time.monotonic()
         stop.command.children.append(result)
         result.update(status="RUNNING", child_started=True, started_at=timestamp())
@@ -269,6 +283,13 @@ def install_child(command, env, cwd, log, stop, check_paths, result, started, di
                     now = time.monotonic()
                     if normal_exit is not None:
                         if not selector.get_map():
+                            break
+                        if not required_streams(selector):
+                            # Detail never extends the required pipe grace period.
+                            pump(selector, mirror, 0)
+                            for key in list(selector.get_map().values()):
+                                key.data(b"")
+                                selector.unregister(key.fd)
                             break
                         if exit_at is None:
                             exit_at = now
@@ -570,7 +591,14 @@ def attempt(command, env, cwd, run, run_fd, logs_fd, validate, storage, events, 
             if start_recorded:
                 details = {key: value for key, value in result.items() if key not in ("package", "version")}
                 record_event(events, run_fd, result, "finish", evidence, **details)
-            stop.progress(result["package"] + " " + result["status"])
+            if result.get("receipt_status") == "FAIL":
+                stop.command.warning(console.screen("Checking " + result["package"], [
+                    ("Child", "Install process exited with 0"),
+                    ("Receipt", "FAIL   Installation receipt could not be verified")], sys.stderr))
+            elif result.get("runner_error"):
+                stop.command.warning("Installation runner failed\n")
+            else:
+                stop.progress(result["package"] + " " + result["status"])
         if denial is not None:
             raise denial
     except ATTEMPT_ERRORS as error:

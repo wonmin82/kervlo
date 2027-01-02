@@ -57,11 +57,16 @@ if sys.argv[1:2] == ["dev"] or (sys.argv[1:2] == ["install"] and "KERVLO_DEV_SOC
         sys.exit("kervlo: developer entry point returned")
     sys.meta_path.insert(sys.meta_path.index(machinery.PathFinder), EngineFinder)
 
+import console
+import cli_help
+import events
+import tool_output
+from dev_progress import Sink
 from source import audit_checkpoint
 from apple_server import select_server
 from build_profiles import finish_install
 from adapters import before_command, check_openssl_directory, commands, operation_path
-from planner import Catalog, artifact_contract, offline, resolve
+from planner import MissingRecipe, Catalog, artifact_contract, offline, resolve
 from engine import PYTHON_COMMANDS, shared_tools, reserved_commands
 from engine import LLVM_STAGES, BuildContext, BuildIdentity, Paths, freeze, providers
 from audit import (LLVM_TARGET_READELF, READELF_REQUIRED, Audit, VerifiedBuild, audit_policy, check_readelf, output,
@@ -71,7 +76,7 @@ from dev_runs import history, retain_home, run_id, worker_leases
 from dev_candidate import Candidate
 from dev_smoke import standalone
 from dev_engine import Interruption, discard_failed_output, report_warning, run_engine
-from dev_records import CREDENTIAL_DETAIL, failure_detail, safe
+from dev_records import failure_detail, safe
 from test_install import child_channel, prepare
 from test_runner import Policy
 from test_verdicts import LOCAL_ID
@@ -81,7 +86,7 @@ from host_tools import (SYSTEM_PATH, capture_runtime, check_fingerprint, checked
                         openssl_directory, perl_version, probe, probe_stderr, python_library,
                         runtime_context, verify_external)
 from llvm_profile import driver_configs, finish_stage
-from removal import PRIVATE_NOTICE, clean, exact_build, release_history, remove_installations, select_exact
+from removal import Ambiguous, display_ids, PRIVATE_NOTICE, clean, exact_build, release_history, remove_installations, select_exact
 from resources import DEFAULT_LINK_JOBS, MAX_JOBS, detect_resources, parallelism, print_parallelism, stage_settings
 from rust_tools import RUST_TOOLS, check_cargo_config, rust_toolchain
 from source import archive, digest, engine_digests, extract, metadata, patch_path
@@ -289,9 +294,8 @@ def parse_selector(value):
                          "version management")
     name, separator, build_id = value.partition(":")
     if separator:
-        if not (matches(NAME, name) and matches(ID, build_id)):
-            raise ValueError(f"invalid exact build selector {value!r}: use NAME:BUILD-ID with the full "
-                             "lowercase 64-character build ID")
+        if not (matches(NAME, name) and re.fullmatch("[a-f0-9]{4,64}", build_id)):
+            raise ValueError("Use NAME:BUILD-ID with 4-64 lowercase hexadecimal digits")
         return name, build_id
     if matches(ID, value):
         raise ValueError(f"invalid selector {value!r}: a build ID alone is not a package name; use NAME:BUILD-ID")
@@ -336,8 +340,8 @@ def dependents(packages, roots, name):
     return result
 
 
-def check_updates(recipes):
-    failed = False
+def check_updates(recipes, output):
+    data_rows, failed = [], []
     for name, package in recipes.items():
         try:
             data = metadata(package["upstream"], name)
@@ -363,11 +367,21 @@ def check_updates(recipes):
 
             latest = max(versions, key=version_key).replace("_", ".")
             available = "update available" if version_key(latest) > version_key(package["version"]) else "current"
-            print(f"{name}\tpinned {package['version']}\tupstream {latest}\t{available}")
+            data_rows.append((name, package["version"], latest, available))
         except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
-            print(f"{name}\tunavailable: {error}", file=sys.stderr)
-            failed = True
-    return int(failed)
+            failed.append((name, error))
+    if output == "table":
+        console.show_table("Upstream versions", ("Package", "Pinned", "Upstream", "Status"), data_rows,
+                           "All queries failed" if failed else "No packages to check", upstream=True)
+    else:
+        for name, pin, latest, available in data_rows:
+            print(f"{name}\tpinned {pin}\tupstream {latest}\t{available}")
+    for name, error in failed:
+        reason = "Upstream request failed" if isinstance(error, subprocess.SubprocessError) else redact(str(error))
+        report_warning(console.screen("Checking " + name, [("Error", reason),
+                       ("Impact", f"{len(data_rows)} checked   {len(failed)} unavailable"),
+                       None, ("Next", "kervlo check", "copy")], sys.stderr))
+    return int(bool(failed))
 
 
 def job_count(value):
@@ -514,7 +528,7 @@ def worker_state(child, *, leader_only=False):
     return leader, others
 
 
-def drain_worker(child):
+def drain_worker(child, drain):
     # No other waiter. Even an exited session leader reserves the group ID
     # until the final wait, including on systems without WNOWAIT.
     for action, grace in ((signal.SIGTERM, 10), (signal.SIGKILL, 2)):
@@ -526,7 +540,7 @@ def drain_worker(child):
         while time.monotonic() < until:
             if worker_state(child) == (True, False):
                 return
-            time.sleep(.05)
+            drain.wait(.05)
     raise RuntimeError("live worker group after escalation")
 
 
@@ -589,23 +603,27 @@ def spawn(command, environment, work, store, progress):
         if deferred:
             raise KeyboardInterrupt
         require(signal.getsignal(signal.SIGCHLD) == signal.SIG_DFL, "cannot pin worker leader")
+        drain = tool_output.Drain(progress, progress.ninja)
+        handlers.callback(drain.close)
         child = subprocess.Popen(command, env=environment, cwd=work, start_new_session=True,
-                                 pass_fds=worker_leases(store.home))
+                                 pass_fds=worker_leases(store.home), **drain.options)
         exited = False
         try:
+            drain.attach(child)
             if hasattr(os, "waitid") and hasattr(os, "WNOWAIT"):
                 while not deferred:
                     if os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT):
                         exited = True
                         break
-                    time.sleep(.05)
+                    drain.wait(.05)
             else:
                 while not deferred:
                     if worker_state(child, leader_only=True)[0]:
                         exited = True
                         break
-                    time.sleep(.2)
-            drain_worker(child)
+                    drain.wait(.2)
+            drain_worker(child, drain)
+            drain.finish()
             require(child.pid not in live_sessions(), "live worker in a separate process group")
             status = child.wait(timeout=2)
             confirm_group_exit(child.pid)
@@ -640,7 +658,15 @@ class Progress:
     step (build) whether or not diagnostics are enabled, and forwards each step to the evidence collector.
     """
 
-    def __init__(self, diagnostics=None):
+    def __init__(self, diagnostics, mode, sink):
+        self.events = events.Sender()
+        self.internal = "KERVLO_DEV_SOCKET" in os.environ
+        self.compact = not self.internal and mode == "compact"
+        self.reminders = self.compact and console.INTERACTIVE
+        self.started = time.monotonic()
+        self.sink = sink
+        self.ninja = self.invoking = False
+        self.serial = 0
         self.diagnostics = diagnostics
         self.stage = "setup"
         self.phase = None
@@ -660,8 +686,36 @@ class Progress:
         # Requested packages whose required builds were fully resolved. Others in needs are partly analyzed.
         self.analyzed = set()
 
+    def notice(self, label, text):
+        self.output(console.rows([(label, text)], sys.stderr) + "\n")
+
+    def output(self, text):
+        if self.internal:
+            console.deliver(sys.stderr, text)
+        else:
+            self.sink.write(text)
+
+    def remind(self):
+        self.notice(self.activity, f"{self.current[0]}   Elapsed {console.elapsed(time.monotonic() - self.started)}")
+
+    def event(self, kind, **fields):
+        self.events.send(kind, self.current[0], **fields)
+
+    def end_invocation(self):
+        if self.invoking:
+            self.event("end", stage=self.stage_name, invocation=self.serial)
+            self.invoking = False
+
     def step(self, phase, build=UNCHANGED, identity=None, env=None, *, settings=None, stage=None):
         self.phase = phase
+        labels = {"reuse_verification": "Verify", "source_acquisition": "Fetch", "source_preparation": "Extract",
+                  "staging_validation": "Verify", "staging_audit": "Audit", "publication": "Publish",
+                  "installed_integrity": "Verify", "installed_audit": "Audit", "scratch_cleanup": "Cleanup",
+                  "activation_preparation": "Prepare", "activation": "Switch"}
+        if not self.internal and phase in labels:
+            item = self.build if build is UNCHANGED else build
+            name = item[0] if item else ""
+            self.notice(labels[phase], (name + "   " + phase.replace("_", " ")).strip())
         if build is not UNCHANGED:
             self.build = build
         if self.diagnostics is not None:
@@ -739,8 +793,26 @@ class Progress:
             lines.append("  no profile switch was attempted; the active profile is unchanged")
         if self.completed or self.reused:
             lines.append("  completed and verified builds remain installed; rerun the command to reuse them")
-        with contextlib.suppress(OSError):
-            print("kervlo: " + "\n".join(lines), file=sys.stderr)
+        interrupted = isinstance(error, KeyboardInterrupt)
+        reason = "Build stopped" if interrupted else redact(str(error))
+        if isinstance(error, subprocess.CalledProcessError):
+            reason = f"Build tool exited with {error.returncode}"
+        phase = (self.phase or self.stage).partition(" ")[0]
+        items = [("Interrupted" if interrupted else "Error", reason), ("Phase", phase)]
+        if build and build[2]:
+            items.append(("", exact(build), "alone"))
+        if self.stage == "preflight" and not self.new_builds:
+            items.append(("Impact", "No builds started"))
+        items.extend(("Impact" if not i else "", line.strip()) for i, line in enumerate(lines[1:]))
+        hint = "kervlo list"
+        if self.stage == "preflight" and self.roots:
+            hint = "kervlo doctor " + " ".join(self.roots)
+        elif isinstance(error, subprocess.CalledProcessError) and self.outcome == "build failed, not published":
+            hint = f"kervlo {self.command} " + " ".join(self.roots) + " --progress=full"
+        items.extend([None, ("Next", hint, "copy")])
+        report_warning(console.screen("Building" if self.stage == "execution" else "Checking", items, sys.stderr))
+        if error is not None:
+            error.reported = True
 
 
 def check_build_python():
@@ -886,7 +958,8 @@ class Builder:
                     if item in self.verified:
                         self.progress.reused.setdefault(item)
             self.progress.current = None
-            print(f"reuse {build[0]} {build[1]} {build[2]}", file=sys.stderr)
+            if not self.progress.compact:
+                self.progress.notice("Reuse", f"{build[0]} {build[1]} {build[2]}")
 
         for root in roots:
             include(self.plan[root].build, needs.setdefault(root, set()))
@@ -1024,7 +1097,10 @@ class Builder:
             self.check_inputs()
             self.progress.current = build
             self.progress.step("build_start", build)
-            print(f"[{index}/{len(pending)}] new build {exact(build)} ({build[1]})", file=sys.stderr)
+            started = time.monotonic()
+            self.progress.event("start", index=index)
+            title = f"[{index}/{len(pending)}] {build[0]} {build[1]}"
+            self.progress.notice("Build", title if self.progress.compact else title + "   " + build[2])
             try:
                 self.progress.new_builds += 1
                 self.install(build, *prepared[build])
@@ -1042,6 +1118,10 @@ class Builder:
                         print(f"installation already published at {self.store.prefix(build)}", file=sys.stderr)
                 raise
             self.progress.completed.append(build)
+            duration = console.elapsed(time.monotonic() - started)
+            if console.cells(title) + 13 <= (console.width(sys.stderr) or 80) - 15:
+                title += "     " + duration
+            self.progress.notice("Built", title)
         self.progress.current = None
 
     def check_server(self, build, host):
@@ -1143,16 +1223,23 @@ class Builder:
                     path = patch_path(ROOT, build[0], build[1], patch)
                     require(digest(path) == expected, f"patch changed during planning: {path}")
                     with path.open("rb") as stream:
-                        subprocess.run([tools["patch"], "-p1", "-f"], stdin=stream, cwd=source, env=env, check=True)
-            print(f"build {exact(build)} stage {step.name}", file=sys.stderr)
+                        self.progress.activity = "Patch"
+                        self.progress.notice("Patch", build[0])
+                        tool_output.patch([tools["patch"], "-p1", "-f"], self.progress, stdin=stream, cwd=source, env=env)
+            self.progress.stage_name = step.name
+            self.progress.notice("Stage", f"{build[0]}   {step.name}")
             resources = detect_resources(self.host["os"])
             settings = parallelism(resources, plan.policy, self.overrides)
-            print_parallelism(f"Build parallelism ({step.name})", settings, sys.stderr)
-            if plan.recipe.profile == "llvm-bootstrap":
-                print("LLVM_STAGE " + json.dumps(stage_settings(step.name, settings), sort_keys=True),
-                      file=sys.stderr, flush=True)
-            for message in resources.diagnostics:
-                print(f"    Note: {message}", file=sys.stderr)
+            self.progress.event("stage", stage=step.name, jobs=settings.jobs, link_jobs=settings.link_jobs)
+            if not self.progress.compact:
+                self.progress.notice("Jobs", f"{settings.jobs} ({settings.jobs_source})   "
+                                     f"Link {settings.link_jobs} ({settings.link_source})")
+                if self.progress.internal and plan.recipe.profile == "llvm-bootstrap":
+                    print("LLVM_STAGE " + json.dumps(stage_settings(step.name, settings), sort_keys=True),
+                          file=sys.stderr, flush=True)
+            for message in (*settings.warnings, *resources.diagnostics):
+                self.progress.notice("Warn", message)
+                self.progress.event("warning", type="resource", count=1)
             env.update(KERVLO_JOBS=str(settings.jobs), KERVLO_LINK_JOBS=str(settings.link_jobs))
             if settings.nested_jobs is not None:
                 env["CMAKE_BUILD_PARALLEL_LEVEL"] = str(settings.nested_jobs)
@@ -1161,6 +1248,7 @@ class Builder:
             context = BuildContext(self.plan[build[0]], plan, step, paths, dependencies, tuple(runtime),
                                    freeze(env), freeze(tools), settings)
             self.run_stage(context)
+            self.progress.event("end", stage=step.name, invocation=0)
             directory(paths.image)
             completed[step.name] = paths.image
         self.progress.step("staging_validation")
@@ -1227,7 +1315,20 @@ class Builder:
             before_command(context, command)
             environment = {**context.environment, **dict(command.environment)}
             self.failure.checkpoint(command.operation, location, environment)
-            spawn(command.argv, environment, command.cwd, self.store, self.progress)
+            phase = {"configure": "configure", "Configure": "configure", "build": "build",
+                     "install": "install"}.get(command.operation, "prepare")
+            progress = self.progress
+            progress.ninja = phase == "build" and recipe.generator == "ninja"
+            progress.serial += 1
+            progress.invoking = True
+            progress.activity = phase.capitalize()
+            progress.notice(progress.activity, recipe.name)
+            progress.event("invocation", stage=context.stage.name, invocation=progress.serial,
+                           tool="ninja" if progress.ninja else "adapter", phase=phase)
+            try:
+                spawn(command.argv, environment, command.cwd, self.store, progress)
+            finally:
+                progress.end_invocation()
         self.progress.step(f"{label}/postprocess {context.paths.image}")
         self.check_inputs()
         self.check_development_inputs(context.identity.record())
@@ -1496,19 +1597,21 @@ def requirements(name, package, host, plan):
     return paths, rust
 
 
-def doctor(host, names, overrides, *, candidate=None):
+def doctor(host, names, overrides, *, candidate=None, mode="full"):
     """Report prerequisites for the catalog, or for the named packages and their dependencies only.
 
     A root whose plan is invalid fails without blocking independent roots. A failed check marks every root
     that needs it. A failure of a common trust check stops the command.
     """
     status = 0
+    passed = failed = disabled = 0
     root_graphs = {}
     failures = {name: [] for name in names}
 
     def fail(reason, roots):
-        nonlocal status
+        nonlocal status, failed
         status = 1
+        failed += 1
         for root in roots:
             if reason not in failures[root]:
                 failures[root].append(reason)
@@ -1524,21 +1627,30 @@ def doctor(host, names, overrides, *, candidate=None):
             return f"{users[0]} dependency {item_name}"
         return f"{item_name}, needed by {bounded(users)}"
 
+    def detail(text, *, file=None):
+        stream = file if file is not None else sys.stdout
+        if file is not None or mode == "full":
+            console.deliver(stream, console.rows([("Error" if file else "Check", str(text).strip())], stream) + "\n")
+
+    console.deliver(sys.stdout, console.heading("Checking prerequisites") + "\n\n")
     try:
         check_worker_support()
+        passed += 1
     except CommonError as error:
-        print(f"Core worker prerequisite: {error}", file=sys.stderr)
+        detail(f"Core worker prerequisite: {error}", file=sys.stderr)
         fail("core worker prerequisite", names)
-    print(f"Core: Bash 3.2+ | Python {platform.python_version()} | {host['os']} {host['arch']}")
+    detail(f"Core: Bash 3.2+ | Python {platform.python_version()} | {host['os']} {host['arch']}")
     try:
         system_tool("curl")
+        passed += 1
     except ValueError as error:
-        print(f"Core download prerequisite: {error}", file=sys.stderr)
+        detail(f"Core download prerequisite: {error}", file=sys.stderr)
         fail("core download prerequisite", names)
     try:
         mode_safe_home()
+        passed += 1
     except (OSError, ValueError, RuntimeError) as error:
-        print(f"Core storage prerequisite: {error}", file=sys.stderr)
+        detail(f"Core storage prerequisite: {error}", file=sys.stderr)
         fail("core storage prerequisite", names)
     package_plans = {}
     if names:
@@ -1547,11 +1659,12 @@ def doctor(host, names, overrides, *, candidate=None):
             try:
                 graph = catalog(host, [root], index=index)
                 root_graphs[root] = graph
+                passed += 1
                 package_plans.update((name, graph.plans[name]) for name in graph)
             except CommonError:
                 raise
             except ValueError as error:
-                print(f"Dependency plan ({root}): {error}", file=sys.stderr)
+                detail(f"Dependency plan ({root}): {error}", file=sys.stderr)
                 fail("invalid dependency plan", [root])
         selected = {}
         for graph in root_graphs.values():
@@ -1561,7 +1674,8 @@ def doctor(host, names, overrides, *, candidate=None):
         roots = []
         for item_name, item in recipes.items():
             if "disabled" in item:
-                print(f"Disabled recipe {item_name}: {item['disabled']}")
+                disabled += 1
+                detail(f"Disabled recipe {item_name}: {item['disabled']}")
             else:
                 roots.append(item_name)
         selected = dependency_order(roots, recipes.get)
@@ -1569,10 +1683,10 @@ def doctor(host, names, overrides, *, candidate=None):
     native = [root for root, graph in root_graphs.items()
               if any(needs_native(item) for item in graph.values())]
     resources = detect_resources(host["os"])
-    print(f"System resources ({host['os']} {host['arch']})")
-    print(f"  Logical CPUs: {resources.logical or 'unavailable'}")
+    detail(f"System resources ({host['os']} {host['arch']})")
+    detail(f"  Logical CPUs: {resources.logical or 'unavailable'}")
     if host["os"] == "Linux":
-        print(f"  CPU affinity: {resources.affinity or 'unavailable'}")
+        detail(f"  CPU affinity: {resources.affinity or 'unavailable'}")
         quota = f"{float(resources.quota):.2f} CPUs" if resources.quota is not None else None
         for controller, label_text, value in (("cpuset", "CPU set", resources.cpuset), ("cpu", "CPU quota", quota)):
             incomplete = controller in resources.incomplete_controllers
@@ -1580,123 +1694,144 @@ def doctor(host, names, overrides, *, candidate=None):
                 value = "unavailable" if incomplete else "no visible limit"
             elif incomplete:
                 value = f"{value} (partial)"
-            print(f"  cgroup {label_text}: {value}")
-    print(f"  Visible effective CPUs: {resources.cpus or 'unavailable'}")
+            detail(f"  cgroup {label_text}: {value}")
+    detail(f"  Visible effective CPUs: {resources.cpus or 'unavailable'}")
     for message in resources.diagnostics:
-        print(f"  Note: {message}")
-    print("Automatic build parallelism")
-    print(f"  Build jobs: {resources.auto_jobs}")
-    print(f"  LLVM link jobs: {DEFAULT_LINK_JOBS}")
-    print("Effective build parallelism for selected recipes")
+        detail(f"  Note: {message}")
+    detail("Automatic build parallelism")
+    detail(f"  Build jobs: {resources.auto_jobs}")
+    detail(f"  LLVM link jobs: {DEFAULT_LINK_JOBS}")
+    detail("Effective build parallelism for selected recipes")
     groups = {}
     for name, plan in package_plans.items():
         groups.setdefault(plan.policy, []).append(name)
     for policy, group in groups.items():
-        print_parallelism(", ".join(group), parallelism(resources, policy, overrides), sys.stdout)
+        limits = parallelism(resources, policy, overrides)
+        if mode == "full":
+            print_parallelism(", ".join(group), limits, sys.stdout)
+        else:
+            for warning in limits.warnings:
+                report_warning(console.rows([("Warn", warning)], sys.stderr) + "\n")
     gcc_packages = [name for name, plan in package_plans.items() if plan.host_rule == "linux-gcc"]
     if any(needs_native(item) for item in selected.values()):
         try:
             current = toolchain(host)
-            print(f"Native adapters: {current['abi']} | {current['compiler_target']}")
+            passed += 1
+            detail(f"Native adapters: {current['abi']} | {current['compiler_target']}")
             if current["sdk"]:
-                print(f"Apple SDK {current['sdk_version']} at {current['sdk']}")
+                detail(f"Apple SDK {current['sdk_version']} at {current['sdk']}")
         except (OSError, ValueError, subprocess.SubprocessError) as error:
-            print(f"Native adapter prerequisite: {error}", file=sys.stderr)
+            detail(f"Native adapter prerequisite: {error}", file=sys.stderr)
             fail("native adapter prerequisite", native)
         else:
             for name, plan in package_plans.items():
                 if plan.host_rule == "apple-debugserver":
                     try:
-                        print(select_server(current).report())
+                        detail(select_server(current).report())
+                        passed += 1
                     except ValueError as error:
-                        print(f"{name}: {error}", file=sys.stderr)
+                        detail(f"{name}: {error}", file=sys.stderr)
                         fail("Apple debugserver prerequisite", needing(name))
             if gcc_packages:
                 try:
                     gcc = gcc_development(current, system_tool("readelf"))
-                    print(f"LLVM native GCC {gcc['release']} | {current['compiler_target']}")
-                    print(f"  GCC: {current['tools']['cc']}")
-                    print(f"  G++: {current['tools']['cxx']}")
-                    print(f"  Installation: {gcc['directory']}")
-                    print(f"  libstdc++ development input: {gcc['inputs']['libstdc++.so']['path']}")
-                    print("  C++ headers and native startup objects: found by read-only checks")
-                    print(f"  Bootstrap and installed drivers: {gcc['driver_target']}.cfg")
+                    passed += 1
+                    detail(f"LLVM native GCC {gcc['release']} | {current['compiler_target']}")
+                    detail(f"  GCC: {current['tools']['cc']}")
+                    detail(f"  G++: {current['tools']['cxx']}")
+                    detail(f"  Installation: {gcc['directory']}")
+                    detail(f"  libstdc++ development input: {gcc['inputs']['libstdc++.so']['path']}")
+                    detail("  C++ headers and native startup objects: found by read-only checks")
+                    detail(f"  Bootstrap and installed drivers: {gcc['driver_target']}.cfg")
                 except (OSError, ValueError, subprocess.SubprocessError) as error:
-                    print(error, file=sys.stderr)
+                    detail(error, file=sys.stderr)
                     fail("LLVM native GCC prerequisite", needing(gcc_packages[0]))
     if host["os"] == "Linux" and any(needs_native(item) for item in selected.values()):
         target_audit = [name for name, item in selected.items() if audit_policy(name, item["version"], host).i386]
-        print("Native ELF inspection")
+        detail("Native ELF inspection")
         try:
             path, version, supported = readelf_tool()
         except (OSError, ValueError, subprocess.SubprocessError) as error:
-            print(f"Native ELF inspection prerequisite: {error}", file=sys.stderr)
+            detail(f"Native ELF inspection prerequisite: {error}", file=sys.stderr)
             fail("native ELF inspection prerequisite", native)
         else:
             missing = readelf_missing(supported, READELF_REQUIRED)
             target = readelf_missing(supported, LLVM_TARGET_READELF) if target_audit else []
-            print(f"  GNU readelf: {path} | {version}")
-            print(f"  Common options: {' '.join(readelf_common(supported))}")
-            print("  Separate debug-file discovery: " + ("disabled with -wN" if "-wN" in supported else
+            detail(f"  GNU readelf: {path} | {version}")
+            detail(f"  Common options: {' '.join(readelf_common(supported))}")
+            detail("  Separate debug-file discovery: " + ("disabled with -wN" if "-wN" in supported else
                                                          "tool default (--help does not list -wN)"))
-            print(f"  Required inspection options: {'missing ' + ', '.join(missing) if missing else 'listed'}")
+            detail(f"  Required inspection options: {'missing ' + ', '.join(missing) if missing else 'listed'}")
             if target_audit:
-                print(f"  LLVM target-object audit options: {'missing ' + ', '.join(target) if target else 'listed'}")
+                detail(f"  LLVM target-object audit options: {'missing ' + ', '.join(target) if target else 'listed'}")
+            passed += int(not missing) + int(bool(target_audit) and not target)
             if missing:
                 fail("native ELF inspection options", native)
             if target:
                 fail("LLVM ELF inspection options", needing(target_audit[0]))
             # Listed options do not establish that every artifact inspection will pass.
-            print("  Status: " + ("required options missing" if missing or target else "options available"
+            detail("  Status: " + ("required options missing" if missing or target else "options available"
                                   + ("" if "-wN" in supported else " (compatibility mode)")))
     for item_name, item in selected.items():
         try:
             plan = package_plans[item_name]
             _, rust = requirements(item_name, item, host, plan=plan)
+            passed += 1
             adapter = plan.recipe.profile or plan.recipe.system
-            print(f"Build prerequisites ({item_name}, {adapter}): available")
+            if mode == "full":
+                detail(f"Build prerequisites ({item_name}, {adapter}): available")
             if rust:
-                print(f"  Rust toolchain ({rust.origin}) | {rust.target}")
+                detail(f"  Rust toolchain ({rust.origin}) | {rust.target}")
                 for info in rust.tools.values():
-                    print(f"    {info['version']} at {info['path']}")
-                print(f"    Sysroot {rust.sysroot}")
-                print("    Cargo uses a fresh private home and offline mode")
+                    detail(f"    {info['version']} at {info['path']}")
+                detail(f"    Sysroot {rust.sysroot}")
+                detail("    Cargo uses a fresh private home and offline mode")
         except (OSError, ValueError, subprocess.SubprocessError) as error:
-            print(f"Build prerequisite ({label(item_name)}): {error}", file=sys.stderr)
+            detail(f"Build prerequisite ({label(item_name)}): {error}", file=sys.stderr)
             fail(f"build prerequisite of {item_name}", needing(item_name))
         if item["external"]:
             try:
                 _, external, _ = external_inputs(item_name, item, host)
                 verify_external(external, host)
-                print(f"External runtime prerequisites ({item_name}): " +
+                passed += 1
+                detail(f"External runtime prerequisites ({item_name}): " +
                       ", ".join(f"{kind} {spec['version']} at {spec['file']['path']}"
                                 for kind, spec in external.items()))
             except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
-                print(f"External runtime prerequisite ({label(item_name)}): {error}", file=sys.stderr)
+                detail(f"External runtime prerequisite ({label(item_name)}): {error}", file=sys.stderr)
                 fail(f"external runtime of {item_name}", needing(item_name))
     if names:
-        print("Requested packages")
         for root in names:
             reasons = failures[root]
-            print(f"  {root}: " + (f"failed ({bounded(reasons, 8)})" if reasons else "no failed prerequisite check"))
+            if reasons:
+                report_warning(console.rows([("Failed", f"{root}   {bounded(reasons, 8)}")], sys.stderr) + "\n")
+            else:
+                detail(f"{root}   No failed prerequisite check")
+    print(console.rows([("Failed" if status else "Pass",
+                         f"{passed} passed   {failed} failed   {disabled} disabled")], sys.stdout))
     return status
 
 
 def validate_targets(parser, args):
     """Apply the command's selector, --all and duplicate rules before any catalog or store access."""
     command = args.command
-    try:
-        targets = [parse_selector(value) for value in args.targets]
-    except ValueError as error:
-        parser.error(str(error))
+    targets = []
+    for index, value in enumerate(args.targets, 1):
+        try:
+            targets.append(parse_selector(value))
+        except ValueError:
+            parser.error(f"Invalid selector at argument {index}")
     every = getattr(args, "all", False)
     names = [selector_text(target) for target in targets if target[1] is None]
     exact_targets = [selector_text(target) for target in targets if target[1] is not None]
     if command in NAME_COMMANDS and exact_targets:
         parser.error(f"{command} accepts package names, not exact build selectors: {bounded(exact_targets, 4)}")
     if command == "activate" and names:
-        parser.error(f"activate requires exact build selectors NAME:BUILD-ID, not package names: {bounded(names, 4)}")
+        position = next(i for i, (_, value) in enumerate(targets, 1) if value is None)
+        parser.error(f"Expected NAME:BUILD-ID at argument {position}")
     if command == "remove":
+        if args.yes and not args.dry_run and any(value and len(value) < 64 for _, value in targets):
+            parser.error("Use full build IDs with --yes")
         if names and exact_targets:
             parser.error("remove accepts exact build selectors or package names with --all, not both")
         if exact_targets and every:
@@ -1730,42 +1865,30 @@ def count_diagnostic(parser, message):
 
 
 class CommandParser(argparse.ArgumentParser):
+    def _get_option_tuples(self, option_string):
+        # argparse consults this hook for abbreviations, after exact and equals matches.
+        return [entry for entry in super()._get_option_tuples(option_string)
+                if entry[1] not in ("--progress", "--format")]
+
+    def print_help(self, file=None):
+        stream = sys.stdout if file is None else file
+        console.deliver(stream, cli_help.render_help(self, stream))
+
     def error(self, message):
-        # Keep trusted usage formatting separate from the single argument error line.
-        # argparse can report a value as a positional error before it
-        # reports the unknown credential option that preceded that value.
-        options = [arg for arg in sys.argv[1:] if arg.startswith("-") and arg != "--"]
-        sensitive = any(len(arg) > 1024 or not arg.isprintable() or re.search(CREDENTIAL_DETAIL, arg)
-                        for arg in options)
-        unknown = any(arg.partition("=")[0] not in self._option_string_actions for arg in options)
         fixed = count_diagnostic(self, message)
-        if fixed is not None:
-            message = fixed
-        elif (sensitive or (unknown and not message.startswith("unrecognized arguments: "))
-                or len(message) > 1024 or not message.isprintable() or "RUN_ID=" in message
-                or re.search(CREDENTIAL_DETAIL, message)
-                or (message.startswith("unrecognized arguments: ") and not re.fullmatch(
-                    r"unrecognized arguments: --(?:al|fun|ac)", message))):
-            message = "invalid arguments (unsafe or oversized detail omitted)"
-        report_warning(self.format_usage() + f"{self.prog}: error: {safe(redact(message))}\n")
+        report_warning(cli_help.command_error(fixed or redact(message[:1024])))
         self.exit(2)
 
 
-def progress_mode(value):
-    # argparse's choices diagnostic would quote an arbitrary argument.
-    if value not in ("compact", "full", "raw"):
-        raise argparse.ArgumentTypeError("expected compact, full or raw")
-    return value
+class DisplayOption(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        if getattr(namespace, self.dest, None) not in (None, values):
+            parser.error(f"conflicting {option_string} values")
+        setattr(namespace, self.dest, values)
 
 
 def arguments():
-    parser = CommandParser(
-        prog="kervlo",
-        description="Build reviewed source pins into independent prefixes and activate selected commands.",
-        epilog="NAME selects a package. NAME:BUILD-ID selects an exact installed build by the full lowercase "
-               "64-character ID that list prints. NAME@VERSION is reserved and unsupported. "
-               "Exit 0 on success, 1 on an operation failure, 2 on invalid usage, 130 on interruption.",
-    )
+    parser = CommandParser(prog="kervlo")
     commands = parser.add_subparsers(dest="command", required=True)
     recipe_parser = commands.add_parser("recipe", help="validate TOML recipes offline", allow_abbrev=False)
     validate = recipe_parser.add_subparsers(required=True).add_parser("validate", allow_abbrev=False)
@@ -1775,19 +1898,6 @@ def arguments():
     static.add_argument("--json", action="store_true")
     static.add_argument("names", metavar="NAME", nargs="+")
     children = {"recipe": validate, "plan": static}
-    usage = {
-        "setup": "%(prog)s [--python PATH]",
-        "install": "%(prog)s NAME [NAME ...] [options]\n       %(prog)s --all [options]",
-        "upgrade": "%(prog)s NAME [NAME ...] [options]\n       %(prog)s --all [options]",
-        "activate": "%(prog)s NAME:BUILD-ID [NAME:BUILD-ID ...] [--diagnostics]",
-        "deactivate": "%(prog)s NAME [NAME ...] [--diagnostics]\n       %(prog)s --all [--diagnostics]",
-        "rollback": "%(prog)s NAME [NAME ...] [--diagnostics]",
-        "remove": ("%(prog)s NAME:BUILD-ID [NAME:BUILD-ID ...] [--dry-run] [-y]\n"
-                   "       %(prog)s NAME [NAME ...] --all [--dry-run] [-y]\n"
-                   "       %(prog)s --all [--dry-run] [-y]"),
-        "verify": "%(prog)s SELECTOR [SELECTOR ...] [--diagnostics]\n       %(prog)s --all [--diagnostics]",
-        "doctor": "%(prog)s [NAME ...] [-j N] [--link-jobs N]",
-    }
     metavars = {"activate": "NAME:BUILD-ID", "remove": "TARGET", "verify": "SELECTOR"}
     for command, help_text in {
         "list": "list recipe, installed and active versions",
@@ -1806,7 +1916,7 @@ def arguments():
         "setup": "configure Python and link this checkout at ~/.local/bin/kervlo",
         "shellenv": "print shell code that adds the active public paths to PATH and MANPATH",
     }.items():
-        child = commands.add_parser(command, help=help_text, description=help_text, usage=usage.get(command))
+        child = commands.add_parser(command, help=help_text, description=help_text)
         children[command] = child
         if command == "setup":
             child.allow_abbrev = False
@@ -1814,17 +1924,12 @@ def arguments():
         if command == "shellenv":
             child.add_argument("shell", metavar="SHELL", nargs="?", default="sh", choices=SHELLS,
                                help="target shell: sh (default), bash or zsh; each receives the same POSIX code")
-            child.epilog = ("Evaluate the generated code only if shellenv exits with status 0. Generation failure "
-                            "and evaluation failure are separate conditions: a failed generator changes nothing, "
-                            "while a failed evaluation can leave PATH or MANPATH partly updated. The short form "
-                            'eval "$(kervlo shellenv)" can hide a generator failure because eval accepts empty '
-                            "input. See docs/usage.md for status-aware script and startup forms. An existing "
-                            "exact entry keeps its position. The command creates no files and changes no Kervlo "
-                            "state.")
+        if command in ("list", "check"):
+            child.add_argument("--format", choices=("auto", "tsv", "table"), metavar="FORMAT", action=DisplayOption)
+        if command in ("install", "upgrade", "doctor", "verify"):
+            child.add_argument("--progress", choices=("auto", "compact", "full"), metavar="MODE", action=DisplayOption)
         if command in TARGET_COMMANDS:
             child.add_argument("targets", metavar=metavars.get(command, "NAME"), nargs="*")
-            child.epilog = ("NAME selects a package. NAME:BUILD-ID selects an exact installed build by its full "
-                            "lowercase 64-character ID from list. NAME@VERSION is reserved and unsupported.")
         if command in ALL_COMMANDS:
             child.add_argument("--all", action="store_true", help={
                 "install": "select every enabled recipe with public exports and the dependencies it requires",
@@ -1849,13 +1954,9 @@ def arguments():
             child.add_argument("--dry-run", action="store_true", help="print the read-only removal plan and stop")
             child.add_argument("-y", "--yes", action="store_true",
                                help="skip the confirmation of a removal of several builds or a reset")
-    parser.epilog += "\n\nDeveloper tools\n  dev  isolated builds, verification and history"
-    parser.formatter_class = argparse.RawDescriptionHelpFormatter
     dev = commands.add_parser("dev", allow_abbrev=False, description="Developer tools")
     actions = dev.add_subparsers(dest="action")
-    build = actions.add_parser("build", allow_abbrev=False, help="install all enabled public and private packages by default",
-                               usage="%(prog)s [NAME ... | --all] (default: all enabled public and private)\n"
-                                     "       %(prog)s [NAME ... | --all] [--functional | --acceptance] [options]")
+    build = actions.add_parser("build", allow_abbrev=False)
     build.add_argument("names", metavar="NAME", nargs="*")
     build.add_argument("--all", action="store_true")
     levels = build.add_mutually_exclusive_group()
@@ -1889,16 +1990,8 @@ def arguments():
         execution.add_argument("--link-jobs", metavar="N", type=job_count, action=ExecutionOption)
         execution.add_argument("--diagnostics", action=ExecutionOption, nargs=0, default=False,
                                help="add advisory binary path scans")
-        execution.add_argument("--progress", metavar="{compact,full,raw}", type=progress_mode, action=ExecutionOption,
-                               help="choose compact status, full filtered history or raw live install output on stderr "
-                                    "(default: raw when stdout and stderr are both TTYs, compact otherwise)")
-        execution.epilog = (
-            "Raw output can expose credentials, paths and command arguments, including on recorded terminals, "
-            "shared tmux or SSH sessions, CI with a PTY and redirected stderr. Keep raw captures private. "
-            "Use --progress=compact or --progress=full when sharing. Warnings and diagnostics use stderr. "
-            "Read the final summary separately on stdout. After allocation it includes one Run line on a "
-            "terminal or one RUN_ID= line otherwise."
-        )
+        execution.add_argument("--progress", metavar="MODE", choices=("auto", "compact", "full", "raw"),
+                               action=ExecutionOption)
     runs = actions.add_parser("runs", allow_abbrev=False, help="inspect or remove a retained run")
     operations = runs.add_subparsers(dest="operation")
     for operation in ("list", "show", "logs", "clean", "purge"):
@@ -1976,9 +2069,9 @@ def main(stop):
     host = host_platform()
     overrides = job_overrides(args) if command in ("install", "upgrade", "doctor", "dev") else None
     if command == "doctor":
-        return doctor(host, [name for name, _ in args.targets], overrides)
+        return doctor(host, [name for name, _ in args.targets], overrides, mode=console.progress_mode(args.progress))
     if command == "check":
-        return check_updates(catalog(host))
+        return check_updates(catalog(host), console.query_format(args.format))
     home = mode_safe_home()
     if command == "setup":
         from cli_setup import setup
@@ -2060,9 +2153,13 @@ def install_packages(args, home, host, overrides):
     single = not args.all and len(roots) == 1
     failure = FailureDiagnostics(home, roots[0] if single else None, recipes[roots[0]]["version"] if single else None,
                                  install=command == "install" and single)
-    progress = Progress(failure)
-    progress.step("store_setup")
-    with failure.capture():
+    with contextlib.ExitStack() as stack:
+        sink = contextlib.nullcontext() if "KERVLO_DEV_SOCKET" in os.environ else contextlib.closing(Sink())
+        progress = Progress(failure, console.progress_mode(args.progress), stack.enter_context(sink))
+        stack.callback(progress.events.close)
+        progress.command = command
+        progress.step("store_setup")
+        stack.enter_context(failure.capture())
         if command == "install":
             # Reject an invalid dependency graph or build setting before a new store can be created.
             dependency_order(roots, recipes.get)
@@ -2082,7 +2179,7 @@ def update_packages(args, home, host, recipes, roots, overrides, failure, progre
     with store.locked(True) as present:
         if not present:
             require(command == "upgrade" and args.all, "install store missing")
-            print("no active packages; nothing to upgrade")
+            print(console.rows([("Unchanged", "No active packages to upgrade")], sys.stdout))
             return 0
         active = store.active()
         selected = active_builds(store, active)
@@ -2091,7 +2188,7 @@ def update_packages(args, home, host, recipes, roots, overrides, failure, progre
                 roots = sorted(selected)
                 if not roots:
                     # An empty selection needs no catalog, cache, download tool or build tool.
-                    print("no active packages; nothing to upgrade")
+                    print(console.rows([("Unchanged", "No active packages to upgrade")], sys.stdout))
                     return 0
                 recipes = catalog(host, roots, llvm_extra_target(host))
                 available(recipes, roots, "no current recipe for active package")
@@ -2105,8 +2202,10 @@ def update_packages(args, home, host, recipes, roots, overrides, failure, progre
                 f"built or switched. Run 'kervlo install {' '.join(private)}' to install the private build while "
                 "the current build stays active, and deactivate separately if intended."))
         progress.roots = roots
-        print(f"{command} {'--all' if args.all else 'request'}: {len(roots)} package(s): {bounded(roots, 64)}",
-              file=sys.stderr)
+        title = (roots[0] + " " + recipes[roots[0]]["version"]) if len(roots) == 1 else bounded(roots, 64)
+        if console.cells(title) + 16 >= (console.width(sys.stderr) or 80):
+            title = f"{len(roots)} requested package" + ("s" if len(roots) != 1 else "")
+        progress.output(console.heading(("Installing " if command == "install" else "Upgrading ") + title) + "\n")
         recipes.index.recheck()
         builder = Builder(store, host, recipes, overrides, diagnostics=args.diagnostics, failure=failure,
                           progress=progress)
@@ -2117,10 +2216,30 @@ def update_packages(args, home, host, recipes, roots, overrides, failure, progre
         # The required dependencies exclude identity-plan nodes that no root needs, such as former build tools.
         root_builds = {builder.plan[name].build for name in roots}
         dependencies = [exact(build) for build in required if build not in root_builds]
-        print(f"Required dependencies: {len(dependencies)}"
-              + (f": {bounded(dependencies, 64)}" if dependencies else ""), file=sys.stderr)
-        print(f"Plan: {len(builder.plan)} identities | {len(required)} required | {len(reusable)} reusable "
-              f"| {len(pending)} new", file=sys.stderr)
+        progress.events.begin(roots[0], recipes, graph=len(builder.plan), required=len(required),
+                              reused=len(reusable), new=len(pending))
+        for item in reusable:
+            if item[0] in builder.plan and builder.plan[item[0]].build == item:
+                progress.events.send("reuse", item[0])
+        w = console.width(sys.stderr) or 80
+        totals = f"{len(pending)} new   {len(reusable)} reused"
+        progress.notice("Plan", (f"{len(required)} required   " if w >= 60 else "") + totals)
+        if len(roots) > 1 or not progress.compact:
+            progress.notice("Request", f"{len(roots)} requested   {len(dependencies)} dependencies")
+        if not progress.compact:
+            progress.notice("Graph", f"{len(builder.plan)} identities")
+            for dependency in dependencies:
+                progress.notice("Dependency", dependency)
+        elif reusable and w >= 60:
+            names = [item[0] for item in reusable]
+            for count in range(min(16, len(names)), -1, -1):
+                text = ", ".join(names[:count])
+                if count < len(names):
+                    text += f" +{len(names)-count} more" if count else f"{len(names)} builds"
+                if len(text) <= w - 15:
+                    progress.notice("Reuse", text)
+                    break
+        progress.output("\n")
         # Only requested public packages are activated. Dependencies and private packages stay inactive.
         changes = {}
         declarations = []
@@ -2149,7 +2268,8 @@ def update_packages(args, home, host, recipes, roots, overrides, failure, progre
             require(public(store.record(build)["exports"]) == (name in changes),
                     f"installed exports differ from the planned exports: {exact(build)}")
             if name not in changes:
-                print(f"installed private package {name} {build[2]}")
+                value = f"{name} {build[1]}" if progress.compact else exact(build)
+                print(console.rows([("Installed", value, "copy"), ("Scope", "Private")], sys.stdout))
         status = apply_selection(store, host, active, selected, changes, verified=builder.verified, requested=root_builds,
                                  configurations=configurations, diagnostics=args.diagnostics, failure=progress)
         if child and status == 0:
@@ -2177,14 +2297,52 @@ def apply_selection(store, host, active, selected, changes=None, removed=(), *, 
             if "python-embed" in external:
                 require(build in configurations, "missing planned CPython configuration")
             verify_external(external, host, expected_config=configurations.get(build))
-    if result == selected:
-        for name, build in changes.items():
-            print(f"{name} already active at {build[2]}")
-        print("active profile unchanged")
-        return 0
-    if failure is not None:
-        failure.step("activation", None)
-    print(f"active profile {store.activate(result.values(), active)}")
+    switched = result != selected
+    profile = None
+    if switched:
+        if failure is not None:
+            failure.step("activation", None)
+        profile = store.activate(result.values(), active)
+    try:
+        items = []
+        for name in (*changes, *removed):
+            before, after = selected.get(name), result.get(name)
+            if before == after:
+                items.append(("Unchanged", f"Already active   {name} {after[1]}"))
+            else:
+                same_version = before and after and before[1] == after[1]
+                if before:
+                    items.append(("From", f"{name} {before[1]}"))
+                    if same_version:
+                        items.append(("", exact(before), "alone"))
+                if after:
+                    items.append(("To" if before else "Active", f"{name} {after[1]}"))
+                    if same_version or not failure or not failure.compact:
+                        items.append(("", exact(after), "alone"))
+                else:
+                    items.append(("To", "Exports removed   Installation retained"))
+        if profile:
+            items.append(("Profile", profile, "copy"))
+        state = "Profile switched" if switched else "Profile unchanged"
+        if failure:
+            clock = console.elapsed(time.monotonic() - failure.started)
+            fields = [f"{len(failure.completed)} built", f"{len(failure.reused)} reused", state, clock]
+            w = console.width(sys.stdout) or 80
+            budget = w - (15 if w >= 60 else 11)
+            variants = [sep.join(fields) for sep in ("   ", "  ", " ")]
+            variants.extend("   ".join(group) for group in (fields[:2] + [state], fields[:2]))
+            total = next((value for value in variants if len(value) <= budget), variants[-1])
+            if state not in total:
+                items.append(("Profile", state))
+            state = total
+        items.append(("Done" if switched else "Unchanged", state))
+        console.deliver(sys.stdout, "\n" + console.rows(items, sys.stdout) + "\n")
+    except console.DeliveryError:
+        if not switched:
+            raise
+        report_warning(console.screen("Switching profile", [("Error", "Result delivery failed"),
+                       ("Impact", "Profile switched"), None, ("Next", "kervlo list", "copy")], sys.stderr))
+        return 1
     return 0
 
 
@@ -2218,29 +2376,44 @@ def operate(args, home, host):
     recipes = catalog(host) if command == "list" else {}
     store = Store(home, cache=command == "clean" and not args.release_rollback, expected=args.store_snapshot)
     if command == "clean" and lookup(store.root) is None:
+        print(console.rows([("Unchanged", "No installation store")], sys.stdout))
         return 0
     with store.locked(command not in ("list", "verify")) as present:
         if command == "verify":
             return verify_selection(store, args, host, present)
         if command == "list":
-            for name, item in recipes.items():
-                status = item.get("disabled", "available")
-                print(f"recipe\t{name}\t{item['version']}\t{status}")
-            if not present:
-                return 0
+            table = console.query_format(args.format) == "table"
+            pins = [(name, item["version"], item.get("disabled", "available")) for name, item in recipes.items()]
+            if table:
+                console.show_table("Recipes", ("Package", "Version", "Status"), pins, "No recipes")
+            else:
+                for row in pins:
+                    print("recipe", *row, sep="\t")
             list_status = 0
             try:
-                selected = active_builds(store, store.active())
-            except (OSError, ValueError, RuntimeError) as error:
-                print(f"kervlo: {error}", file=sys.stderr)
+                selected = active_builds(store, store.active()) if present else {}
+            except (OSError, ValueError, RuntimeError):
+                report_warning(console.screen("Reading profile", [("Error", "Cannot read active profile"),
+                               ("Impact", "Active status unknown"), None,
+                               ("Next", "Check profile permissions.")], sys.stderr))
                 selected = {}
                 list_status = 1
-            for build, _ in store.builds():
-                print("\t".join(["active" if selected.get(build[0]) == build else "installed", *build]))
+            builds = [build for build, _ in store.builds()] if present else []
+            short = display_ids(builds)
+            if table:
+                builds.sort(key=lambda b: (b[0], b != selected.get(b[0])))
+                data = [(b[0], b[1], short[b], "unknown" if list_status else
+                         "active" if b == selected.get(b[0]) else "installed") for b in builds]
+                print()
+                console.show_table("Installed builds", ("Package", "Version", "Build", "Status"),
+                                   data, "No installed builds")
+            else:
+                for build in builds:
+                    print("\t".join(["active" if selected.get(build[0]) == build else "installed", *build]))
             return list_status
         if not present:
             require(command == "deactivate" and args.all, "install store missing")
-            print("no active packages; active profile unchanged")
+            print(console.rows([("Unchanged", "No active packages   Profile unchanged")], sys.stdout))
             return 0
         active = store.active()
         selected = active_builds(store, active)
@@ -2267,6 +2440,7 @@ def operate(args, home, host):
 
 def verify_selection(store, args, host, present):
     """Verify selected installed builds, continuing only past failures scoped to one selector or build."""
+    detailed = console.progress_mode(args.progress) == "full"
     stored = store.package_names() if present else []
     if args.all:
         for name in stored:
@@ -2292,6 +2466,8 @@ def verify_selection(store, args, host, present):
                 inventories[name] = f"cannot read the installations of {name}: {error}"
         found = inventories[name]
         require(not isinstance(found, str), found)
+        if build_id is None:
+            display_ids(found)
         if build_id is not None:
             return [select_exact(found, name, build_id)]
         require(found or args.all, f"no installed builds of {name}")
@@ -2319,11 +2495,16 @@ def verify_selection(store, args, host, present):
         passed, failed = outcomes.count("passed"), outcomes.count("failed")
         unresolved = len(selectors) - len(resolved) - len(failed_selectors)
         kind = "packages" if args.all else "selectors"
-        # Builds of selectors that were not resolved are unknown, so they are not counted or estimated.
-        return (f"{kind} {len(selectors)} ({len(resolved)} resolved, {len(failed_selectors)} failed, "
-                f"{unresolved} not resolved) | selected builds {len(selected)} ({passed} passed, {failed} failed, "
-                f"{len(selected) - passed - failed} not checked) | dependency-only builds "
-                f"{len(verified - set(selected))} passed, {len(set(failed_builds) - set(selected))} failed")
+        # A failed selector contributes no guessed build count.
+        dependencies = (set(records) | verified | set(failed_builds)) - set(selected)
+        dep_failed = len(dependencies.intersection(failed_builds))
+        dep_passed = len(dependencies.intersection(verified) - set(failed_builds))
+        stream = sys.stderr if failed or failed_selectors or unresolved or dep_failed else sys.stdout
+        return console.rows([
+            (kind.capitalize(), f"{len(resolved)} resolved   {len(failed_selectors)} failed   {unresolved} unchecked"),
+            ("Selected", f"{passed} passed   {failed} failed   {len(selected)-passed-failed} unchecked"),
+            ("Dependencies", f"{dep_passed} passed   {dep_failed} failed   "
+                             f"{len(dependencies)-dep_passed-dep_failed} unchecked")], stream)
 
     def recheck():
         # Continue after a scoped failure only while the shared store structure is still intact.
@@ -2342,7 +2523,9 @@ def verify_selection(store, args, host, present):
             raise
         except ValueError as error:
             failed_selectors.append(selector_text((name, build_id)))
-            print(f"kervlo: selector {selector_text((name, build_id))}: {error}", file=sys.stderr)
+            details = error.items if isinstance(error, Ambiguous) else [
+                ("Error", str(error)), None, ("Next", "kervlo list", "copy")]
+            report_warning(console.screen("Resolving " + name, details, sys.stderr))
             recheck()
             continue
         resolved.append((name, build_id))
@@ -2350,7 +2533,7 @@ def verify_selection(store, args, host, present):
             # Overlapping selectors name the same exact build reference once.
             selected.setdefault(build, None)
     if args.all and not selected and not failed_selectors:
-        print("no installed builds; nothing to verify")
+        print(console.rows([("Unchanged", "No installed builds to verify")], sys.stdout))
         return 0
     for build in list(selected):
         try:
@@ -2379,20 +2562,23 @@ def verify_selection(store, args, host, present):
         except VERIFY_ERRORS as error:
             results[build] = f"cannot read the runtime closure: {error}"
         if results[build] is None:
-            if len(selectors) > 1 or args.all:
-                print(f"verified {exact(build)}")
+            if detailed and (len(selectors) > 1 or args.all):
+                print(console.rows([("Pass", exact(build), "copy")], sys.stdout))
             continue
-        print(f"kervlo: verification failed for {exact(build)}: {results[build]}", file=sys.stderr)
+        report_warning(console.screen("Verifying " + build[0], [
+            ("Error", results[build]), ("Target", exact(build), "copy"), None,
+            ("Next", "kervlo list", "copy")], sys.stderr))
         recheck()
     if failed_selectors or failed_builds or any(outcome(build) != "passed" for build in selected):
-        print(f"kervlo: verification failed: {summary()}", file=sys.stderr)
+        report_warning(console.heading("Verification failed") + "\n" + summary() + "\n")
         return 1
     if len(selectors) == 1 and not args.all:
         name, build_id = selectors[0]
-        print(f"verified {name} build {build_id}" if build_id
-              else f"verified {len(selected)} installation(s) of {name}")
+        value = exact(next(iter(selected))) if build_id else f"{len(selected)} installation(s) of {name}"
+        print(console.rows([("Pass", value, "copy")], sys.stdout))
     else:
-        print(f"verified: {summary()}")
+        print(console.heading("Verification"))
+        print(summary())
     return 0
 
 
@@ -2410,8 +2596,8 @@ def cli():
         with interpreter_warnings():
             try:
                 result = main(stop)
-                if result == 0 and stop.published is False and sys.stdout is not None:
-                    sys.stdout.flush()
+                if result == 0 and stop.published is False:
+                    console.deliver(sys.stdout, "")
             finally:
                 if stop.published is False:
                     stop.check()
@@ -2447,12 +2633,27 @@ if __name__ == "__main__":
     signal.signal(signal.SIGTERM, interrupted)
     try:
         sys.exit(cli())
-    except KeyboardInterrupt:
-        report_warning("kervlo: interrupted\n")
+    except Ambiguous as error:
+        report_warning(console.screen("Resolving " + error.name, error.items, sys.stderr))
+        sys.exit(1)
+    except MissingRecipe as error:
+        report_warning(console.screen("Planning", error.items, sys.stderr))
+        sys.exit(1)
+    except KeyboardInterrupt as error:
+        if not getattr(error, "reported", False):
+            report_warning(console.rows([("Interrupted", "Operation stopped")], sys.stderr) + "\n")
         sys.exit(130)
     except (ValueError, OSError, subprocess.SubprocessError, tarfile.TarError, RuntimeError) as error:
         detail = failure_detail(str(error)) if sys.argv[1:2] == ["dev"] else str(error)
-        report_warning("kervlo: " + detail + "\n")
+        if not getattr(error, "reported", False):
+            if isinstance(error, subprocess.CalledProcessError):
+                detail = f"Tool exited with {error.returncode}"
+            command = sys.argv[1] if len(sys.argv) > 1 else ""
+            hint = {"setup": "Inspect the destination and retry ./bin/kervlo setup from the original checkout.",
+                    "dev": "kervlo doctor", "plan": "kervlo list", "recipe": "kervlo recipe validate --help",
+                    "doctor": "kervlo doctor --help", "shellenv": "kervlo shellenv --help"}.get(command, "kervlo list")
+            report_warning(console.screen("Operation failed", [("Error", safe(redact(detail))),
+                           None, ("Next", hint, "copy")], sys.stderr))
         sys.exit(1)
     finally:
         flush_outputs()

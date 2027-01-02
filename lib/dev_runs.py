@@ -12,6 +12,8 @@ import signal
 import stat
 import sys
 
+from console import confirm, deliver, rows, screen
+
 from build_diagnostics import CONFIG_FILES, MAX_DEPTH, child_directory, exclusive_file, regular_file
 from dev_records import (check_log, failure_lines, inode, history_logs, installation_logs, log_label, log_status,
                          publication_detail, publish_once, record, safe, validate_result, wire, write_record)
@@ -441,7 +443,17 @@ def show(pair, operation):
             *summary.get("tests", {}).get("auxiliary_installs", {}).values()]):
         level += " historical outcome only, worker recovery unrecorded"
     started = history_start(run.get("started_at"))
-    print(safe(f"{root.name} {started} {kind} {level} {state} environment={retention}"))
+    if operation == "show":
+        outcome = "FAILED" if state == "FAIL" else state
+        deliver(sys.stdout, screen("Saved run", [
+            ("Lookup", "Record found"), ("Run", root.name),
+            ("Outcome", f"{outcome}   dev {kind}", outcome),
+            ("Logs", f"~/{root.parent.name}/{root.name}"), ("Started", started),
+            ("Scope", safe(level)), ("Retention", retention)], sys.stdout))
+    else:
+        outcome = "FAILED" if state == "FAIL" else state
+        deliver(sys.stdout, rows([("Run", root.name), ("Started", started), ("Scope", safe(f"{kind} {level}")),
+                                  ("Outcome", outcome, outcome), ("Environment", retention)], sys.stdout) + "\n")
     if recovery:
         print("Recovery", safe(recovery))
     # A bound reader rejection can guide inspection even when an original
@@ -520,6 +532,8 @@ def inspect_history(home, identifier, args):
                 # Inventory and store checks can fail on unmanaged names.
                 # Only fixed, actionable messages may cross this boundary.
                 if type(error) is ValueError and str(error) in (
+                        "Confirmation requires a terminal", "Confirmation ended at EOF. No changes made.",
+                        "Cannot verify a confirmation terminal shared with stdin",
                         "removal not approved", "legacy clean cannot preserve evidence",
                         "resume the original removal operation", "unexplained environment absence",
                         "worker cleanup unconfirmed", "case cleanup unconfirmed", "standard output unavailable",
@@ -551,6 +565,8 @@ def history(home, args):
         except (ValueError, OSError) as error:
             print(root.name, "unavailable", damage(error))
             code = 1
+    if not code and not ids:
+        deliver(sys.stdout, screen("Saved runs", [("Runs", "No saved runs")], sys.stdout))
     for identifier in sorted(ids, reverse=True):
         try:
             inspect_history(home, run_id(identifier), args)
@@ -1273,6 +1289,7 @@ def manual(pair, args):
         check_scope(pair, pair.fd, inventory(pair.fd, logs=True), True)
         pair.validate()
         require(pair.cleaned() and not lookup(pair.recovery), "clean proof changed during inspection")
+        deliver(sys.stdout, rows([("Unchanged", "Environment already removed")], sys.stdout) + "\n")
         return 0
     require(sys.stdout is not None, "standard output unavailable")
     if not resume:
@@ -1287,18 +1304,26 @@ def manual(pair, args):
         recover(pair, plan, acquire=True)
     else:
         plan = removal_plan(pair, args.operation)
+    items = [("Request", f"dev runs {args.operation} {pair.logs.name}", "copy")]
     for path in (pair.environment, pair.logs):
         if path.parent.name in plan["scopes"]:
-            print(args.operation, safe(path), "remaining" if lookup(path) else "already absent", flush=True)
+            items.append(("Remove" if lookup(path) else "Absent", safe(path), "copy"))
+    items.append(("Evidence", "Keep" if args.operation == "clean" else "Delete"))
     if pair.marker and pair.marker["schema"] == 2:
-        print("with_smoke", pair.marker["generation"], safe(pair.marker["candidate"]["head"]))
+        items.append(("Generation", pair.marker["generation"]))
+        items.append(("Candidate", safe(pair.marker["candidate"]["head"]), "copy"))
         if lookup(pair.logs / "run.json") and not lookup(pair.logs / "summary.json"):
-            print("Only the initial original remains. Confirm this limited scope separately.")
-    sys.stdout.flush()
+            items.append(("Warn", "Only the initial original remains. Confirm this limited scope separately."))
+
+    def render(stream):
+        return screen("Run cleanup", items, stream)
+
+    deliver(sys.stdout, render(sys.stdout))
     if args.dry_run:
         return 0
-    if not args.yes:
-        require(sys.stdin.isatty() and input("Proceed [y/N]? ").lower() in ("y", "yes"), "removal not approved")
+    if not args.yes and not confirm(render, "Proceed with removal?", strict=True):
+        print("\n" + rows([("Cancelled", "No changes made")], sys.stderr), file=sys.stderr)
+        return 1
     try:
         require(not resume or read_plan(pair) == plan, "recovery record changed")
         apply(pair, plan, lambda: None, resume)
@@ -1307,4 +1332,6 @@ def manual(pair, args):
             with contextlib.suppress(OSError, ValueError, KeyboardInterrupt):
                 print(remainder(pair, args.operation), file=sys.stderr, flush=True)
         raise
+    deliver(sys.stdout, rows([("Done", "Run environment removed" if args.operation == "clean"
+                                      else "Run environment and evidence removed")], sys.stdout) + "\n")
     return 0

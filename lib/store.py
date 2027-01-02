@@ -14,6 +14,7 @@ import tempfile
 import uuid
 from pathlib import Path
 
+import console
 from source import audit_checkpoint, digest, https, stream_digest, valid_input_path
 
 
@@ -842,7 +843,7 @@ def store_snapshot(parent, *, create=False, allow_empty=False, expected=None):
                     require(empty == (expected[2] is None), "store contents changed during setup")
                 if empty and create:
                     initialize_store(root, parent_fd, fd)
-                    print(f"initialized store {root}", file=sys.stderr)
+                    print(console.rows([("Store", root, "copy")], sys.stderr), file=sys.stderr)
                 elif empty and allow_empty:
                     return (parent_id, observed_entry(info), None)
                 stamp = generation(root, fd)
@@ -1506,8 +1507,8 @@ class Store:
         except (OSError, ValueError, RuntimeError, KeyboardInterrupt):
             outcome = self.switch_outcome(stage, profile_id)
             with contextlib.suppress(OSError):
-                print(f"profile switch: {outcome}. {SWITCH_OUTCOMES[outcome].format(profile=profile_id)}",
-                      file=sys.stderr)
+                message = SWITCH_OUTCOMES[outcome].format(profile=profile_id)
+                print(console.rows([("Impact", outcome), ("", message)], sys.stderr), file=sys.stderr)
             raise
         return profile_id
 

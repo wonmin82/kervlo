@@ -9,6 +9,8 @@ import shutil
 import stat
 import sys
 
+import console
+
 from dev_records import publish_once
 from dev_runs import managed_name, outside
 from host_tools import SYSTEM_PATH, host_file
@@ -193,18 +195,29 @@ def setup(root, home, host, requested, shellenv):
                         os.symlink(target, link.name, dir_fd=parent)
                         state[link] = identity(link.lstat())
                 recheck()
-            except (OSError, ValueError, RuntimeError, KeyboardInterrupt):
+            except (OSError, ValueError, RuntimeError, KeyboardInterrupt) as error:
+                items = []
                 if save and state[setting] and state[setting][1] == selected:
-                    print("Python setting saved. Further changes stopped.", file=sys.stderr)
-                print("Setup incomplete. Preserve applied changes, return to the original checkout "
-                      "and run ./bin/kervlo setup.", file=sys.stderr)
+                    items.append(("Saved", "Python selection"))
+                items.extend([("Interrupted" if isinstance(error, KeyboardInterrupt) else "Error",
+                               "Setup did not complete"), ("Path", link),
+                              ("Impact", "CLI link status unknown"), None,
+                              ("Next", "Inspect the destination before retrying from the original checkout."),
+                              ("", "./bin/kervlo setup", "copy")])
+                try:
+                    console.deliver(sys.stderr, console.screen("Setting up Kervlo", items, sys.stderr))
+                    error.reported = True
+                except console.DeliveryError:
+                    pass
                 raise
 
-    print(f"Python ({source}): {selected} -> {sys.executable} {sys.version.split()[0]} {host['arch']}")
-    print("Setting:", "saved" if save else "unchanged" if saved else "absent", setting)
-    print("CLI:", "installed" if install else "unchanged", link)
+    items = [("Python", f"{source}   {sys.version.split()[0]}   {host['arch']}"),
+             ("Selected", selected, "copy"), ("Executable", sys.executable, "copy"),
+             ("Saved" if save else "Setting", "Python selection" if save else "unchanged" if saved else "absent"),
+             ("Path", setting), ("Installed" if install else "Unchanged", link, "copy")]
+    console.deliver(sys.stdout, console.screen("Setting up Kervlo", items, sys.stdout))
     try:
         shellenv(home)
     except (OSError, ValueError, RuntimeError) as error:
         raise ValueError(f"public paths failed validation. Setup changes retained. Inspect the profile: {error}") from error
-    print("Public paths: validated")
+    print(console.rows([("Pass", "Public paths verified")], sys.stdout))

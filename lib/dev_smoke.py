@@ -13,13 +13,14 @@ import time
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import console
 from dev_candidate import ENV, MISSING
 from dev_process import ERROR, FRAME, OUTPUT, Process
 from store import identity_hash, require, unique_pairs
 
 
 MODE = "with_smoke"
-SMOKE_VERSION = 2
+SMOKE_VERSION = 3
 TARGETS = ("", "X86", "AArch64")
 PROBES = (
     (1, ["recipe", "validate", "--all"], 0),
@@ -94,22 +95,31 @@ def usage_bytes(index, version):
     return root + b"\n"
 
 
-def usage_matches(index, lines):
-    # Width varies between argparse releases. Compare the grammar after wrapping.
-    text = b" ".join(line.strip() for line in lines)
-    if index >= 7:
-        return text == BUILD_USAGE
-    return text == ROOT_USAGE
+def expected_bytes(index, arch, python):
+    """N06 v3 oracle. Never import a terminal renderer here."""
+    if index == 1:
+        return (f"==> Recipes\n\n    Parser    Python {python}   tomllib\n"
+                "    Pass      26 roots   4 targets\n").encode("ascii")
+    if index == 3:
+        return (f"==> Planning\n\n    Error     Recipe not found\n    Target    linux/{arch}\n"
+                "    Path      packages/n06-no-such-recipe.toml\n\n    Next      kervlo list\n").encode("ascii")
+    error = {4: "Unknown option --al", 5: "Unknown option --fun", 6: "Unknown option --ac",
+             7: "Choose package names or --all", 8: "Choose --functional or --acceptance"}[index]
+    suffix = " [--functional | --acceptance]\n              [OPTIONS]" if index == 8 else " [OPTIONS]"
+    return (f"==> Command error\n\n    Error     {error}\n"
+            f"    Usage     kervlo dev build [NAME ... | --all]{suffix}\n"
+            "    Next      kervlo dev build --help\n").encode("ascii")
 
 
 def observe(index, process, arch, argv):
     out, err = process.out.data, process.err.data
     if index == 1:
-        expected = f"Python {sys.version.split()[0]} tomllib PASS (26 roots, 4 targets)\n"
-        return dict(catalog=out == expected.encode(), roots=26 if out == expected.encode() else None,
-                    targets=4 if out == expected.encode() else None)
+        correct = out == expected_bytes(index, arch, sys.version.split()[0])
+        return dict(catalog=correct, roots=26 if correct else None, targets=4 if correct else None)
     if index == 2:
         try:
+            if not out.endswith(b"\n") or out.endswith(b"\n\n"):
+                return dict(error="JSON_INVALID")
             value = decode(out)
         except (ValueError, RecursionError):
             return dict(error="JSON_INVALID")
@@ -146,19 +156,7 @@ def observe(index, process, arch, argv):
             return dict(error="FIELD_MISSING")
         except (TypeError, IndexError):
             return dict(error="FIELD_TYPE")
-    expected = diagnostic(index, arch, argv).encode()
-    lines = err.splitlines()
-    if index == 3:
-        return dict(diagnostic=err == expected + b"\n")
-    usage = lines[:-1]
-    matched = bool(usage and lines[-1] == expected and err.endswith(b"\n")
-                   and sum(b": error:" in line for line in lines) == 1
-                   and usage[0].startswith(b"usage: kervlo ")
-                   and all(line.startswith(b" ") for line in usage[1:])
-                   and all(re.fullmatch(rb"[ -~]+", line) for line in usage)
-                   and usage_matches(index, usage)
-                   and err == usage_bytes(index, sys.version.split()[0]) + expected + b"\n")
-    return dict(diagnostic=matched)
+    return dict(diagnostic=err == expected_bytes(index, arch, sys.version.split()[0]))
 
 
 def process_valid(process):
@@ -221,7 +219,7 @@ def minimum_plan_bytes(facts, arch):
     return len(json.dumps(plan, separators=(",", ":")).encode("ascii"))
 
 
-def matches(index, facts, extra, proc, arch, version):
+def matches(index, facts, extra, proc, arch, version, contract=SMOKE_VERSION):
     if proc["status"] in ("NOT_RUN", "UNOBSERVED"):
         require(facts is None, "observations without a probe")
         return False
@@ -233,6 +231,8 @@ def matches(index, facts, extra, proc, arch, version):
         require(identity_hash(facts) in (identity_hash(dict(catalog=True, roots=26, targets=4)),
                                        identity_hash(dict(catalog=False, roots=None, targets=None))), "invalid counts")
         expected = f"Python {version} tomllib PASS (26 roots, 4 targets)\n".encode()
+        if contract == 3:
+            expected = expected_bytes(index, arch, version)
         require(facts["catalog"] is exact(proc["stdout"], expected), "catalog stream mismatch")
         return facts["catalog"]
     if index == 2:
@@ -246,6 +246,10 @@ def matches(index, facts, extra, proc, arch, version):
         require(proc["stdout"]["length"] >= minimum_plan_bytes(facts, arch), "impossible plan length")
         return all(facts[k] for k in flags) and facts["extra_target"] == extra
     require(set(facts) == {"diagnostic"} and type(facts["diagnostic"]) is bool, "invalid diagnostic")
+    if contract == 3:
+        require(facts["diagnostic"] is exact(proc["stderr"], expected_bytes(index, arch, version)),
+                "v3 diagnostic mismatch")
+        return facts["diagnostic"] and not proc["stdout"]["length"]
     expected = (diagnostic(index, arch, PROBES[index - 1][1]) + "\n").encode()
     if index == 3:
         require(facts["diagnostic"] is exact(proc["stderr"], expected), "missing-recipe stream mismatch")
@@ -259,13 +263,15 @@ def matches(index, facts, extra, proc, arch, version):
     return facts["diagnostic"] and proc["stdout"]["length"] == 0
 
 
-def expectation(index, arch, version, extra):
+def expectation(index, arch, version, extra, contract=SMOKE_VERSION):
     if index == 1:
         return dict(python_version=version, roots=26, targets=4, catalog=True)
     if index == 2:
         return dict(schema=1, kind="static", roots=["llvm"], platform=dict(os="linux", arch=arch),
                     before_llvm=["cmake", "ninja", "zlib", "zstd"], order="unique", extra_target=extra,
                     profile="llvm-bootstrap", stages=STAGES)
+    if contract == 3:
+        return dict(stdout_bytes=0, usage=index > 3, diagnostic=expected_bytes(index, arch, version).decode("ascii"))
     return dict(stdout_bytes=0, usage=index > 3, diagnostic=diagnostic(index, arch, PROBES[index - 1][1]))
 
 
@@ -304,10 +310,12 @@ def probe_detail(item, smoke):
             f"{proc['status']} exit {proc['code']} signal {proc['signal']}{target}")
 
 
-def row(index, process, facts, extra, arch, version):
+def row(index, process, facts, extra, arch, version, contract=SMOKE_VERSION):
     group, argv, expected = PROBES[index - 1]
     valid = process_valid(process)
-    observed = matches(index, facts, extra, process, arch, version)
+    observed = matches(index, facts, extra, process, arch, version, contract)
+    if contract == 3 and valid and index <= 2 and process["stderr"]["length"]:
+        observed = False
     if process["reason"] == "LIMIT":
         require(process["stdout"]["length"] > OUTPUT or process["stderr"]["length"] > ERROR,
                 "unproven probe overflow")
@@ -328,12 +336,12 @@ def skipped(extra, unknown=False):
     return [row(index, proc, None, extra, None, None) for index in range(1, len(PROBES) + 1)]
 
 
-def validate_calls(calls, extra, arch, version):
+def validate_calls(calls, extra, arch, version, contract=SMOKE_VERSION):
     require(type(calls) is list and len(calls) == 8, "incomplete smoke checks")
     stopped = False
     for index, item in enumerate(calls, 1):
         proc = item["process"]
-        expected = row(index, proc, item["facts"], extra, arch, version)
+        expected = row(index, proc, item["facts"], extra, arch, version, contract)
         require((expected["result"] == "NOT_RUN") is stopped, "unexplained probe sequence")
         if proc["reason"] or not proc["recovered"] or proc["status"] == "NOT_RUN":
             stopped = True
@@ -371,7 +379,7 @@ def checker():
             break
     groups = validate_calls(calls, extra, arch, sys.version.split()[0])
     code = 0 if all(groups) else 1
-    payload = json.dumps(dict(request=request, head=head, tree=tree, arch=arch, extra=extra,
+    payload = json.dumps(dict(version=SMOKE_VERSION, request=request, head=head, tree=tree, arch=arch, extra=extra,
                               calls=calls, groups=groups, code=code), allow_nan=False).encode()
     frame = HEADER.pack(b"N061", len(payload)) + payload
     require(len(frame) <= FRAME, "frame overflow")
@@ -390,7 +398,7 @@ def accept_frame(proc, request, candidate):
     require(all(item["result"] != "UNOBSERVED" for item in calls), "empty checker response")
     require(sum(item["process"]["elapsed_ms"] for item in calls) <= proc.elapsed, "invalid probe times")
     code = 0 if all(groups) else 1
-    expected = dict(request=request, head=candidate.head, tree=candidate.tree, arch=candidate.host["arch"],
+    expected = dict(version=SMOKE_VERSION, request=request, head=candidate.head, tree=candidate.tree, arch=candidate.host["arch"],
                     extra=candidate.effective, groups=groups, calls=calls, code=code)
     require(identity_hash(value) == identity_hash(expected), "invalid checker response")
     return calls, code
@@ -487,7 +495,7 @@ def call_groups(smoke):
         expected = skipped(smoke["effective"], unknown=smoke["checker"]["status"] != "NOT_RUN")
         require(identity_hash(calls) == identity_hash(expected), "probes without frame")
         return [False] * 3
-    groups = validate_calls(calls, smoke["effective"], smoke["host"]["arch"], smoke["python_version"])
+    groups = validate_calls(calls, smoke["effective"], smoke["host"]["arch"], smoke["python_version"], smoke["version"])
     require(all(item["result"] != "UNOBSERVED" for item in calls),
             "unobserved checker response")
     return groups
@@ -507,15 +515,15 @@ class InvalidSmokeVersion(ValueError):
     """The record does not identify a smoke contract."""
 
 
-def check_smoke_version(smoke):
+def check_smoke_version(smoke, *, archived=False):
     if type(smoke) is not dict or type(smoke.get("version")) is not int:
         raise InvalidSmokeVersion("invalid smoke version")
-    if smoke["version"] != SMOKE_VERSION:
+    if smoke["version"] != SMOKE_VERSION and not (archived and smoke["version"] == 2):
         raise UnsupportedSmoke("unsupported smoke version")
 
 
-def validate_smoke(smoke):
-    check_smoke_version(smoke)
+def validate_smoke(smoke, *, archived=False):
+    check_smoke_version(smoke, archived=archived)
     arch = smoke["host"]["arch"]
     require(set(smoke) == {"version", "started_ns", "finished_ns", "frame_received", "candidate", "host", "python", "python_version", "request", "effective",
                            "zip_sha256", "zip_verified", "frame_verified", "copy_verified", "cleaned", "rechecked",
@@ -582,19 +590,17 @@ def standalone(candidate):
     smoke = execute(candidate)
     validate_smoke(smoke)
     if smoke["status"] != "PASS":
-        candidate.warning(f"Linux smoke {smoke['status']} {smoke['failure']}\n")
         rejected = [item for item in smoke["calls"] if item["result"] in ("FAIL", "BLOCKED")]
-        candidate.warning(f"Affected checks {len(rejected) if rejected else 'unknown'}\n")
-        for item in rejected[:3]:
-            candidate.warning(probe_detail(item, smoke) + "\n")
+        items = [("Error", f"Linux smoke {smoke['status']}   {smoke['failure']}"),
+                 ("Affected", len(rejected) if rejected else "Unknown")]
+        items.extend(("Check", probe_detail(item, smoke)) for item in rejected[:3])
+        items.extend([None, ("Next", "Inspect the clean checkout and prerequisites.")])
+        candidate.warning(console.screen("Checking Linux smoke", items, sys.stderr))
         return 1
-    require(sys.stdout is not None, "standard output unavailable")
-    print("HEAD", candidate.head)
-    print("Tree", candidate.tree)
-    print("ZIP SHA-256", smoke["zip_sha256"])
-    print("Linux", candidate.host["arch"], "Python", smoke["python_version"])
-    print("Recipes PASS | Planning PASS | Argument rejection PASS")
-    print("3/3 groups  8/8 checks  LINUX SMOKE PASS")
+    console.deliver(sys.stdout, console.screen("Linux smoke", [
+        ("Pass", "3/3 groups   8/8 checks"), ("Host", f"Linux {candidate.host['arch']}   Python {smoke['python_version']}"),
+        ("HEAD", candidate.head, "copy"), ("Tree", candidate.tree, "copy"), ("ZIP SHA-256", smoke["zip_sha256"], "copy"),
+        ("Checks", "Recipes, planning and argument rejection")], sys.stdout))
     return 0
 
 

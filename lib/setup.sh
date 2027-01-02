@@ -115,15 +115,17 @@ choose_python() {
             fi
             count=$((count + 1))
             numbers[i]=$count
-            printf '%s) [%s] %s\n' "$count" "${sources[i]}" "${paths[i]}" >&2
+            printf '  %3s  %-8s %s\n' "$count" "${sources[i]}" "${paths[i]}" >&2 || exit 1
             if [[ $count == 1 && ${sources[i]} == standard ]]; then first=1; fi
         done
         number_prompt=''
         if (( count )); then number_prompt='a number, '; fi
         printf 'Choose %san absolute Python path or q to cancel%s: ' \
-            "$number_prompt" "${first:+ (Enter for 1)}" >&2
-        IFS= read -r answer || exit 1
-        [[ $answer != q ]] || exit 1
+            "$number_prompt" "${first:+ (Enter for 1)}" >&2 || exit 1
+        if ! IFS= read -r answer || [[ $answer == q ]]; then
+            printf '\\n  Cancelled  No changes made\\n' >&2
+            exit 1
+        fi
         [[ -n $answer ]] || answer=$first
         setup_destinations && [[ $setting_stamp == "$initial" ]] || changed
         for i in "${!rejected[@]}"; do
@@ -160,15 +162,37 @@ check_selection() {
 
 prepare_setup() {
     local rejected=() rejected_stamps=()
-    local usage='usage: kervlo setup [--python PATH]'
     if [[ $# == 1 && ( $1 == -h || $1 == --help ) ]]; then
-        printf '%s\n' "$usage" 'Check Python 3.11+ and link this checkout at ~/.local/bin/kervlo.' \
-            'Use --python with a stable absolute interpreter path to register it.' \
-            'Without it, check the saved or system default and prompt only if needed on a terminal.'
+        trap 'exit 1' PIPE
+        printf '%s\n' 'Check Python 3 (3.11 or later) and' \
+            'link this checkout at' \
+            '  ~/.local/bin/kervlo' \
+            '' \
+            '==> Usage' \
+            '  kervlo setup [--python PATH]' \
+            '' \
+            '==> Options' \
+            '  --python PATH' \
+            '    Register a stable absolute path' \
+            '    outside virtualenvs and shims.' \
+            '  -h, --help' \
+            '    Use alone to show help without' \
+            '    starting Python.' \
+            '' \
+            'By default, check saved or system' \
+            'Python. Prompt only if needed and' \
+            'both stdin and stderr are terminals.' \
+            'Use q to cancel.' \
+            '' \
+            '==> Examples' \
+            '  kervlo setup --python /opt/bin/python' || exit 1
         exit 0
     fi
     if [[ $# != 0 && ( $# != 2 || $1 != --python || $2 == -* ) ]]; then
-        printf '%s\n' "$usage" >&2
+        printf '%s\n' '==> Command error' '' \
+            '  Error   Invalid setup arguments' \
+            '  Usage   kervlo setup [--python PATH]' \
+            '  Next    kervlo setup --help' >&2
         exit 2
     fi
     trap 'exit 130' INT

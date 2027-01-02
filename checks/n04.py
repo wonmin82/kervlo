@@ -804,8 +804,9 @@ guards("dev_runs.check_scope", 'not row["child_started"] or row.get("cleanup_con
        'run["run_id"] == summary["run_id"] == root.name',
        'all(item[key] == pair.marker[key] for item in (run, summary) for key in ("generation", "kind"))')
 guards("dev_runs.removal_plan", 'complete["workers_recovered"] is True', "pair.cleaned()")
-before("dev_runs.manual", "lock", "removal_plan", "input", "apply")
-guards("dev_runs.manual", "sys.stdin.isatty()", 'plan["operation"] == args.operation')
+before("dev_runs.manual", "lock", "removal_plan", "deliver", "confirm", "apply")
+before("console.confirm", "terminal", "fstat", "samestat", "deliver", "readline")
+guards("dev_runs.manual", 'plan["operation"] == args.operation')
 before("dev_runs.automatic_clean", "lock", "removal_plan", "verify", "apply")
 before("dev_runs.persist", "exclusive_file", "fsync", "read_json", "publish_once", "read_plan")
 recheck_guards()
@@ -826,11 +827,24 @@ streams = {k.arg: ast.unparse(k.value) for k in spawn.keywords}
 check(streams.get("stdout") == "subprocess.PIPE" and streams.get("stderr") == "subprocess.STDOUT"
       and streams.get("start_new_session") == "True", "install output capture or process isolation")
 before("dev_progress.RawMirror.feed", "decode", "isprintable", "write")
-check("RUN_ID=" in strings(function("dev_progress.RawMirror.feed"))
+automatic = function("console.progress_mode")
+check({"auto", "compact", "full"} <= strings(automatic) and "raw" not in strings(automatic)
+      and calls(function("dev_progress.Progress.__init__"), "progress_mode")
+      and all(has(assignment("console", "INTERACTIVE"), item) for item in ("OUT", "ERR", "USABLE")),
+      "automatic progress must depend on both terminals and never select raw")
+mirror = function("dev_progress.Progress.child")
+check(any(isinstance(n, ast.If) and "raw" in strings(n.test) and calls(n, "RawMirror")
+          for n in ast.walk(mirror)) and len(calls(mirror, "RawMirror")) == 1,
+      "only explicit raw may mirror the installer")
+check("| " in strings(function("dev_progress.RawMirror.feed"))
       and "RUN_ID=" in strings(function("dev_records.safe"))
-      and has(function("dev_progress.Progress.__init__"), "self.stdout_tty and is_terminal(sys.stderr)")
-      and has(function("dev_progress.Progress.__init__"), '"raw" if self.terminal else "compact"'),
-      "terminal controls and raw output selection")
+      and not calls(function("dev_progress.ProgressMirror.feed"), "decode"),
+      "protect raw line boundaries and ignore combined text for filtered progress")
+before("events.Receiver.__call__", "loads", "accept", "event")
+before("events.Sender.send", "accept", "dumps", "flush")
+before("dev_engine.stop_child", "write", "flush", "console")
+check(literal("dev_smoke", "SMOKE_VERSION") == 3 and calls(function("dev_smoke.matches"), "expected_bytes")
+      and calls(function("dev_smoke.matches"), "usage_bytes"), "new and archived smoke contracts")
 before("dev_progress.Sink.drain", "poll", "timed_write")
 before("dev_records.Command.display", "finish", "print")
 check(has(function("dev_records.Command.display"), "sys.stdout")
