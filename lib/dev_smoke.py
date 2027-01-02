@@ -19,6 +19,7 @@ from store import identity_hash, require, unique_pairs
 
 
 MODE = "with_smoke"
+SMOKE_VERSION = 2
 TARGETS = ("", "X86", "AArch64")
 PROBES = (
     (1, ["recipe", "validate", "--all"], 0),
@@ -76,7 +77,7 @@ PLAN_ERRORS = ("JSON_INVALID", "FIELD_MISSING", "FIELD_TYPE", "PACKAGE_ORDER", "
 
 
 ROOT_USAGE = (b"usage: kervlo [-h] {recipe,plan,list,doctor,check,install,upgrade,activate,deactivate,"
-              b"rollback,remove,autoremove,purge,verify,clean,install-cli,shellenv,dev} ...")
+              b"rollback,remove,autoremove,purge,verify,clean,setup,shellenv,dev} ...")
 BUILD_USAGE = (b"usage: kervlo dev build [NAME ... | --all] (default: all enabled public and private) "
                b"kervlo dev build [NAME ... | --all] [--functional | --acceptance] [options]")
 
@@ -435,7 +436,7 @@ def execute(candidate):
     started = time.monotonic()
     candidate.deadline = started + candidate.remaining
     proc = Process()
-    smoke = dict(version=1, started_ns=candidate.started_ns, frame_received=False,
+    smoke = dict(version=SMOKE_VERSION, started_ns=candidate.started_ns, frame_received=False,
                  candidate=candidate.revision, host=candidate.host, python=sys.executable,
                  python_version=sys.version.split()[0], request=candidate.request, effective=candidate.effective,
                  zip_sha256=None, zip_verified=False, frame_verified=False, copy_verified=False, cleaned=False,
@@ -498,7 +499,18 @@ def supported_python(version):
     return match is not None and int(match[1]) >= 11
 
 
+class UnsupportedSmoke(ValueError):
+    """An older or unknown contract cannot be adjudicated by this checkout."""
+
+
+def check_smoke_version(smoke):
+    require(type(smoke) is dict and type(smoke.get("version")) is int, "invalid smoke version")
+    if smoke["version"] != SMOKE_VERSION:
+        raise UnsupportedSmoke("unsupported smoke version")
+
+
 def validate_smoke(smoke):
+    check_smoke_version(smoke)
     arch = smoke["host"]["arch"]
     require(set(smoke) == {"version", "started_ns", "finished_ns", "frame_received", "candidate", "host", "python", "python_version", "request", "effective",
                            "zip_sha256", "zip_verified", "frame_verified", "copy_verified", "cleaned", "rechecked",
@@ -508,7 +520,6 @@ def validate_smoke(smoke):
             and all(type(smoke[k]) is bool for k in ("zip_verified", "frame_received", "frame_verified", "copy_verified", "cleaned",
                                                       "rechecked", "recovered"))
             and (smoke["zip_sha256"] is None or valid_digest(smoke["zip_sha256"])), "invalid smoke fields")
-    require(type(smoke["version"]) is int and smoke["version"] == 1, "unsupported smoke format")
     require(arch in ("x86_64", "arm64")
             and smoke["host"]["os"] == "Linux" and Path(smoke["python"]).is_absolute()
             and smoke["request"] in TARGETS and smoke["effective"] ==

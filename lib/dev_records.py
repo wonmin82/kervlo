@@ -16,7 +16,7 @@ import time
 from build_diagnostics import redact, child_directory, exclusive_file, file_info, regular_file, save_file
 from dev_progress import Progress
 from dev_process import ERROR, FRAME, OUTPUT
-from dev_smoke import MODE, execute, expectation, fingerprint, probe_detail, rejection, validate_smoke
+from dev_smoke import MODE, check_smoke_version, execute, expectation, fingerprint, probe_detail, rejection, validate_smoke
 from engine import LLVM_STAGES, TOML_PROFILES
 from local_report import UNBOUND, check_digest, digest, read_json, report_local
 from store import identity_hash, lookup, require
@@ -56,7 +56,11 @@ def record(fd, name, expected=UNBOUND):
         check_digest(expected, name)
     with regular_file(fd, name) as stream:
         file_info(fd, name, stream)
-        return read_json(name, 16 << 20, name, fd=fd, expected=expected)
+        value = read_json(name, 16 << 20, name, fd=fd, expected=expected)
+    # Recovery can read a surviving completion without replaying validate_result.
+    if name in ("complete.json", "verify.json") and value.get("schema") == 2 and "smoke" in value:
+        check_smoke_version(value["smoke"])
+    return value
 
 
 def write_record(fd, name, value):
