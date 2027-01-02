@@ -400,7 +400,7 @@ def show(pair, operation):
     try:
         if not pair.legacy and state == "INDETERMINATE":
             complete = record(fd, "complete.json")
-            originals = validate_result(fd, pair.marker, complete, guide=guide, bound=bound)
+            originals = validate_result(fd, pair.marker, complete, guide=guide, bound=bound, archived=True)
             run = originals.get("run.json", {})
             summary = originals.get("summary.json", {})
             state = complete["status"]
@@ -737,7 +737,7 @@ def check_scope(pair, fd, entries, logs, *, retry=False, recovery=None):
     if not pair.legacy and lookup(pair.logs / "complete.json"):
         complete = record(pair.fd, "complete.json")
         if not deleting_logs or not logs or not complete["originals"]:
-            originals = validate_result(pair.fd, pair.marker, complete)
+            originals = validate_result(pair.fd, pair.marker, complete, archived=True)
             if logs and ("host_entries" in complete or set(originals) == {"run.json"}):
                 check_host_entries(complete, entries)
             if pair.marker["schema"] == 2:

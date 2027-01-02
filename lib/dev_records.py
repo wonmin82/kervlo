@@ -349,9 +349,9 @@ def check_segment(data, smoke, stamp):
             cursor += 1
 
 
-def integrated_evidence(fd, marker, value, raw):
+def integrated_evidence(fd, marker, value, raw, *, archived):
     smoke = value["smoke"]
-    validate_smoke(smoke, archived=True)
+    validate_smoke(smoke, archived=archived)
     source = marker["candidate"]
     require(set(source) == {"head", "tree", "dirty"} and source["dirty"] is False
             and re.fullmatch("[a-f0-9]{40}([a-f0-9]{24})?", source["head"])
@@ -361,7 +361,7 @@ def integrated_evidence(fd, marker, value, raw):
             and value["smoke_sha256"] == fingerprint(value), "smoke binding mismatch")
     first = value["first_log"]
     check_log(fd, first)
-    require(first == dict(digest(smoke_segment(smoke, value["smoke_sha256"], archived=True)), inode=value["log"]["inode"])
+    require(first == dict(digest(smoke_segment(smoke, value["smoke_sha256"], archived=archived)), inode=value["log"]["inode"])
             and first["length"] < value["log"]["length"], "invalid first log segment")
     require(type(value["workers_recovered"]) is bool and
             (value["workers_recovered"] or value["code"] != 0), "unproven worker recovery")
@@ -454,7 +454,7 @@ def publication_detail(value):
         f"{key} {files[key]}" for key in RAW_FILES)
 
 
-def validate_result(fd, marker, completion, *, exact=False, guide=None, bound=None):
+def validate_result(fd, marker, completion, *, exact=False, guide=None, bound=None, archived=False):
     """Validate stored bindings without invoking the policy engine or current registry."""
     guide = {} if guide is None else guide
     kind = marker["kind"]
@@ -499,7 +499,7 @@ def validate_result(fd, marker, completion, *, exact=False, guide=None, bound=No
     if not raw:
         require(completion["selection"] is None, "selection without a published plan")
     if marker["schema"] == 2:
-        integrated_evidence(fd, marker, completion, raw)
+        integrated_evidence(fd, marker, completion, raw, archived=archived)
     else:
         require(marker["schema"] == 1 and all({"verification_mode", "smoke_sha256", "smoke", "first_log",
                 "handoff", "candidate", "installs", "summary_attempted", "workers_recovered"}.isdisjoint(item) for item in (completion, *raw.values())),
@@ -951,6 +951,8 @@ class Command:
         self.stop.check()
 
     def commit(self, code):
+        if self.integrated:
+            check_smoke_version(self.smoke)
         marker = self.pair.marker
         value = {key: marker[key] for key in ("schema", "generation", "kind", "run_id")}
         value.update(code=code, status=stage(code, True)["status"], reason=self.reason,

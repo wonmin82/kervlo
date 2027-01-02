@@ -341,7 +341,9 @@ class ProgressMirror:
                 text += f"   {self.protocol.position}/3   " + (
                     "Bootstrap compiler", "Self-hosted compiler", "Final compiler")[self.protocol.position - 1]
             if self.display.mode == "full":
-                text += f"   Jobs {obj['jobs']}   Link {obj['link_jobs']}"
+                text += f"   Jobs {obj['jobs']}"
+                if name == "llvm":
+                    text += f"   Link {obj['link_jobs']}"
         elif kind == "warning":
             label, text = "Warn", f"{name}   {obj['type']} warnings   {obj['count']}"
         elif kind == "invocation":

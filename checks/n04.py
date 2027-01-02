@@ -845,6 +845,17 @@ before("events.Sender.send", "accept", "dumps", "flush")
 before("dev_engine.stop_child", "write", "flush", "console")
 check(literal("dev_smoke", "SMOKE_VERSION") == 3 and calls(function("dev_smoke.matches"), "expected_bytes")
       and calls(function("dev_smoke.matches"), "usage_bytes"), "new and archived smoke contracts")
+# A historical read must opt in. No publisher may request an archived contract.
+before("dev_records.Command.commit", "check_smoke_version", "write_record")
+for module in ("dev_runs", "dev_records"):
+    reads = calls(modules[module], "validate_result")
+    check(reads and all(any(k.arg == "archived" and isinstance(k.value, ast.Constant)
+                            and k.value.value is True for k in call.keywords) == (module == "dev_runs")
+                        for call in reads), f"{module}: new and historical evidence must be distinguished")
+check(not calls(function("dev_smoke.expected_bytes"), "screen")
+      and not calls(function("dev_smoke.expected_bytes"), "rows")
+      and calls(function("dev_smoke.observe"), "expected_bytes"),
+      "smoke byte expectations must remain independent of CLI rendering")
 before("dev_progress.Sink.drain", "poll", "timed_write")
 before("dev_records.Command.display", "finish", "print")
 check(has(function("dev_records.Command.display"), "sys.stdout")

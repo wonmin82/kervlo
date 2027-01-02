@@ -254,11 +254,11 @@ class Packages(dict):
         self.plans = plans
 
 
-def catalog(host, roots=(), extra_target="", index=None):
+def catalog(host, roots=(), extra_target="", index=None, *, allow_empty=False):
     index = index or Catalog(ROOT)
     target = ("macos" if host["os"] == "Darwin" else "linux", host["arch"])
     if not roots:
-        require(index.entries and len(index.names()) == len(index.entries), "empty or malformed catalog")
+        require((allow_empty or index.entries) and len(index.names()) == len(index.entries), "empty or malformed catalog")
     graph = resolve(index, target, roots or index.names(), validate=not roots, extra_target=extra_target)
     index.recheck()
     return Packages(index, graph.nodes, graph.primary if roots else index.names())
@@ -757,7 +757,8 @@ class Progress:
             state = self.outcome or "unknown"
             lines.append(f"  new build {exact(current)}: {state}")
             # A verified build, a common failure or an interruption does not make the build itself a failed build.
-            if state != "verified, cleanup failed" and not common and not isinstance(error, KeyboardInterrupt):
+            if (state in ("build failed, not published", "published, not verified")
+                    and not common and not isinstance(error, KeyboardInterrupt)):
                 failed.add(current)
         if self.pending:
             lines.append(f"  new builds completed: {len(self.completed)} of {len(self.pending)}"
@@ -1627,10 +1628,10 @@ def doctor(host, names, overrides, *, candidate=None, mode="full"):
             return f"{users[0]} dependency {item_name}"
         return f"{item_name}, needed by {bounded(users)}"
 
-    def detail(text, *, file=None):
+    def detail(text, *, file=None, label="Check"):
         stream = file if file is not None else sys.stdout
-        if file is not None or mode == "full":
-            console.deliver(stream, console.rows([("Error" if file else "Check", str(text).strip())], stream) + "\n")
+        if file is not None or mode == "full" or label != "Check":
+            console.deliver(stream, console.rows([("Error" if file else label, str(text).strip())], stream) + "\n")
 
     console.deliver(sys.stdout, console.heading("Checking prerequisites") + "\n\n")
     try:
@@ -1639,7 +1640,7 @@ def doctor(host, names, overrides, *, candidate=None, mode="full"):
     except CommonError as error:
         detail(f"Core worker prerequisite: {error}", file=sys.stderr)
         fail("core worker prerequisite", names)
-    detail(f"Core: Bash 3.2+ | Python {platform.python_version()} | {host['os']} {host['arch']}")
+    detail(f"{host['os']} {host['arch']}   Bash 3.2+   Python {platform.python_version()}", label="Host")
     try:
         system_tool("curl")
         passed += 1
@@ -1675,7 +1676,7 @@ def doctor(host, names, overrides, *, candidate=None, mode="full"):
         for item_name, item in recipes.items():
             if "disabled" in item:
                 disabled += 1
-                detail(f"Disabled recipe {item_name}: {item['disabled']}")
+                detail(f"{item_name}   {item['disabled']}", label="Disabled")
             else:
                 roots.append(item_name)
         selected = dependency_order(roots, recipes.get)
@@ -1695,9 +1696,9 @@ def doctor(host, names, overrides, *, candidate=None, mode="full"):
             elif incomplete:
                 value = f"{value} (partial)"
             detail(f"  cgroup {label_text}: {value}")
-    detail(f"  Visible effective CPUs: {resources.cpus or 'unavailable'}")
+    detail(f"{resources.cpus or 'unavailable'} effective", label="CPUs")
     for message in resources.diagnostics:
-        detail(f"  Note: {message}")
+        detail(message, label="Warn")
     detail("Automatic build parallelism")
     detail(f"  Build jobs: {resources.auto_jobs}")
     detail(f"  LLVM link jobs: {DEFAULT_LINK_JOBS}")
@@ -1710,6 +1711,10 @@ def doctor(host, names, overrides, *, candidate=None, mode="full"):
         if mode == "full":
             print_parallelism(", ".join(group), limits, sys.stdout)
         else:
+            values = f"{limits.jobs} compile"
+            if policy.links:
+                values += f"   {limits.link_jobs} link"
+            detail(f"{bounded(group, 4)}   {values}", label="Jobs")
             for warning in limits.warnings:
                 report_warning(console.rows([("Warn", warning)], sys.stderr) + "\n")
     gcc_packages = [name for name, plan in package_plans.items() if plan.host_rule == "linux-gcc"]
@@ -1717,9 +1722,9 @@ def doctor(host, names, overrides, *, candidate=None, mode="full"):
         try:
             current = toolchain(host)
             passed += 1
-            detail(f"Native adapters: {current['abi']} | {current['compiler_target']}")
+            detail(f"{current['abi']}   {current['compiler_target']}", label="Native")
             if current["sdk"]:
-                detail(f"Apple SDK {current['sdk_version']} at {current['sdk']}")
+                detail(f"Apple {current['sdk_version']}   {current['sdk']}", label="SDK")
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             detail(f"Native adapter prerequisite: {error}", file=sys.stderr)
             fail("native adapter prerequisite", native)
@@ -1766,8 +1771,10 @@ def doctor(host, names, overrides, *, candidate=None, mode="full"):
                 detail(f"  LLVM target-object audit options: {'missing ' + ', '.join(target) if target else 'listed'}")
             passed += int(not missing) + int(bool(target_audit) and not target)
             if missing:
+                detail("Missing readelf options " + ", ".join(missing), file=sys.stderr)
                 fail("native ELF inspection options", native)
             if target:
+                detail("Missing LLVM inspection options " + ", ".join(target), file=sys.stderr)
                 fail("LLVM ELF inspection options", needing(target_audit[0]))
             # Listed options do not establish that every artifact inspection will pass.
             detail("  Status: " + ("required options missing" if missing or target else "options available"
@@ -2071,7 +2078,7 @@ def main(stop):
     if command == "doctor":
         return doctor(host, [name for name, _ in args.targets], overrides, mode=console.progress_mode(args.progress))
     if command == "check":
-        return check_updates(catalog(host), console.query_format(args.format))
+        return check_updates(catalog(host, allow_empty=True), console.query_format(args.format))
     home = mode_safe_home()
     if command == "setup":
         from cli_setup import setup
