@@ -1,6 +1,6 @@
 # CLI review for Issue 37
 
-The design baseline is `9d87730f543235370beaa0ea0fa16943d5c18aa7`, tree `bc1b4bc2d9e5db9e1dd8b25afb0e9d3ee6bd0c2d`. The implementation inventory uses `2d2a7d0852dd4aa6dd6613fc486a024c1c05d29a`, tree `4d06cbded0c810372ca6bd9ff7afaae1daeae34a`. The PR records the final revision including documentation, runner links and conclusions. The four linked design comments supplied 30 sections. The joined text matched the supplied length and digest.
+The design baseline is `9d87730f543235370beaa0ea0fa16943d5c18aa7`, tree `bc1b4bc2d9e5db9e1dd8b25afb0e9d3ee6bd0c2d`. The implementation inventory uses `1592f0207d60fc3e421f813f4ccef07c947710ae`, tree `0c4534702273923eb72c139a2ad509af352f4718`. The PR records the final revision including documentation, runner links and conclusions. The four linked design comments supplied 30 sections. The joined text matched the supplied length and digest.
 
 ## Output inventory
 
@@ -8,10 +8,10 @@ The pre-edit scan found 3,218 preliminary candidates. Reindexing the original Gi
 
 | Revision | Improve | Keep | Fixed format | Indexed | Unassigned keys | Repeated exact keys |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Baseline | 546 | 1,206 | 1,488 | 3,240 | 0 | 0 |
-| Implementation | 708 | 1,212 | 1,565 | 3,485 | 0 | 0 |
+| Baseline | 545 | 1,207 | 1,488 | 3,240 | 0 | 0 |
+| Implementation | 708 | 1,212 | 1,573 | 3,493 | 0 | 0 |
 
-The review key combines file, line, handler, branch or safe template and route. ID ranges are in source order with synthetic command cases first. The three counts per file use the column order above. Of the indexed candidates, 2,973 pair directly by source file, handler, branch, route and template ignoring line moves. The other 267 baseline and 512 current candidates include splits, consolidation, additions and removals. The route changes below explain the main groups. Do not treat unmatched rows as proof that a diagnostic was removed.
+The review key combines file, line, handler, branch or safe template and route. ID ranges are in source order with synthetic command cases first. The three counts per file use the column order above. Of the indexed candidates, 2,972 pair directly by source file, handler, branch, route and template ignoring line moves. The other 268 baseline and 521 current candidates include splits, consolidation, additions and removals. The route changes below explain the main groups. Do not treat unmatched rows as proof that a diagnostic was removed.
 
 | Surface | Baseline → current producer and reader | Review decision and verification |
 | --- | --- | --- |
@@ -42,56 +42,232 @@ The labels out and err mean stdout and stderr. Probe, verdict, pipe, record, rea
 | `checks/n01.py` | b19–b75 · 0/0/57 | c19–c74 · 0/0/56 | F05 | ci |
 | `checks/n02.py` | b76–b140 · 0/0/65 | c75–c139 · 0/0/65 | F05 | ci |
 | `checks/n03.py` | b141–b193 · 0/0/53 | c140–c193 · 0/0/54 | F05 | ci |
-| `checks/n04.py` | b194–b266 · 0/0/73 | c194–c269 · 0/0/76 | F05 | ci |
-| `checks/n05.py` | b267–b330 · 0/0/64 | c270–c333 · 0/0/64 | F05 | ci |
-| `checks/toml_versions.py` | b331–b341 · 0/0/11 | c334–c344 · 0/0/11 | F05 | ci |
-| `lib/adapters.py` | b342–b351 · 0/8/2 | c345–c354 · 0/8/2 | F02, M10 | code, err |
-| `lib/apple_server.py` | b352–b362 · 0/11/0 | c355–c365 · 0/11/0 | M10 | err |
-| `lib/audit.py` | b363–b526 · 15/147/2 | c366–c531 · 17/147/2 | F05, M10, M11 | err, out, probe |
-| `lib/build.sh` | b527–b531 · 0/0/5 | c532–c536 · 0/0/5 | F01 | worker |
-| `lib/build_diagnostics.py` | b532–b575 · 1/27/16 | c537–c580 · 1/27/16 | F04, F05, M10, M11 | err, probe, record |
-| `lib/build_profiles.py` | b576–b595 · 0/17/3 | c581–c600 · 0/17/3 | F04, M10 | err, record |
-| `lib/cli_help.py` | — | c601–c622 · 22/0/0 | M01, M13 | err, out |
-| `lib/cli_setup.py` | b596–b626 · 9/20/2 | c623–c650 · 6/20/2 | F04, M02, M10 | err, out, record |
-| `lib/console.py` | — | c651–c678 · 28/0/0 | M05, M08, M10 | caller, out, terminal |
-| `lib/dev_candidate.py` | b627–b685 · 1/55/3 | c679–c737 · 1/55/3 | F04, M10, M11 | err, record |
-| `lib/dev_engine.py` | b686–b762 · 20/35/22 | c738–c817 · 23/35/22 | F01, F04, M09, M10, M11 | child-log, err, out, raw-display, record |
-| `lib/dev_process.py` | b763–b772 · 0/9/1 | c818–c827 · 0/9/1 | F05, M10 | err, probe |
-| `lib/dev_progress.py` | b773–b792 · 15/4/1 | c828–c850 · 18/4/1 | F05, M09, M10, M11 | err, pipe |
-| `lib/dev_records.py` | b793–b938 · 32/95/19 | c851–c984 · 21/95/18 | F04, F05, F06, M09, M10, M11 | err, out, probe, record |
-| `lib/dev_runs.py` | b939–b1127 · 44/138/7 | c985–c1189 · 61/137/7 | F04, M09, M10 | err, out, record |
-| `lib/dev_smoke.py` | b1128–b1210 · 12/21/50 | c1190–c1266 · 6/20/51 | F05, M09, M10, M11 | err, evidence, out, stderr, stdout |
-| `lib/engine.py` | b1211–b1244 · 0/34/0 | c1267–c1300 · 0/34/0 | M10 | err |
-| `lib/events.py` | — | c1301–c1346 · 0/0/46 | F05 | event-v1 |
-| `lib/gcc_tools.py` | b1245–b1264 · 0/19/1 | c1347–c1366 · 0/19/1 | F05, M10 | err, probe |
-| `lib/host_tools.py` | b1265–b1320 · 0/55/1 | c1367–c1422 · 0/55/1 | F05, M10 | err, probe |
-| `lib/kervlo.py` | b1321–b1808 · 253/118/117 | c1423–c2029 · 351/118/138 | F01, F02, F03, F04, F05, F06, M01, M03, M04, M05, M06, M07, M09, M10, M11, M12, M13 | child-log, code, compact-drain, err, event-v1, json, out, pipe, probe, raw-display, record, silent, tsv, worker |
-| `lib/llvm_contract.py` | b1809–b1809 · 0/0/1 | c2030–c2030 · 0/0/1 | F02 | code |
-| `lib/llvm_profile.py` | b1810–b1816 · 0/6/1 | c2031–c2037 · 0/6/1 | F04, M10 | err, record |
-| `lib/local_report.py` | b1817–b1838 · 0/17/5 | c2038–c2059 · 0/17/5 | F04, M10 | err, reader |
-| `lib/planner.py` | b1839–b1876 · 15/23/0 | c2060–c2093 · 10/24/0 | M05, M06, M10 | err, out |
-| `lib/python_path.sh` | b1877–b1890 · 4/0/10 | c2094–c2107 · 4/0/10 | F02, F05, M02 | err, probe, setting |
-| `lib/recipe.py` | b1891–b1946 · 13/43/0 | c2108–c2163 · 13/43/0 | M10 | err |
-| `lib/removal.py` | b1947–b2013 · 48/19/0 | c2164–c2235 · 49/23/0 | M08, M10, M12 | err, out |
-| `lib/resources.py` | b2014–b2029 · 10/6/0 | c2236–c2251 · 10/6/0 | M04, M10 | err, out |
-| `lib/rust_tools.py` | b2030–b2061 · 0/32/0 | c2252–c2283 · 0/32/0 | M10 | err |
-| `lib/setup.sh` | b2062–b2083 · 21/0/1 | c2284–c2309 · 25/0/1 | F05, M01, M02, M13 | err, out, probe |
-| `lib/source.py` | b2084–b2115 · 0/29/3 | c2310–c2341 · 0/29/3 | F04, F05, M10 | err, probe, record |
-| `lib/store.py` | b2116–b2311 · 17/170/9 | c2342–c2539 · 19/170/9 | F02, F04, M10, M11 | code, err, record |
-| `lib/test_contracts.py` | b2312–b2330 · 0/0/19 | c2540–c2558 · 0/0/19 | F05 | verdict |
-| `lib/test_install.py` | b2331–b2370 · 0/0/40 | c2559–c2598 · 0/0/40 | F04, F05 | pipe, record, verdict |
-| `lib/test_native.py` | b2371–b2492 · 0/0/122 | c2599–c2720 · 0/0/122 | F04, F05 | probe, record, verdict |
-| `lib/test_policy.py` | b2493–b2503 · 0/0/11 | c2721–c2731 · 0/0/11 | F05 | verdict |
-| `lib/test_probes.py` | b2504–b2573 · 0/0/70 | c2732–c2801 · 0/0/70 | F04, F05 | probe, record, verdict |
-| `lib/test_probes_terminal.py` | b2574–b2615 · 0/0/42 | c2802–c2843 · 0/0/42 | F04, F05 | probe, record, verdict |
-| `lib/test_probes_transfer.py` | b2616–b2689 · 0/0/74 | c2844–c2917 · 0/0/74 | F04, F05 | pipe, probe, record, verdict |
-| `lib/test_runner.py` | b2690–b2791 · 0/0/102 | c2918–c3019 · 0/0/102 | F04, F05 | record, verdict |
-| `lib/test_runtime.py` | b2792–b2881 · 0/0/90 | c3020–c3109 · 0/0/90 | F04, F05 | pipe, probe, record, verdict |
-| `lib/test_verdicts.py` | b2882–b3189 · 0/0/308 | c3110–c3417 · 0/0/308 | F05 | verdict |
-| `lib/tool_output.py` | — | c3418–c3434 · 7/3/7 | F01, M09, M10, M11 | child-log, compact-drain, err, out, raw-display, worker |
-| `tools/kervlo_policy.py` | b3190–b3240 · 0/48/3 | c3435–c3485 · 0/48/3 | F04, F05, M01, M09, M10, M13 | err, out, probe, record |
+| `checks/n04.py` | b194–b266 · 0/0/73 | c194–c271 · 0/0/78 | F05 | ci |
+| `checks/n05.py` | b267–b330 · 0/0/64 | c272–c335 · 0/0/64 | F05 | ci |
+| `checks/toml_versions.py` | b331–b341 · 0/0/11 | c336–c346 · 0/0/11 | F05 | ci |
+| `lib/adapters.py` | b342–b351 · 0/8/2 | c347–c356 · 0/8/2 | F02, M10 | code, err |
+| `lib/apple_server.py` | b352–b362 · 0/11/0 | c357–c367 · 0/11/0 | M10 | err |
+| `lib/audit.py` | b363–b526 · 15/147/2 | c368–c533 · 17/147/2 | F05, M10, M11 | err, out, probe |
+| `lib/build.sh` | b527–b531 · 0/0/5 | c534–c538 · 0/0/5 | F01 | worker |
+| `lib/build_diagnostics.py` | b532–b575 · 1/27/16 | c539–c582 · 1/27/16 | F04, F05, M10, M11 | err, probe, record |
+| `lib/build_profiles.py` | b576–b595 · 0/17/3 | c583–c602 · 0/17/3 | F04, M10 | err, record |
+| `lib/cli_help.py` | — | c603–c624 · 22/0/0 | M01, M13 | err, out |
+| `lib/cli_setup.py` | b596–b626 · 9/20/2 | c625–c652 · 6/20/2 | F04, M02, M10 | err, out, record |
+| `lib/console.py` | — | c653–c680 · 28/0/0 | M05, M08, M10 | caller, out, terminal |
+| `lib/dev_candidate.py` | b627–b685 · 1/55/3 | c681–c739 · 1/55/3 | F04, M10, M11 | err, record |
+| `lib/dev_engine.py` | b686–b762 · 20/35/22 | c740–c819 · 23/35/22 | F01, F04, M09, M10, M11 | child-log, err, out, raw-display, record |
+| `lib/dev_process.py` | b763–b772 · 0/9/1 | c820–c829 · 0/9/1 | F05, M10 | err, probe |
+| `lib/dev_progress.py` | b773–b792 · 15/4/1 | c830–c852 · 18/4/1 | F05, M09, M10, M11 | err, pipe |
+| `lib/dev_records.py` | b793–b938 · 32/95/19 | c853–c986 · 21/95/18 | F04, F05, F06, M09, M10, M11 | err, out, probe, record |
+| `lib/dev_runs.py` | b939–b1127 · 44/138/7 | c987–c1191 · 61/137/7 | F04, M09, M10 | err, out, record, terminal |
+| `lib/dev_smoke.py` | b1128–b1210 · 12/21/50 | c1192–c1268 · 6/20/51 | F05, M09, M10, M11 | err, evidence, out, stderr, stdout |
+| `lib/engine.py` | b1211–b1244 · 0/34/0 | c1269–c1302 · 0/34/0 | M10 | err |
+| `lib/events.py` | — | c1303–c1348 · 0/0/46 | F05 | event-v1 |
+| `lib/gcc_tools.py` | b1245–b1264 · 0/19/1 | c1349–c1368 · 0/19/1 | F05, M10 | err, probe |
+| `lib/host_tools.py` | b1265–b1320 · 0/55/1 | c1369–c1424 · 0/55/1 | F05, M10 | err, probe |
+| `lib/kervlo.py` | b1321–b1808 · 253/118/117 | c1425–c2037 · 354/118/141 | F01, F02, F03, F04, F05, F06, M01, M03, M04, M05, M06, M07, M09, M10, M11, M12, M13 | caller, child-log, code, compact-drain, err, event-v1, json, out, probe, raw-display, record, silent, tsv, worker |
+| `lib/llvm_contract.py` | b1809–b1809 · 0/0/1 | c2038–c2038 · 0/0/1 | F02 | code |
+| `lib/llvm_profile.py` | b1810–b1816 · 0/6/1 | c2039–c2045 · 0/6/1 | F04, M10 | err, record |
+| `lib/local_report.py` | b1817–b1838 · 0/17/5 | c2046–c2067 · 0/17/5 | F04, M10 | err, reader |
+| `lib/planner.py` | b1839–b1876 · 15/23/0 | c2068–c2101 · 10/24/0 | M05, M06, M10 | err, out |
+| `lib/python_path.sh` | b1877–b1890 · 4/0/10 | c2102–c2115 · 4/0/10 | F02, F05, M02 | err, probe, setting |
+| `lib/recipe.py` | b1891–b1946 · 13/43/0 | c2116–c2171 · 13/43/0 | M10 | err |
+| `lib/removal.py` | b1947–b2013 · 47/20/0 | c2172–c2243 · 49/23/0 | M08, M10, M12 | err, out, terminal |
+| `lib/resources.py` | b2014–b2029 · 10/6/0 | c2244–c2259 · 10/6/0 | M04, M10 | err, out |
+| `lib/rust_tools.py` | b2030–b2061 · 0/32/0 | c2260–c2291 · 0/32/0 | M10 | err |
+| `lib/setup.sh` | b2062–b2083 · 21/0/1 | c2292–c2317 · 25/0/1 | F05, M01, M02, M13 | err, out, probe |
+| `lib/source.py` | b2084–b2115 · 0/29/3 | c2318–c2349 · 0/29/3 | F04, F05, M10 | err, probe, record |
+| `lib/store.py` | b2116–b2311 · 17/170/9 | c2350–c2547 · 19/170/9 | F02, F04, M10, M11 | code, err, record |
+| `lib/test_contracts.py` | b2312–b2330 · 0/0/19 | c2548–c2566 · 0/0/19 | F05 | verdict |
+| `lib/test_install.py` | b2331–b2370 · 0/0/40 | c2567–c2606 · 0/0/40 | F04, F05 | pipe, record, verdict |
+| `lib/test_native.py` | b2371–b2492 · 0/0/122 | c2607–c2728 · 0/0/122 | F04, F05 | probe, record, verdict |
+| `lib/test_policy.py` | b2493–b2503 · 0/0/11 | c2729–c2739 · 0/0/11 | F05 | verdict |
+| `lib/test_probes.py` | b2504–b2573 · 0/0/70 | c2740–c2809 · 0/0/70 | F04, F05 | probe, record, verdict |
+| `lib/test_probes_terminal.py` | b2574–b2615 · 0/0/42 | c2810–c2851 · 0/0/42 | F04, F05 | probe, record, verdict |
+| `lib/test_probes_transfer.py` | b2616–b2689 · 0/0/74 | c2852–c2925 · 0/0/74 | F04, F05 | pipe, probe, record, verdict |
+| `lib/test_runner.py` | b2690–b2791 · 0/0/102 | c2926–c3027 · 0/0/102 | F04, F05 | record, verdict |
+| `lib/test_runtime.py` | b2792–b2881 · 0/0/90 | c3028–c3117 · 0/0/90 | F04, F05 | pipe, probe, record, verdict |
+| `lib/test_verdicts.py` | b2882–b3189 · 0/0/308 | c3118–c3425 · 0/0/308 | F05 | verdict |
+| `lib/tool_output.py` | — | c3426–c3442 · 4/3/10 | F01, F05, M09, M10, M11 | child-log, compact-drain, err, event-v1, raw-display, worker |
+| `tools/kervlo_policy.py` | b3190–b3240 · 0/48/3 | c3443–c3493 · 0/48/3 | F04, F05, M01, M09, M10, M13 | err, out, probe, record |
 
 The three checks/examples TOML files and tools/kervlo_equipment.example.json supply static data. lib/recipe_fields.py defines declarations. lib/test_native_sources.py supplies source strings to the native fixture harness. These files do not directly write CLI output. The harness and generated shell probes are checked at their Python call and capture sites.
+
+</details>
+
+
+<details>
+<summary>Source locations for changed output candidates</summary>
+
+Each entry below identifies a candidate that did not pair directly. Read the original expression at the given line as its template. Numbers after a dot identify the source line and a suffix identifies alternate content at the same location. Symbolic entries use the named handler and trigger. Base and implementation IDs use the revisions above. Repeated line numbers refer to different delivery routes or subexpressions. Ranges describe groups to compare, including changes with more than one successor.
+
+| Source and handler | Route | Category | Decision | ID and location |
+| --- | --- | --- | --- | --- |
+| `checks/n01.py` · `module` | ci | F05 | Fixed format | b61.326, b62.326, c61.332 |
+| `checks/n03.py` · `check_launchers` | ci | F05 | Fixed format | c171.311 |
+| `checks/n04.py` · `module` | ci | F05 | Fixed format | b258.829, c258.831, c259.836, c260.839, c261.846, c262.852, c263.855 |
+| `lib/audit.py` · `audit_warning` | err | M11 | Improve | b363.84, c368.85, c369.85 |
+| `lib/audit.py` · `interpreter_warning` | err | M11 | Improve | b442.654, c448.655, c449.655 |
+| `lib/cli_help.py` · `columns` | out | M01 | Improve | c610.300, c611.308, c612.309, c613.312, c614.312a0 |
+| `lib/cli_help.py` · `command_error` | err | M13 | Improve | c624.377 |
+| `lib/cli_help.py` · `label` | out | M01 | Improve | c603.266, c604.266a0 |
+| `lib/cli_help.py` · `render_help` | out | M01 | Improve | c615.314, c616.316, c617.332, c618.333, c619.335, c620.336, c621.337, c622.340, c623.342 |
+| `lib/cli_help.py` · `root_help` | out | M01 | Improve | c605.272, c606.279, c607.279a0 |
+| `lib/cli_help.py` · `section` | out | M01 | Improve | c608.297, c609.297 |
+| `lib/cli_setup.py` · `setup` | err | M02 | Improve | b617.198, b618.199, c646.208, c647.208 |
+| `lib/cli_setup.py` · `setup` | out | M02 | Improve | b619.203, b620.204, b621.204a0, b622.204a1, b623.205, b624.205a0, b626.210, c648.218, c649.218, c651.223, c652.223 |
+| `lib/console.py` · `confirm` | terminal | M08 | Improve | c665.160, c666.172, c667.173, c668.176, c669.179 |
+| `lib/console.py` · `deliver` | caller | M10 | Improve | c662.150, c663.151, c664.154 |
+| `lib/console.py` · `rows` | caller | M10 | Improve | c654.105, c655.117, c656.124, c657.124a0, c658.130, c659.135 |
+| `lib/console.py` · `screen` | caller | M10 | Improve | c660.141, c661.141 |
+| `lib/console.py` · `show_table` | out | M05 | Improve | c670.187, c671.187, c672.189, c673.220, c674.225, c675.227, c676.229, c677.230, c678.232, c679.232a0, c680.234 |
+| `lib/console.py` · `wrap` | caller | M10 | Improve | c653.93 |
+| `lib/dev_engine.py` · `attempt` | err | M09 | Improve | b723.573, c777.595, c780.601 |
+| `lib/dev_engine.py` · `attempt` | err | M11 | Improve | c778.595, c779.599 |
+| `lib/dev_progress.py` · `clear` | err | M09 | Improve | b786.280, c843.258, c844.260 |
+| `lib/dev_progress.py` · `describe_line` | err | M09 | Improve | b789.390, b791.401, b792.412 |
+| `lib/dev_progress.py` · `describe_line` | err | M11 | Improve | b790.392 |
+| `lib/dev_progress.py` · `event` | err | M09 | Improve | c847.353, c848.353a0 |
+| `lib/dev_progress.py` · `fallback` | err | M09 | Improve | c846.323 |
+| `lib/dev_progress.py` · `line` | err | M09 | Improve | b782.266, b783.269, c839.249, c840.249 |
+| `lib/dev_progress.py` · `parent` | err | M09 | Improve | b784.276, c841.252 |
+| `lib/dev_progress.py` · `status` | err | M09 | Improve | b788.364 |
+| `lib/dev_progress.py` · `tick` | err | M09 | Improve | c849.378, c850.386, c851.386a0, c852.392 |
+| `lib/dev_records.py` · `display` | err | M09 | Improve | c973.1201, c978.1215, c984.1227 |
+| `lib/dev_records.py` · `display` | err | M11 | Improve | b911.1129, b918.1148, b920.1156, b937.1196, c974.1201, c979.1215, c980.1219, c985.1227 |
+| `lib/dev_records.py` · `display` | out | F06 | Fixed format | b915.1139, b916.1139a0, c982.1222 |
+| `lib/dev_records.py` · `display` | out | M09 | Improve | b917.1141, b919.1151, b921.1159, b922.1161, b923.1162, b924.1165, b925.1168, b926.1173, b927.1176, b928.1179, b929.1180, b930.1181, b931.1183, b932.1185, b933.1187, b934.1189, b935.1191, b936.1193, c981.1221, c983.1224 |
+| `lib/dev_records.py` · `integrated_evidence` | err | M10 | Keep | b830.362, c890.364 |
+| `lib/dev_records.py` · `summary` | out | M09 | Improve | c972.1194 |
+| `lib/dev_records.py` · `warn` | err | M09 | Improve | c947.837 |
+| `lib/dev_records.py` · `warn` | err | M11 | Improve | b887.835, c948.837 |
+| `lib/dev_runs.py` · `history` | out | M09 | Improve | c1066.569, c1067.569 |
+| `lib/dev_runs.py` · `manual` | err | M09 | Improve | c987.delivery failed Same terminal, c989.plan Same terminal, c991.prompt Same terminal, c1184.1325, c1185.1325 |
+| `lib/dev_runs.py` · `manual` | err | M10 | Keep | b1125.1301 |
+| `lib/dev_runs.py` · `manual` | out | M09 | Improve | b1120.1292, b1121.1292a0, b1122.1294, b1123.1296, b1124.1301, c988.delivery failed Same terminal, c990.plan Same terminal, c992.prompt Same terminal, c1176.1292, c1177.1292, c1182.1321, c1183.1324, c1188.1335, c1189.1335a0, c1190.1335, c1191.1335a0 |
+| `lib/dev_runs.py` · `render` | terminal | M09 | Improve | c1181.1319 |
+| `lib/dev_runs.py` · `show` | out | M09 | Improve | b983.444, c1037.448, c1038.448, c1039.455, c1040.455 |
+| `lib/dev_smoke.py` · `matches` | evidence | F05 | Fixed format | c1230.250 |
+| `lib/dev_smoke.py` · `standalone` | err | M09 | Improve | c1263.598 |
+| `lib/dev_smoke.py` · `standalone` | err | M10 | Keep | b1202.591 |
+| `lib/dev_smoke.py` · `standalone` | err | M11 | Improve | b1198.585, b1199.587, b1200.587a0, b1201.589, c1264.598 |
+| `lib/dev_smoke.py` · `standalone` | out | M09 | Improve | b1203.592, b1204.593, b1205.594, b1206.595, b1207.596, b1208.597, c1265.600, c1266.600 |
+| `lib/events.py` · `Receiver.__call__` | event-v1 | F05 | Fixed format | c1303.counter v1 JSONL, c1304.end v1 JSONL, c1305.invocation v1 JSONL, c1306.plan v1 JSONL, c1307.reuse v1 JSONL, c1308.stage v1 JSONL, c1309.start v1 JSONL, c1310.warning v1 JSONL |
+| `lib/events.py` · `Sender.send` | event-v1 | F05 | Fixed format | c1311.counter v1 JSONL, c1312.end v1 JSONL, c1313.invocation v1 JSONL, c1314.plan v1 JSONL, c1315.reuse v1 JSONL, c1316.stage v1 JSONL, c1317.start v1 JSONL, c1318.warning v1 JSONL |
+| `lib/events.py` · `__call__` | event-v1 | F05 | Fixed format | c1345.190, c1346.195, c1347.198, c1348.201 |
+| `lib/events.py` · `__init__` | event-v1 | F05 | Fixed format | c1340.131 |
+| `lib/events.py` · `accept` | event-v1 | F05 | Fixed format | c1321.57, c1322.59, c1323.62, c1324.64, c1325.65, c1326.67, c1327.69, c1328.72, c1329.76, c1330.78, c1331.86, c1332.88, c1333.94, c1334.96, c1335.101, c1336.101a0, c1337.107, c1338.111, c1339.114 |
+| `lib/events.py` · `begin` | event-v1 | F05 | Fixed format | c1341.149 |
+| `lib/events.py` · `check` | event-v1 | F05 | Fixed format | c1319.26 |
+| `lib/events.py` · `flush` | event-v1 | F05 | Fixed format | c1343.169, c1344.170 |
+| `lib/events.py` · `send` | event-v1 | F05 | Fixed format | c1342.160 |
+| `lib/events.py` · `unique` | event-v1 | F05 | Fixed format | c1320.31 |
+| `lib/kervlo.py` · `__call__` | err | M13 | Improve | c1917.1893 |
+| `lib/kervlo.py` · `apply_selection` | err | M07 | Improve | c1979.2350 |
+| `lib/kervlo.py` · `apply_selection` | err | M11 | Improve | c1978.2350 |
+| `lib/kervlo.py` · `apply_selection` | out | M07 | Improve | b1771.2182, b1772.2183, b1774.2187, c1976.2346, c1977.2346 |
+| `lib/kervlo.py` · `apply_selection` | record | F04 | Fixed format | b1773.2186, c1975.2311 |
+| `lib/kervlo.py` · `arguments` | err | M03 | Improve | c1493.install/auto compact, c1494.install/auto full, c1495.install/compact compact, c1496.install/full full, c1497.install/omitted compact, c1498.install/omitted full, c1525.upgrade/auto compact, c1526.upgrade/auto full, c1527.upgrade/compact compact, c1528.upgrade/full full, c1529.upgrade/omitted compact, c1530.upgrade/omitted full |
+| `lib/kervlo.py` · `arguments` | err | M06 | Improve | c1485.doctor/auto compact, c1486.doctor/auto full, c1487.doctor/compact compact, c1488.doctor/full full, c1489.doctor/omitted compact, c1490.doctor/omitted full, c1533.verify/auto compact, c1534.verify/auto full, c1535.verify/compact compact, c1536.verify/full full, c1537.verify/omitted compact, c1538.verify/omitted full |
+| `lib/kervlo.py` · `arguments` | err | M09 | Improve | b1341.dev build/omitted raw, b1366.dev verify/omitted raw, c1447.dev build/auto compact, c1448.dev build/auto full, c1453.dev build/omitted full, c1474.dev verify/auto compact, c1475.dev verify/auto full, c1480.dev verify/omitted full |
+| `lib/kervlo.py` · `arguments` | out | M05 | Improve | c1431.check/auto table, c1433.check/omitted table, c1435.check/table table, c1501.list/auto table, c1503.list/omitted table, c1505.list/table table |
+| `lib/kervlo.py` · `arguments` | tsv | F03 | Fixed format | c1432.check/auto tsv, c1434.check/omitted tsv, c1436.check/tsv tsv, c1502.list/auto tsv, c1504.list/omitted tsv, c1506.list/tsv tsv |
+| `lib/kervlo.py` · `build` | child-log | F01 | Fixed format | b1538.1146 |
+| `lib/kervlo.py` · `build` | err | M04 | Improve | b1541.1147, b1542.1150, b1543.1152, b1544.1155, c1700.1228, c1701.1231, c1703.1236, c1704.1239, c1705.1242 |
+| `lib/kervlo.py` · `build` | event-v1 | F05 | Fixed format | c1702.1234, c1706.1243, c1708.1252 |
+| `lib/kervlo.py` · `build` | raw-display | M09 | Improve | b1539.1146 |
+| `lib/kervlo.py` · `build` | worker | F01 | Fixed format | b1540.1146 |
+| `lib/kervlo.py` · `catalog` | err | M10 | Keep | b1418.256, c1562.261 |
+| `lib/kervlo.py` · `check_updates` | err | M05 | Improve | b1430.368, c1576.381, c1577.381 |
+| `lib/kervlo.py` · `check_updates` | out | M05 | Improve | c1573.374, c1574.374a0 |
+| `lib/kervlo.py` · `check_updates` | tsv | F03 | Fixed format | b1429.366, c1575.378 |
+| `lib/kervlo.py` · `cli` | out | M10 | Improve | c2023.2607 |
+| `lib/kervlo.py` · `detail` | caller | M06 | Improve | c1749.1634, c1750.1634a0, c1751.1634, c1752.1634a0 |
+| `lib/kervlo.py` · `doctor` | err | M06 | Improve | b1583.1530, b1589.1536, b1593.1541, b1597.1554, b1629.1604, b1635.1612, b1653.1625, b1659.1633, b1694.1665, b1700.1675, c1757.1641, c1763.1648, c1767.1654, c1771.1668, c1803.1719, c1809.1729, c1815.1738, c1833.1752, c1839.1760, c1856.1774, c1860.1777, c1878.1797, c1884.1808, c1890.1814 |
+| `lib/kervlo.py` · `doctor` | err | M11 | Improve | c1801.1719, c1888.1814 |
+| `lib/kervlo.py` · `doctor` | out | M06 | Improve | b1587.1532, b1601.1564, b1603.1572, b1605.1573, b1607.1575, b1609.1583, b1611.1584, b1613.1586, b1615.1587, b1617.1588, b1619.1589, b1621.1590, b1623.1595, b1625.1600, b1627.1602, b1633.1610, b1639.1617, b1641.1618, b1643.1619, b1645.1620, b1647.1621, b1649.1622, b1651.1623, b1657.1629, b1663.1638, b1665.1639, b1667.1640, b1669.1640a0, b1670.1642, b1672.1642a0, b1673.1644, b1675.1644a0, b1680.1650, b1682.1650a0, b1683.1650a1, b1684.1657, b1686.1659, b1688.1661, b1690.1662, b1692.1663, b1698.1671, b1704.1678, b1706.1681, b1708.1681a0, c1753.1636, c1755.1636, c1761.1643, c1775.1679, c1777.1687, c1779.1688, c1781.1690, c1783.1698, c1785.1699, c1787.1701, c1789.1702, c1791.1703, c1793.1704, c1795.1705, c1797.1712, c1799.1717, c1805.1725, c1807.1727, c1813.1735, c1819.1744, c1821.1745, c1823.1746, c1825.1747, c1827.1748, c1829.1749, c1831.1750, c1837.1756, c1843.1765, c1845.1766, c1847.1767, c1849.1767a0, c1850.1769, c1852.1769a0, c1853.1771, c1855.1771a0, c1864.1780, c1866.1780a0, c1867.1780a1, c1868.1789, c1870.1791, c1872.1793, c1874.1794, c1876.1795, c1882.1804, c1892.1816, c1894.1817, c1896.1817a0, c1897.1817, c1899.1817a0 |
+| `lib/kervlo.py` · `doctor` | silent | F05 | Fixed format | b1584.1530, b1588.1532, b1590.1536, b1594.1541, b1598.1554, b1602.1564, b1604.1572, b1606.1573, b1608.1575, b1610.1583, b1612.1584, b1614.1586, b1616.1587, b1618.1588, b1620.1589, b1622.1590, b1624.1595, b1626.1600, b1628.1602, b1630.1604, b1634.1610, b1636.1612, b1640.1617, b1642.1618, b1644.1619, b1646.1620, b1648.1621, b1650.1622, b1652.1623, b1654.1625, b1658.1629, b1660.1633, b1664.1638, b1666.1639, b1668.1640, b1671.1642, b1674.1644, b1681.1650, b1685.1657, b1687.1659, b1689.1661, b1691.1662, b1693.1663, b1695.1665, b1699.1671, b1701.1675, b1705.1678, b1707.1681, c1754.1636, c1756.1636, c1758.1641, c1762.1643, c1764.1648, c1768.1654, c1772.1668, c1776.1679, c1778.1687, c1780.1688, c1782.1690, c1784.1698, c1786.1699, c1788.1701, c1790.1702, c1792.1703, c1794.1704, c1796.1705, c1798.1712, c1800.1717, c1802.1719, c1804.1719, c1806.1725, c1808.1727, c1810.1729, c1814.1735, c1816.1738, c1820.1744, c1822.1745, c1824.1746, c1826.1747, c1828.1748, c1830.1749, c1832.1750, c1834.1752, c1838.1756, c1840.1760, c1844.1765, c1846.1766, c1848.1767, c1851.1769, c1854.1771, c1857.1774, c1861.1777, c1865.1780, c1869.1789, c1871.1791, c1873.1793, c1875.1794, c1877.1795, c1879.1797, c1883.1804, c1885.1808, c1889.1814, c1891.1814, c1893.1816, c1895.1817, c1898.1817 |
+| `lib/kervlo.py` · `end_invocation` | event-v1 | F05 | Fixed format | c1628.706 |
+| `lib/kervlo.py` · `error` | err | M13 | Improve | b1721.1750, c1915.1886 |
+| `lib/kervlo.py` · `event` | event-v1 | F05 | Fixed format | c1627.702 |
+| `lib/kervlo.py` · `execute` | err | M04 | Improve | b1522.1027, c1682.1104, c1683.1104a0, c1687.1125 |
+| `lib/kervlo.py` · `execute` | event-v1 | F05 | Fixed format | c1681.1102 |
+| `lib/kervlo.py` · `include` | err | M04 | Improve | b1501.889, c1660.963 |
+| `lib/kervlo.py` · `install_packages` | record | F04 | Fixed format | b1749.2064, c1943.2168 |
+| `lib/kervlo.py` · `module` | err | M10 | Improve | b1805.2451, b1807.2455, c2026.2644, c2027.2644, c2029.2647, c2030.2647, c2031.2648, c2035.2662, c2036.2662, c2037.2664 |
+| `lib/kervlo.py` · `module` | err | M12 | Improve | c2032.2651, c2033.2651 |
+| `lib/kervlo.py` · `notice` | err | M04 | Improve | c1622.690, c1623.690 |
+| `lib/kervlo.py` · `operate` | err | M07 | Improve | b1778.2235, c1987.2403 |
+| `lib/kervlo.py` · `operate` | err | M11 | Improve | c1986.2403 |
+| `lib/kervlo.py` · `operate` | out | M05 | Improve | c1984.2395, c1989.2415 |
+| `lib/kervlo.py` · `operate` | out | M07 | Improve | c1988.2414 |
+| `lib/kervlo.py` · `operate` | out | M12 | Improve | b1782.2243, c1982.2386, c1983.2386, c1993.2423, c1994.2423 |
+| `lib/kervlo.py` · `operate` | tsv | F03 | Fixed format | b1777.2228, b1779.2239, b1780.2239a0, c1985.2398, c1990.2419, c1991.2419a0 |
+| `lib/kervlo.py` · `output` | err | M04 | Improve | c1624.694 |
+| `lib/kervlo.py` · `output` | err | M09 | Improve | c1625.696 |
+| `lib/kervlo.py` · `parse_selector` | err | M13 | Improve | b1423.293, c1567.298 |
+| `lib/kervlo.py` · `print_help` | out | M01 | Improve | c1913.1882, c1914.1882 |
+| `lib/kervlo.py` · `progress_mode` | err | M13 | Improve | b1723.1757 |
+| `lib/kervlo.py` · `remind` | err | M04 | Improve | c1626.699 |
+| `lib/kervlo.py` · `report_failure` | err | M03 | Improve | b1490.743, c1648.814, c1649.814a0 |
+| `lib/kervlo.py` · `report_failure` | err | M11 | Improve | c1646.814, c1647.814a0 |
+| `lib/kervlo.py` · `run_stage` | err | M04 | Improve | c1720.1326 |
+| `lib/kervlo.py` · `run_stage` | event-v1 | F05 | Fixed format | c1721.1327, c1722.1327a0 |
+| `lib/kervlo.py` · `spawn` | child-log | F01 | Fixed format | b1461.592, c1608.608 |
+| `lib/kervlo.py` · `spawn` | compact-drain | F01 | Fixed format | c1609.608 |
+| `lib/kervlo.py` · `spawn` | raw-display | M09 | Improve | b1462.592, c1610.608 |
+| `lib/kervlo.py` · `spawn` | worker | F01 | Fixed format | b1463.592, c1611.608 |
+| `lib/kervlo.py` · `step` | err | M04 | Improve | c1629.718 |
+| `lib/kervlo.py` · `summary` | caller | M06 | Improve | c2002.2510 |
+| `lib/kervlo.py` · `update_packages` | err | M03 | Improve | b1756.2108, b1757.2108a0, b1758.2120, b1759.2120a0, b1760.2122, c1954.2215, c1955.2215a0, c1957.2233, c1958.2233a0, c1959.2235, c1960.2237, c1961.2239, c1962.2247, c1963.2249 |
+| `lib/kervlo.py` · `update_packages` | event-v1 | F05 | Fixed format | c1956.2230 |
+| `lib/kervlo.py` · `update_packages` | out | M03 | Improve | b1766.2152, c1952.2215, c1953.2215a0, c1969.2279, c1970.2279 |
+| `lib/kervlo.py` · `update_packages` | out | M12 | Improve | b1751.2085, b1752.2094, c1945.2189, c1946.2189, c1947.2198, c1948.2198 |
+| `lib/kervlo.py` · `validate_targets` | err | M13 | Improve | b1709.1691, b1711.1698, c1900.1830, c1902.1838, c1903.1841 |
+| `lib/kervlo.py` · `verify_selection` | err | M06 | Improve | b1793.2345, b1797.2385, b1798.2388, c2007.2535, c2014.2575 |
+| `lib/kervlo.py` · `verify_selection` | err | M11 | Improve | c2006.2535, c2013.2575, c2016.2580 |
+| `lib/kervlo.py` · `verify_selection` | out | M06 | Improve | b1794.2353, b1796.2383, b1799.2392, b1800.2392a0, b1801.2395, c2008.2543, c2011.2573, c2012.2573, c2015.2580, c2017.2585, c2018.2585, c2019.2587, c2020.2587, c2021.2588 |
+| `lib/kervlo.py` · `verify_selection` | out | M12 | Improve | c2009.2543 |
+| `lib/planner.py` · `offline` | err | M10 | Keep | c2095.339 |
+| `lib/planner.py` · `offline` | out | M06 | Improve | c2101.365 |
+| `lib/planner.py` · `render` | out | M05 | Improve | b1863.308, b1864.311, b1865.313, b1866.314, b1867.315, b1868.316, b1869.317, c2092.318 |
+| `lib/removal.py` · `clean` | err | M08 | Improve | b1957.157, c2190.185, c2191.185 |
+| `lib/removal.py` · `clean` | out | M08 | Improve | b1958.159, c2192.187, c2193.187 |
+| `lib/removal.py` · `confirm_removal` | err | M10 | Keep | b1981.214 |
+| `lib/removal.py` · `confirm_removal` | out | M08 | Improve | b1982.217, c2199.253 |
+| `lib/removal.py` · `display_ids` | err | M10 | Keep | c2178.40 |
+| `lib/removal.py` · `execute_removal` | err | M08 | Improve | b2000.357, c2172.delivery failed Same terminal, c2174.plan Same terminal, c2176.prompt Same terminal |
+| `lib/removal.py` · `execute_removal` | err | M10 | Keep | c2227.411 |
+| `lib/removal.py` · `execute_removal` | err | M12 | Improve | c2225.402, c2226.402 |
+| `lib/removal.py` · `execute_removal` | out | M08 | Improve | b1998.351, b2002.386, b2005.400, c2173.delivery failed Same terminal, c2175.plan Same terminal, c2177.prompt Same terminal, c2229.433, c2230.433, c2233.447, c2234.447 |
+| `lib/removal.py` · `execute_removal` | out | M12 | Improve | b1999.354, c2221.396, c2222.396, c2223.399, c2224.399 |
+| `lib/removal.py` · `print_plan` | out | M08 | Improve | b1962.184, b1963.185, b1964.187, b1965.187a0, b1966.191, b1967.192, b1968.193, b1969.193a0, b1970.194, b1971.195, b1972.195a0, b1973.197, b1974.199, b1975.201, b1976.203, b1977.203a0, b1978.205, b1979.207, b1980.209 |
+| `lib/removal.py` · `release_history` | out | M08 | Improve | b1954.106, c2186.134, c2187.134 |
+| `lib/removal.py` · `removal_plan` | out | M08 | Improve | c2198.248 |
+| `lib/removal.py` · `remove_installations` | err | M10 | Keep | c2207.297 |
+| `lib/removal.py` · `remove_installations` | out | M12 | Improve | b1989.277, c2211.320, c2212.320 |
+| `lib/removal.py` · `render` | terminal | M08 | Improve | c2197.247 |
+| `lib/removal.py` · `report_removal_failure` | err | M08 | Improve | b2013.433, c2242.480, c2243.480 |
+| `lib/removal.py` · `resolve_targets` | err | M08 | Improve | c2203.277, c2204.277, c2205.278 |
+| `lib/removal.py` · `resolve_targets` | err | M10 | Keep | c2202.272 |
+| `lib/removal.py` · `select_exact` | err | M10 | Keep | b1947.23, b1948.24, c2179.50, c2180.52 |
+| `lib/setup.sh` · `choose_python` | err | M02 | Improve | b2072.118, b2074.125, b2075.126, c2302.118, c2304.124, c2305.125, c2306.126, c2307.127 |
+| `lib/setup.sh` · `prepare_setup` | err | M02 | Improve | b2079.171, c2310.166, c2312.188 |
+| `lib/setup.sh` · `prepare_setup` | out | M01 | Improve | b2078.165, c2311.167, c2313.192 |
+| `lib/store.py` · `activate` | err | M11 | Improve | b2311.1509, c2546.1511, c2547.1511 |
+| `lib/store.py` · `store_snapshot` | err | M11 | Improve | b2223.845, c2457.846, c2458.846 |
+| `lib/tool_output.py` · `consume` | child-log | F01 | Fixed format | c3429.77 |
+| `lib/tool_output.py` · `consume` | err | M10 | Keep | c3430.79 |
+| `lib/tool_output.py` · `finish` | err | M10 | Keep | c3431.117 |
+| `lib/tool_output.py` · `finish` | err | M11 | Improve | c3432.120 |
+| `lib/tool_output.py` · `finish` | event-v1 | F05 | Fixed format | c3433.121 |
+| `lib/tool_output.py` · `observe` | err | M11 | Improve | c3426.48 |
+| `lib/tool_output.py` · `observe` | event-v1 | F05 | Fixed format | c3427.49, c3428.68 |
+| `lib/tool_output.py` · `patch` | child-log | F01 | Fixed format | c3434.126, c3438.129 |
+| `lib/tool_output.py` · `patch` | compact-drain | F01 | Fixed format | c3435.126, c3439.129 |
+| `lib/tool_output.py` · `patch` | err | M10 | Keep | c3442.136 |
+| `lib/tool_output.py` · `patch` | raw-display | M09 | Improve | c3436.126, c3440.129 |
+| `lib/tool_output.py` · `patch` | worker | F01 | Fixed format | c3437.126, c3441.129 |
 
 </details>
 
@@ -209,8 +385,8 @@ All runtime cells mean **NOT RUN (separate runtime authorization required)**. T 
 | AC38 | D03, D04, D08, C07 | M04 M05 | Trusted numbers | Builder.install sends effective limits. Drain.observe and Protocol.accept constrain counters. ProgressMirror.tick reserves 100 percent for equality. check_updates compares release candidates. | P |
 | AC39 | D09, C08 | M01 M05 | Width boundaries | console.width, visible, cells and rows separate measured width and fallback. Static reasoning covers 97-cell names with versions, 113-cell selectors and 100-hour times. | T |
 | AC40 | D23, D24, C09 | M01 M13 | Help precedence | arguments preserves required root and recipe subcommands, intermediate developer help and the standalone smoke guard. prepare_setup handles H16 separately. | B |
-| AC41 | D23, C10 | M01–M13 F01–F06 | Inventory | Open. The source index below distinguishes sites and delivery candidates. Exception fan-out and semantic duplicates remain unmeasured. | A |
-| AC42 | D23, C10 | M01–M13 | Revision evidence | The baseline and code revisions are below. The PR holds the final tree and Actions results. The inventory gate remains open. | A |
+| AC41 | D23, C10 | M01–M13 F01–F06 | Inventory | Open. The source index above distinguishes sites and delivery candidates. Exception fan-out and semantic duplicates remain unmeasured. | A |
+| AC42 | D23, C10 | M01–M13 | Revision evidence | The baseline and code revisions are above. The PR holds the final tree and Actions results. The inventory gate remains open. | A |
 | AC43 | D26, C11 | M03 M09 | Environment exceptions | Launcher checks nonempty CI literally. Both 0 and false disable automatic compact. Width and color do not enter progress_mode. | T |
 | AC44 | D07, D26, C12 | M09 | No raw fallback | Progress.child returns a quiet mirror on protocol initialization failure. Receiver drops detail on invalid input. Neither path selects raw. | P |
 | AC45 | D24, D26, C13 | M13 | Developer repeats | ExecutionOption records destinations across the entire parse. Integrated mode checks repeats after parsing, including inherited aliases. | B |
@@ -223,7 +399,7 @@ All runtime cells mean **NOT RUN (separate runtime authorization required)**. T 
 | AC52 | D28, D32, C18 | M09 F06 | Forged IDs | RawMirror prefixes logical lines after incremental decoding and CR normalization. dev_records.safe neutralizes ID text. Neither edits logged bytes. | P |
 | AC53 | D29, C19 | M13 | Usage errors | CommandParser.error passes fixed diagnoses to command_error. Bash setup has its own plain block. Main handles operational exceptions separately. | B |
 | AC54 | D29, C20 | F05 | Eight probes | dev_smoke.PROBES keeps groups 1, 2 and 5 with exits 0/0/1/2/2/2/2/2. observe, matches and row check text, opposite streams and structured LLVM output. | B |
-| AC55 | D29, D20, C20 | F04 F05 | Version binding | accept_frame and begin_smoke require v3. integrated_evidence reconstructs the first log segment with the bound version. check_scope reads completion before deletion. | S |
+| AC55 | D29, D20, C20 | F04 F05 | Version binding | accept_frame and begin_smoke require v3. Command.commit checks v3 again. Only dev_runs.show and check_scope opt into the archived version in validate_result. integrated_evidence binds the first log segment. check_scope reads completion before deletion. | S |
 | AC56 | D30, C21 | F05 | Event origin | events.Pipe provides a separate child writer. Protocol checks kind, phase and serial. The filtered feed does not parse combined child output. | P |
 | AC57 | D30, C21 | F05 | Framing and loss | Sender bounds pending writes. Receiver checks split records, duplicate keys, sequence and EOF. required_streams excludes optional detail from waiting. | P |
 | AC58 | D31, C22 | M04 F01 | Direct or drained | Drain.options leaves ordinary full descriptors alone. Compact drains worker and patch pipes and only surfaces recognized warning counts. | P |
