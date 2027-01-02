@@ -28,7 +28,9 @@ Use `doctor` for catalog-wide diagnostics or pass package names to check the pre
 
 Kervlo chooses build jobs from visible CPU limits. Preview the detected limits and an override with `kervlo doctor llvm -j 8 --link-jobs 2`. See the [parallel build policy](docs/usage.md#parallel-builds) for container limits and override precedence.
 
-**Before sharing a terminal**, check [developer output](docs/usage.md#developer-build-output). `dev build` and both `dev verify` forms show raw install text on stderr when both streams are terminals. Raw text can expose credentials, paths and arguments. Keep captures private. Use `--progress=compact` for status or `--progress=full` for filtered history. Redirecting either stream selects compact by default.
+**Before sharing a terminal**, check [developer output](docs/usage.md#developer-build-output). Developer progress defaults to filtered output. Only explicit `--progress=raw` mirrors installer text and may expose credentials, paths and arguments. Keep captures private. Ordinary installs forward tool output in full mode.
+
+Use `--format=tsv` for scripted `list` and `check`, especially through a PTY. Automatic tables depend on stdout, CI and TERM. Automatic progress uses compact output only with both terminals, usable TERM and no nonempty CI setting. Otherwise it uses full output. See [display and migration](docs/usage.md#display-and-migration).
 
 Follow the [verification policy](AGENTS.md#4-verification). Native commands require explicit authorization and an isolated environment. On an approved physical glibc Linux host, `./bin/kervlo dev verify --with-smoke` checks a clean candidate before a full standard installation and an independent report check. Save the exit status immediately and preserve both roots.
 
@@ -36,7 +38,7 @@ For routine development, `dev verify` permits local edits and skips smoke. The s
 
 Run `kervlo dev build git repo` for a focused native install test, or `kervlo dev build` for the available catalog. Each run keeps its own HOME, installations, cache and reports. See the [developer guide](docs/usage.md#native-build-tests).
 
-Most commands accept several packages in one request. `install` and `upgrade` plan all builds together, build them one at a time and switch the active profile at most once. `NAME:BUILD-ID` selects an exact installed build by the full ID from `kervlo list`. `NAME@VERSION` is reserved and unsupported.
+Most commands accept several packages in one request. `install` and `upgrade` plan all builds together, build them one at a time and switch the active profile at most once. `NAME:BUILD-ID` selects an exact installed build by the full ID from `kervlo list --format=tsv`. For interactive use, `activate`, `verify` and `remove` also accept a unique 4–63 digit lowercase hexadecimal prefix. Actual prefix removal requires explicit terminal confirmation and rejects `--yes`. `NAME@VERSION` is reserved and unsupported.
 
 ```sh
 kervlo install git vim tmux

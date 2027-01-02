@@ -320,13 +320,20 @@ sequence("store.stage_removal", "os.path.samestat", "self.guard_write", "os.fchm
 remove = function("removal.remove_installations")
 check(any(isinstance(n, ast.With) and contains(n, "store.locked(not args.dry_run)")
           and calls(n, "execute_removal") for n in ast.walk(remove)), "require store lock for removal")
-requires("removal.confirm_removal", "sys.stdin.isatty()")
-requires("removal.execute_removal", "not (blocked or unresolved)")
-for guard in ("args.dry_run", "bulk and not args.yes and not confirm_removal(operation)"):
-    check(any(isinstance(n, ast.If) and ast.dump(n.test) == expression(guard)
+sequence("removal.confirm_removal", "confirm")
+sequence("console.confirm", "terminal", "os.fstat", "os.path.samestat", "deliver", "deliver", "sys.stdin.readline")
+sequence("console.deliver", "stream.write", "stream.flush")
+requires("removal.execute_removal", "not (blocked or unresolved)", "dict(store.builds()) == records")
+requires("removal.remove_installations", "args.dry_run", "not args.yes")
+requires("removal.resolve_targets", "match not in candidates")
+remove_body = function("removal.execute_removal")
+write = calls(remove_body, "store.guard_write")[0]
+for guard in ("dry_run", "yes"):
+    check(any(isinstance(n, ast.If) and n.end_lineno < write.lineno
+              and any(isinstance(x, ast.Attribute) and x.attr == guard for x in ast.walk(n.test))
+              and (guard == "dry_run" or calls(n.test, "confirm_removal"))
               and any(isinstance(s, ast.Return) for s in n.body)
-              and n.end_lineno < calls(function("removal.execute_removal"), "store.guard_write")[0].lineno
-              for n in function("removal.execute_removal").body), "stop before removal")
+              for n in remove_body.body), "stop before removal or on refused confirmation")
 sequence("removal.execute_removal", "retained", "runtime_closure", "store.record", "confirm_removal",
          "store.guard_write", "store.activate", "release_history", "require_empty_activation",
          "store.guard_write", "store.record", "store.stage_removal", "clear_cleanup_targets")

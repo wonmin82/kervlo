@@ -307,6 +307,10 @@ def check_launchers(shell, engine):
     command, = commands
     check(command[:3] == ["exec", "/usr/bin/env", "-i"] and command[-1] == "$@"
           and command[-2].endswith("/../lib/kervlo.py"), "CLI entrypoint")
+    display = [word for word in command if word.startswith(("KERVLO_TERMINAL=", "KERVLO_PLAIN="))]
+    check(len(display) == 2 and all(re.fullmatch(r"KERVLO_[A-Z]+=\$[a-z]+", word) for word in display)
+          and not any(re.search(r"\b(?:TERM|CI|NO_COLOR|COLUMNS)\b", word) for word in command),
+          "launcher must pass only normalized presentation flags")
     options = command[:-2]
     start = len(options)
     while start and options[start - 1].startswith("-"):

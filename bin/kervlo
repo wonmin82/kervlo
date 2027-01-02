@@ -56,6 +56,10 @@ else
         [[ $python == /* && -f $python && -x $python ]] || setup_hint 'Python 3.11+ required.'
     fi
 fi
+usable=0
+plain=0
+if [[ -n ${TERM-} && $TERM != dumb && -z ${CI-} ]]; then usable=1; fi
+if [[ -n ${NO_COLOR-} ]]; then plain=1; fi
 rust_environment=("KERVLO_RUST_PATH=$caller_path")
 for key in KERVLO_RUST_TOOLCHAIN RUSTUP_HOME RUSTUP_TOOLCHAIN; do
     if [[ -n ${!key+x} ]]; then
@@ -64,6 +68,7 @@ for key in KERVLO_RUST_TOOLCHAIN RUSTUP_HOME RUSTUP_TOOLCHAIN; do
 done
 if [[ ${1-} == setup ]]; then recheck_setup; fi
 exec /usr/bin/env -i "${rust_environment[@]}" PATH="$PATH" LC_ALL=C HOME="${HOME-}" \
+    KERVLO_TERMINAL="$usable" KERVLO_PLAIN="$plain" \
     KERVLO_JOBS="${KERVLO_JOBS-}" KERVLO_LINK_JOBS="${KERVLO_LINK_JOBS-}" \
     KERVLO_LLVM_EXTRA_TARGET="${KERVLO_LLVM_EXTRA_TARGET-}" \
     "$python" -E -s -S -B "$directory/../lib/kervlo.py" "$@"

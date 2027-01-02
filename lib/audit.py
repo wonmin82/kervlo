@@ -17,6 +17,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 
+import console
 from source import AUDIT_METER, audit_checkpoint
 from engine import python_launcher
 from host_tools import PROBE_ENV, SYSTEM_PATH, host_file, optional_host_absent, probe_stderr
@@ -81,7 +82,7 @@ def parent_audit_warnings(forward):
 def audit_warning(label, message):
     forward = PARENT_AUDIT.get()
     if forward is None:
-        print(message, file=sys.stderr)
+        print(console.rows([("Warn", message)], sys.stderr), file=sys.stderr)
     else:
         forward(f"Warning: {label}\n")
 
@@ -651,7 +652,7 @@ def interpreter_warning(message):
     stream = sys.stderr
     if stream is not None:
         try:
-            print(message, file=stream, flush=True)
+            print(console.rows([("Warn", message)], stream), file=stream, flush=True)
         except (OSError, ValueError):
             return  # Keep console errors separate from observation and receipt errors.
 

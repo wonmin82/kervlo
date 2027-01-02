@@ -14,6 +14,7 @@ import sys
 import time
 
 from build_diagnostics import redact, child_directory, exclusive_file, file_info, regular_file, save_file
+import console
 from dev_progress import Progress
 from dev_process import ERROR, FRAME, OUTPUT
 from dev_smoke import MODE, check_smoke_version, execute, expectation, fingerprint, probe_detail, rejection, validate_smoke
@@ -27,7 +28,8 @@ from test_verdicts import (LOCAL_ID, check_registry, check_report_activity, chec
 
 def safe(value):
     text = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", str(value))
-    return "".join(c if c.isprintable() else " " for c in text).replace("RUN_ID=", "RUN ID ")
+    text = "".join(c if c.isprintable() else " " for c in text).replace("RUN_ID=", "RUN ID ")
+    return re.sub(r"(?<!\w)Run(?=\s|$)", "Run:", text)
 
 
 def revision(root):
@@ -64,7 +66,7 @@ def record(fd, name, expected=UNBOUND, *, diagnostic_marker=None):
                     ("schema", "kind", "run_id", "generation", "verification_mode")), "wrong diagnostic")
     # Recovery can read a surviving completion without replaying validate_result.
     if name in ("complete.json", "verify.json") and value.get("schema") == 2:
-        check_smoke_version(value.get("smoke"))
+        check_smoke_version(value.get("smoke"), archived=True)
     return value
 
 
@@ -291,9 +293,9 @@ def required_logs(report):
     return paths
 
 
-def smoke_segment(smoke, stamp):
+def smoke_segment(smoke, stamp, *, archived=False):
     """Only validated public facts enter the first, independently readable JSON lines."""
-    validate_smoke(smoke)
+    validate_smoke(smoke, archived=archived)
     arch = smoke["host"]["arch"]
     version, extra = smoke["python_version"], smoke["effective"]
     limits = dict(stdout=OUTPUT, stderr=ERROR, frame=FRAME, total_ms=600000)
@@ -305,7 +307,7 @@ def smoke_segment(smoke, stamp):
         for item in smoke["calls"]:
             if item["group"] == group:
                 lines.append(wire(dict(event="N06_CALL", launcher="bin/kervlo", call=item,
-                                       criteria=expectation(item["index"], arch, version, extra),
+                                       criteria=expectation(item["index"], arch, version, extra, smoke["version"]),
                                        reason=rejection(item))))
     lines.append(wire(dict(event="N06_END", finished_ns=smoke["finished_ns"], elapsed_ms=smoke["elapsed_ms"],
                            checker=smoke["checker"], frame_received=smoke["frame_received"],
@@ -343,13 +345,13 @@ def check_segment(data, smoke, stamp):
             require(row["event"] == "N06_CALL" and row["launcher"] == "bin/kervlo"
                     and wire(row["call"]) == wire(call) and row["reason"] == rejection(call)
                     and wire(row["criteria"]) == wire(expectation(index, smoke["host"]["arch"],
-                            smoke["python_version"], smoke["effective"])), "incomplete N06 call")
+                            smoke["python_version"], smoke["effective"], smoke["version"])), "incomplete N06 call")
             cursor += 1
 
 
-def integrated_evidence(fd, marker, value, raw):
+def integrated_evidence(fd, marker, value, raw, *, archived):
     smoke = value["smoke"]
-    validate_smoke(smoke)
+    validate_smoke(smoke, archived=archived)
     source = marker["candidate"]
     require(set(source) == {"head", "tree", "dirty"} and source["dirty"] is False
             and re.fullmatch("[a-f0-9]{40}([a-f0-9]{24})?", source["head"])
@@ -359,7 +361,7 @@ def integrated_evidence(fd, marker, value, raw):
             and value["smoke_sha256"] == fingerprint(value), "smoke binding mismatch")
     first = value["first_log"]
     check_log(fd, first)
-    require(first == dict(digest(smoke_segment(smoke, value["smoke_sha256"])), inode=value["log"]["inode"])
+    require(first == dict(digest(smoke_segment(smoke, value["smoke_sha256"], archived=archived)), inode=value["log"]["inode"])
             and first["length"] < value["log"]["length"], "invalid first log segment")
     require(type(value["workers_recovered"]) is bool and
             (value["workers_recovered"] or value["code"] != 0), "unproven worker recovery")
@@ -452,7 +454,7 @@ def publication_detail(value):
         f"{key} {files[key]}" for key in RAW_FILES)
 
 
-def validate_result(fd, marker, completion, *, exact=False, guide=None, bound=None):
+def validate_result(fd, marker, completion, *, exact=False, guide=None, bound=None, archived=False):
     """Validate stored bindings without invoking the policy engine or current registry."""
     guide = {} if guide is None else guide
     kind = marker["kind"]
@@ -497,7 +499,7 @@ def validate_result(fd, marker, completion, *, exact=False, guide=None, bound=No
     if not raw:
         require(completion["selection"] is None, "selection without a published plan")
     if marker["schema"] == 2:
-        integrated_evidence(fd, marker, completion, raw)
+        integrated_evidence(fd, marker, completion, raw, archived=archived)
     else:
         require(marker["schema"] == 1 and all({"verification_mode", "smoke_sha256", "smoke", "first_log",
                 "handoff", "candidate", "installs", "summary_attempted", "workers_recovered"}.isdisjoint(item) for item in (completion, *raw.values())),
@@ -713,7 +715,7 @@ def failures(report, confirmed, uncertain, stopped, *, include_skips, live_plan=
                 path = "auxiliary-" + package + "/" + path
             reason = row.get("reason") or row.get("runner_error") or row["status"]
             if row["status"] == "RUNNING":
-                reason = row["runner_error"]
+                reason = "UNRESOLVED (RUNNING)"
             if role != "test":
                 reason = installation_detail(row, reason, live_plan=live_plan)
             # Keep the independently filtered target even when the reason
@@ -832,7 +834,7 @@ class Command:
 
     def warn(self, message):
         self.notes.append("Warning: " + message)
-        self.warning("Warning: " + safe(message) + "\n")
+        self.warning(console.rows([("Warn", safe(message))], sys.stderr) + "\n")
 
     @contextlib.contextmanager
     def raw_writer(self, name, path):
@@ -949,6 +951,8 @@ class Command:
         self.stop.check()
 
     def commit(self, code):
+        if self.integrated:
+            check_smoke_version(self.smoke)
         marker = self.pair.marker
         value = {key: marker[key] for key in ("schema", "generation", "kind", "run_id")}
         value.update(code=code, status=stage(code, True)["status"], reason=self.reason,
@@ -1121,79 +1125,106 @@ class Command:
                     guide["summary.txt"] = "not created"
         return guide
 
+    def summary(self, report, identifier, output):
+        w = console.width(output) or 80
+        clock = console.elapsed(time.monotonic() - self.started)
+        tests = report.get("tests", {})
+        policy = tests.get("policy_result")
+        label = "Interrupted" if self.code == 130 else "Failed" if self.code else "Pass"
+        action = "dev " + self.args.action
+        if policy and not self.code:
+            action += " (policy)"
+        items = [(label, action + ("   " + clock if w >= 45 else ""))]
+        if w < 45:
+            items.append(("Elapsed", clock))
+        if self.code:
+            items.append(("Phase", self.phase))
+            if self.integrated:
+                items.append(("Children", f"{len(self.children)}   Install entered {self.install_entered}"))
+        if self.integrated and self.smoke:
+            smoke = self.smoke
+            host = "Linux " + smoke["host"]["arch"]
+            if w >= 43:
+                items.append(("Host", host + "   Python " + smoke["python_version"]))
+            else:
+                items.extend([("Host", host), ("Python", smoke["python_version"])])
+            items.append(("Policy", LOCAL_ID))
+            if self.initial:
+                items.append(("Expires", policy_expiry(self.initial["tests"]["expires"])))
+            source = smoke["candidate"]
+            git = "Git " + source["head"][:9]
+            tree = source["tree"][:9] + ("  " if w == 40 else "   ") + "CLEAN at entry"
+            if w >= 64:
+                items.append(("Candidate", git + "   Tree " + tree))
+            else:
+                items.extend([("Candidate", git), ("Tree", tree)])
+            checks = sum(item["result"] == "PASS" for item in smoke["calls"])
+            items.append(("N06", f"{smoke['status']}   {sum(smoke['groups'])}/3 groups   {checks}/8"
+                          + (" checks" if w >= 45 else "")))
+        elif report:
+            items.append(("Host", "{os} {arch}".format(**report["host"])))
+        if report and not self.publication_failure:
+            items.append(("Install", f"{report['counts']['PASS']}/{report['planned']}"))
+            if tests:
+                if not self.integrated:
+                    plan = self.initial["tests"]
+                    items.extend([("Policy", plan["policy"]), ("Expires", policy_expiry(plan["expires"]))])
+                for level, counts in tests["counts"].items():
+                    excluded = policy["excluded"] if policy and level == "acceptance" else 0
+                    items.append((level.capitalize(), f"{counts['PASS']}/{counts['planned']-excluded} required "
+                                  f"of {counts['planned']}"))
+                if policy:
+                    full = tests["full_acceptance"]
+                    items.append(("N07", "{status}   {passed}/{required} required".format(**policy)))
+                    items.append(("Full", f"{full['status']}   {full.get('passed','-')}/{full.get('required','-')}",
+                                  full["status"]))
+        if self.verify:
+            status = stage(self.reader, self.reading)["status"]
+            if status == "PASS":
+                status += "   Saved report verified" if w >= 43 else "   Verified"
+            items.append(("Report", status))
+        if self.integrated and not self.code:
+            items.append(("Post-clean", "PENDING", "PENDING"))
+        if visible(self.pair.logs, self.fd):
+            items.append(("Logs", f"~/{self.pair.logs.parent.name}/{identifier}"))
+        if self.removed:
+            items.append(("Environment", "REMOVED"))
+        elif visible(self.pair.environment, self.pair.env_fd):
+            items.append(("Environment", f"~/{self.pair.environment.parent.name}/{identifier}"))
+        return console.rows(items, output, summary=self.integrated)
+
     def display(self):
         output = sys.stdout
         try:
             for (build, _, _), count in self.observations.items():
                 package = build[0] if build[0] in self.display_progress.plan else "a helper"
-                self.warning(f"Warning: optional interpreter unavailable for {package}\n")
+                self.warning(console.rows([("Warn", f"Optional interpreter unavailable for {package}")], sys.stderr) + "\n")
                 if count > 1:
                     self.warning(f"  {count - 1} additional observations\n")
             if self.publication_failure:
                 self.warning(publication_detail(self.publication_failure) + "\n")
-            self.display_progress.finish()
             if output is None:
                 raise OSError("standard output unavailable")
             identifier = self.pair.logs.name
-            interactive = self.display_progress.stdout_tty
-            print(("Run " if interactive else "RUN_ID=") + identifier, file=output, flush=True)
-            lines = []
-            lines.append(f"dev {self.args.action}  {stage(self.code, True)['status']}  {time.monotonic()-self.started:.1f}s")
             report = self.report or {}
             if self.code:
                 run = {key: value for key, value in (self.initial or {}).items() if key != "host_diagnostics"}
                 for line in failure_lines(self.fd, run, report, self.phase, self.reason,
                                           trusted=self.stop.published, guide=self.diagnostic_guide(),
                                           live_plan=self.display_progress.plan):
-                    self.warning(line + "\n")
-            if self.integrated and self.smoke:
-                if self.code:
-                    lines.append(f"Mode with_smoke  Phase {self.phase}  Install entered {self.install_entered}  "
-                                 f"Children {len(self.children)}")
-                if self.phase == "smoke":
-                    failed = [item for item in self.smoke["calls"] if item["result"] in ("FAIL", "BLOCKED")]
-                    for item in failed[:3]:
-                        self.warning(probe_detail(item, self.smoke) + "\n")
-                source = self.smoke["candidate"]
-                host = self.smoke["host"]
-                lines.append(safe(f"Linux {host['arch']}  Python {self.smoke['python_version']}  {LOCAL_ID}"))
-                if self.initial:
-                    lines.append("Policy expiry  " + policy_expiry(self.initial["tests"]["expires"]))
-                lines.append(f"Local Git  {source['head'][:9]}  Tree {source['tree'][:9]}  CLEAN at entry")
-                groups = sum(self.smoke["groups"])
-                checks = sum(item["result"] == "PASS" for item in self.smoke["calls"])
-                lines.append(f"N06  {groups}/3 groups  {checks}/8 checks  LINUX SMOKE {self.smoke['status']}")
-            if report and not self.publication_failure:
-                host = report["host"]
-                lines.append(safe(f"{host['os']} {host['arch']}  Install {report['counts']['PASS']}/{report['planned']}"))
-                tests = report.get("tests", {})
-                if tests:
-                    plan = self.initial["tests"]
-                    if not self.integrated:
-                        lines.append(safe(f"Policy {plan['policy']}  expires {plan['expires']} UTC epoch"))
-                    for level, counts in tests["counts"].items():
-                        excluded = tests.get("policy_result", {}).get("excluded", 0) if level == "acceptance" else 0
-                        lines.append(f"{level} {counts['PASS']}/{counts['planned']-excluded} required of {counts['planned']}")
-                    if "policy_result" in tests:
-                        policy, full = tests["policy_result"], tests["full_acceptance"]
-                        lines.append(f"Initial exclusions {tests['confirmed_exclusions']}/{policy['excluded']}")
-                        lines.append(f"Policy {policy['status']} {policy['passed']}/{policy['required']}")
-                        lines.append(f"Full {full['status']} {full.get('passed','-')}/{full.get('required','-')}")
-            if self.verify:
-                lines.append("Saved report " + stage(self.reader, self.reading)["status"])
-            if self.integrated and not self.code:
-                lines.append("Post-clean check  PENDING")
-            if visible(self.pair.logs, self.fd):
-                lines.append("Logs ~/kervlo-test-logs/<Run>")
-            if self.removed:
-                lines.append("Environment REMOVED")
-            elif visible(self.pair.environment, self.pair.env_fd):
-                lines.append("Environment ~/kervlo-test-runs/<Run>")
+                    self.warning(console.rows([("Error", safe(line))], sys.stderr) + "\n")
+                if self.integrated and self.smoke and self.phase == "smoke":
+                    for item in self.smoke["calls"]:
+                        if item["result"] in ("FAIL", "BLOCKED"):
+                            self.warning(probe_detail(item, self.smoke) + "\n")
             self.display_progress.finish()
-            print("\n".join(lines), file=output, flush=True)
+            first = (console.heading("Run") + " " if self.display_progress.stdout_tty else "RUN_ID=")
+            print(first + identifier, file=output, flush=True)
+            text = self.summary(report, identifier, output)
+            print(text, file=output, flush=True)
         except (Exception, KeyboardInterrupt):
             self.discard(output)
-            self.warning("Summary unavailable. Inspect retained evidence.\n")
+            self.warning(console.rows([("Warn", "Summary unavailable"), None, ("Next", "Inspect retained evidence.")], sys.stderr) + "\n")
         finally:
             self.display_progress.sink.close()
 

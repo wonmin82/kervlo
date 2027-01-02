@@ -7,6 +7,7 @@ import re
 import stat
 import sys
 
+from console import confirm, deliver, rows, screen, width
 from store import (
     GENERATION,
     ID, MARKER, checked, directory, exists, inspect_scratch, lookup, matches, public, purge, ref, require,
@@ -17,11 +18,38 @@ from store import (
 PRIVATE_NOTICE = "Unreferenced private builds can include packages you installed explicitly."
 
 
+class Ambiguous(ValueError):
+    def __init__(self, name, candidates, short):
+        self.name = name
+        self.items = [("Error", f"Ambiguous build ID for {name}")]
+        for i, build in enumerate(candidates[:16]):
+            self.items.append(("Match" if not i else "", f"{name}:{short[build]}  {build[1]}"))
+        if len(candidates) > 16:
+            self.items.append(("", f"{len(candidates) - 16} more"))
+        self.items.extend([None, ("Next", "Specify a longer build ID."), ("", "kervlo list", "copy")])
+        super().__init__(f"Ambiguous build ID for {name}")
+
+
+def display_ids(builds):
+    ordered = sorted(builds, key=lambda b: (b[0], b[2]))
+    sizes = dict.fromkeys(ordered, 7)
+    for left, right in zip(ordered, ordered[1:]):
+        if left[0] != right[0]:
+            continue
+        common = len(os.path.commonprefix((left[2], right[2])))
+        require(common < 64, f"Corrupt installation records for {left[0]} with duplicate full ID")
+        for build in (left, right):
+            sizes[build] = max(sizes[build], common + 1)
+    return {build: build[2][:n] for build, n in sizes.items()}
+
+
 def select_exact(builds, name, build_id):
-    """Match NAME:BUILD-ID by exact name and full ID among already validated build references."""
-    candidates = [build for build in builds if build[0] == name and build[2] == build_id]
-    require(candidates, f"no installed build {name}:{build_id}")
-    require(len(candidates) == 1, f"multiple installed builds match {name}:{build_id}")
+    """Resolve once, using all validated records for this name."""
+    short = display_ids(build for build in builds if build[0] == name)
+    candidates = [build for build in short if build[2].startswith(build_id)]
+    require(candidates, f"No installed build {name}:{build_id}")
+    if len(candidates) > 1:
+        raise Ambiguous(name, candidates, short)
     return candidates[0]
 
 
@@ -103,7 +131,7 @@ def release_history(store, active, profiles=None, *, report=False):
                 path.rename(scratch / "profile")
             if report:
                 print(f"released rollback profile {profile}", flush=True)
-    print("released inactive rollback profiles")
+    print(rows([("Done", f"Released {len(inactive)} inactive rollback profiles")], sys.stdout))
 
 
 def cleanup_plan(store):
@@ -154,9 +182,9 @@ def clear_cleanup_targets(store, targets, *, report=False):
 def clean(store):
     targets, preserved = cleanup_plan(store)
     for item in preserved:
-        print(f"preserved unrecognized cleanup entry: {item}", file=sys.stderr)
+        print(rows([("Warn", "Unrecognized entry preserved"), ("Path", item)], sys.stderr), file=sys.stderr)
     clear_cleanup_targets(store, targets)
-    print("cleaned verified scratch data and download cache")
+    print(rows([("Done", f"Cleared {len(targets)} managed entries"), ("Keep", "Profiles and installations")], sys.stdout))
 
 
 def removal_order(records):
@@ -180,44 +208,49 @@ def runtime_closure(roots, graph, order):
     return protected
 
 
-def print_plan(operation, mode, targets, builds, deactivate, history, cleanup, blocked, unresolved=()):
-    print(f"Removal plan: {operation}")
-    print(f"  Mode: {mode}")
-    # A blocked plan, including one with unresolved targets, is reported but can never run.
-    print(f"  Status: {'blocked; not executable' if blocked or unresolved else 'ready'}")
-    if targets:
-        shown = targets[:32]
-        more = f" and {len(targets) - len(shown)} more" if len(targets) > len(shown) else ""
-        print(f"  Targets: {' '.join(shown)}{more}")
-    print(f"  Packages: {len({build[0] for build in builds})} | Installed builds: {len(builds)}")
-    print(f"  Switch to an empty active profile: {'yes' if deactivate else 'no'}")
-    print(f"  Release inactive rollback profiles: {len(history)}")
-    print(f"  Clear managed downloads, work and staging: {'yes' if operation == 'purge' else 'no'} "
-          f"({len(cleanup)} entries)")
-    print("  Preserve store and cache roots, markers, lock inode, CLI, checkout and unmanaged data")
-    if operation == "autoremove":
-        print(f"  {PRIVATE_NOTICE}")
-    for problem in unresolved:
-        print(f"  unresolved: {problem}")
-    if builds:
-        print("  Removal order" + (" of the resolved builds:" if unresolved else ":"))
-    for index, build in enumerate(builds, 1):
-        print(f"  {index}. {exact(build)} ({build[1]})")
-    for path, _, _ in cleanup:
-        print(f"  cleanup {path}")
-    for problem in blocked:
-        print(f"  blocked: {problem}")
-    sys.stdout.flush()
+def removal_plan(operation, mode, targets, builds, deactivate, history, cleanup, blocked, unresolved=(), resolved=None):
+    def render(stream):
+        w = width(stream) or 80
+        count = len(builds)
+        title = "Checking removal" if blocked or unresolved else (
+            f"Remove {count} installed build" + ("s" if count != 1 else ""))
+        items = []
+        if blocked or unresolved:
+            items.append(("Error", (blocked or unresolved)[0]))
+        if operation != "remove":
+            items.extend([("Request", operation, "copy"), ("Scope", mode)])
+        if operation == "remove" and (blocked or unresolved):
+            items.extend(("Request", request, "copy") for request in targets)
+        for index, build in enumerate(builds, 1):
+            if index > 1:
+                items.append(None)
+            if operation == "remove" and resolved and not (blocked or unresolved):
+                items.append(("Request", resolved[build], "copy"))
+            number = f"{index}. " if count > 1 else ""
+            items.extend([("Target", f"{number}{build[0]} {build[1]}"), ("", exact(build), "alone")])
+        items.extend(("Blocked", problem) for problem in blocked)
+        items.extend(("Unresolved", problem) for problem in unresolved)
+        items.append(None)
+        if operation in ("purge", "remove --all"):
+            items.extend([("Switch", "Empty profile" if deactivate else "No switch"),
+                          ("Release", f"{len(history)} inactive rollback profiles"),
+                          ("Cache", "Clear managed downloads, work and staging" if operation == "purge" else "Keep")])
+        else:
+            if not blocked and not unresolved:
+                items.append(("Checks", "No profile or runtime refs" if w < 43 else "No profile or runtime references"))
+            items.append(("Keep", "Profile, history and cache"))
+        if operation == "autoremove":
+            items.append(("Warn", PRIVATE_NOTICE))
+        items.extend(("Path", path) for path, _, _ in cleanup)
+        if blocked or unresolved:
+            items.extend([("Blocked", "No builds removed"), None, ("Next", "kervlo list", "copy")])
+        return screen(title, items, stream)
+    deliver(sys.stdout, render(sys.stdout))
+    return render
 
 
-def confirm_removal(operation):
-    require(sys.stdin.isatty(), "non-interactive removal requires --yes")
-    notice = f" {PRIVATE_NOTICE}" if operation == "autoremove" else ""
-    try:
-        answer = input(f"Proceed with {operation}?{notice} [y/N] ")
-    except EOFError:
-        answer = ""
-    return answer.strip().lower() in ("y", "yes")
+def confirm_removal(plan):
+    return confirm(plan, "Proceed with removal?")
 
 
 def require_empty_activation(store, active):
@@ -227,7 +260,7 @@ def require_empty_activation(store, active):
             "unexpected activation or rollback history after reset")
 
 
-def resolve_targets(builds, names, exact_targets):
+def resolve_targets(builds, names, exact_targets, resolved=None):
     """Match explicit removal targets against trusted build references and return candidates and failures."""
     if names:
         return ({build for build in builds if build[0] in names},
@@ -235,7 +268,14 @@ def resolve_targets(builds, names, exact_targets):
     candidates, unresolved = set(), []
     for name, build_id in exact_targets:
         try:
-            candidates.add(select_exact(builds, name, build_id))
+            match = select_exact(builds, name, build_id)
+            require(match not in candidates, f"Multiple requests resolve to {exact(match)}")
+            candidates.add(match)
+            if resolved is not None:
+                resolved[match] = f"{name}:{build_id}"
+        except Ambiguous as error:
+            deliver(sys.stderr, screen("Resolving " + name, error.items, sys.stderr))
+            unresolved.append(f"{name}:{build_id} is ambiguous")
         except ValueError as error:
             unresolved.append(str(error))
     return candidates, unresolved
@@ -253,6 +293,9 @@ def remove_installations(store, args):
     reset = args.command == "purge" or (args.command == "remove" and select_all and not targets)
     # A single exact build keeps its prompt-free removal. Every other mode is bulk and confirms once.
     bulk = reset or args.command == "autoremove" or bool(names) or len(exact_targets) > 1
+    abbreviated = any(len(value) < 64 for _, value in exact_targets)
+    require(not abbreviated or args.dry_run or not args.yes, "Explicit approval required for prefixes")
+    bulk = bulk or abbreviated
     if args.command == "remove":
         if reset:
             operation, mode = "remove --all", "full reset"
@@ -272,9 +315,9 @@ def remove_installations(store, args):
             _, unresolved = resolve_targets((), names, exact_targets)
             show_plan = bulk or args.dry_run
             if show_plan:
-                print_plan(operation, mode, target_texts(names, exact_targets), [], False, (), [], [], unresolved)
+                removal_plan(operation, mode, target_texts(names, exact_targets), [], False, (), [], [], unresolved)
             raise ValueError("removal blocked; no changes made" if show_plan else "\n".join(unresolved))
-        print("nothing to remove; install store missing")
+        print(rows([("Unchanged", "No installation store")], sys.stdout))
         return 0
 
     with store.locked(not args.dry_run) as present:
@@ -286,10 +329,12 @@ def execute_removal(store, args, operation, mode, bulk, reset, names, exact_targ
     active = store.active()
     profiles = retained(store)
     records = dict(store.builds())
+    display_ids(records)
     graph, order = removal_order(records)
     roots = {build for _, builds in profiles.values() for build in builds}
     blocked = []
     unresolved = []
+    resolved = {}
     if reset:
         candidates = set(records)
     elif args.command == "autoremove":
@@ -298,7 +343,7 @@ def execute_removal(store, args, operation, mode, bulk, reset, names, exact_targ
     else:
         # Every explicit target must resolve. The inventory and graph above are trusted, so an unresolved target
         # blocks the plan instead of stopping before it; the resolved part is still checked and reported.
-        candidates, unresolved = resolve_targets(records, names, exact_targets)
+        candidates, unresolved = resolve_targets(records, names, exact_targets, resolved)
         # References are checked against the whole candidate set, so internal references allow removal.
         for build in sorted(candidates & runtime_closure(roots, graph, order)):
             blocked.append(f"{exact(build)} is protected by a retained profile; deactivate the active "
@@ -343,18 +388,18 @@ def execute_removal(store, args, operation, mode, bulk, reset, names, exact_targ
     # Plan output, confirmation and execution are separate decisions.
     show_plan = bulk or args.dry_run
     if show_plan:
-        print_plan(operation, mode, target_texts(names, exact_targets), builds, deactivate, history, cleanup, blocked,
-                   unresolved)
+        plan = removal_plan(operation, mode, target_texts(names, exact_targets), builds, deactivate,
+                            history, cleanup, blocked, unresolved, resolved)
     require(not (blocked or unresolved), "removal blocked; no changes made" if show_plan
             else "\n".join(unresolved + blocked))
     if args.dry_run:
-        print("dry run; no changes made")
+        print(rows([("Unchanged", "Preview only")], sys.stdout))
         return 0
     if not (needs_staging or cleanup):
-        print("nothing to remove")
+        print(rows([("Unchanged", "Nothing to remove")], sys.stdout))
         return 0
-    if bulk and not args.yes and not confirm_removal(operation):
-        print("removal cancelled; no changes made", file=sys.stderr)
+    if bulk and not args.yes and not confirm_removal(plan):
+        print("\n" + rows([("Cancelled", "No builds removed")], sys.stderr), file=sys.stderr)
         return 1
 
     step = "post-confirmation store check"
@@ -363,6 +408,8 @@ def execute_removal(store, args, operation, mode, bulk, reset, names, exact_targ
     outcomes = {}
     try:
         store.guard_write()
+        require(store.active() == active and retained(store) == profiles and dict(store.builds()) == records,
+                "Removal scope changed. Review a new plan.")
         if deactivate:
             step = "profile switch"
             active = store.activate([], active)
@@ -383,7 +430,7 @@ def execute_removal(store, args, operation, mode, bulk, reset, names, exact_targ
                 store.stage_removal(build, scratch, expected_roots[build])
             removed.append(build)
             current = None
-            print(f"removed {exact(build)}", flush=True)
+            deliver(sys.stdout, rows([("Done", "Removed"), ("Target", exact(build), "copy")], sys.stdout) + "\n")
         if args.command == "purge":
             step = "cache and scratch cleanup"
             clear_cleanup_targets(store, cleanup, report=True)
@@ -397,7 +444,7 @@ def execute_removal(store, args, operation, mode, bulk, reset, names, exact_targ
         report_removal_failure(store, step, builds, removed, current, outcomes, deactivate)
         raise
     if bulk:
-        print(f"completed {operation}; removed {len(builds)} installed build(s)")
+        print(rows([("Done", f"Removed {len(builds)} installed build(s)")], sys.stdout))
     return 0
 
 
@@ -430,4 +477,5 @@ def report_removal_failure(store, step, builds, removed, current, outcomes, deac
     lines.append("  Review the error, then retry from the current store state or see usage.md for recovery of "
                  "marked staging data.")
     with contextlib.suppress(OSError):
-        print("\n".join(lines), file=sys.stderr)
+        print(screen("Removal stopped", [("Impact", line.strip()) for line in lines[:-1]] +
+                     [None, ("Next", lines[-1].strip())], sys.stderr), file=sys.stderr, end="")
