@@ -80,7 +80,7 @@ def optional_host_absent(path):
     return resolve_host_path(path, optional_leaf=True) is None
 
 
-def resolve_host_path(path, *, optional_leaf=False, allow_parent=False, observe=None, check_link=None):
+def resolve_host_path(path, *, optional_leaf=False, allow_parent=False, observe=None, check_link=None, check_path=None):
     """Resolve host path components with ownership and directory checks at each hop."""
     require(path.is_absolute() and (allow_parent or ".." not in path.parts),
             f"expected stable absolute host path: {path}")
@@ -112,6 +112,8 @@ def resolve_host_path(path, *, optional_leaf=False, allow_parent=False, observe=
             # Once the interpreter itself is a link, a missing target is an error.
             if not remaining:
                 allow_missing_leaf = False
+                if check_path is not None:
+                    check_path(entry)
             try:
                 target = Path(os.readlink(entry))
             except OSError as error:
@@ -124,6 +126,8 @@ def resolve_host_path(path, *, optional_leaf=False, allow_parent=False, observe=
             if target.is_absolute():
                 parent = Path("/")
             remaining.extendleft(reversed(target.parts[1:] if target.is_absolute() else target.parts))
+            if check_path is not None:
+                check_path(parent.joinpath(*remaining))
         elif remaining:
             check_host_directory(entry, info, selected=path)
             parent = entry
@@ -132,9 +136,9 @@ def resolve_host_path(path, *, optional_leaf=False, allow_parent=False, observe=
     return parent
 
 
-def host_file(path, *, executable=False, observe=None, check_link=None):
+def host_file(path, *, executable=False, observe=None, check_link=None, check_path=None):
     try:
-        resolved = resolve_host_path(path, observe=observe, check_link=check_link)
+        resolved = resolve_host_path(path, observe=observe, check_link=check_link, check_path=check_path)
         try:
             info = resolved.lstat()
         except FileNotFoundError as error:

@@ -4,7 +4,8 @@
 import sys
 
 if sys.version_info[0] != 3 or sys.version_info[:2] < (3, 11):
-    sys.exit("kervlo: Python 3.11+ required. Set KERVLO_PYTHON to the absolute path of a prepared interpreter.")
+    sys.exit("kervlo: Python 3.11+ required. Run unset KERVLO_PYTHON if set. "
+             "From the original checkout, run ./bin/kervlo setup.")
 
 import argparse
 import contextlib
@@ -1415,20 +1416,6 @@ def active_builds(store, active):
     return {build[0]: build for build in store.profile(active)[1]} if active else {}
 
 
-def install_cli(home):
-    local = home / ".local"
-    directory(local, True)
-    directory(local / "bin", True)
-    target = ROOT / "bin/kervlo"
-    destination = local / "bin/kervlo"
-    if exists(destination):
-        require(destination.is_symlink() and destination.lstat().st_uid == os.getuid()
-                and os.readlink(destination) == str(target), f"preserved existing CLI path: {destination}")
-    else:
-        destination.symlink_to(target)
-    print(destination)
-
-
 def shell_literal(value):
     return "'" + value.replace("'", "'\\''") + "'"
 
@@ -1789,6 +1776,7 @@ def arguments():
     static.add_argument("names", metavar="NAME", nargs="+")
     children = {"recipe": validate, "plan": static}
     usage = {
+        "setup": "%(prog)s [--python PATH]",
         "install": "%(prog)s NAME [NAME ...] [options]\n       %(prog)s --all [options]",
         "upgrade": "%(prog)s NAME [NAME ...] [options]\n       %(prog)s --all [options]",
         "activate": "%(prog)s NAME:BUILD-ID [NAME:BUILD-ID ...] [--diagnostics]",
@@ -1815,11 +1803,14 @@ def arguments():
         "purge": "reset profiles, installations and managed caches",
         "verify": "check selected installed builds, or every build, with their runtime dependencies",
         "clean": "clear managed cache and interrupted scratch data",
-        "install-cli": "link this checkout at ~/.local/bin/kervlo",
+        "setup": "configure Python and link this checkout at ~/.local/bin/kervlo",
         "shellenv": "print shell code that adds the active public paths to PATH and MANPATH",
     }.items():
         child = commands.add_parser(command, help=help_text, description=help_text, usage=usage.get(command))
         children[command] = child
+        if command == "setup":
+            child.allow_abbrev = False
+            child.add_argument("--python", metavar="PATH", help="register a stable absolute Python path")
         if command == "shellenv":
             child.add_argument("shell", metavar="SHELL", nargs="?", default="sh", choices=SHELLS,
                                help="target shell: sh (default), bash or zsh; each receives the same POSIX code")
@@ -1989,9 +1980,13 @@ def main(stop):
     if command == "check":
         return check_updates(catalog(host))
     home = mode_safe_home()
+    if command == "setup":
+        from cli_setup import setup
+
+        setup(ROOT, home, host, args.python, shellenv)
+        return 0
     if command != "dev":
         retain_home(home)
-    if command not in ("dev", "install-cli"):
         args.store_snapshot = store_snapshot(home / ".local", allow_empty=command == "install")
     if command == "dev":
         if args.action == "verify":
@@ -2018,9 +2013,6 @@ def main(stop):
         return run_engine(ROOT, home, host, args, overrides, recipes, plan, excluded,
                               lambda env, checkpoint: developer_host(host, overrides, plan, env, checkpoint,
                                   {name: recipes.plans[name].policy for name in plan}), stop=stop)
-    if command == "install-cli":
-        install_cli(home)
-        return 0
     if command in ("remove", "autoremove", "purge"):
         return remove_installations(Store(home, cache=command == "purge", expected=args.store_snapshot), args)
     if command in ("install", "upgrade"):

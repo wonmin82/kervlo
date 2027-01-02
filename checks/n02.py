@@ -256,8 +256,10 @@ def review(sources):
           and contains(policy, 'not target.is_absolute() and ".." not in target.parts')
           and contains(path, "host_file(path, executable=True, observe=observe, check_link=check_link)")
           and contains(path, "host_directory(path, observe=observe, check_link=check_link)")
-          and all(contains(function(host, f), "resolve_host_path(path, observe=observe, check_link=check_link)")
-                  for f in ("host_file", "host_directory")), "Apple link hops")
+          and contains(function(host, "host_file"),
+                       "resolve_host_path(path, observe=observe, check_link=check_link, check_path=check_path)")
+          and contains(function(host, "host_directory"),
+                       "resolve_host_path(path, observe=observe, check_link=check_link)"), "Apple link hops")
     for owner, operation in ((links, "os.readlink"), (function(host, "host_file"), "resolved.lstat")):
         check(any(isinstance(n, ast.Try) and any(calls(s, operation) for s in n.body)
                   and any(calls(h, "HostPathError") for h in n.handlers) for n in ast.walk(owner)),

@@ -10,13 +10,19 @@ The Phase 2 implementation targets native macOS and glibc Linux on ARM64 and x86
 
 Every source is checked against its pinned SHA-256 at install time. Maintainers verify the Android Repo launcher signature when reviewing its pin. The Repo 2.65 pin has checksum provenance, and maintainer OpenPGP verification of its exact launcher bytes passed on 2026-12-15. See the [verification procedure and record](docs/packages.md#verify-the-android-repo-release-pin).
 
-Run the CLI from a stable checkout or explicitly link it into your local command directory.
+From a stable checkout, run `setup` once to check Python and install the optional link at `~/.local/bin/kervlo`. Use the checkout path directly if you prefer. Only `setup -h` and `setup --help` work without starting Python.
 
 ```sh
-/path/to/kervlo/bin/kervlo --help
-/path/to/kervlo/bin/kervlo doctor git
-/path/to/kervlo/bin/kervlo install-cli
+./bin/kervlo setup &&
+    "$HOME/.local/bin/kervlo" --help &&
+    "$HOME/.local/bin/kervlo" doctor git
 ```
+
+If setup fails or you cancel, stop here. Preserve any conflict at the official path and retry from the original checkout. Only use the link after successful setup.
+
+Replace `install-cli` in scripts with `setup`. For unattended registration or a missing or old system Python, use `./bin/kervlo setup --python /opt/python/bin/python3.13` with your own stable executable. Plain setup prompts only when selection is needed and stdin and stderr are terminals. Repeating a healthy setup makes no changes. A nonempty `KERVLO_PYTHON` overrides the saved path in `~/.config/kervlo/python`, followed by system `python3`. Use `unset KERVLO_PYTHON` to try the persistent default.
+
+Keep the interpreter available across shells. Stable executable links are supported. Avoid virtual environments, shims and `@` in the selected or running path. To restore system selection, move the inspected setting aside and rerun setup. After changing Python, run `kervlo verify --all` for existing installations. CLI startup alone cannot establish Vim compatibility. See [setup and recovery](docs/usage.md#setup-and-recovery) for permissions, diagnostics and Build ID effects.
 
 Use `doctor` for catalog-wide diagnostics or pass package names to check the prerequisites of those packages and their dependencies before planning a build.
 
@@ -47,20 +53,26 @@ This release removes the positional `activate NAME BUILD-ID`, `remove NAME BUILD
 
 Preview `kervlo remove NAME:BUILD-ID --dry-run`, `kervlo remove NAME --all --dry-run`, `kervlo autoremove --dry-run`, `kervlo remove --all --dry-run` or `kervlo purge --dry-run` before removing installations. See the [removal scopes and confirmation rules](docs/usage.md#remove-installations-and-reset-the-store).
 
-When you are ready to use the selected builds, add `~/.local/kervlo/active/bin` and `~/.local/kervlo/active/share/man` to your shell configuration, or evaluate the output of `kervlo shellenv` there. The command checks the existing managed path structure without changing it. It prints POSIX code for sh, Bash and Zsh that prepends each path to `PATH` or `MANPATH` only when it is absent. Kervlo never edits startup files. This startup form evaluates the code only after the command succeeds. It reports failures and continues:
+When you are ready to use the selected builds, add `~/.local/kervlo/active/bin` and `~/.local/kervlo/active/share/man` to your shell configuration, or evaluate the output of `kervlo shellenv` there. The command checks the existing managed path structure without changing it. It prints POSIX code for sh, Bash and Zsh that prepends each path to `PATH` or `MANPATH` only when it is absent. Kervlo never edits startup files. After successful setup, use this Zsh startup function with the trusted official link. Keep setup out of startup files. The function returns 1 for generation failure and 2 for evaluation failure.
 
 ```sh
-if _kervlo_env=$(command kervlo shellenv sh); then
-    eval "$_kervlo_env" || printf '%s\n' 'kervlo shellenv: evaluation failed' >&2
-else
-    printf '%s\n' 'kervlo shellenv: generation failed; PATH and MANPATH are unchanged' >&2
-fi
-unset _kervlo_env
+kervlo_shellenv() {
+    local code
+    code=$("$HOME/.local/bin/kervlo" shellenv zsh) || {
+        printf '%s\n' 'kervlo shellenv: generation failed' >&2
+        return 1
+    }
+    eval "$code" || {
+        printf '%s\n' 'kervlo shellenv: evaluation failed' >&2
+        return 2
+    }
+}
+kervlo_shellenv
 ```
 
 A generator failure leaves `PATH` and `MANPATH` unchanged because its output is not evaluated. An evaluation failure, such as a readonly variable, can leave them partly updated, and Kervlo does not roll them back. The shorter `eval "$(kervlo shellenv)"` cannot detect a failed command, because `eval` succeeds on empty input. See the [shell environment guide](docs/usage.md#shell-environment) for script and Bash or Zsh function forms, failure handling and limits. `shellenv` received static verification under Phase 4. Native shell, lifecycle and cross-platform acceptance (ST01–ST36) was not run.
 
-The optional CLI link is `~/.local/bin/kervlo`. The [operator guide](docs/usage.md) covers host prerequisites, commands, recovery, and the Midnight Commander helper.
+Automatic startup may suppress diagnostics. With a verified link, run `"$HOME/.local/bin/kervlo" shellenv zsh` directly to see errors. Otherwise return to the original checkout and run `./bin/kervlo setup` after inspecting the destination. Setup returns 0 for success or help, 1 for cancellation or failure, 2 for incorrect syntax and 130 for a handled interrupt. The [operator guide](docs/usage.md) covers host prerequisites, commands, recovery, and the Midnight Commander helper.
 
 Kervlo works independently of [Dotfiles](https://github.com/wonmin82/dotfiles). The [implementation plan](docs/implementation-plan.md) records the Phase 4 completion policy and verification limits. [Issue #1](https://github.com/wonmin82/kervlo/issues/1) tracks Kervlo, [Issue #3](https://github.com/wonmin82/kervlo/issues/3) tracks the `shellenv` interface, [Issue #7](https://github.com/wonmin82/kervlo/issues/7) tracks multi-package operations and [Dotfiles #47](https://github.com/wonmin82/dotfiles/issues/47) tracks shell integration.
 

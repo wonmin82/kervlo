@@ -15,7 +15,7 @@ import sys
 from build_diagnostics import CONFIG_FILES, MAX_DEPTH, child_directory, exclusive_file, regular_file
 from dev_records import (check_log, failure_lines, inode, history_logs, installation_logs, log_label, log_status,
                          publication_detail, publish_once, record, safe, validate_result, wire, write_record)
-from dev_smoke import probe_detail
+from dev_smoke import InvalidSmokeVersion, UnsupportedSmoke, probe_detail
 from local_report import read_json
 from removal import cleanup_plan, retained
 from store import (GENERATION, MARKER, UID, Store, directory, identity_hash, lookup, opened_directory,
@@ -287,6 +287,10 @@ def remainder(pair, operation, *, recovered=None):
 
 
 def damage(error):
+    if isinstance(error, UnsupportedSmoke):
+        return "unsupported smoke version, preserve this run"
+    if isinstance(error, InvalidSmokeVersion):
+        return "missing or invalid smoke version"
     if isinstance(error, OSError):
         return type(error).__name__ + " checking evidence"
     if isinstance(error, KeyError):
@@ -407,6 +411,10 @@ def show(pair, operation):
                 legacy_pair(run, view, root.name)
                 summary = view
                 state = summary["status"]
+    except UnsupportedSmoke as error:
+        print(safe(f"{root.name} {kind} INDETERMINATE environment={retention}"))
+        print("Evidence issue", damage(error))
+        return
     except (ValueError, OSError, TypeError, KeyError, AttributeError, IndexError, OverflowError) as error:
         detail = ("legacy originals" if pair.legacy else "complete.json") + " / " + damage(error)
         for value, name in ((run, "run.json"), (summary, "summary.json")):
@@ -448,11 +456,18 @@ def show(pair, operation):
         print(safe(f"Evidence {root}"))
         if kind == "verify":
             if state == "INDETERMINATE" and pair.marker["schema"] == 2:
-                with contextlib.suppress(ValueError, TypeError, KeyError, OSError):
-                    saved = record(fd, "verify.json")
-                    require(all(wire(saved[k]) == wire(pair.marker[k]) for k in
-                                ("schema", "kind", "run_id", "generation", "verification_mode")), "wrong diagnostic")
-                    print("Unverified at publication |", publication_detail(saved["publication_failure"]))
+                try:
+                    saved = record(fd, "verify.json", diagnostic_marker=pair.marker)
+                    if "publication_failure" in saved:
+                        print("Unverified at publication |", publication_detail(saved["publication_failure"]))
+                    else:
+                        print("verify.json present without a verified completion")
+                except UnsupportedSmoke as error:
+                    print("Evidence issue", "verify.json /", damage(error))
+                except FileNotFoundError:
+                    print("verify.json missing")
+                except (ValueError, TypeError, KeyError, OSError) as error:
+                    print("Unverified diagnostic", "verify.json /", damage(error))
             show_verification(pair, complete, run, summary, state in ("PASS", "FAIL", "INTERRUPTED")
                               and cleaned is not None and (cleaned or pair.env_fd is not None) and not recovery)
         if pair.env_fd is not None:

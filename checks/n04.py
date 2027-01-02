@@ -603,6 +603,15 @@ before("dev_engine.publish_reports", "validate", "raw_writer", "flush", "validat
 guards("dev_engine.publish_reports", "reader.read(len(expected) + 1) == expected")
 guards("dev_engine.run_engine", 'inputs["engine"] == args.engine', "current.grants == policy.grants", "not history.lost",
        'now < selection["expires"]', 'policy.now() < min(history.host_expires, limit, selection["expires"])')
+# A verification record may be the only surviving evidence. Its format
+# errors must remain observable even when completion verification fails.
+for block in ast.walk(modules["dev_runs"]):
+    if isinstance(block, ast.With) and "verify.json" in strings(block):
+        for item in block.items:
+            for suppression in calls(item.context_expr, "suppress"):
+                check(not any(ast.unparse(arg) in {"ValueError", "Exception", "BaseException"}
+                              for arg in suppression.args), "verification evidence errors silently suppressed")
+
 guards("dev_smoke.validate_smoke", 'checker["code"] == 0', "all(groups)", 'smoke["failure"] == failure')
 guards("dev_candidate.Candidate.check_source", "root.resolve(strict=True) == root", "before.st_nlink == 1",
        "os.path.samestat(before, os.fstat(stream.fileno()))", "os.path.samestat(before, after)",
