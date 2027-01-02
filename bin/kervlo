@@ -26,6 +26,17 @@ done
 [[ -f $entry && ! -L $entry && ${directory##*/} == bin ]] || exit 1
 # shellcheck source=lib/python_path.sh
 source "$directory/../lib/python_path.sh" || exit 1
+# Keep the caller's current directory and PATH out of recovery commands.
+setup_hint() {
+    local option=${2-}
+    printf 'kervlo: %s\n' "$1" >&2
+    if [[ $hop == 1 && ${BASH_SOURCE[0]} == "${HOME-}/.local/bin/kervlo" && $target == "$entry" ]]; then
+        printf '%s\n' "If the official link is still trusted, run \"\$HOME/.local/bin/kervlo\" setup$option" >&2
+    fi
+    printf 'From the original checkout, run ./bin/kervlo setup%s\n' "$option" >&2
+    exit 1
+}
+
 if [[ ${1-} == setup ]]; then
     # shellcheck source=lib/setup.sh
     source "$directory/../lib/setup.sh" || exit 1
@@ -35,13 +46,14 @@ elif [[ -n ${KERVLO_PYTHON-} ]]; then
     python=$KERVLO_PYTHON
     [[ $python == /* && -f $python && -x $python ]] || fail 'invalid override. Run unset KERVLO_PYTHON'
 else
-    load_setting || fail 'unsafe or invalid Python setting. Inspect ~/.config/kervlo/python and run kervlo setup'
+    trap 'exit 130' INT
+    load_setting || setup_hint 'Python setting unsafe, unreadable, invalid or timed out. Inspect ~/.config/kervlo/python first.'
     if [[ -n $saved ]]; then
         python=$saved
-        inspect_python "$python" || fail 'saved Python unavailable or ineligible. Run kervlo setup'
+        inspect_python "$python" || setup_hint 'saved Python unavailable or ineligible.'
     else
         python=$(command -v python3)
-        [[ $python == /* && -f $python && -x $python ]] || fail 'Python 3.11+ required. Run kervlo setup'
+        [[ $python == /* && -f $python && -x $python ]] || setup_hint 'Python 3.11+ required.'
     fi
 fi
 rust_environment=("KERVLO_RUST_PATH=$caller_path")

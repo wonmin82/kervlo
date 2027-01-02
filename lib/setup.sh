@@ -6,8 +6,10 @@ declare entry caller_path saved stamp owner link_text python_stamp
 
 setup_destinations() {
     local path
-    portable_path "$HOME" && [[ $HOME == "$(CDPATH='' cd -P -- "$HOME" && pwd -P)" ]] &&
-        load_setting && [[ -n $setting_stamp ]] || return 1
+    portable_path "$HOME" && [[ $HOME == "$(CDPATH='' cd -P -- "$HOME" && pwd -P)" ]] ||
+        fail 'setup requires a canonical HOME. Retry ./bin/kervlo setup from the original checkout.'
+    load_setting && [[ -n $setting_stamp ]] ||
+        fail 'cannot verify HOME or ~/.config/kervlo/python. Inspect both before retrying setup from the original checkout.'
     setting_stamp+="|$saved"
     for path in "$HOME/.local" "$HOME/.local/bin" "$HOME/.local/bin/kervlo"; do
         metadata "$path" || { [[ $? == 2 ]]; return; }
@@ -22,7 +24,7 @@ setup_destinations() {
 }
 
 changed() {
-    fail 'setup path or interpreter changed during selection. Inspect it and retry ./bin/kervlo setup'
+    fail 'setup path or interpreter changed during selection. Inspect it, then run ./bin/kervlo setup from the original checkout'
 }
 
 recheck_setup() {
@@ -94,7 +96,7 @@ scan_directory() {
 choose_python() {
     local paths=() sources=() snapshots=() visited=() numbers=()
     local folder rest=$caller_path: i count first answer number_prompt
-    [[ -t 0 && -t 2 ]] || fail 'selection required. Run ./bin/kervlo setup --python PATH'
+    [[ -t 0 && -t 2 ]] || setup_hint 'selection required.' ' --python PATH'
     for folder in /usr/bin /bin /usr/sbin /sbin "$HOME/.local/bin" /usr/local/bin /opt/homebrew/bin; do
         scan_directory "$folder" standard
     done
@@ -170,7 +172,7 @@ prepare_setup() {
         exit 2
     fi
     trap 'exit 130' INT
-    setup_destinations || fail 'unsafe HOME, invalid Python setting or conflicting CLI path. Inspect before retrying setup'
+    setup_destinations || fail 'preserve and inspect the conflicting or inaccessible CLI path. Retry ./bin/kervlo setup from the original checkout.'
     initial=$setting_stamp
     setup_args=(setup)
     if [[ $# == 2 ]]; then

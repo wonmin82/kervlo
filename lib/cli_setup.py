@@ -10,7 +10,7 @@ import stat
 import sys
 
 from dev_records import publish_once
-from dev_runs import outside
+from dev_runs import managed_name, outside
 from host_tools import SYSTEM_PATH, host_file
 from store import directory, lookup, mode_safe_home, opened_directory, require
 
@@ -23,7 +23,8 @@ def portable(value):
 
 def stable_location(path):
     folder = path.parent
-    require("shims" not in folder.parts and folder.parts[-2:] != (".venv", "bin")
+    require(not any(managed_name(parent, "shims") for parent in path.parents)
+            and not (managed_name(folder.parent, ".venv") and managed_name(folder, "bin"))
             and lookup(folder / "pyvenv.cfg") is None and lookup(folder.parent / "pyvenv.cfg") is None,
             "Python must be outside virtual environments and dynamic shims")
 
@@ -195,8 +196,8 @@ def setup(root, home, host, requested, shellenv):
             except (OSError, ValueError, RuntimeError, KeyboardInterrupt):
                 if save and state[setting] and state[setting][1] == selected:
                     print("Python setting saved. Further changes stopped.", file=sys.stderr)
-                print("Setup incomplete. Preserve applied changes and retry ./bin/kervlo setup "
-                      "from this checkout.", file=sys.stderr)
+                print("Setup incomplete. Preserve applied changes, return to the original checkout "
+                      "and run ./bin/kervlo setup.", file=sys.stderr)
                 raise
 
     print(f"Python ({source}): {selected} -> {sys.executable} {sys.version.split()[0]} {host['arch']}")

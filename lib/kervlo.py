@@ -4,7 +4,8 @@
 import sys
 
 if sys.version_info[0] != 3 or sys.version_info[:2] < (3, 11):
-    sys.exit("kervlo: Python 3.11+ required. Run unset KERVLO_PYTHON if set, then ./bin/kervlo setup.")
+    sys.exit("kervlo: Python 3.11+ required. Run unset KERVLO_PYTHON if set. "
+             "From the original checkout, run ./bin/kervlo setup.")
 
 import argparse
 import contextlib

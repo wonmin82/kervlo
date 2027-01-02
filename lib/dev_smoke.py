@@ -503,8 +503,13 @@ class UnsupportedSmoke(ValueError):
     """An older or unknown contract cannot be adjudicated by this checkout."""
 
 
+class InvalidSmokeVersion(ValueError):
+    """The record does not identify a smoke contract."""
+
+
 def check_smoke_version(smoke):
-    require(type(smoke) is dict and type(smoke.get("version")) is int, "invalid smoke version")
+    if type(smoke) is not dict or type(smoke.get("version")) is not int:
+        raise InvalidSmokeVersion("invalid smoke version")
     if smoke["version"] != SMOKE_VERSION:
         raise UnsupportedSmoke("unsupported smoke version")
 

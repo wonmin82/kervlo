@@ -54,17 +54,27 @@ Kervlo installs Android Repo using the pinned launcher checksum, the selected ho
 
 ### Setup and recovery
 
-Run from a stable, trusted checkout as an ordinary user. You can also run the absolute checkout launcher from any directory. To check the default and install or restore the official CLI link, run `./bin/kervlo setup`. To register a particular interpreter, including for unattended setup, supply its absolute path.
+Run from a stable, trusted checkout as an ordinary user. You can also run the absolute checkout launcher from any directory. To check the default and install or restore the official CLI link, run `./bin/kervlo setup`. For unattended registration, substitute your trusted executable in this one-time example. Stop on any failure. A conflict can leave someone else's file at the official location.
 
 ```sh
-./bin/kervlo setup --python /opt/python/bin/python3.13
-if _kervlo_env=$("$HOME/.local/bin/kervlo" shellenv zsh); then
-    eval "$_kervlo_env" || printf '%s\n' 'Kervlo environment evaluation failed' >&2
-else
-    printf '%s\n' 'Kervlo environment generation failed' >&2
-fi
-unset _kervlo_env
+kervlo_setup() {
+    ./bin/kervlo setup --python /opt/python/bin/python3.13 || return "$?"
+    if ! _kervlo_env=$("$HOME/.local/bin/kervlo" shellenv zsh); then
+        unset _kervlo_env
+        printf '%s\n' 'Kervlo environment generation failed' >&2
+        return 1
+    fi
+    if ! eval "$_kervlo_env"; then
+        unset _kervlo_env
+        printf '%s\n' 'Kervlo environment evaluation failed' >&2
+        return 2
+    fi
+    unset _kervlo_env
+}
+kervlo_setup
 ```
+
+The function preserves the setup exit status. After setup succeeds it reports generation and evaluation failures separately. Keep this installation step out of startup files. For later shells use only the [shell environment](#shell-environment) examples after verifying the link.
 
 Replace `install-cli` in existing scripts with `setup`. There is no alias. The old command gives a usage error (2) if the engine starts. A launcher failure takes precedence. Use `setup -h` or `setup --help` alone for help without Python, discovery or changes. Top-level help still needs Python.
 
@@ -74,15 +84,16 @@ Replace `install-cli` in existing scripts with `setup`. There is no alias. The o
 2. `$HOME/.config/kervlo/python` contains a single literal executable path. An unsafe file or a broken selection stops startup. The launcher ignores XDG and project configuration.
 3. With no setting, `python3` comes from `/usr/bin:/bin:/usr/sbin:/sbin`. An empty, relative, root or non-directory HOME supplies no setting. Commands requiring a valid HOME still enforce it.
 
-The first shell call needs neither an override nor inherited active paths. An export made later in startup cannot repair that call. Automatic integrations may skip a call or suppress stderr. Run `~/.local/bin/kervlo shellenv zsh` directly to inspect diagnostics. Apply only successful output. See [Shell environment](#shell-environment) for the public paths and retry rules.
+The first shell call needs neither an override nor inherited active paths. An export made later in startup cannot repair that call. Automatic integrations may skip a call or suppress stderr. If the official link is trusted, run `"$HOME/.local/bin/kervlo" shellenv zsh` directly to inspect diagnostics. For a missing or unsuitable interpreter, use `"$HOME/.local/bin/kervlo" setup` or append `--python PATH` for unattended selection. If the link is missing or conflicts, inspect and preserve the destination first. Return to the original checkout and use `./bin/kervlo setup` there. Apply only successful output. See [Shell environment](#shell-environment) for the public paths and retry rules.
 
 **Selection** is independent of the override. Setup warns when an inherited override differs and leaves it alone. A healthy saved or system default needs no new setting. If the default is missing, ineligible or fails its isolated startup check, plain setup prompts only when stdin and stderr are terminals. Otherwise it exits 1 with explicit registration guidance. The menu lists standard locations first, then additional absolute caller PATH directories, without launching new candidates. Enter selects the first standard entry only. Choose a number or type an absolute path for other entries, including paths outside the list. Choose `q` or send EOF to cancel. A failed selection can be retried unless a path changed. An explicit option tries only that interpreter, even if it matches the system default.
 
-Choose a trusted, stable Python 3.11+ in the 3.x series. Kervlo installs no Python. Use a real installation outside virtual environments and dynamic shims. Ordinary executable symlinks are supported under the [host permission rules](#host-tool-and-runtime-permissions). The selected path and actual `sys.executable` must identify the same file. Use only ASCII letters, digits and `/._+-`, with no dot or parent components. Neither path may contain `@`. A public symlink may traverse an intermediate path containing `@`. The saved spelling matters even for aliases of one file. Removing the directory from PATH is safe if that absolute path remains available.
+Choose a trusted, stable Python 3.11+ in the 3.x series. Kervlo installs no Python. Use a real installation outside virtual environments and dynamic shims. A different capitalization of `shims` or `.venv/bin` is also rejected when it names the same entries. Ordinary executable symlinks are supported under the [host permission rules](#host-tool-and-runtime-permissions). The selected path and actual `sys.executable` must identify the same file. Use only ASCII letters, digits and `/._+-`, with no dot or parent components. Neither path may contain `@`. A public symlink may traverse an intermediate path containing `@`. The saved spelling matters even for aliases of one file. Removing the directory from PATH is safe if that absolute path remains available.
 
 **Files and recovery** follow these rules.
 
 - Keep HOME canonical and owned. Use real, owned directories, with no group or other write or special bits on `~/.config`, mode 0700 on `~/.config/kervlo` and a readable single-link regular file at mode 0600 for `python`. The path is at most 4,095 bytes with one optional final LF. Setup writes one LF. Never add quotes, comments, variable references or extra lines.
+- A setting read that times out or changes during inspection stops startup. Inspect the setting before retrying. Setup also stops when a watched path changes identity, ownership or mode, or a virtual environment marker appears. Adding an unrelated sibling file does not change directory identity.
 - Inspect and preserve an unsafe setting or conflicting CLI destination before repairing it manually. Even explicit registration cannot bypass these checks. To remove a registration, move the checked file to a safe unused backup location. Run plain setup to use the system default or register a replacement. To restore a previous selection, register its original path again.
 - The official link must be owned and point literally to this checkout's absolute `bin/kervlo`. To retire it, inspect and remove only that link yourself. For a moved checkout, preserve the old link separately before running setup from the new location.
 - Setup takes a nonblocking HOME directory lock only for changes. It saves the setting before creating a missing link. A failure or interruption may leave part of the work applied. Preserve it and retry `./bin/kervlo setup` from the checkout. A public path error leaves applied changes intact. Inspect the profile separately. Rechecks reduce races but cannot eliminate changes between checks, handoff and use.
@@ -276,35 +287,41 @@ A rejected boundary suppresses further failure evidence writes under `dev build`
 
 `kervlo shellenv [sh|bash|zsh]` prints shell code that adds Kervlo's two stable public paths to `PATH` and `MANPATH`. The default is `sh`. All three choices currently receive the same POSIX code, written for POSIX sh, Bash 3.2 or later and Zsh in native mode. Another shell name, an extra argument or an unknown option is a usage error with status 2. Csh, Tcsh, Fish and PowerShell are not supported, and the command does not detect your shell. `kervlo shellenv --help` prints help and exits 0.
 
-Kervlo never edits shell startup files. Choose the form that matches where the code runs. Each of the following forms evaluates the code only after the generator exits 0.
+Kervlo never edits shell startup files. These examples assume setup succeeded and the official link is still trusted. They do not require `~/.local/bin` on PATH. Choose the form that matches where the code runs. Each of the following forms evaluates the code only after the generator exits 0.
 
 In a POSIX sh script, stop with the failing status. A generator failure exits with the generator's status, and an evaluation failure exits with the status of `eval`:
 
 ```sh
-_kervlo_env=$(command kervlo shellenv sh) || exit
+_kervlo_env=$("$HOME/.local/bin/kervlo" shellenv sh) || exit
 eval "$_kervlo_env" || exit
 unset _kervlo_env
 ```
 
-In a POSIX sh startup file such as `~/.profile`, report each failure and continue:
+In a POSIX sh startup file such as `~/.profile`, return a distinct failure status after cleanup. Both POSIX forms reserve `_kervlo_env` for temporary use.
 
 ```sh
-if _kervlo_env=$(command kervlo shellenv sh); then
-    eval "$_kervlo_env" || printf '%s\n' 'kervlo shellenv: evaluation failed; PATH or MANPATH may be partly updated' >&2
-else
-    printf '%s\n' 'kervlo shellenv: generation failed; PATH and MANPATH are unchanged' >&2
-fi
-unset _kervlo_env
+kervlo_shellenv() {
+    if ! _kervlo_env=$("$HOME/.local/bin/kervlo" shellenv sh); then
+        unset _kervlo_env
+        printf '%s\n' 'kervlo shellenv: generation failed' >&2
+        return 1
+    fi
+    if ! eval "$_kervlo_env"; then
+        unset _kervlo_env
+        printf '%s\n' 'kervlo shellenv: evaluation failed' >&2
+        return 2
+    fi
+    unset _kervlo_env
+}
+kervlo_shellenv
 ```
-
-This form deliberately continues startup. It reports failures on standard error, and its own final status is that of `unset`. POSIX sh has no local variables, so both POSIX forms overwrite and then unset any existing variable named `_kervlo_env`.
 
 In Bash or Zsh startup files, a function keeps the code in a local variable and returns 1 for a generator failure or 2 for an evaluation failure. The function stays defined, so you can run it again to retry explicitly:
 
 ```sh
 kervlo_shellenv() {
     local code
-    code="$(command kervlo shellenv "${1:-sh}")" || {
+    code="$("$HOME/.local/bin/kervlo" shellenv "${1:-sh}")" || {
         printf '%s\n' 'kervlo shellenv: generation failed; PATH and MANPATH are unchanged' >&2
         return 1
     }
@@ -530,7 +547,7 @@ Use `dev smoke` only for an independent check on approved physical glibc Linux x
 
 For either smoke entry, start with the complete, clean checkout. Remove no data automatically. Check for ignored files as well as staged or unstaged edits, hidden index flags, missing objects and extra paths. Use only unset, empty, `X86` or `AArch64` for `KERVLO_LLVM_EXTRA_TARGET`. Native and empty requests give an empty effective target. An x86_64 host requesting AArch64 must see AArch64 in the actual plan. Integrated runs retain the original request for N07. Job limits and diagnostics apply only to N07. Git produces a stored ZIP without compression so each member's entire payload must match its declared length. Local names, flags, compression method, CRC and sizes must agree with the central directory and member records must be contiguous. The 16 MiB Git output cap applies to this archive including its headers. The parent checks files in 64 KiB blocks and publishes each verified ZIP entry exclusively from private staging. Unexpected checkout entries stop verification. The parent displays only recognized relative directories and common artifact names such as `notes.txt` and `lib/__pycache__`. An unfamiliar name, even with an ordinary extension, is shown as `[name withheld]` under a recognized directory or the checkout root. An unfamiliar directory hides the whole path. Inspect and preserve the files.
 
-Integrated management records use schema 2, kind `verify`, mode `with_smoke`, the same ID, generation and candidate, and distinct directory roles. Routine management remains schema 1. After copy and process cleanup and candidate checks, the parent records integer `smoke.version=2` for the current CLI grammar. History reports other integer versions as unsupported and blocks acceptance and removal. Preserve such evidence with its original checkout. No conversion runs. The parent hashes exactly `verification_mode`, `run_id`, `generation` and `smoke` using compact sorted ASCII-escaped JSON in UTF-8 without a newline. Both schema 1 originals carry the mode and lowercase SHA-256 before the full run fingerprint is computed. Test schema 2 remains independent of the execution fingerprint version. The offline reader checks both fields together or their complete absence in both originals. Only command history can verify the smoke result and completion.
+Integrated management records use schema 2, kind `verify`, mode `with_smoke`, the same ID, generation and candidate, and distinct directory roles. Routine management remains schema 1. After copy and process cleanup and candidate checks, the parent records integer `smoke.version=2` for the current CLI grammar. History reports other integer versions as unsupported and blocks acceptance and removal. Even when only `verify.json` survives a failed publication, `dev runs show` and `logs` can identify an unsupported version. That diagnostic cannot establish completion or authorize cleanup. Preserve such evidence with its original checkout. No conversion runs. The parent hashes exactly `verification_mode`, `run_id`, `generation` and `smoke` using compact sorted ASCII-escaped JSON in UTF-8 without a newline. Both schema 1 originals carry the mode and lowercase SHA-256 before the full run fingerprint is computed. Test schema 2 remains independent of the execution fingerprint version. The offline reader checks both fields together or their complete absence in both originals. Only command history can verify the smoke result and completion.
 
 Each N06 call records fixed arguments, expected exit, actual return or signal, timing, bounded observations and separate original stream lengths, SHA-256 and EOF flags. Partial collection differs from empty EOF and missing observations. The implementation uses reason codes only, with no free-form excerpt or raw N06 logs. The parent independently checks exact catalog and missing-recipe stream lengths and hashes using the saved Python version and architecture. Parser errors need usage text and one specific diagnostic. For LLVM, the parent checks whether compact JSON could fit the reported package count, mandatory names, target and observed stage structure. The checker reserves the last 20 seconds of the shared 600-second budget for recovery, response delivery and final checks. LLVM errors retain only fixed codes such as `TARGET_MISSING`, `TARGET_TYPE` or `PACKAGE_ORDER`. A valid response with control EOF preserves the observations even if the checker subsequently hangs, exits inconsistently or receives a signal. Such a termination fails N06. A missing checker frame can leave individual starts `UNOBSERVED`. Known unstarted calls remain `NOT_RUN`. A launch failure on the first probe is `BLOCKED`. An entered stage without a return is `NO_RETURN`. N07 installation, audit and case evidence remains available.
 
