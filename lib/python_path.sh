@@ -77,34 +77,33 @@ read_setting() {
     portable_path "$data" && printf '%s\n' "$data"
 }
 
-# Send the actual background job's PID on the control pipe. Bash 3.2
-# cannot reliably identify a process substitution with $!. Only the
-# validated path enters command substitution, after the byte checks.
-send_setting() {
-    local result reader
-    result=$(
-        # If the receiver has already timed out, reap the reader here too.
-        trap '' PIPE
-        read_setting 8>&- </dev/null 9<"$path" &
-        reader=$!
-        printf '%s\n' "$reader" >&8 || kill -KILL "$reader"
-        wait "$reader"
-    ) || result=''
-    printf '%s\n' "$result"
-}
-
-receive_setting() {
-    local reader value
-    IFS= read -r -t 2 reader && [[ $reader =~ ^[1-9][0-9]*$ ]] || return 1
-    if ! IFS= read -r -t 3 value; then
-        # SIGKILL interrupts even the FIFO open. The sender owns wait,
-        # so the caller never enters an unbounded wait after the deadline.
-        kill -KILL "$reader" 2>/dev/null
-        # Allow a bounded drain of the sender's final line after wait.
-        IFS= read -r -t 1 value
-        return 1
-    fi
-    printf '%s\n' "$value"
+# The command substitution owns the reader, including the potentially
+# blocking redirection. Ignore terminal interrupts here so the launcher
+# can handle them after cleanup. Only wait's success releases the result.
+supervise_setting() {
+    local reader attempt interval=0.002
+    trap '' INT HUP TERM
+    # Refuse a Bash build without job support before starting the open.
+    builtin jobs >/dev/null || return 1
+    read_setting </dev/null 9<"$path" &
+    reader=$!
+    # Bash 3.2 has no timed wait. Signal zero checks liveness without
+    # delivering a signal. Keep the polling interval short on both hosts.
+    for (( attempt = 0; attempt < 64; attempt++ )); do
+        if ! kill -0 "$reader"; then
+            wait "$reader"
+            return
+        fi
+        sleep "$interval" >/dev/null || break
+        # Back off after the first few checks to limit forks on a stuck open.
+        if (( attempt == 4 )); then interval=0.05; fi
+    done
+    # This isolated shell has exactly one background job. Use Bash's
+    # current job so a completion at the deadline cannot turn a saved
+    # numeric PID into a signal to a different process.
+    kill -KILL %+
+    wait "$reader"
+    return 1
 }
 
 load_setting() {
@@ -133,12 +132,7 @@ load_setting() {
             */python)
                 (( owner == EUID && mode == 0100600 && links == 1 && size > 0 && size <= 4096 )) &&
                     [[ -r $path ]] || return 1
-                # Keep supervision alive through a terminal interrupt. Only
-                # the enclosing launcher handles it, after this bounded read.
-                saved=$(
-                    trap '' INT HUP TERM
-                    receive_setting < <(send_setting 8>&1 2>/dev/null)
-                ) && portable_path "$saved" || return 1 ;;
+                saved=$(supervise_setting </dev/null 2>/dev/null) && portable_path "$saved" || return 1 ;;
         esac
     done
 }
